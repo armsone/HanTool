@@ -206,6 +206,7 @@ struct HierarchicalSidebarView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .sidebarRowHover(isSelected: navModel.destination == .help, cornerRadius: 6)
             .accessibilityLabel(MainNavDestination.help.rawValue)
         }
     }
@@ -273,6 +274,7 @@ struct HierarchicalSidebarView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .sidebarRowHover(isSelected: isDestSelected, cornerRadius: 8)
             .help(dest == .downloads && activeQueueCount > 0 ? "\(dest.rawValue) (\(activeQueueCount)개 진행 중)" : dest.rawValue)
             .accessibilityLabel(dest == .downloads && activeQueueCount > 0 ? "\(dest.rawValue), 진행 중 \(activeQueueCount)개" : dest.rawValue)
             .accessibilityAddTraits(isDestSelected ? [.isButton, .isSelected] : [.isButton])
@@ -299,6 +301,7 @@ struct HierarchicalSidebarView: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .sidebarRowHover(isSelected: selected, cornerRadius: 5)
         .help(label)
         .accessibilityLabel(label)
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : [.isButton])
@@ -563,6 +566,7 @@ struct HierarchicalSidebarView: View {
                 RoundedRectangle(cornerRadius: 7)
                     .fill(isDestSelected ? palette.accentSoftColor : Color.clear)
             )
+            .sidebarRowHover(isSelected: isDestSelected, cornerRadius: 7)
 
             if isExpanded {
                 destinationChildren(dest)
@@ -641,6 +645,7 @@ struct HierarchicalSidebarView: View {
             RoundedRectangle(cornerRadius: 6)
                 .fill(isSelected ? palette.accentSoftColor : Color.clear)
         )
+        .sidebarRowHover(isSelected: isSelected, cornerRadius: 6)
         .help(label)
         .accessibilityLabel(label)
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
@@ -680,6 +685,7 @@ struct HierarchicalSidebarView: View {
                 RoundedRectangle(cornerRadius: 6)
                     .fill(isQueueSelected ? palette.accentSoftColor : Color.clear)
             )
+            .sidebarRowHover(isSelected: isQueueSelected, cornerRadius: 6)
             .accessibilityLabel(activeQueueCount > 0 ? "진행 중, \(activeQueueCount)개" : "진행 중")
             .accessibilityAddTraits(isQueueSelected ? [.isButton, .isSelected] : [.isButton])
 
@@ -706,6 +712,7 @@ struct HierarchicalSidebarView: View {
                 RoundedRectangle(cornerRadius: 6)
                     .fill(isHistorySelected ? palette.accentSoftColor : Color.clear)
             )
+            .sidebarRowHover(isSelected: isHistorySelected, cornerRadius: 6)
             .accessibilityLabel("완료 기록")
             .accessibilityAddTraits(isHistorySelected ? [.isButton, .isSelected] : [.isButton])
 
@@ -805,6 +812,7 @@ struct HierarchicalSidebarView: View {
                         RoundedRectangle(cornerRadius: 6)
                             .fill(isProjectSelected ? palette.accentSoftColor : Color.clear)
                     )
+                    .sidebarRowHover(isSelected: isProjectSelected, cornerRadius: 6)
                     .help(proj.title)
                     .accessibilityLabel("프로젝트: \(proj.title)")
                     .accessibilityAddTraits(isProjectSelected ? [.isButton, .isSelected] : [.isButton])
@@ -848,6 +856,7 @@ struct HierarchicalSidebarView: View {
                     RoundedRectangle(cornerRadius: 6)
                         .fill(isSelected ? palette.accentSoftColor : Color.clear)
                 )
+                .sidebarRowHover(isSelected: isSelected, cornerRadius: 6)
                 .help(item.label)
                 .accessibilityLabel(item.label)
                 .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
@@ -891,6 +900,7 @@ struct HierarchicalSidebarView: View {
                     RoundedRectangle(cornerRadius: 6)
                         .fill(isSelected ? palette.accentSoftColor : Color.clear)
                 )
+                .sidebarRowHover(isSelected: isSelected, cornerRadius: 6)
                 .help(item.label)
                 .accessibilityLabel(item.label)
                 .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
@@ -980,8 +990,43 @@ struct HierarchicalSidebarView: View {
             RoundedRectangle(cornerRadius: 6)
                 .fill(isSettingsSelected ? palette.accentSoftColor : Color.clear)
         )
+        .sidebarRowHover(isSelected: isSettingsSelected, cornerRadius: 6)
         .help(label)
         .accessibilityLabel(label)
         .accessibilityAddTraits(isSettingsSelected ? [.isButton, .isSelected] : [.isButton])
+    }
+}
+
+// MARK: - Sidebar Row Hover Feedback
+
+private struct SidebarRowHoverModifier: ViewModifier {
+    var isSelected: Bool
+    var cornerRadius: CGFloat
+    @Environment(\.bkPalette) private var palette
+    @State private var isHovered = false
+
+    func body(content: Content) -> some View {
+        content
+            .background(
+                RoundedRectangle(cornerRadius: cornerRadius)
+                    .fill(isHovered && !isSelected ? palette.accentSoftColor.opacity(0.35) : Color.clear)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius)
+                    .strokeBorder(isHovered && isSelected ? palette.accentColor.opacity(0.45) : Color.clear, lineWidth: 1)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            )
+            .onHover { hovering in
+                if isHovered != hovering {
+                    isHovered = hovering
+                }
+            }
+    }
+}
+
+private extension View {
+    func sidebarRowHover(isSelected: Bool, cornerRadius: CGFloat) -> some View {
+        modifier(SidebarRowHoverModifier(isSelected: isSelected, cornerRadius: cornerRadius))
     }
 }
