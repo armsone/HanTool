@@ -197,12 +197,17 @@ public struct MainView: View {
     @Environment(\.bkPalette) private var palette
     @State private var actualRootWidth: CGFloat = 1120
     @State private var sidebarEdgeX: CGFloat = 0
+    @State private var collapsedRailWidth: CGFloat = 60
     @State private var controlBarWidth: CGFloat = 0
     #if HTT_HOST
     @AppStorage("hantool.sidebar.isExpanded") private var isSidebarExpanded: Bool = true
+    @State private var isSidebarHovered: Bool = false
     private var columnVisibility: NavigationSplitViewVisibility {
         get { isSidebarExpanded ? .all : .detailOnly }
-        nonmutating set { isSidebarExpanded = (newValue != .detailOnly) }
+        nonmutating set {
+            isSidebarHovered = false
+            isSidebarExpanded = (newValue != .detailOnly)
+        }
     }
     #else
     @State private var columnVisibility: NavigationSplitViewVisibility = .detailOnly
@@ -235,31 +240,68 @@ public struct MainView: View {
 
     public var body: some View {
         #if HTT_HOST
-        let isExpanded = (columnVisibility != .detailOnly)
-        HSplitView {
-            HierarchicalSidebarView(appModel: appModel, navModel: navModel, onRequestDownloadInput: {
-                appModel.requestDownloadInputFocus()
-            }, isCompact: !isExpanded, onToggleSidebar: {
-                columnVisibility = (columnVisibility == .detailOnly) ? .all : .detailOnly
-            })
-            .frame(minWidth: isExpanded ? 200 : 55,
-                   idealWidth: isExpanded ? 220 : 60,
-                   maxWidth: isExpanded ? 260 : 68,
-                   maxHeight: .infinity)
-            .clipped()
-            .background(
-                GeometryReader { geo in
+        ZStack(alignment: .topLeading) {
+            HSplitView {
+                if isSidebarExpanded {
+                    HierarchicalSidebarView(appModel: appModel, navModel: navModel, onRequestDownloadInput: {
+                        appModel.requestDownloadInputFocus()
+                    }, isCompact: false, isHoverPreviewing: false, onToggleSidebar: {
+                        columnVisibility = (columnVisibility == .detailOnly) ? .all : .detailOnly
+                    })
+                    .frame(minWidth: 200, idealWidth: 220, maxWidth: 260, maxHeight: .infinity)
+                    .clipped()
+                    .background(
+                        GeometryReader { geo in
+                            Color.clear
+                                .onAppear { sidebarEdgeX = geo.frame(in: .global).maxX }
+                                .onChange(of: geo.frame(in: .global).maxX) { sidebarEdgeX = $0 }
+                        }
+                    )
+                } else {
                     Color.clear
-                        .onAppear { sidebarEdgeX = geo.frame(in: .global).maxX }
-                        .onChange(of: geo.frame(in: .global).maxX) { sidebarEdgeX = $0 }
+                        .frame(minWidth: 55, idealWidth: 60, maxWidth: 68, maxHeight: .infinity)
+                        .background(
+                            GeometryReader { geo in
+                                Color.clear
+                                    .onAppear {
+                                        let width = geo.size.width
+                                        if width > 0 { collapsedRailWidth = width }
+                                        sidebarEdgeX = geo.frame(in: .global).maxX
+                                    }
+                                    .onChange(of: geo.size.width) { width in
+                                        if width > 0 { collapsedRailWidth = width }
+                                    }
+                                    .onChange(of: geo.frame(in: .global).maxX) { sidebarEdgeX = $0 }
+                            }
+                        )
                 }
-            )
 
-            HStack(alignment: .top, spacing: 0) {
-                detailContentView
-                    .frame(minWidth: 320, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                GlobalAssistantDock(appModel: appModel)
+                HStack(alignment: .top, spacing: 0) {
+                    detailContentView
+                        .frame(minWidth: 320, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    GlobalAssistantDock(appModel: appModel)
+                }
             }
+
+            if !isSidebarExpanded {
+                HierarchicalSidebarView(appModel: appModel, navModel: navModel, onRequestDownloadInput: {
+                    appModel.requestDownloadInputFocus()
+                }, isCompact: !isSidebarHovered, isHoverPreviewing: isSidebarHovered, onToggleSidebar: {
+                    columnVisibility = .all
+                })
+                .frame(width: isSidebarHovered ? 220 : (collapsedRailWidth > 0 ? collapsedRailWidth : 60))
+                .frame(maxHeight: .infinity)
+                .background(palette.cardColor)
+                .shadow(color: isSidebarHovered ? Color.black.opacity(0.18) : Color.clear, radius: 8, x: 3, y: 0)
+                .contentShape(Rectangle())
+                .onHover { hovering in
+                    isSidebarHovered = hovering
+                }
+                .zIndex(100)
+            }
+        }
+        .onDisappear {
+            isSidebarHovered = false
         }
         .frame(minWidth: 860, idealWidth: 1120, maxWidth: .infinity,
                minHeight: 560, idealHeight: 760, maxHeight: .infinity)

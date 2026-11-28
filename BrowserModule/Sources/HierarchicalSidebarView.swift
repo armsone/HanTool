@@ -6,6 +6,7 @@ struct HierarchicalSidebarView: View {
     @ObservedObject var navModel: UnifiedNavigationModel
     var onRequestDownloadInput: () -> Void
     var isCompact: Bool
+    var isHoverPreviewing: Bool
     var onToggleSidebar: (() -> Void)?
     @ObservedObject private var workspace: SAWWorkspace
     @Environment(\.bkPalette) private var palette
@@ -52,14 +53,23 @@ struct HierarchicalSidebarView: View {
         navModel: UnifiedNavigationModel,
         onRequestDownloadInput: @escaping () -> Void,
         isCompact: Bool = false,
+        isHoverPreviewing: Bool = false,
         onToggleSidebar: (() -> Void)? = nil
     ) {
         self.appModel = appModel
         self.navModel = navModel
         self.onRequestDownloadInput = onRequestDownloadInput
         self.isCompact = isCompact
+        self.isHoverPreviewing = isHoverPreviewing
         self.onToggleSidebar = onToggleSidebar
         self._workspace = ObservedObject(wrappedValue: appModel.sawWorkspace)
+    }
+
+    private var sidebarToggleActionTitle: String {
+        if isHoverPreviewing {
+            return "사이드바 펼친 상태로 고정"
+        }
+        return isCompact ? "사이드바 펼치기" : "사이드바 접기"
     }
 
     var body: some View {
@@ -71,8 +81,8 @@ struct HierarchicalSidebarView: View {
                             .frame(width: headerButtonSize, height: 28)
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(isCompact ? "사이드바 펼치기" : "사이드바 접기")
-                    .help(isCompact ? "사이드바 펼치기" : "사이드바 접기")
+                    .accessibilityLabel(sidebarToggleActionTitle)
+                    .help(sidebarToggleActionTitle)
                     Spacer(minLength: 0)
                     // 전체 펼침/접힘: 펼친 상태·접힌 레일 모두 같은 expansion state만 토글(사이드바 폭은 변경하지 않음)
                     Button(action: toggleAllExpanded) {
