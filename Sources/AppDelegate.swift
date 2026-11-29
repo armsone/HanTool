@@ -181,11 +181,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         viewModel.attach(overlay: overlay)
         overlay.onWillHide = { [weak self] in
             self?.viewModel.windowWillHide()
-            // 캡처 모드가 끝나면 시작 전에 보이던 같은 HTT 작업 창으로 돌아간다(작업 창이 없었으면 열지 않는다).
+            // 캡처 모드가 끝나면 원래의 작업 창 포커스/가시성 상태를 복원한다.
             MailWindowCoordinator.shared.captureModeDidEnd()
         }
         viewModel.onHideRequested = { [weak self] in self?.overlay.hide() }
-        // 작업 창을 보일 때 캡처 영역이 겹쳐 남지 않도록 코디네이터가 조회·숨김할 수 있게 연결한다.
+        // 작업 창과 캡처 영역의 상태를 코디네이터가 조회·제어할 수 있게 연결한다.
         MailWindowCoordinator.shared.isCaptureVisible = { [weak self] in self?.overlay.isVisible ?? false }
         MailWindowCoordinator.shared.hideCapture = { [weak self] in self?.overlay.hide() }
         // 작업 창 안의 AI·웹 번역 화면을 보여 주는 동안만 캡처 영역을 취소 없이 내렸다가(진행 중 화면 번역 유지) 끝나면 되돌린다.
@@ -458,7 +458,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - 창 표시/숨김
 
-    /// 화면 번역 캡처 모드 시작: 보이는 HTT 작업 창은 숨기고(닫지 않음) 캡처 영역만 띄운다.
+    /// 화면 번역 캡처 모드 시작: 작업 창과 탭 가시성을 유지하면서 캡처 오버레이를 띄운다.
     @objc func showOverlay() {
         MailWindowCoordinator.shared.willBeginCaptureMode()
         overlay.show(activate: true)

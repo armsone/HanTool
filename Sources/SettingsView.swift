@@ -442,9 +442,9 @@ private struct ScreenTranslationPane: View {
             VStack(alignment: .leading, spacing: 16) {
                 GroupBox {
                     VStack(alignment: .leading, spacing: 10) {
-                        Label("다른 앱 위에 투명한 캡처 영역을 띄워 그 안의 글자를 번역합니다.", systemImage: "text.viewfinder")
+                        Label("화면 위에 투명한 캡처 영역을 띄워 그 안의 글자를 번역합니다.", systemImage: "text.viewfinder")
                             .font(.headline)
-                        Text("캡처 모드가 시작되면 이 작업 창은 잠시 숨겨지고, 영역의 닫기 버튼이나 Esc로 끝내면 같은 작업 창으로 돌아옵니다. 작업 창과 캡처 영역이 함께 겹쳐 보이지는 않습니다.")
+                        Text("캡처 모드가 시작되면 현재 웹페이지나 작업 창 위에 바로 투명한 캡처 영역이 나타납니다. 영역의 닫기 버튼이나 Esc로 캡처를 끝낼 수 있습니다.")
                             .font(.callout)
                             .foregroundStyle(palette.text2)
                         Text("다른 앱을 보는 중이라면 전역 단축키 \(GlobalHotKey.displayString)으로 바로 캡처 모드를 열 수 있습니다(이 경우 끝낸 뒤 작업 창을 자동으로 열지 않습니다).")

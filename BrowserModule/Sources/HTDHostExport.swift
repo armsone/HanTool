@@ -16,6 +16,7 @@ public final class HTDHostExport: ObservableObject {
     @Published public private(set) var hostedToolID: String? = nil
 
     public var onToolSelected: ((String) -> Void)? = nil
+    public var onScreenCaptureRequested: (() -> Void)? = nil
     public var hostedTranslationControl: ((String) -> AnyView?)? = nil
     public var hostedFeatureSettings: ((String) -> AnyView?)? = nil
     /// 호스트의 번역 OCR(ImageTextRecognizer) 연결. 없으면 nil(OCR 불가). 이미지는 호출 전에 이미 마스킹된 것이어야 하고,
@@ -149,6 +150,15 @@ public final class HTDHostExport: ObservableObject {
         }
         self.hostedToolID = id
         self.onToolSelected?(id)
+    }
+
+    /// 브라우저 툴바 등에서 현재 보고 있는 페이지 위에 바로 화면 번역 캡처 창을 띄우도록 요청합니다.
+    public func startScreenCapture() {
+        if let onScreenCaptureRequested {
+            onScreenCaptureRequested()
+        } else {
+            onToolSelected?("capture.screen")
+        }
     }
 
     /// 호스트 도구 선택을 해제하고 네이티브 브라우저/작업 공간 뷰를 노출합니다.

@@ -62,6 +62,9 @@ public final class UnifiedBrowserManager {
             let regions = try await ImageTextRecognizer.recognize(image, assetID: "page-view")
             return regions.map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: "\n")
         }
+        HTDHostExport.shared.onScreenCaptureRequested = {
+            MailWindowCoordinator.shared.startCaptureModeFromWorkbench()
+        }
         return HTDHostExport.shared.makeMainBrowserViewController(toolView: toolView) { [weak self] toolID in
             self?.handleToolSelectedFromModule(toolID)
         }
@@ -97,6 +100,8 @@ public final class UnifiedBrowserManager {
         defer { isUpdatingFromModule = false }
 
         switch toolID {
+        case "capture.screen":
+            MailWindowCoordinator.shared.startCaptureModeFromWorkbench()
         case "home":
             MailWindowCoordinator.shared.selectSectionFromModule(.home)
         case "mail":

@@ -47,7 +47,7 @@ private struct BrowserHomeQuickActionRow: View {
 
             #if HTT_HOST
             Button {
-                HTDHostExport.shared.selectToolFromSidebar("screen")
+                HTDHostExport.shared.startScreenCapture()
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "viewfinder")
@@ -61,7 +61,7 @@ private struct BrowserHomeQuickActionRow: View {
                 .background(RoundedRectangle(cornerRadius: 6).fill(palette.surface2Color))
             }
             .buttonStyle(.plain)
-            .help("화면 번역 도구를 엽니다")
+            .help("화면 번역 캡처를 시작합니다")
             .accessibilityLabel("화면 번역")
             #endif
 

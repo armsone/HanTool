@@ -5,8 +5,9 @@ import SwiftUI
 /// - 메인 창: 사이드바(홈·메일/이미지 번역·화면 번역·브라우저 번역·입력 도우미·Mac 관리·사용 방법·앱 설정)와 상세 영역.
 ///   메뉴·홈/가이드 버튼·서비스·Finder 파일 열기·메일 단축키·AI 로그인 화면 모두 이 창에서 섹션만 바꾼다.
 ///   창을 닫으면 메일 내용을 메모리에서 지우고 창도 해제한다. 앱은 종료하지 않는다.
-/// - 화면 번역은 다른 앱 위의 투명 캡처 영역이므로 임시 모드로 다룬다: 시작하면 작업 창을 숨기고,
-///   캡처 영역을 닫으면(버튼·Esc) 같은 작업 창으로 돌아온다. 작업 창과 캡처 영역은 함께 보이지 않는다.
+/// - 화면 번역은 다른 앱 위의 투명 캡처 영역이면서도 통합 브라우저/작업 창 및 탭을 가리지 않고 함께 유지한다.
+///   캡처 모드를 시작하거나 보조 UI가 끝났을 때 작업 창을 강제로 숨기지 않고 표시 상태와 선택 탭을 보존하며,
+///   오버레이가 닫힐 때 원래의 활성화 및 가시성 상태를 존중한다. 보조 UI 표시로 인해 임시로 띄워졌던 작업 창은 복귀 시 원래의 숨김 상태를 유지한다.
 /// - AI 로그인·수동 진행·웹 번역 확인 화면(공식 로그인 OAuth 자식 포함)과 웹 번역 진행·취소 줄은 별도 창·패널 없이 이 창 안에 올린다.
 ///   캡처 중에 이런 화면이 필요해지면 캡처 영역만 취소 없이 잠시 내리고(진행 중 화면 번역은 유지) 작업 창에 보여 준 뒤,
 ///   마지막 화면이 닫히면 사용자가 다른 곳으로 이동하지 않은 경우에 한해 캡처 모드로 돌아간다.
@@ -32,6 +33,8 @@ final class MailWindowCoordinator: NSObject, NSWindowDelegate {
     var cancelCaptureWork: (() -> Void)?
     /// 캡처 모드를 시작하기 직전에 작업 창이 보이고 있었는지(있었던 경우에만 끝난 뒤 같은 창으로 복귀).
     private var restoreWorkbenchAfterCapture = false
+    /// 보조 UI를 표시하기 전에 작업 창이 이미 보이고 있었는지 여부(원래 숨겨져 있었으면 보조 UI 복귀 시 다시 숨김).
+    private var wasWorkbenchVisibleBeforeAuxiliary = false
     /// 캡처 영역이 AI·웹 번역 화면 때문에 잠시 내려가 있는지(마지막 화면이 닫히면 같은 캡처 모드로 복귀).
     private var captureSuspendedForAuxiliary = false
     private var isCaptureResumeScheduled = false
@@ -225,6 +228,7 @@ final class MailWindowCoordinator: NSObject, NSWindowDelegate {
     /// 캡처 영역이 떠 있으면 onWillHide(화면 번역 취소) 없이 내린다. 복귀 여부는 captureSuspendedForAuxiliary가 기억한다.
     private func concealCaptureForAuxiliaryIfNeeded() {
         guard isCaptureVisible?() == true else { return }
+        wasWorkbenchVisibleBeforeAuxiliary = (workbenchWindow?.isVisible == true)
         captureSuspendedForAuxiliary = true
         concealCapture?()
     }
@@ -234,6 +238,7 @@ final class MailWindowCoordinator: NSObject, NSWindowDelegate {
     private func abandonSuspendedCapture() {
         guard captureSuspendedForAuxiliary else { return }
         captureSuspendedForAuxiliary = false
+        wasWorkbenchVisibleBeforeAuxiliary = false
         restoreWorkbenchAfterCapture = false
         cancelCaptureWork?()
     }
@@ -254,38 +259,48 @@ final class MailWindowCoordinator: NSObject, NSWindowDelegate {
         guard captureSuspendedForAuxiliary, !isTerminating,
               store.hostedBrowsers.isEmpty, store.statusPanel == nil else { return }
         captureSuspendedForAuxiliary = false
+        let originallyVisible = wasWorkbenchVisibleBeforeAuxiliary
+        wasWorkbenchVisibleBeforeAuxiliary = false
+        // 보조 UI가 원래 숨겨져 있던 작업 창을 임시로 띄웠던 경우에만 원래의 가시성(숨김)을 복원한다.
+        // 원래 작업 창이 보이고 있었던 경우에는 작업 창과 탭을 숨기지 않고 그대로 유지한다.
+        if !originallyVisible, let window = workbenchWindow, window.isVisible {
+            window.orderOut(nil)
+        }
         guard isCaptureVisible?() != true else { return }
-        // 작업 창과 캡처 영역이 겹치지 않게 작업 창을 먼저 숨긴다(restoreWorkbenchAfterCapture는 그대로 두어 끝난 뒤 원래대로 복귀).
-        if let window = workbenchWindow, window.isVisible { window.orderOut(nil) }
         resumeCapture?()
     }
 
     // MARK: - 화면 번역 캡처 모드(임시 모드)
 
-    /// 작업 창의 '캡처 모드 시작' 버튼: AppDelegate.showOverlay가 작업 창을 숨기고 캡처 영역을 띄운다.
+    /// 작업 창의 '캡처 모드 시작' 버튼: AppDelegate.showOverlay가 캡처 영역을 띄운다(작업 창과 탭은 그대로 유지).
     func startCaptureModeFromWorkbench() {
         (NSApp.delegate as? AppDelegate)?.showOverlay()
     }
 
-    /// 캡처 영역을 띄우기 직전: 보이는 작업 창은 닫지 않고(메일 내용 유지) 숨기고, 끝나면 복귀하도록 기억한다.
+    /// 캡처 영역을 띄우기 직전: 보이는 작업 창과 탭을 숨기지 않고 그대로 유지하며, 가시성/포커스 상태를 기록한다.
     func willBeginCaptureMode() {
         // 사용자가 캡처 모드를 직접 다시 시작함: 이전의 임시 숨김 복귀 예약은 새 캡처로 대체한다.
         captureSuspendedForAuxiliary = false
-        guard let window = workbenchWindow, window.isVisible else { return }
+        wasWorkbenchVisibleBeforeAuxiliary = false
+        guard let window = workbenchWindow, window.isVisible else {
+            restoreWorkbenchAfterCapture = false
+            return
+        }
         restoreWorkbenchAfterCapture = true
-        window.orderOut(nil)
     }
 
-    /// 캡처 영역이 숨겨질 때(닫기 버튼·Esc·메뉴): 시작 때 작업 창이 보이고 있었던 경우에만 같은 창으로 돌아온다.
+    /// 캡처 영역이 숨겨질 때(닫기 버튼·Esc·메뉴): 시작 때 작업 창이 보이고 있었던 경우에만 원래의 포커스와 가시성을 보장한다.
     func captureModeDidEnd() {
         guard restoreWorkbenchAfterCapture else { return }
         restoreWorkbenchAfterCapture = false
-        // 캡처 영역이 완전히 내려간 다음 실행 루프에서 복귀해 겹침과 활성화 반복을 피한다.
+        // 캡처 영역이 완전히 내려간 다음 실행 루프에서 원래의 포커스 및 가시성을 확인하고 활성화한다.
         DispatchQueue.main.async { [weak self] in
             guard let self, !self.isTerminating, let window = self.workbenchWindow,
                   !(self.isCaptureVisible?() ?? false) else { return }
-            NSApp.activate()
-            window.makeKeyAndOrderFront(nil)
+            if window.isVisible {
+                NSApp.activate(ignoringOtherApps: true)
+                window.makeKeyAndOrderFront(nil)
+            }
         }
     }
 
@@ -302,6 +317,7 @@ final class MailWindowCoordinator: NSObject, NSWindowDelegate {
         }
         isTerminating = true
         captureSuspendedForAuxiliary = false
+        wasWorkbenchVisibleBeforeAuxiliary = false
         restoreWorkbenchAfterCapture = false
     }
 
