@@ -72,6 +72,7 @@
     rerun: false,
     rerunManual: false,
     timer: 0,
+    needsTextPass: true,
     status: "대기",
     error: "",
     warning: "",
@@ -605,21 +606,21 @@
   const FONT_SPAN_CLASS = "smt-translator-font";
   const fontSpans = new Map(); // Text 노드 → 감싼 span
 
-  function isLinkNode(node) {
+  function isInteractiveText(node) {
     const parent = node.parentElement;
-    return !!(parent && parent.closest("a, [role='link']"));
+    return !!(parent && parent.closest("a, button, label, summary, [role='link'], [role='button'], [onclick]"));
   }
 
   function ensureFontSpan(node) {
     let span = fontSpans.get(node);
     if (span && span.isConnected && span.parentNode && node.parentNode === span) return span;
     if (span) fontSpans.delete(node);
-    if (isLinkNode(node)) return null;
+    if (isInteractiveText(node)) return null;
     const parent = node.parentNode;
     if (!parent) return null;
     span = document.createElement("span");
     span.className = FONT_SPAN_CLASS;
-    span.style.cssText = "all: unset; display: inline; unicode-bidi: isolate;";
+    span.style.cssText = "all: unset; display: inline; unicode-bidi: isolate; pointer-events: none !important;";
     parent.insertBefore(span, node);
     span.appendChild(node);
     fontSpans.set(node, span);
@@ -636,7 +637,7 @@
 
   /** 번역된 텍스트 노드 하나에 선택한 글꼴을 적용(또는 자동이면 원래 글꼴로 되돌림)한다. */
   function applyNodeFont(node, style) {
-    if (style === "auto" || !FONT_STYLES.includes(style) || isLinkNode(node)) {
+    if (style === "auto" || !FONT_STYLES.includes(style) || isInteractiveText(node)) {
       removeFontSpan(node);
       return;
     }
@@ -1596,7 +1597,9 @@
           coverProbeSheet = new CSSStyleSheet();
           coverProbeSheet.replaceSync("*,*::before,*::after{pointer-events:auto!important}");
         }
-        previousSheets = document.adoptedStyleSheets;
+        // adoptedStyleSheets는 살아 있는 배열(ObservableArray)이라 반드시 복사해 둔다. 참조만 두면 되돌릴 때 확인용
+        // 규칙이 함께 남아 페이지의 pointer-events:none 덮개가 모두 클릭을 가로챈다(원문 보기 후에도 계속).
+        previousSheets = Array.from(document.adoptedStyleSheets);
         document.adoptedStyleSheets = [...previousSheets, coverProbeSheet];
       }
     } catch {
@@ -1669,7 +1672,7 @@
 
   /** includeStable이 거짓이면(기본, 실제 작업 대상) 이미 그려 둔 그대로인 그림은 뺀다. 참이면(인벤토리 집계용) 그런
    *  그림도 candidate.stable = true로 포함해, 새로 할 일이 없어도 화면에 보이는 그림 전체를 센다. */
-  function imageCandidates(includeStable = false) {
+  function imageCandidates(includeStable = false, roots = null) {
     imageCovers = new Set();
     const list = [];
     const grouped = new Set();
@@ -1699,6 +1702,7 @@
       // 미리 불러 둔 다음 장처럼 투명하게 겹쳐 둔 이미지는 캡처에 그 위 다른 그림이 찍히므로 고르지 않는다.
       if (!strip && !isImageVisible(img)) continue;
       if (!members.every(isImageCaptureReady)) continue;
+      if (roots && !members.some((member) => roots.some((root) => root.contains(member)))) continue;
       const anchor = members[0];
       const key = membersKey(members);
       const existing = imageRecords.get(anchor);
@@ -2838,7 +2842,7 @@
     await imageAnimationsDone();
     if (!stillCurrent(pageGen) || document.visibilityState !== "visible") return;
     repositionOverlays();
-    let candidates = imageCandidates();
+    let candidates = imageCandidates(false, shared?.imageRoots);
     const inventory = inventoryOf(pageGen);
     // 이미지 수는 화면에 보이는 그림 전체(이미 그려 둔 그림 포함)로 센다. 새로 인식할 그림이 없으면(캐시만으로 끝난
     // 패스) 이미 아는 문단 수를 그대로 두고, 있으면 그 수가 끝날 때까지 null(확인 중)로 둔다.
@@ -3112,6 +3116,7 @@
   function checkNavigation() {
     if (location.href === state.url) return false;
     state.url = location.href;
+    state.needsTextPass = true;
     state.pageGen += 1;
     // 이전 주소의 경과·단계 기록은 새 주소에 보이지 않게 한다(진행 중이던 패스는 세대가 바뀌어 중단으로 끝난다).
     state.action = null;
@@ -3146,6 +3151,14 @@
     if (document.visibilityState !== "visible") return;
     checkNavigation();
     if (manual) state.holdUrl = null;
+    const includeText = manual || state.needsTextPass;
+    state.needsTextPass = false;
+    const imageRoots = !includeText && pendingImageRoots.size ? Array.from(pendingImageRoots) : null;
+    pendingImageRoots.clear();
+    if (!includeText) {
+      repositionOverlays();
+      if (!state.images || !imageCandidates(false, imageRoots).length) return;
+    }
     state.running = true;
     fxRequest("translate"); // 저장 환율을 바로 받고 15분이 지났으면 뒤에서 갱신(번역은 기다리지 않는다)
     // 번역을 보내기 전에 지금 화면에 보이는 그림 수를 먼저 센다(이미 그려 둔 그림도 포함, 작업 대상 여부와 무관).
@@ -3153,7 +3166,10 @@
     if (state.images) {
       try { imageInv = imageInventory(); } catch { imageInv = { images: 0, imageSentences: 0 }; }
     }
-    state.inventory = { gen: state.pageGen, phase: "search", textMessages: null, textSentences: null,
+    const previous = inventoryOf(state.pageGen);
+    state.inventory = { gen: state.pageGen, phase: "search",
+                        textMessages: includeText ? null : previous?.textMessages ?? 0,
+                        textSentences: includeText ? null : previous?.textSentences ?? 0,
                         images: imageInv.images, imageSentences: imageInv.imageSentences, send: null };
     const action = adoptAction(manual);
     reportProgress();
@@ -3163,10 +3179,10 @@
     let failed = false;
     let cancelled = false;
     // 같은 패스의 일반 글자와 그림 재사용이 나누는 상태: 재사용할 그림 원문을 일반 글자 요청에 합쳐 받은 결과(1회성 번역에서만).
-    const shared = { override: state.pageEngineOverride, held: new Map() };
+    const shared = { override: state.pageEngineOverride, held: new Map(), imageRoots };
     try {
       setStatus("번역 중");
-      const textRefine = await translateTextPass(pageGen, shared);
+      const textRefine = includeText ? await translateTextPass(pageGen, shared) : null;
       let imageRefine = null;
       // 이미지 인식·복원·배치는 같은 경로를 쓰고, Google·DeepL 옵션에서는 인식한 글자 번역만 그 서비스에 맡긴다.
       if (pageGen === state.pageGen) {
@@ -3250,15 +3266,17 @@
         state.rerun = false;
         state.rerunManual = false;
         if (manualRerun) runPass(true);
-        else schedule();
+        else schedule(true);
       }
     }
   }
 
   // 이미 대기 중인 실행이 있으면 다시 걸지 않는다(0ms 타이머를 계속 되돌려 끝없이 미루는 일을 막는다).
   // 실제 통과 중이면 runPass가 rerun 표시로 알아서 이어받으므로 여러 번 걸어도 안전하다.
-  function schedule() {
-    if (contextDead || state.timer) return;
+  function schedule(imagesOnly = false) {
+    if (contextDead) return;
+    if (!imagesOnly) state.needsTextPass = true;
+    if (state.timer) return;
     state.timer = setTimeout(() => {
       state.timer = 0;
       runPass(false);
@@ -3308,8 +3326,10 @@
 
   // 한 묶음 안의 변경을 끝까지 본다(앞쪽 글자 변경 때문에 뒤쪽 이미지 src 변경·제거를 놓치지 않게). 무효화는 수동 번역 뒤에도
   // 하고, 새 통과는 자동 번역일 때만 건다. 해시·pushState 이동도 대개 DOM 변경을 동반하므로 여기서 주소를 다시 확인한다.
+  const pendingImageRoots = new Set();
   const observer = new MutationObserver((mutations) => {
-    let changed = checkNavigation();
+    let textChanged = checkNavigation();
+    let changed = textChanged;
     let removed = false;
     for (const mutation of mutations) {
       if (mutation.type === "attributes") {
@@ -3320,12 +3340,16 @@
         const attr = mutation.attributeName;
         if (target.tagName === "IMG") {
           if (attr !== "class" && attr !== "style") invalidateImage(target);
+          if (isAutoLike()) pendingImageRoots.add(target);
           changed = true;
         } else if (target.tagName === "SOURCE") {
           if (attr !== "src" && attr !== "srcset") continue;
           const picture = target.parentElement;
           const img = picture && picture.tagName === "PICTURE" ? picture.querySelector("img") : null;
-          if (img) invalidateImage(img);
+          if (img) {
+            invalidateImage(img);
+            if (isAutoLike()) pendingImageRoots.add(img);
+          }
           changed = true;
         } else if (attr === "class" || attr === "style") {
           // pushState로 넘어가는 리더 등에서 미리 받아 둔 다음 그림을 보여줄 때 src는 그대로 두고 class/style만
@@ -3340,20 +3364,30 @@
           if (!relevant && target.querySelector("img")) relevant = true;
           // 그림을 덮던 막(또는 그 조상)의 class/style 변화는 막이 걷혔을 수 있으므로 다시 본다.
           if (!relevant && touchesImageCover(target)) relevant = true;
-          if (relevant) changed = true;
+          if (relevant) {
+            changed = true;
+            if (isAutoLike()) pendingImageRoots.add(touchesImageCover(target) ? document.body : target);
+          }
         }
       } else if (mutation.type === "characterData") {
         const record = records.get(mutation.target);
-        if (record && (mutation.target.nodeValue === record.translated || mutation.target.nodeValue === record.original)) continue;
+        if (record && mutation.target.nodeValue === (record.translated ?? record.original)) continue;
+        textChanged = true;
         changed = true;
       } else {
         if (mutation.removedNodes.length) removed = true;
         for (const node of mutation.removedNodes) {
-          if (touchesImageCover(node)) changed = true;
+          if (touchesImageCover(node)) {
+            changed = true;
+            if (isAutoLike()) pendingImageRoots.add(document.body);
+          }
         }
         for (const node of mutation.addedNodes) {
           // 견본 호스트는 캡처 직후 지워져 콜백 때 참조가 남지 않으므로 태그 이름으로 거른다(전체화면 요소 아래에 붙는 경우).
-          if (node !== layerHost && node.nodeName !== "SMT-TRANSLATOR-CALIBRATION") changed = true;
+          if (node === layerHost || node.nodeName === "SMT-TRANSLATOR-CALIBRATION") continue;
+          changed = true;
+          if ((node.nodeType === Node.TEXT_NODE || node.nodeType === Node.ELEMENT_NODE) && node.textContent?.trim()) textChanged = true;
+          if (node instanceof Element && isAutoLike()) pendingImageRoots.add(node);
         }
       }
     }
@@ -3365,25 +3399,24 @@
         imageRecords.delete(img);
       }
     }
-    if (changed) onPageChanged();
+    if (changed && isAutoLike()) schedule(!textChanged);
   });
   let observing = false;
-
-  function onPageChanged() {
-    if (isAutoLike()) schedule();
-  }
 
   // 로딩 중이라 이번 통과에서 건너뛴 이미지(imageCandidates의 !img.complete)는 로드가 끝나야 OCR할 수 있으므로,
   // 캡처링으로 하위 img의 load를 받아 그때 한 번 더 통과를 건다(자동 번역 중일 때만).
   function onImageLoad(event) {
-    if (event.target instanceof HTMLImageElement && isAutoLike()) schedule();
+    if (event.target instanceof HTMLImageElement && isAutoLike()) {
+      pendingImageRoots.add(event.target);
+      schedule(true);
+    }
   }
 
   // 그림을 덮던 막이 class 변화 뒤 서서히 사라지는(전환·애니메이션) 경우, 변화 순간의 통과는 아직 덮인 상태를 보므로
   // 그 막의 전환이 끝났을 때 한 번 더 통과를 건다(고정 대기 없이 페이지 자신의 끝 신호만 쓴다).
   function onCoverSettled(event) {
     if (!isAutoLike()) return;
-    if (imageCovers.size && touchesImageCover(event.target)) schedule();
+    if (imageCovers.size && touchesImageCover(event.target)) schedule(true);
     // 투명하게 시작한 일반 본문은 화면에 나타나는 전환이 끝난 뒤 다시 수집한다.
     else if (event.propertyName === "opacity" && event.target instanceof Element &&
              !event.target.closest(SKIP_SELECTOR) && Number(getComputedStyle(event.target).opacity) > 0.01 &&
@@ -3402,6 +3435,7 @@
       observing = true;
     } else if (!on && observing) {
       observer.disconnect();
+      pendingImageRoots.clear();
       document.removeEventListener("load", onImageLoad, true);
       document.removeEventListener("transitionend", onCoverSettled, true);
       document.removeEventListener("animationend", onCoverSettled, true);

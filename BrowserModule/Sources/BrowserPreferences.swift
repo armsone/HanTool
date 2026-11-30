@@ -200,6 +200,24 @@ public struct BrowserPreferencesData: Codable {
     }
 }
 
+/// What one share-code import changed.
+public struct ShareImportResult: Equatable {
+    public var added = 0
+    public var updated = 0
+    public var newCategories = 0
+    /// Rows whose address is not an allowed web address.
+    public var skipped = 0
+
+    public var message: String {
+        var parts: [String] = []
+        if added > 0 { parts.append("즐겨찾기 \(added)개 추가") }
+        if updated > 0 { parts.append("기존 즐겨찾기 \(updated)개 덮어쓰기") }
+        if newCategories > 0 { parts.append("새 분류 \(newCategories)개 생성") }
+        let summary = parts.isEmpty ? "새로 반영할 항목이 없습니다." : "가져오기를 마쳤습니다: " + parts.joined(separator: ", ")
+        return skipped > 0 ? summary + "\n올바르지 않은 주소 \(skipped)개는 건너뛰었습니다." : summary
+    }
+}
+
 @MainActor
 public final class BrowserPreferences: ObservableObject {
     public static let maxBookmarks = 100
@@ -225,11 +243,16 @@ public final class BrowserPreferences: ObservableObject {
     /// Per exact canonical hostname element-hide rules (apply on every page of that host); see `AdHideSiteEntry`.
     @Published public private(set) var adHideSiteRules: [AdHideSiteRule] = []
     @Published public var errorMessage: String?
+    /// 계정 동기화용: 파일 없이 시작했거나 온전히 읽지 못했는지.
+    private(set) var syncHealth: ProfileLocalHealth = .ok
 
     public static let maxAdHidePages = 200
     public static let maxAdHideSites = 200
     public static let maxAdHideSelectorsPerPage = 30
     public static let maxAdHideSelectorLength = 300
+
+    /// 사용자가 이 Mac 에서 직접 추가·이동·수정한 즐겨찾기만 알린다(계정 동기화·가져오기는 알리지 않는다).
+    var onUserPlacement: ((_ before: BookmarkItem?, _ after: BookmarkItem) -> Void)?
 
     private let storeURL: URL
     /// Address bar names, search addresses and 길찾기 settings (own file: `address-search.json`).
@@ -273,11 +296,12 @@ public final class BrowserPreferences: ObservableObject {
     // MARK: - Persistence
 
     private func load() {
-        guard FileManager.default.fileExists(atPath: storeURL.path) else { return }
+        guard FileManager.default.fileExists(atPath: storeURL.path) else { syncHealth = .fresh; return }
         do {
             let attr = try FileManager.default.attributesOfItem(atPath: storeURL.path)
             if let size = attr[.size] as? Int64, size > Int64(Self.maxFileSizeBytes) {
                 NSLog("[HttpsDown] browser-preferences.json exceeds max size bound")
+                syncHealth = .damaged
                 return
             }
             let data = try Data(contentsOf: storeURL)
@@ -299,6 +323,11 @@ public final class BrowserPreferences: ObservableObject {
                 validBookmarks.append(BookmarkItem(id: item.id, title: safeTitle, url: validURL, createdAt: item.createdAt, categoryID: validCatID))
             }
             self.bookmarks = validBookmarks
+            if validBookmarks.count != decoded.bookmarks.count || validCategories.count != decoded.categories.count
+                || (decoded.startPageMode == .customURL && Self.validateWebURL(decoded.customHomeURL) == nil)
+                || (decoded.newTabStartPageMode == .customURL && Self.validateWebURL(decoded.newTabCustomHomeURL ?? "") == nil) {
+                syncHealth = .damaged
+            }
 
             (self.startPageMode, self.customHomeURL) = Self.validatedStartPage(decoded.startPageMode, decoded.customHomeURL)
             // First run after the split: the user's existing choice is restored into both entries unchanged.
@@ -338,7 +367,57 @@ public final class BrowserPreferences: ObservableObject {
             }
         } catch {
             NSLog("[HttpsDown] failed to load browser-preferences: \(error.localizedDescription)")
+            syncHealth = .damaged
         }
+    }
+
+    // MARK: - Account sync
+
+    /// 파일 없이 시작한 상태를 파일로 남긴다. 읽지 못한 파일은 건드리지 않는다.
+    func materializeForSync() {
+        guard syncHealth == .fresh else { return }
+        if FileManager.default.fileExists(atPath: storeURL.path) || persist() { syncHealth = .ok }
+    }
+
+    /// 동기화 결과를 한 번에 적용한다. 하나라도 이 저장소의 규칙에 맞지 않거나 저장에 실패하면 아무것도 바꾸지 않는다.
+    /// 광고 가림 규칙은 동기화하지 않으므로 그대로 둔다.
+    func applySynced(categories newCategories: [BookmarkCategory], bookmarks newBookmarks: [BookmarkItem],
+                     newWindow: (mode: StartPageMode, url: String), newTab: (mode: StartPageMode, url: String),
+                     mouseGestures: Bool, autoRetryTLS newAutoRetry: Bool, adBlocking: Bool) -> Bool {
+        guard newCategories.count <= Self.maxCategories, newBookmarks.count <= Self.maxBookmarks else { return false }
+        var categoryList: [BookmarkCategory] = []
+        for cat in newCategories {
+            let name = Self.sanitizeCategoryName(cat.name)
+            guard !name.isEmpty else { return false }
+            categoryList.append(BookmarkCategory(id: cat.id, name: name, createdAt: cat.createdAt))
+        }
+        let categoryIDs = Set(categoryList.map { $0.id })
+        var bookmarkList: [BookmarkItem] = []
+        for item in newBookmarks {
+            guard let url = Self.validateWebURL(item.url) else { return false }
+            bookmarkList.append(BookmarkItem(id: item.id, title: Self.sanitizeTitle(item.title, fallback: item.host), url: url,
+                                             createdAt: item.createdAt,
+                                             categoryID: item.categoryID.flatMap { categoryIDs.contains($0) ? $0 : nil }))
+        }
+        var pages: [(StartPageMode, String)] = []
+        for page in [newWindow, newTab] {
+            let valid = Self.validatedStartPage(page.mode, page.url)
+            guard valid.0 == page.mode else { return false }
+            pages.append(valid)
+        }
+        let previous = (categories, bookmarks, startPageMode, customHomeURL, newTabStartPageMode, newTabCustomHomeURL,
+                        mouseGesturesEnabled, autoRetryTLS, adBlockingEnabled)
+        categories = categoryList
+        bookmarks = bookmarkList
+        (startPageMode, customHomeURL) = pages[0]
+        (newTabStartPageMode, newTabCustomHomeURL) = pages[1]
+        mouseGesturesEnabled = mouseGestures
+        autoRetryTLS = newAutoRetry
+        adBlockingEnabled = adBlocking
+        if persist() { return true }
+        (categories, bookmarks, startPageMode, customHomeURL, newTabStartPageMode, newTabCustomHomeURL,
+         mouseGesturesEnabled, autoRetryTLS, adBlockingEnabled) = previous
+        return false
     }
 
     private func persist() -> Bool {
@@ -743,6 +822,46 @@ public final class BrowserPreferences: ObservableObject {
         }
     }
 
+    /// 다른 사람의 모음을 새 분류 하나로 담는다. 새 식별자로 순서·제목 그대로 더하며 기존 분류·항목은 건드리지 않는다.
+    /// 같은 주소가 다른 분류에 있어도 따로 담고, 이름이 겹치면 올린 사람 이름을 붙인다.
+    /// 한도를 넘거나 저장하지 못하면 아무것도 바꾸지 않는다. 직접 놓은 항목이 아니므로 `onUserPlacement` 는 부르지 않는다.
+    func addCopiedCategory(name: String, author: String, items: [(title: String, url: String)]) -> BookmarkCategory? {
+        let valid = items.compactMap { item -> (title: String, url: String)? in
+            guard let url = Self.validateWebURL(item.url) else { return nil }
+            let fallback = URLComponents(string: url)?.host ?? "즐겨찾기"
+            return (Self.sanitizeTitle(item.title, fallback: fallback), url)
+        }
+        guard !valid.isEmpty else {
+            errorMessage = "담을 수 있는 주소가 없습니다."
+            return nil
+        }
+        guard categories.count < Self.maxCategories else {
+            errorMessage = "카테고리는 최대 \(Self.maxCategories)개까지 생성할 수 있어 담지 않았습니다."
+            return nil
+        }
+        guard bookmarks.count + valid.count <= Self.maxBookmarks else {
+            errorMessage = "즐겨찾기는 최대 \(Self.maxBookmarks)개까지라 \(valid.count)곳을 담지 않았습니다(남은 자리 \(max(0, Self.maxBookmarks - bookmarks.count))개)."
+            return nil
+        }
+        let trimmed = Self.sanitizeCategoryName(name)
+        let base = trimmed.isEmpty ? "라운지 모음" : trimmed
+        var chosen = base
+        var number = 1
+        while categories.contains(where: { $0.name == chosen }) || chosen == "미분류" {
+            let suffix = String((number == 1 ? " (\(author))" : " (\(author) \(number))").prefix(Self.maxCategoryNameLength - 1))
+            chosen = Self.sanitizeCategoryName(String(base.prefix(Self.maxCategoryNameLength - suffix.count)) + suffix)
+            number += 1
+        }
+        let category = BookmarkCategory(name: chosen)
+        let previous = (categories, bookmarks)
+        categories.append(category)
+        bookmarks.append(contentsOf: valid.map { BookmarkItem(title: $0.title, url: $0.url, categoryID: category.id) })
+        errorMessage = nil
+        if persist() { return category }
+        (categories, bookmarks) = previous
+        return nil
+    }
+
     @discardableResult
     public func renameCategory(id: UUID, newName: String) -> Bool {
         guard let idx = categories.firstIndex(where: { $0.id == id }) else { return false }
@@ -855,9 +974,13 @@ public final class BrowserPreferences: ObservableObject {
         if let catID = categoryID {
             guard categories.contains(where: { $0.id == catID }) else { return false }
         }
+        let before = bookmarks[idx]
         bookmarks[idx].categoryID = categoryID
         errorMessage = nil
-        return persist()
+        let after = bookmarks[idx]
+        guard persist() else { return false }
+        onUserPlacement?(before, after)
+        return true
     }
 
     // MARK: - Bookmarks Management
@@ -886,17 +1009,26 @@ public final class BrowserPreferences: ObservableObject {
         let safeTitle = Self.sanitizeTitle(title, fallback: fallback)
         let safeCatID = (categoryID != nil && categories.contains { $0.id == categoryID }) ? categoryID : nil
 
-        if let existingIndex = bookmarks.firstIndex(where: { $0.url == validURL }) {
+        // 공유 코드로 가져오면 같은 주소가 여러 분류에 있을 수 있다: 요청한 분류의 항목을 먼저 고른다.
+        var before: BookmarkItem?
+        let after: BookmarkItem
+        if let existingIndex = bookmarks.firstIndex(where: { $0.url == validURL && $0.categoryID == safeCatID })
+            ?? bookmarks.firstIndex(where: { $0.url == validURL }) {
+            before = bookmarks[existingIndex]
             bookmarks[existingIndex].title = safeTitle
             if safeCatID != nil {
                 bookmarks[existingIndex].categoryID = safeCatID
             }
+            after = bookmarks[existingIndex]
         } else {
             let item = BookmarkItem(title: safeTitle, url: validURL, categoryID: safeCatID)
-            bookmarks.insert(item, at: 0)
+            bookmarks.append(item)
+            after = item
         }
         errorMessage = nil
-        return persist()
+        guard persist() else { return false }
+        onUserPlacement?(before, after)
+        return true
     }
 
     @discardableResult
@@ -939,8 +1071,11 @@ public final class BrowserPreferences: ObservableObject {
             return (false, msg)
         }
 
-        // Duplicate URL check: if another bookmark already has this URL, reject
-        if bookmarks.contains(where: { $0.id != id && $0.url == validURL }) {
+        // Duplicate URL check: reject a changed URL another bookmark already has, or a move next to the same URL.
+        // An unchanged row stays editable when the same URL also exists in another category.
+        let previousURL = bookmarks[idx].url, previousCatID = bookmarks[idx].categoryID
+        if bookmarks.contains(where: { $0.id != id && $0.url == validURL
+            && (validURL != previousURL || (categoryID != previousCatID && $0.categoryID == categoryID)) }) {
             let msg = "이미 동일한 웹 주소의 즐겨찾기가 존재합니다."
             errorMessage = msg
             return (false, msg)
@@ -975,6 +1110,7 @@ public final class BrowserPreferences: ObservableObject {
 
         if persist() {
             errorMessage = nil
+            onUserPlacement?(previousItem, bookmarks[idx])
             return (true, nil)
         } else {
             // Rollback
@@ -1028,6 +1164,7 @@ public final class BrowserPreferences: ObservableObject {
         }
 
         var item = bookmarks.remove(at: currentIdx)
+        let before = item
         item.categoryID = targetCategoryID
 
         // Find the insertion position in bookmarks array corresponding to targetIndex in the destination category
@@ -1071,7 +1208,9 @@ public final class BrowserPreferences: ObservableObject {
         let finalIndex = min(max(insertIndex, 0), bookmarks.count)
         bookmarks.insert(item, at: finalIndex)
         errorMessage = nil
-        return persist()
+        guard persist() else { return false }
+        onUserPlacement?(before, item)
+        return true
     }
 
     // MARK: - Home / Start Page Settings
@@ -1145,12 +1284,12 @@ public final class BrowserPreferences: ObservableObject {
         return lines.joined(separator: "\n")
     }
 
-    // MARK: - HTD Share Code (copy/paste between HTD instances)
+    // MARK: - Share Code (copy/paste between app instances)
     //
     // Format: "HTDF2." + base64url( zlib( compact JSON ) )
     // Compact JSON: [[categoryName, ...], [[title, url, categoryNumber], ...]] where categoryNumber is
     // 0 for "uncategorized" and 1-based index into the category list otherwise. IDs, dates and settings are
-    // never exported; they are recreated on import and the rows go through the regular bounded merge path.
+    // never exported. Only the selected categories and their rows are written, with the numbers remapped.
     // This is only unreadable text, NOT confidentiality or tamper protection: anyone holding the code can import it.
 
     public static let shareCodePrefix = "HTDF2."
@@ -1161,12 +1300,21 @@ public final class BrowserPreferences: ObservableObject {
         NSError(domain: "BrowserPreferences", code: code, userInfo: [NSLocalizedDescriptionKey: message])
     }
 
-    public func exportShareCode() throws -> String {
-        guard !bookmarks.isEmpty else { throw Self.shareError(10, "공유할 즐겨찾기가 없습니다.") }
+    /// Writes only the selected categories (empty ones included) and, if asked, the uncategorized bookmarks.
+    /// Category and bookmark order are kept; nothing of an unselected category is part of the payload.
+    public func exportShareCode(categoryIDs: Set<UUID>, includeUncategorized: Bool) throws -> String {
+        let selected = categories.filter { categoryIDs.contains($0.id) }
         var indexByID: [UUID: Int] = [:]
-        for (i, cat) in categories.enumerated() { indexByID[cat.id] = i + 1 }
-        let rows: [[Any]] = bookmarks.map { [$0.title, $0.url, $0.categoryID.flatMap { indexByID[$0] } ?? 0] }
-        let root: [Any] = [categories.map { $0.name }, rows]
+        for (i, cat) in selected.enumerated() { indexByID[cat.id] = i + 1 }
+        let knownIDs = Set(categories.map { $0.id })
+        let rows: [[Any]] = bookmarks.compactMap { item in
+            if let catID = item.categoryID, knownIDs.contains(catID) {
+                return indexByID[catID].map { [item.title, item.url, $0] }
+            }
+            return includeUncategorized ? [item.title, item.url, 0] : nil
+        }
+        guard !selected.isEmpty || !rows.isEmpty else { throw Self.shareError(10, "공유할 분류나 즐겨찾기를 선택해 주세요.") }
+        let root: [Any] = [selected.map { $0.name }, rows]
         guard let json = try? JSONSerialization.data(withJSONObject: root, options: [.withoutEscapingSlashes]),
               json.count <= Self.maxFileSizeBytes,
               let packed = Self.zlib(json, encode: true) else {
@@ -1179,9 +1327,10 @@ public final class BrowserPreferences: ObservableObject {
         return Self.shareCodePrefix + b64
     }
 
-    /// Validates the whole code first; the store is only touched by the shared atomic merge path afterwards.
-    public func importShareCode(_ code: String) throws -> Int {
-        let invalid = Self.shareError(13, "올바른 HTD 즐겨찾기 공유 코드가 아니거나 손상되었습니다.")
+    /// Validates the whole code first; the store is only touched by the atomic share merge afterwards.
+    @discardableResult
+    public func importShareCode(_ code: String) throws -> ShareImportResult {
+        let invalid = Self.shareError(13, "올바른 즐겨찾기 공유 코드가 아니거나 손상되었습니다.")
         guard code.utf8.count <= Self.maxShareCodeLength + 4096 else { throw invalid }
         let compact = String(code.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) })
         guard compact.hasPrefix(Self.shareCodePrefix), compact.utf8.count <= Self.maxShareCodeLength else {
@@ -1200,7 +1349,7 @@ public final class BrowserPreferences: ObservableObject {
               let rows = root[1] as? [[Any]],
               names.count <= Self.maxCategories,
               rows.count <= Self.maxBookmarks,
-              names.allSatisfy({ $0.count <= Self.maxCategoryNameLength }) else { throw invalid }
+              names.allSatisfy({ $0.count <= Self.maxCategoryNameLength && !Self.sanitizeCategoryName($0).isEmpty }) else { throw invalid }
 
         let cats = names.map { BookmarkCategory(name: $0) }
         var items: [BookmarkItem] = []
@@ -1212,7 +1361,70 @@ public final class BrowserPreferences: ObservableObject {
                   let num = row[2] as? Int, num >= 0, num <= cats.count else { throw invalid }
             items.append(BookmarkItem(title: title, url: url, categoryID: num == 0 ? nil : cats[num - 1].id))
         }
-        return try mergeBookmarks(categories: cats, items: items)
+        return try mergeSharedBookmarks(categories: cats, items: items)
+    }
+
+    /// Share-code merge (file imports keep `mergeBookmarks`). Categories match by sanitized name. Inside one destination
+    /// category (or uncategorized) a bookmark for the same page (`WebPageKey`, an identically written URL first) takes the
+    /// imported title and URL, keeping its id, date and position; everything else is appended. Other categories are never touched.
+    /// All or nothing: over a limit or on a failed write the previous data stays.
+    private func mergeSharedBookmarks(categories newCategories: [BookmarkCategory],
+                                      items newItems: [BookmarkItem]) throws -> ShareImportResult {
+        var nextCategories = categories
+        var categoryMap: [UUID: UUID] = [:]
+        var result = ShareImportResult()
+
+        for cat in newCategories {
+            let name = Self.sanitizeCategoryName(cat.name)
+            if let existing = nextCategories.first(where: { $0.name == name }) {
+                categoryMap[cat.id] = existing.id
+                continue
+            }
+            guard nextCategories.count < Self.maxCategories else {
+                throw Self.shareError(15, "카테고리가 최대 \(Self.maxCategories)개를 넘게 되어 아무것도 가져오지 않았습니다.")
+            }
+            let created = BookmarkCategory(name: name)
+            nextCategories.append(created)
+            categoryMap[cat.id] = created.id
+            result.newCategories += 1
+        }
+
+        var nextBookmarks = bookmarks
+        let existingIDs = Set(nextBookmarks.map { $0.id })
+        var updatedIDs = Set<UUID>()
+
+        for item in newItems {
+            guard let validURL = Self.validateWebURL(item.url) else {
+                result.skipped += 1
+                continue
+            }
+            let destination = item.categoryID.flatMap { categoryMap[$0] }
+            let title = Self.sanitizeTitle(item.title, fallback: item.host)
+            let pageKey = WebPageKey.make(validURL)
+            if let i = nextBookmarks.firstIndex(where: { $0.categoryID == destination && $0.url == validURL })
+                ?? nextBookmarks.firstIndex(where: { $0.categoryID == destination && WebPageKey.make($0.url) == pageKey }) {
+                nextBookmarks[i].title = title
+                nextBookmarks[i].url = validURL
+                if existingIDs.contains(nextBookmarks[i].id) { updatedIDs.insert(nextBookmarks[i].id) }
+                continue
+            }
+            guard nextBookmarks.count < Self.maxBookmarks else {
+                throw Self.shareError(16, "즐겨찾기가 최대 \(Self.maxBookmarks)개를 넘게 되어 아무것도 가져오지 않았습니다.")
+            }
+            nextBookmarks.append(BookmarkItem(title: title, url: validURL, createdAt: item.createdAt, categoryID: destination))
+            result.added += 1
+        }
+        result.updated = updatedIDs.count
+
+        let previous = (categories, bookmarks)
+        categories = nextCategories
+        bookmarks = nextBookmarks
+        if persist() {
+            errorMessage = nil
+            return result
+        }
+        (categories, bookmarks) = previous
+        throw Self.shareError(4, "가져온 즐겨찾기 저장에 실패했습니다.")
     }
 
     /// System zlib via Compression. Decoding is capped at `maxFileSizeBytes` (+1 byte to detect overflow).

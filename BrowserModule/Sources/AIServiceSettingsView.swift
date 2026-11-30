@@ -11,15 +11,16 @@ public struct AIServiceSettingsView: View {
     @ObservedObject private var hanaPanelHost = HanaPanelHost.shared
     @Environment(\.bkPalette) private var palette
 
+    let isActive: Bool
     @State private var showingAddSheet = false
     @State private var servicePendingDelete: AIService? = nil
     @State private var hasRefreshedProbe = false
 
-    public init(appModel: AppModel) {
+    public init(appModel: AppModel, isActive: Bool = true) {
         self.appModel = appModel
+        self.isActive = isActive
         self.aiStore = appModel.aiServices
     }
-
     private var selectedService: AIService {
         aiStore.selectedService
     }
@@ -84,9 +85,8 @@ public struct AIServiceSettingsView: View {
                 loginStatusStore.checkStatus(for: hana, store: appModel.store(for: hana))
             }
         }
-        .task {
-            guard !hasRefreshedProbe else { return }
-            hasRefreshedProbe = true
+        .task(id: isActive) {
+            guard isActive && !hasRefreshedProbe else { return }
             await Task.yield()
             do {
                 try await Task.sleep(nanoseconds: 150_000_000)
@@ -94,6 +94,7 @@ public struct AIServiceSettingsView: View {
                 return
             }
             guard !Task.isCancelled else { return }
+            hasRefreshedProbe = true
             let supportedIDs = ["chatgpt", "claude", "gemini", "grok", "hana", "perplexity"]
             for service in aiStore.allServices where supportedIDs.contains(service.id) {
                 guard !Task.isCancelled else { break }
@@ -101,7 +102,6 @@ public struct AIServiceSettingsView: View {
             }
         }
     }
-
     // MARK: - Header & Overview
 
     private var headerOverviewSection: some View {

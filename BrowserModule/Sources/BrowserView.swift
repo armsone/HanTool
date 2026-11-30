@@ -2,6 +2,34 @@ import SwiftUI
 import AppKit
 import WebKit
 
+extension AppModel {
+    /// 주소창 입력과 웹페이지의 마그넷 링크 클릭이 함께 쓰는 처리: 검증해 작업을 등록하면(같은 작업이 이미 있으면
+    /// 그 작업 그대로) 다운로드 > 토렌트로 이동합니다. 실패하면 이동하지 않고 결과만 돌려줍니다.
+    @MainActor
+    @discardableResult
+    func startMagnetDownload(_ rawInput: String) -> MagnetEnqueueOutcome {
+        TorrentPeerDownloadSession.shared.bind(appModel: self)
+        let outcome = TorrentPeerDownloadSession.shared.enqueueMagnet(
+            rawInput: rawInput,
+            destinationFolder: destinationFolder
+        )
+        switch outcome {
+        case .enqueued, .retried, .alreadyActive:
+            #if HTT_HOST
+            HTDHostExport.shared.clearHostedTool()
+            #endif
+            UnifiedNavigationModel.shared.selectDownloadTab(.torrent, appModel: self) {
+                #if HTT_HOST
+                HTDHostExport.shared.clearHostedTool()
+                #endif
+            }
+        case .invalid, .failed:
+            break
+        }
+        return outcome
+    }
+}
+
 /// "브라우저" tab: a compact tab strip above the active tab's page. Observes the AppModel, so a tab change always
 /// hands the pane the new active model; its video list is the "이 페이지의 영상" tab.
 struct BrowserView: View {
@@ -120,11 +148,18 @@ struct BrowserPane: View {
     @EnvironmentObject private var appearance: AppearanceStore
     @Environment(\.bkPalette) private var palette
     @ObservedObject private var screenshotManager = BrowserScreenshotManager.shared
+    @State private var bookmarkTarget: BookmarkItem?
     @State private var showingHomeSettings = false
     @State private var showingCacheSettings = false
-    @AppStorage(AutoShorts.storageKey) private var autoShortsEnabled = true
+    @AppStorage(AutoShorts.storageKey, store: HTDBrowserDefaults.standard) private var autoShortsEnabled = true
     @State private var showingPopupSettings = false
     @State private var showingAdManagement = false
+    @State private var activeExtensionProblem: String? = nil
+    @State private var activeExtensionNotice: String? = nil
+    @State private var extensionProblemDismissTask: Task<Void, Never>? = nil
+    @State private var extensionNoticeDismissTask: Task<Void, Never>? = nil
+    @State private var lastSeenProblemRaw: String? = nil
+    @State private var lastScheduledNoticeToken: Int = 0
     @FocusState private var addressFocused: Bool
     @State private var fieldFocused = false
     @State private var pickerHovering = false
@@ -133,6 +168,9 @@ struct BrowserPane: View {
     /// a finished choice, Esc). Only text that differs from it was typed or pasted by the user.
     @State private var pickerSuppressedText: String? = nil
     @State private var pickerKeyMonitor: Any?
+    @State private var addressFieldAnchor = AddressFieldAnchorBox()
+    /// Address text the highlighted row was moved on; the highlight returns to the first row for any other text.
+    @State private var pickerSelectionText: String? = nil
     @State private var paneAvailableHeight: CGFloat = 400
     @StateObject private var webPageAgent = WebPageAgentCoordinator()
     let plannerSession: SAWProjectSession?
@@ -183,6 +221,40 @@ struct BrowserPane: View {
         }
     }
 
+    private func chooseBookmarkCategory() {
+        guard let url = model.currentURL, !model.isShowingHome else { return }
+        let title = model.pageTitle.isEmpty ? (url.host ?? "웹 페이지") : model.pageTitle
+        bookmarkTarget = BookmarkItem(title: title, url: url.absoluteString)
+    }
+
+    private func categoryChoice(_ name: String, id: UUID?, target: BookmarkItem) -> some View {
+        let existing = preferences.bookmark(for: target.url)
+        let alreadyInCategory = existing.map { item in
+            preferences.bookmarks.contains { $0.url == item.url && $0.categoryID == id }
+        } ?? false
+        return Button {
+            bookmarkTarget = nil
+            guard !alreadyInCategory else { return }
+            let saved: Bool
+            if let existing {
+                saved = preferences.moveBookmark(id: existing.id, toCategory: id, atCategoryIndex: Int.max)
+            } else {
+                saved = preferences.addBookmark(url: target.url, title: target.title, categoryID: id)
+            }
+            model.notice = saved ? "\(name)에 저장했습니다." : preferences.errorMessage
+        } label: {
+            HStack {
+                Text(name)
+                Spacer()
+                if alreadyInCategory { Image(systemName: "checkmark") }
+            }
+            .padding(.horizontal, 8)
+            .frame(maxWidth: .infinity, minHeight: 26, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             toolbar
@@ -205,8 +277,8 @@ struct BrowserPane: View {
             if let text = model.notice { banner(text, ink: palette.textColor, fill: palette.accentSoftColor) }
             if let text = model.adWallNotice { banner(text, ink: palette.warnInkColor, fill: palette.warnSoftColor) }
             if let err = model.lastError { banner(err, ink: palette.dangerColor, fill: palette.dangerSoftColor) }
-            if let text = extensions.problemText { banner(text, ink: palette.dangerColor, fill: palette.dangerSoftColor) }
-            if let text = extensions.notice { banner(text, ink: palette.textColor, fill: palette.accentSoftColor) }
+            if let text = activeExtensionProblem { banner(text, ink: palette.dangerColor, fill: palette.dangerSoftColor) }
+            if let text = activeExtensionNotice { banner(text, ink: palette.textColor, fill: palette.accentSoftColor) }
             if let prefErr = preferences.errorMessage, prefErr != model.lastError {
                 banner(prefErr, ink: palette.dangerColor, fill: palette.dangerSoftColor)
             }
@@ -264,6 +336,15 @@ struct BrowserPane: View {
             .overlay {
                 if plannerSession == nil && appModel.isTabOverviewPresented {
                     TabOverviewView(appModel: appModel)
+                } else if plannerSession == nil && appModel.isLoungePresented, let lounge = appModel.lounge, let reader = lounge.reader {
+                    LoungeWorkspaceView(
+                        store: lounge, preferences: preferences, reader: reader, appearance: appearance,
+                        currentPage: loungeCurrentPage,
+                        openLinks: { appModel.openLoungeLinks($0) },
+                        openHana: {
+                            appModel.temporaryShowHanaPanel = true
+                            appModel.setAIPanelOpen(true)
+                        })
                 }
             }
             Divider()
@@ -273,6 +354,14 @@ struct BrowserPane: View {
         .onAppear {
             model.activate()
             webPageAgent.syncContext(tab: model)
+            syncExtensionProblemBanner(extensions.problemText)
+            syncExtensionNoticeBanner(extensions.notice, revision: extensions.noticeRevision)
+        }
+        .onChange(of: extensions.problemText) { _, newProblem in
+            syncExtensionProblemBanner(newProblem)
+        }
+        .onChange(of: extensions.noticeRevision) { _, newRev in
+            syncExtensionNoticeBanner(extensions.notice, revision: newRev)
         }
         // A 길찾기 lookup belongs to the tab it was started in: leaving that tab or this screen drops it.
         .onChange(of: model.tabID) { _, _ in
@@ -290,7 +379,16 @@ struct BrowserPane: View {
             } else {
                 webPageAgent.syncContext(tab: model)
                 consumeAddressFocusRequest()
+                syncExtensionProblemBanner(extensions.problemText)
+                syncExtensionNoticeBanner(extensions.notice, revision: extensions.noticeRevision)
             }
+        }
+        .onChange(of: appModel.isLoungePresented) { _, presented in
+            guard plannerSession == nil, presented else { return }
+            addressFocused = false
+            fieldFocused = false
+            pickerHovering = false
+            addressFlow.cancel()
         }
         .onChange(of: appModel.isTabOverviewPresented) { _, presented in
             guard plannerSession == nil else { return }
@@ -309,6 +407,12 @@ struct BrowserPane: View {
         .onDisappear {
             addressFlow.cancel()
             webPageAgent.teardown()
+            extensionProblemDismissTask?.cancel()
+            extensionProblemDismissTask = nil
+            activeExtensionProblem = nil
+            extensionNoticeDismissTask?.cancel()
+            extensionNoticeDismissTask = nil
+            activeExtensionNotice = nil
         }
         .sheet(isPresented: Binding(get: { addressFlow.isPresented },
                                     set: { if !$0 { addressFlow.cancel() } })) {
@@ -373,7 +477,7 @@ struct BrowserPane: View {
     private var navigationGroup: some View {
         HStack(spacing: 3) {
             Button {
-                if plannerSession == nil && appModel.isTabOverviewPresented { appModel.setTabOverviewPresented(false) }
+                if plannerSession == nil { appModel.dismissPageOverlays() }
                 model.goBack()
             } label: {
                 Image(systemName: "chevron.left")
@@ -385,7 +489,7 @@ struct BrowserPane: View {
             .accessibilityLabel("뒤로 가기")
 
             Button {
-                if plannerSession == nil && appModel.isTabOverviewPresented { appModel.setTabOverviewPresented(false) }
+                if plannerSession == nil { appModel.dismissPageOverlays() }
                 model.goForward()
             } label: {
                 Image(systemName: "chevron.right")
@@ -397,7 +501,7 @@ struct BrowserPane: View {
             .accessibilityLabel("앞으로 가기")
 
             Button {
-                if plannerSession == nil && appModel.isTabOverviewPresented { appModel.setTabOverviewPresented(false) }
+                if plannerSession == nil { appModel.dismissPageOverlays() }
                 if model.isLoading { model.stopLoading() } else { model.reload() }
             } label: {
                 Image(systemName: model.isLoading ? "xmark" : "arrow.clockwise")
@@ -409,7 +513,7 @@ struct BrowserPane: View {
             .accessibilityLabel(model.isLoading ? "불러오기 중지" : "새로 고침")
 
             Button {
-                if plannerSession == nil && appModel.isTabOverviewPresented { appModel.setTabOverviewPresented(false) }
+                if plannerSession == nil { appModel.dismissPageOverlays() }
                 model.goHome()
                 appModel.requestAddressFocus(for: model)
             } label: {
@@ -427,7 +531,32 @@ struct BrowserPane: View {
             }
             .buttonStyle(.plain)
             .disabled(model.isShowingHome || model.currentURL == nil)
-            .help(isCurrentURLBookmarked ? "즐겨찾기 해제" : "현재 페이지를 즐겨찾기에 추가")
+            .highPriorityGesture(
+                LongPressGesture(minimumDuration: 0.5)
+                    .exclusively(before: TapGesture())
+                    .onEnded { gesture in
+                        switch gesture {
+                        case .first(true): chooseBookmarkCategory()
+                        case .second: toggleBookmark()
+                        default: break
+                        }
+                    }
+            )
+            .popover(item: $bookmarkTarget, arrowEdge: .bottom) { target in
+                ScrollView {
+                    VStack(spacing: 0) {
+                        ForEach(preferences.categories) { category in
+                            categoryChoice(category.name, id: category.id, target: target)
+                        }
+                        categoryChoice("미분류", id: nil, target: target)
+                    }
+                }
+                .padding(6)
+                .frame(width: 200, height: min(320, CGFloat(preferences.categories.count + 1) * 26 + 12))
+                .accessibilityLabel("즐겨찾기 카테고리")
+            }
+            .accessibilityAction(named: "카테고리 선택", chooseBookmarkCategory)
+            .help((isCurrentURLBookmarked ? "즐겨찾기 해제" : "현재 페이지를 즐겨찾기에 추가") + " · 길게 눌러 카테고리 선택")
             .accessibilityLabel(isCurrentURLBookmarked ? "즐겨찾기 해제" : "현재 페이지를 즐겨찾기에 추가")
         }
         .foregroundColor(palette.textColor)
@@ -439,8 +568,12 @@ struct BrowserPane: View {
                 .textFieldStyle(.roundedBorder)
                 .focused($addressFocused)
                 .onSubmit { submitAddressField() }
+                .background(AddressFieldAnchor(box: addressFieldAnchor))
                 .onChange(of: model.address) { _, newValue in
-                    pickerSelection = 0
+                    if newValue != pickerSelectionText {
+                        pickerSelection = 0
+                        pickerSelectionText = nil
+                    }
                     if !newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                        model.notice == "클립보드에 주소가 없습니다." {
                         model.notice = nil
@@ -455,6 +588,13 @@ struct BrowserPane: View {
                 .onChange(of: model.isShowingHome) { _, _ in pickerSuppressedText = model.address }
                 .onAppear { installPickerKeyMonitor(); consumeAddressFocusRequest() }
                 .onDisappear { removePickerKeyMonitor() }
+                // A tab switch reuses this view, while the monitor keeps the `model` it was installed with.
+                .onChange(of: ObjectIdentifier(model)) { _, _ in installPickerKeyMonitor() }
+                // A site was added, removed or switched in settings: an old row number must not point at another site.
+                .onChange(of: searchRecommendationIDs) { _, _ in
+                    pickerSelection = 0
+                    pickerSelectionText = nil
+                }
                 .onChange(of: appModel.addressFocusRequest) { _, _ in consumeAddressFocusRequest() }
                 .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in consumeAddressFocusRequest() }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in consumeAddressFocusRequest() }
@@ -469,9 +609,11 @@ struct BrowserPane: View {
                             .frame(maxWidth: 420)
                     } else if addressPickerVisible {
                         AddressSearchPicker(query: pickerQuery ?? "",
+                                            services: searchRecommendations,
+                                            maxAvailableHeight: max(60, paneAvailableHeight - 8),
                                             selection: $pickerSelection,
                                             onHover: { pickerHovering = $0 },
-                                            onChoose: { chooseSearch($0) })
+                                            onChoose: { openSearch(serviceID: $0) })
                             .offset(y: 28)
                             .frame(maxWidth: 420)
                     }
@@ -516,15 +658,21 @@ struct BrowserPane: View {
         AddressCommandResolver.resolve(model.address, store: addressStore)
     }
 
-    /// The search words while the field text is an ordinary search (the Google / 네이버 / YouTube choice).
+    /// The search words while the field text is an ordinary search (the 추천 검색 choice).
     private var pickerQuery: String? {
         if case .pickEngine(let query) = addressCommand { return query }
         return nil
     }
 
+    /// The rows of the search choice: what is shown, moved through and opened.
+    private var searchRecommendations: [AddressService] { addressStore.recommendedSearches }
+    private var searchRecommendationIDs: [String] { searchRecommendations.map { $0.id } }
+
     private var addressPickerVisible: Bool {
         guard fieldFocused || pickerHovering else { return false }
+        guard !TorrentMagnet.looksLikeMagnetInput(model.address) else { return false }
         return model.address != pickerSuppressedText && pickerQuery != nil && slashChoices.isEmpty
+            && !searchRecommendations.isEmpty
     }
 
     /// Rows of the `/` command list for the current field text (empty when the text is not a `/` prefix).
@@ -553,9 +701,13 @@ struct BrowserPane: View {
     }
 
     /// Enter / 열기: a web address opens as before; a known name, `이름 검색어` or a route command is carried out;
-    /// ordinary search words go to the highlighted engine; empty input does nothing.
+    /// ordinary search words go to the highlighted 추천 검색 site; empty input does nothing.
     private func runAddressCommand() {
         let rawInput = model.address.trimmingCharacters(in: .whitespacesAndNewlines)
+        if TorrentMagnet.looksLikeMagnetInput(rawInput) {
+            handleMagnetAddressInput(rawInput)
+            return
+        }
         let aliases = ["플래너", "플레너", "플래너에게", "플레너에게"]
         var matchedAlias: String? = nil
         var remainder = ""
@@ -616,10 +768,10 @@ struct BrowserPane: View {
         case .empty:
             break
         case .open(let text):
-            if plannerSession == nil && appModel.isTabOverviewPresented { appModel.setTabOverviewPresented(false) }
+            if plannerSession == nil { appModel.dismissPageOverlays() }
             model.open(text)
         case .openURL(let url):
-            if plannerSession == nil && appModel.isTabOverviewPresented { appModel.setTabOverviewPresented(false) }
+            if plannerSession == nil { appModel.dismissPageOverlays() }
             finishAddressEntry()
             model.open(url.absoluteString)
         case .openAI:
@@ -665,7 +817,7 @@ struct BrowserPane: View {
             finishAddressEntry()
             openExternalHanaWindow()
         case .route(let request):
-            if plannerSession == nil && appModel.isTabOverviewPresented { appModel.setTabOverviewPresented(false) }
+            if plannerSession == nil { appModel.dismissPageOverlays() }
             finishAddressEntry()
             addressFlow.start(request, owner: model, appModel: appModel)
         case .pickEngine:
@@ -679,6 +831,19 @@ struct BrowserPane: View {
         pickerSuppressedText = model.address
         pickerHovering = false
         addressFocused = false
+    }
+
+    private func handleMagnetAddressInput(_ rawInput: String) {
+        pickerHovering = false
+        switch appModel.startMagnetDownload(rawInput) {
+        case .enqueued, .retried, .alreadyActive:
+            if plannerSession == nil { appModel.dismissPageOverlays() }
+            finishAddressEntry()
+            model.address = model.isShowingHome ? "" : (model.currentURL?.absoluteString ?? "")
+            model.notice = nil
+        case .invalid(let message), .failed(let message):
+            model.notice = message
+        }
     }
 
     private func openExternalHanaWindow() {
@@ -705,14 +870,33 @@ struct BrowserPane: View {
         let config = NSWorkspace.OpenConfiguration()
         config.activates = true
 
+        let isTerminal = shortcut.bundleIdentifier == "com.apple.Terminal" || (!shortcut.appPath.isEmpty && fileURL.path == "/System/Applications/Utilities/Terminal.app") || (!shortcut.appPath.isEmpty && fileURL.path == "/Applications/Utilities/Terminal.app")
+
+        // Special handling for Terminal: create a dedicated new window via Apple Event do script ""
+        if isTerminal {
+            launchTerminalShortcut(shortcut)
+            return
+        }
+
+        func handleLaunchedApp(_ runningApp: NSRunningApplication?) {
+            guard let runningApp else { return }
+            if !shortcut.steps.isEmpty {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                    self.executeShortcutSteps(shortcut.steps, targetApp: runningApp, targetWindowElement: nil)
+                }
+            }
+        }
+
         // 1. Prefer selected bundle URL if still valid and matches selected bundle ID
         if FileManager.default.fileExists(atPath: fileURL.path) {
             let actualBundleID = Bundle(url: fileURL)?.bundleIdentifier
             if shortcut.bundleIdentifier.isEmpty || actualBundleID == shortcut.bundleIdentifier {
-                ws.openApplication(at: fileURL, configuration: config) { _, error in
-                    if let error {
-                        DispatchQueue.main.async {
+                ws.openApplication(at: fileURL, configuration: config) { app, error in
+                    DispatchQueue.main.async {
+                        if let error {
                             self.model.notice = "'\(shortcut.alias)' 앱을 실행하지 못했습니다: \(error.localizedDescription)"
+                        } else {
+                            handleLaunchedApp(app)
                         }
                     }
                 }
@@ -723,10 +907,12 @@ struct BrowserPane: View {
         // 2. Validated NSWorkspace bundle-id fallback if app moved
         if !shortcut.bundleIdentifier.isEmpty,
            let fallbackURL = ws.urlForApplication(withBundleIdentifier: shortcut.bundleIdentifier) {
-            ws.openApplication(at: fallbackURL, configuration: config) { _, error in
-                if let error {
-                    DispatchQueue.main.async {
+            ws.openApplication(at: fallbackURL, configuration: config) { app, error in
+                DispatchQueue.main.async {
+                    if let error {
                         self.model.notice = "'\(shortcut.alias)' 앱을 실행하지 못했습니다: \(error.localizedDescription)"
+                    } else {
+                        handleLaunchedApp(app)
                     }
                 }
             }
@@ -736,32 +922,324 @@ struct BrowserPane: View {
         model.notice = "'\(shortcut.alias)' 앱을 찾을 수 없습니다: \(shortcut.displayName)"
     }
 
+    private func launchTerminalShortcut(_ shortcut: AppShortcut) {
+        let ws = NSWorkspace.shared
+        let terminalBundleID = "com.apple.Terminal"
+        guard let terminalURL = ws.urlForApplication(withBundleIdentifier: terminalBundleID) ?? (FileManager.default.fileExists(atPath: shortcut.appPath) ? URL(fileURLWithPath: shortcut.appPath) : nil) else {
+            model.notice = "터미널(Terminal.app)을 찾을 수 없습니다."
+            return
+        }
+
+        // Get window IDs of Terminal before launching new window
+        let preWindowScript = """
+        tell application "Terminal"
+            set winIDs to id of windows
+            return winIDs
+        end tell
+        """
+        var preIDs: [Int] = []
+        if let preDesc = NSAppleScript(source: preWindowScript)?.executeAndReturnError(nil) {
+            if preDesc.descriptorType == typeAEList {
+                for i in 1...preDesc.numberOfItems {
+                    if let item = preDesc.atIndex(i) {
+                        preIDs.append(Int(item.int32Value))
+                    }
+                }
+            } else if let id = Int(preDesc.stringValue ?? "") {
+                preIDs.append(id)
+            }
+        }
+
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = true
+
+        ws.openApplication(at: terminalURL, configuration: config) { app, error in
+            DispatchQueue.main.async {
+                if let error {
+                    self.model.notice = "터미널 앱을 실행하지 못했습니다: \(error.localizedDescription)"
+                    return
+                }
+                guard let app = app ?? NSRunningApplication.runningApplications(withBundleIdentifier: terminalBundleID).first else {
+                    self.model.notice = "실행 중인 터미널 앱을 찾지 못했습니다."
+                    return
+                }
+
+                // Create dedicated NEW Terminal window using Apple Event 'do script ""'
+                // This ensures we NEVER inject into an existing session/window.
+                let scriptSource = """
+                tell application "Terminal"
+                    activate
+                    set newTab to do script ""
+                    set targetWin to (first window whose selected tab is newTab)
+                    set winId to id of targetWin
+                    set tabTTY to tty of newTab
+                    return (winId as text) & "," & (tabTTY as text)
+                end tell
+                """
+
+                guard let appleScript = NSAppleScript(source: scriptSource) else {
+                    self.model.notice = "터미널 제어 스크립트를 생성하지 못했습니다."
+                    return
+                }
+
+                var errorInfo: NSDictionary?
+                let descriptor = appleScript.executeAndReturnError(&errorInfo)
+                if let errorInfo {
+                    let msg = errorInfo[NSAppleScript.errorMessage] as? String ?? "알 수 없는 오류"
+                    self.model.notice = "터미널 새 창을 열지 못했습니다: \(msg). 시스템 설정 > 개인정보 보호 및 보안 > 자동화 권한을 확인해 주세요."
+                    return
+                }
+
+                let resultString = descriptor.stringValue ?? ""
+                let parts = resultString.split(separator: ",").map(String.init)
+                guard parts.count >= 2, let targetWindowID = Int(parts[0]) else {
+                    self.model.notice = "터미널 새 창 식별자를 확인하지 못했습니다."
+                    return
+                }
+                let targetTTY = parts[1]
+
+                guard !preIDs.contains(targetWindowID) else {
+                    self.model.notice = "기존 터미널 창과 분리된 전용 새 창이 아니어서 실행을 중단했습니다."
+                    return
+                }
+
+                guard !shortcut.steps.isEmpty else { return }
+
+                // Wait for the new window, tty and shell prompt to be positively identified and ready
+                self.waitForTerminalReadyAndInject(steps: shortcut.steps, targetApp: app, targetWindowID: targetWindowID, targetTTY: targetTTY, attemptsLeft: 15)
+            }
+        }
+    }
+
+    private func waitForTerminalReadyAndInject(steps: [ShortcutStep], targetApp: NSRunningApplication, targetWindowID: Int, targetTTY: String, attemptsLeft: Int) {
+        guard attemptsLeft > 0 else {
+            self.model.notice = "터미널 새 창 준비 대기 시간이 초과되어 명령 입력을 중단했습니다."
+            return
+        }
+
+        // Positively identify front window, target window ID, selected tab tty and ready prompt before injecting command.
+        // Never capture history of unrelated windows; never set index. Ensure not-front state stops.
+        let checkScript = """
+        tell application "Terminal"
+            if not frontmost then return "not_front"
+            set w to front window
+            if (id of w as integer) is not \(targetWindowID) then return "not_target_window"
+            set t to selected tab of w
+            if (tty of t as text) is not "\(targetTTY)" then return "not_target_tab"
+            if busy of t is true then return "busy"
+            set hist to history of t
+            if hist is "" then return "not_ready"
+            return "ready"
+        end tell
+        """
+
+        var errorInfo: NSDictionary?
+        let desc = NSAppleScript(source: checkScript)?.executeAndReturnError(&errorInfo)
+        let status = desc?.stringValue ?? ""
+
+        if status == "ready" {
+            // Positively identified ready prompt in dedicated new window!
+            // Now obtain the focused AXUIElement window and execute steps
+            let appElement = AXUIElementCreateApplication(targetApp.processIdentifier)
+            var focusedWindowValue: AnyObject?
+            let windowResult = AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &focusedWindowValue)
+            var targetAXWindow: AXUIElement? = nil
+            if windowResult == .success, let focusedWindowValue, CFGetTypeID(focusedWindowValue) == AXUIElementGetTypeID() {
+                targetAXWindow = (focusedWindowValue as! AXUIElement)
+            }
+            self.executeShortcutSteps(steps, targetApp: targetApp, targetWindowElement: targetAXWindow)
+        } else if status == "not_front" || status == "not_target_window" || status == "not_target_tab" {
+            // Front state lost or switched; do not switch back, stop execution safely
+            self.model.notice = "터미널 대상 창의 활성 상태가 변경되어 단축키 입력을 안전하게 중단했습니다."
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                self.waitForTerminalReadyAndInject(steps: steps, targetApp: targetApp, targetWindowID: targetWindowID, targetTTY: targetTTY, attemptsLeft: attemptsLeft - 1)
+            }
+        }
+    }
+
+    private func executeShortcutSteps(_ steps: [ShortcutStep], targetApp: NSRunningApplication, targetWindowElement: AXUIElement?) {
+        let pid = targetApp.processIdentifier
+        let appElement = AXUIElementCreateApplication(pid)
+
+        // Ensure AX trust / Accessibility permission
+        guard AXIsProcessTrusted() else {
+            self.model.notice = "손쉬운 사용 권한이 필요합니다. 시스템 설정 > 개인정보 보호 및 보안 > 손쉬운 사용에서 한툴을 허용해 주세요."
+            return
+        }
+
+        // Ensure target app is active and has focus
+        guard targetApp.isActive else {
+            self.model.notice = "실행 대상 앱이 활성 상태가 아니어서 단축키 입력을 중단했습니다."
+            return
+        }
+
+        // Capture initial focused window if not provided
+        var initialWindow: AXUIElement? = targetWindowElement
+        if initialWindow == nil {
+            var val: AnyObject?
+            if AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &val) == .success,
+               let val, CFGetTypeID(val) == AXUIElementGetTypeID() {
+                initialWindow = (val as! AXUIElement)
+            }
+        }
+
+        func verifyFocusedWindow() -> Bool {
+            guard targetApp.isActive else { return false }
+            guard let initialWindow else { return true }
+            var currentVal: AnyObject?
+            guard AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &currentVal) == .success,
+                  let currentVal, CFGetTypeID(currentVal) == AXUIElementGetTypeID() else {
+                return false
+            }
+            return CFEqual(initialWindow, (currentVal as! AXUIElement))
+        }
+
+        func postEvent(_ event: CGEvent) -> Bool {
+            event.postToPid(pid)
+            return true
+        }
+
+        func sendKey(keyCode: CGKeyCode, flags: CGEventFlags = []) -> Bool {
+            let src = CGEventSource(stateID: .hidSystemState)
+            guard let down = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: false) else {
+                return false
+            }
+            down.flags = flags
+            up.flags = flags
+            return postEvent(down) && postEvent(up)
+        }
+
+        func sendStringChunks(_ str: String) -> Bool {
+            // Strictly without control characters (\r, \n, \u{1B} ESC, etc.)
+            let filteredScalars = str.unicodeScalars.filter { scalar in
+                if scalar == "\r" || scalar == "\n" || scalar.value == 0x1B { return false }
+                if CharacterSet.controlCharacters.contains(scalar) { return false }
+                return true
+            }
+            let clean = String(String.UnicodeScalarView(filteredScalars))
+            guard !clean.isEmpty else { return true }
+
+            let src = CGEventSource(stateID: .hidSystemState)
+            let chunkSize = 16
+            let utf16Array = Array(clean.utf16)
+            var offset = 0
+
+            while offset < utf16Array.count {
+                guard verifyFocusedWindow() else { return false }
+                var chunkCount = min(chunkSize, utf16Array.count - offset)
+                // Ensure surrogate pairs are not sliced across chunks
+                if offset + chunkCount < utf16Array.count {
+                    let lastUnit = utf16Array[offset + chunkCount - 1]
+                    if (0xD800...0xDBFF).contains(lastUnit) {
+                        chunkCount -= 1
+                    }
+                }
+                guard chunkCount > 0 else { break }
+                var buffer = Array(utf16Array[offset..<(offset + chunkCount)])
+                guard let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
+                      let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) else {
+                    return false
+                }
+                down.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: &buffer)
+                up.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: &buffer)
+                guard postEvent(down) && postEvent(up) else { return false }
+                offset += chunkCount
+            }
+            return true
+        }
+
+        func executeStep(at index: Int) {
+            guard index < steps.count else { return }
+
+            guard verifyFocusedWindow() else {
+                self.model.notice = "단축키 단계 진행 중 대상 앱의 창 포커스가 변경되어 실행을 중단했습니다."
+                return
+            }
+
+            let step = steps[index]
+            var stepSuccess = true
+            switch step.kind {
+            case .text:
+                stepSuccess = sendStringChunks(step.text)
+            case .tab:
+                stepSuccess = sendKey(keyCode: 48) // Tab key
+            case .return:
+                stepSuccess = sendKey(keyCode: 36) // Return key
+            }
+
+            guard stepSuccess else {
+                self.model.notice = "단축키 단계 입력 중 오류가 발생하여 실행을 중단했습니다."
+                return
+            }
+
+            if index + 1 < steps.count {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                    executeStep(at: index + 1)
+                }
+            }
+        }
+
+        executeStep(at: 0)
+    }
+
+    /// Enter / 열기 on search words: the highlighted row, or the first one when the row number is out of date.
+    /// With every 추천 검색 off the words are not sent anywhere.
     private func chooseSearch(_ index: Int) {
-        let engines = SearchEngine.allCases
-        guard engines.indices.contains(index), let query = pickerQuery,
-              let url = engines[index].url(for: query, store: addressStore) else { return }
-        if plannerSession == nil && appModel.isTabOverviewPresented { appModel.setTabOverviewPresented(false) }
+        let services = searchRecommendations
+        guard !services.isEmpty else {
+            model.notice = "켜 둔 추천 검색이 없습니다. '브라우저 및 주소창 설정'에서 '추천 검색'을 켜 주세요."
+            return
+        }
+        openSearch(serviceID: services[services.indices.contains(index) ? index : 0].id)
+    }
+
+    private func openSearch(serviceID: String) {
+        guard let query = pickerQuery,
+              let service = searchRecommendations.first(where: { $0.id == serviceID }),
+              let url = AddressTemplate.url(service.searchTemplate, query: query) else { return }
+        if plannerSession == nil { appModel.dismissPageOverlays() }
         finishAddressEntry()
         model.open(url.absoluteString)
     }
 
-    /// Arrow / Return / Esc for the picker. Runs before the field editor, so keys that belong to an IME
-    /// composition (marked text) are left alone.
+    /// Arrow / Return / Esc for the picker. Runs before the field editor. Keys that belong to an IME composition
+    /// (marked text) go to the IME; only ↑ ↓ also move the selection once a Hangul composition has committed.
+    /// Replaces any earlier monitor, so the closure always reads the current tab's `model`.
     private func installPickerKeyMonitor() {
-        guard pickerKeyMonitor == nil else { return }
+        removePickerKeyMonitor()
         pickerKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             guard isPaneActive else { return event }
             guard slashListVisible || addressPickerVisible, fieldFocused else { return event }
             let keyWindow = NSApp.keyWindow
             if let eventWindow = event.window, let keyWindow, eventWindow !== keyWindow { return event }
             guard let editor = keyWindow?.firstResponder as? NSTextView, editor.isFieldEditor,
-                  !editor.hasMarkedText(),
                   event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty else { return event }
+            // Another window's or field's editor stays out when FocusState is left over. Marked text is not in
+            // model.address yet, so during a composition the editor is matched by the address field's position.
+            guard editor.hasMarkedText() ? addressFieldAnchor.isEditing(editor)
+                                         : editor.string == model.address else { return event }
+            if editor.hasMarkedText() {
+                let marked = editor.markedRange()
+                guard event.keyCode == 125 || event.keyCode == 126,
+                      (editor.string as NSString).substring(with: marked)
+                          .range(of: "\\p{Hangul}", options: .regularExpression) != nil else { return event }
+                DispatchQueue.main.async {
+                    // Still marked: the IME used the arrow itself (e.g. Hanja candidates).
+                    let end = NSMaxRange(marked)
+                    guard !editor.hasMarkedText(), editor.string == model.address,
+                          end <= (editor.string as NSString).length,
+                          slashListVisible || addressPickerVisible else { return }
+                    editor.setSelectedRange(NSRange(location: end, length: 0))   // ↑ must not leave the caret at the start
+                    movePickerSelection(down: event.keyCode == 125)
+                }
+                return event
+            }
             let slash = slashListVisible
-            let count = slash ? slashChoices.count : SearchEngine.allCases.count
             switch event.keyCode {
-            case 126: pickerSelection = (pickerSelection + count - 1) % count; return nil
-            case 125: pickerSelection = (pickerSelection + 1) % count; return nil
+            case 126: movePickerSelection(down: false); return nil
+            case 125: movePickerSelection(down: true); return nil
             case 36, 76:
                 if slash { chooseSlash(pickerSelection) } else { chooseSearch(pickerSelection) }
                 return nil
@@ -771,6 +1249,14 @@ struct BrowserPane: View {
             default: return event
             }
         }
+    }
+
+    private func movePickerSelection(down: Bool) {
+        let count = slashListVisible ? slashChoices.count : searchRecommendations.count
+        guard count > 0 else { return }
+        let current = (0..<count).contains(pickerSelection) ? pickerSelection : 0
+        pickerSelectionText = model.address
+        pickerSelection = (current + (down ? 1 : count - 1)) % count
     }
 
     /// Focus the address field once, after the view is attached. A request for a newly created tab applies even when
@@ -850,6 +1336,13 @@ struct BrowserPane: View {
         .id("\(host ?? "-")|\(choice?.rawValue ?? "-")|\(pageRoute.rawValue)|\(appModel.defaultRoute.rawValue)|\(connection.enabled)|\(browsingConnection.isFailed)")
     }
 
+    /// 지금 보던 공개 웹페이지(라운지에서 사용자가 추천·붙이기를 누를 때만 쓴다).
+    private var loungeCurrentPage: LoungeLink? {
+        guard !model.isShowingHome, let url = model.currentURL?.absoluteString,
+              LoungeLinkPolicy.publicURL(url) != nil else { return nil }
+        return LoungeLink(title: LoungeLinkPolicy.cleanTitle(model.pageTitle, fallback: model.currentURL?.host ?? "웹 페이지"), url: url)
+    }
+
     private var primaryActionGroup: some View {
         HStack(spacing: 6) {
             Menu {
@@ -886,8 +1379,8 @@ struct BrowserPane: View {
                 HStack(spacing: 4) {
                     Image(systemName: "arrow.down.circle")
                     Text("페이지 영상")
-                    if !model.candidates.isEmpty {
-                        Text("\(model.candidates.count)")
+                    if !model.primaryCandidates.isEmpty {
+                        Text("\(model.primaryCandidates.count)")
                             .font(.caption2.bold())
                             .padding(.horizontal, 4)
                             .padding(.vertical, 1)
@@ -906,7 +1399,6 @@ struct BrowserPane: View {
                 MediaCandidatePanel(appModel: appModel, model: appModel.browser) {
                     appModel.isMediaCandidatePresented = false
                 }
-                .frame(width: 350, height: 460)
                 .id(appModel.browser.tabID)
             }
         }
@@ -925,6 +1417,14 @@ struct BrowserPane: View {
                           systemImage: isCurrentURLBookmarked ? "star.fill" : "star")
                 }
                 .disabled(model.isShowingHome || model.currentURL == nil)
+                if plannerSession == nil && appModel.lounge != nil {
+                    Button {
+                        if let page = loungeCurrentPage { appModel.lounge?.recommend(title: page.title, url: page.url) }
+                    } label: {
+                        Label("현재 페이지를 라운지에 추천…", systemImage: "newspaper")
+                    }
+                    .disabled(loungeCurrentPage == nil)
+                }
                 Divider()
                 if preferences.bookmarks.isEmpty {
                     Text("저장된 즐겨찾기 없음")
@@ -934,7 +1434,10 @@ struct BrowserPane: View {
                         if !items.isEmpty {
                             Menu(cat.name) {
                                 ForEach(items) { item in
-                                    Button(item.title) { model.open(item.url) }
+                                    Button(item.title) {
+                                        if plannerSession == nil { appModel.dismissPageOverlays() }
+                                        model.open(item.url)
+                                    }
                                 }
                             }
                         }
@@ -943,7 +1446,10 @@ struct BrowserPane: View {
                     if !uncategorized.isEmpty {
                         Menu("미분류") {
                             ForEach(uncategorized) { item in
-                                Button(item.title) { model.open(item.url) }
+                                Button(item.title) {
+                                    if plannerSession == nil { appModel.dismissPageOverlays() }
+                                    model.open(item.url)
+                                }
                             }
                         }
                     }
@@ -987,6 +1493,13 @@ struct BrowserPane: View {
                 Divider()
                 if extensions.isSupported {
                     if extensions.isConnected {
+                        Button("한툴 번역 (바로 번역)") { extensions.performAction() }
+                            .disabled(!extensions.canPerformAction)
+                        Button("원문 보기") { extensions.performOriginalAction() }
+                            .disabled(!extensions.canPerformAction)
+                        Button("번역 상세 설정 및 메뉴…") { extensions.openSettingsMenu() }
+                            .disabled(!extensions.canPerformAction)
+                        Divider()
                         Button("업데이트 다시 불러오기") { extensions.reload() }
                         Button(extensions.isEnabled ? "연결 끄기" : "연결 켜기") {
                             extensions.setEnabled(!extensions.isEnabled)
@@ -1105,7 +1618,7 @@ struct BrowserPane: View {
         if let wv = model.webView {
             // Keyed by instance: a WebView replaced for a new session is never left showing the old one.
             LoginWebViewRepresentable(webView: wv, nativeInputAllowed: {
-                isPaneActive && !(plannerSession == nil && appModel.isTabOverviewPresented)
+                isPaneActive && !(plannerSession == nil && (appModel.isTabOverviewPresented || appModel.isLoungePresented))
             })
                 .id(ObjectIdentifier(wv))
                 .onAppear { keepSystemAppearance(wv) }
@@ -1220,6 +1733,43 @@ struct BrowserPane: View {
             .background(fill)
     }
 
+    private func syncExtensionProblemBanner(_ raw: String?) {
+        guard let raw = raw, !raw.isEmpty else {
+            extensionProblemDismissTask?.cancel()
+            extensionProblemDismissTask = nil
+            lastSeenProblemRaw = nil
+            activeExtensionProblem = nil
+            return
+        }
+        guard raw != lastSeenProblemRaw else { return }
+        lastSeenProblemRaw = raw
+        activeExtensionProblem = raw
+        extensionProblemDismissTask?.cancel()
+        extensionProblemDismissTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled else { return }
+            activeExtensionProblem = nil
+        }
+    }
+
+    private func syncExtensionNoticeBanner(_ notice: String?, revision: Int) {
+        guard let notice = notice, !notice.isEmpty else {
+            extensionNoticeDismissTask?.cancel()
+            extensionNoticeDismissTask = nil
+            activeExtensionNotice = nil
+            return
+        }
+        guard revision != lastScheduledNoticeToken else { return }
+        lastScheduledNoticeToken = revision
+        activeExtensionNotice = notice
+        extensionNoticeDismissTask?.cancel()
+        extensionNoticeDismissTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled else { return }
+            activeExtensionNotice = nil
+        }
+    }
+
     /// Refusals of this browser's connections since the current page started loading (not jobs, not older pages).
     private var pageRefusals: [ConnectionManager.BlockedHost] {
         connection.refusals(forClient: ConnectionManager.browserClient, since: model.pageStartedAt)
@@ -1303,14 +1853,77 @@ struct BrowserPane: View {
 }
 
 /// Side list of video candidates found on the current page.
+import SwiftUI
+import AppKit
+
 struct MediaCandidatePanel: View {
     @ObservedObject var appModel: AppModel
     @ObservedObject var model: LoginBrowserModel
     @Environment(\.bkPalette) var palette
     let onClose: () -> Void
 
+    enum PanelSize: String, CaseIterable, Identifiable {
+        case small = "작게"
+        case medium = "보통"
+        case large = "크게"
+
+        var id: String { rawValue }
+
+        var dimensions: (width: CGFloat, height: CGFloat, thumbWidth: CGFloat, thumbHeight: CGFloat) {
+            switch self {
+            case .small:
+                return (350, 460, 64, 44)
+            case .medium:
+                return (450, 560, 84, 56)
+            case .large:
+                return (560, 680, 110, 72)
+            }
+        }
+    }
+
+    @AppStorage("hanTool_mediaPicker_size") private var pickerSize: String = PanelSize.small.rawValue
+    @AppStorage("hanTool_mediaPicker_customHeight_small") private var customHeightSmall: Double = 0
+    @AppStorage("hanTool_mediaPicker_customHeight_medium") private var customHeightMedium: Double = 0
+    @AppStorage("hanTool_mediaPicker_customHeight_large") private var customHeightLarge: Double = 0
+    @State private var dragStartHeight: CGFloat? = nil
+    @State private var showSecondaryCandidates: Bool = false
+
+    private var currentSize: PanelSize {
+        PanelSize(rawValue: pickerSize) ?? .small
+    }
+
+    private var effectiveHeight: CGFloat {
+        let stored: Double
+        switch currentSize {
+        case .small: stored = customHeightSmall
+        case .medium: stored = customHeightMedium
+        case .large: stored = customHeightLarge
+        }
+        if stored > 0 {
+            return CGFloat(stored)
+        }
+        return currentSize.dimensions.height
+    }
+
+    private func setEffectiveHeight(_ height: CGFloat) {
+        let clamped = clampHeight(height)
+        switch currentSize {
+        case .small: customHeightSmall = Double(clamped)
+        case .medium: customHeightMedium = Double(clamped)
+        case .large: customHeightLarge = Double(clamped)
+        }
+    }
+
+    private func clampHeight(_ targetHeight: CGFloat) -> CGFloat {
+        let minHeight: CGFloat = 260
+        let visibleHeight = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame.height ?? 800
+        let maxHeight = max(minHeight, visibleHeight - 80)
+        return min(max(targetHeight, minHeight), maxHeight)
+    }
+
     private var ordered: [MediaCandidate] {
-        model.candidates.filter { $0.supported } + model.candidates.filter { !$0.supported }
+        let base = model.primaryCandidates
+        return base.filter { $0.supported } + base.filter { !$0.supported }
     }
 
     private var activePageTitle: String {
@@ -1377,6 +1990,27 @@ struct MediaCandidatePanel: View {
 
             // Actions row: analyze, save all, rescan
             HStack(spacing: 6) {
+                // Picker size selector
+                Picker("목록 크기", selection: $pickerSize) {
+                    ForEach(PanelSize.allCases) { size in
+                        Text(size.rawValue).tag(size.rawValue)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+                .frame(width: 140)
+                .accessibilityLabel("후보 목록 크기 조절")
+
+                if appModel.nextBatchMediaTarget(for: model) != nil {
+                    Button("다음 영상") {
+                        appModel.advanceNextBatchMediaTab(for: model)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .help("배치로 열린 다음 영상 탭으로 이동합니다.")
+                    .accessibilityLabel("배치 목록의 다음 영상 탭으로 이동")
+                }
+
                 Button("영상 찾아받기") { model.analyzePage() }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -1445,7 +2079,7 @@ struct MediaCandidatePanel: View {
                 if let problem = model.discoveryProblem {
                     Text(problem).font(.caption).foregroundColor(palette.warnColor).padding(10)
                 }
-                if model.candidates.isEmpty {
+                if model.primaryCandidates.isEmpty {
                     VStack(spacing: 8) {
                         if model.isLoading {
                             ProgressView().controlSize(.small)
@@ -1468,11 +2102,37 @@ struct MediaCandidatePanel: View {
                 } else {
                     ScrollView {
                         LazyVStack(spacing: 8) {
-                            if !model.candidates.contains(where: { $0.supported }) {
+                            if !model.primaryCandidates.contains(where: { $0.supported }) {
                                 waitingNote
                             }
                             ForEach(ordered) { c in
-                                MediaCandidateRow(candidate: c, appModel: appModel, model: model)
+                                MediaCandidateRow(candidate: c, appModel: appModel, model: model, thumbWidth: currentSize.dimensions.thumbWidth, thumbHeight: currentSize.dimensions.thumbHeight)
+                            }
+
+                            if !model.secondaryCandidates.isEmpty {
+                                Divider().padding(.vertical, 4)
+                                Button(action: {
+                                    showSecondaryCandidates.toggle()
+                                }) {
+                                    HStack {
+                                        Text(showSecondaryCandidates ? "기타 화질/형식 접기" : "기타 화질/형식 보기 (\(model.secondaryCandidates.count)개)")
+                                            .font(.caption)
+                                            .foregroundColor(palette.accentColor)
+                                        Spacer()
+                                        Image(systemName: showSecondaryCandidates ? "chevron.up" : "chevron.down")
+                                            .font(.caption2)
+                                            .foregroundColor(palette.accentColor)
+                                    }
+                                    .padding(.horizontal, 4)
+                                }
+                                .buttonStyle(.plain)
+
+                                if showSecondaryCandidates {
+                                    ForEach(model.secondaryCandidates) { c in
+                                        MediaCandidateRow(candidate: c, appModel: appModel, model: model, thumbWidth: currentSize.dimensions.thumbWidth, thumbHeight: currentSize.dimensions.thumbHeight)
+                                            .opacity(0.85)
+                                    }
+                                }
                             }
                         }
                         .padding(10)
@@ -1485,15 +2145,49 @@ struct MediaCandidatePanel: View {
                 .font(.caption2).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(10)
+
+            // Bottom edge vertical resize handle
+            Divider()
+            HStack(spacing: 0) {
+                Spacer()
+                Capsule()
+                    .fill(palette.mutedColor.opacity(0.6))
+                    .frame(width: 36, height: 4)
+                Spacer()
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 12)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                    .onChanged { value in
+                        let start = dragStartHeight ?? effectiveHeight
+                        if dragStartHeight == nil {
+                            dragStartHeight = start
+                        }
+                        let target = start + value.translation.height
+                        setEffectiveHeight(target)
+                    }
+                    .onEnded { _ in
+                        dragStartHeight = nil
+                    }
+            )
+            .help("아래로 드래그하여 패널 높이를 조절합니다")
+            .accessibilityLabel("패널 높이 조절 핸들")
+            .accessibilityHint("위아래로 드래그하여 창 높이를 늘리거나 줄입니다")
         }
-        .frame(minWidth: 340, maxWidth: 360)
+        .frame(width: currentSize.dimensions.width, height: effectiveHeight)
     }
 }
+
+import AppKit
 
 struct MediaCandidateRow: View {
     let candidate: MediaCandidate
     @ObservedObject var appModel: AppModel
     @ObservedObject var model: LoginBrowserModel
+    var thumbWidth: CGFloat = 64
+    var thumbHeight: CGFloat = 44
     @Environment(\.bkPalette) var palette
 
     private var queuedJob: JobRecord? {
@@ -1507,47 +2201,108 @@ struct MediaCandidateRow: View {
         return "주소 미확인"
     }
 
+    private var thumbnailImage: NSImage? {
+        guard let raw = candidate.thumbnailDataURL,
+              let commaIndex = raw.firstIndex(of: ",") else { return nil }
+        let base64 = String(raw[raw.index(after: commaIndex)...])
+        guard let data = Data(base64Encoded: base64) else { return nil }
+        return NSImage(data: data)
+    }
+
+    private var isSyntheticTitle: Bool {
+        let t = candidate.title
+        guard t.hasPrefix("영상 ") else { return false }
+        let suffix = t.dropFirst(3)
+        return !suffix.isEmpty && suffix.allSatisfy { $0.isNumber }
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(candidate.title).font(.caption.bold()).lineLimit(2)
-            HStack(spacing: 5) {
-                Text(typeText)
-                    .font(.caption2.bold())
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 2)
-                    .background(Capsule().fill(candidate.supported ? palette.accentSoftColor : palette.surface2Color))
-                    .foregroundColor(candidate.supported ? palette.accentColor : palette.text2Color)
-                Text(candidate.frameLabel).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+        HStack(alignment: .top, spacing: 10) {
+            // Thumbnail preview with fallback icon
+            ZStack {
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(palette.surface2Color)
+                    .frame(width: thumbWidth, height: thumbHeight)
+                if let nsImg = thumbnailImage {
+                    Image(nsImage: nsImg)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: thumbWidth, height: thumbHeight)
+                        .clipped()
+                        .cornerRadius(6)
+                } else {
+                    Image(systemName: candidate.supported ? "video.fill" : "play.slash.fill")
+                        .font(.system(size: max(16, thumbHeight * 0.45)))
+                        .foregroundColor(palette.text2Color)
+                }
             }
-            Text(candidate.displaySource).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-            if candidate.supported {
-                if candidate.kind == .hls || candidate.kind == .dash {
-                    Text("화질이 여러 개면 '대기열'에서 고릅니다.").font(.caption2).foregroundStyle(.secondary)
+
+            VStack(alignment: .leading, spacing: 5) {
+                if !isSyntheticTitle {
+                    Text(candidate.title).font(.caption.bold()).lineLimit(2)
                 }
-                HStack {
-                    if let job = queuedJob {
-                        StateBadgeView(state: job.state)
-                    }
-                    Spacer()
-                    Button(queuedJob == nil ? "MP4로 저장" : "대기열 보기") {
-                        if queuedJob == nil { model.saveCandidate(candidate) } else { appModel.selectedTab = .queue }
-                    }
-                    .buttonStyle(.bkProminent)
-                    .controlSize(.small)
-                    .accessibilityLabel(queuedJob == nil ? "\(candidate.title) MP4로 저장" : "대기열에서 진행 상황 보기")
+                HStack(spacing: 5) {
+                    Text(typeText)
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(candidate.supported ? palette.accentSoftColor : palette.surface2Color))
+                        .foregroundColor(candidate.supported ? palette.accentColor : palette.text2Color)
+                    Text(candidate.frameLabel).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                 }
-            } else {
-                Text(model.discoveryPhase == .searching
-                     ? "플레이어가 준비되는 중입니다. 재생하면 받을 수 있는 주소가 목록에 자동으로 추가됩니다."
-                     : "이 플레이어에서 받을 수 있는 주소는 아직 찾지 못했습니다. 재생 후 '다시 찾기'나 '현재 페이지 분석'을 써 보세요.")
-                    .font(.caption2).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+
+                // Origin / Provenance information
+                Text(candidate.provenanceLabel)
+                    .font(.caption2)
+                    .foregroundColor(palette.textColor)
+                    .lineLimit(1)
+
+                if candidate.supported {
+                    HStack {
+                        if candidate.canHighlightOnPage {
+                            Button("페이지에서 보기") {
+                                model.highlightCandidateOnPage(candidate)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .help("이 영상 또는 이미지가 위치한 웹페이지 위치로 스크롤하여 강조 표시합니다.")
+                            .accessibilityLabel("\(candidate.title) 페이지에서 위치 보기")
+                        }
+
+                        if let job = queuedJob {
+                            StateBadgeView(state: job.state)
+                        }
+                        Spacer()
+                        Button(queuedJob == nil ? "MP4로 저장" : "대기열 보기") {
+                            if queuedJob == nil { model.saveCandidate(candidate) } else { appModel.selectedTab = .queue }
+                        }
+                        .buttonStyle(.bkProminent)
+                        .controlSize(.small)
+                        .accessibilityLabel(queuedJob == nil ? "\(candidate.title) MP4로 저장" : "대기열에서 진행 상황 보기")
+                    }
+                } else {
+                    Text(model.discoveryPhase == .searching
+                         ? "플레이어가 준비되는 중입니다. 재생하면 받을 수 있는 주소가 목록에 자동으로 추가됩니다."
+                         : "이 플레이어에서 받을 수 있는 주소는 아직 찾지 못했습니다. 재생 후 '다시 찾기'나 '현재 페이지 분석'을 써 보세요.")
+                        .font(.caption2).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
         .padding(8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 8).fill(palette.surfaceColor))
         .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.borderColor, lineWidth: 1))
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if candidate.supported {
+                if queuedJob == nil {
+                    model.saveCandidate(candidate)
+                } else {
+                    appModel.selectedTab = .queue
+                }
+            }
+        }
     }
 }
 
@@ -1845,30 +2600,33 @@ struct BrowserAdManagementSheet: View {
 
 // MARK: - Address bar search picker
 
-enum SearchEngine: CaseIterable {
-    case google, naver, youtube
+/// Remembers the AppKit view laid out behind the address field.
+private final class AddressFieldAnchorBox {
+    weak var view: NSView?
 
-    var title: String {
-        switch self {
-        case .google: return "Google"
-        case .naver: return "네이버"
-        case .youtube: return "YouTube"
-        }
+    /// Whether `editor` is the field editor of the text field that sits on this anchor.
+    @MainActor func isEditing(_ editor: NSTextView) -> Bool {
+        guard let view, let window = view.window, editor.window === window,
+              let field = editor.delegate as? NSTextField else { return false }
+        let frame = field.convert(field.bounds, to: nil)
+        return view.convert(view.bounds, to: nil).contains(NSPoint(x: frame.midX, y: frame.midY))
+    }
+}
+
+private struct AddressFieldAnchor: NSViewRepresentable {
+    let box: AddressFieldAnchorBox
+
+    private final class PassthroughView: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
     }
 
-    var serviceID: String {
-        switch self {
-        case .google: return "google"
-        case .naver: return "naver"
-        case .youtube: return "youtube"
-        }
+    func makeNSView(context: Context) -> NSView {
+        let view = PassthroughView()
+        box.view = view
+        return view
     }
 
-    /// HTTPS search URL from the service's search address in 주소창·검색 settings (built-in address if it is
-    /// disabled or invalid); the query is percent-encoded once, as a single value.
-    @MainActor func url(for query: String, store: AddressSearchStore) -> URL? {
-        AddressTemplate.url(store.pickerTemplate(forServiceID: serviceID), query: query)
-    }
+    func updateNSView(_ view: NSView, context: Context) { box.view = view }
 }
 
 enum AddressInput {
@@ -1915,37 +2673,64 @@ enum AddressInput {
 
 private struct AddressSearchPicker: View {
     let query: String
+    let services: [AddressService]
+    var maxAvailableHeight: CGFloat = 400
     @Binding var selection: Int
     let onHover: (Bool) -> Void
-    let onChoose: (Int) -> Void
+    /// Called with the clicked site's id, never a row number.
+    let onChoose: (String) -> Void
     @Environment(\.bkPalette) private var palette
+
+    private static let rowHeight: CGFloat = 28
+    private static let maxVisibleRows = 10
 
     private var shown: String {
         query.split(whereSeparator: { $0.isNewline }).joined(separator: " ")
     }
 
+    private var contentHeight: CGFloat {
+        CGFloat(services.count) * Self.rowHeight
+    }
+
+    private var pickerHeight: CGFloat {
+        let limit = min(CGFloat(Self.maxVisibleRows) * Self.rowHeight, max(Self.rowHeight, maxAvailableHeight))
+        return min(contentHeight, limit)
+    }
+
     var body: some View {
-        VStack(spacing: 0) {
-            ForEach(Array(SearchEngine.allCases.enumerated()), id: \.offset) { index, engine in
-                HStack(spacing: 8) {
-                    icon(engine)
-                    Text(label(engine))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .foregroundColor(palette.textColor)
-                    Spacer(minLength: 4)
-                    if index == selection {
-                        Image(systemName: "return").font(.caption).foregroundColor(.secondary)
+        ScrollViewReader { proxy in
+            ScrollView(.vertical, showsIndicators: contentHeight > pickerHeight) {
+                VStack(spacing: 0) {
+                    ForEach(Array(services.enumerated()), id: \.element.id) { index, service in
+                        HStack(spacing: 8) {
+                            SiteFaviconView(homeURL: service.homeURL)
+                            Text(verbatim: "\(service.name)에서 '\(shown)' 검색")
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .foregroundColor(palette.textColor)
+                            Spacer(minLength: 4)
+                            if index == selection {
+                                Image(systemName: "return").font(.caption).foregroundColor(.secondary)
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                        .frame(height: Self.rowHeight)
+                        .background(index == selection ? palette.accentSoftColor : Color.clear)
+                        .contentShape(Rectangle())
+                        .onTapGesture { onChoose(service.id) }
+                        .onHover { if $0 { selection = index } }
+                        .accessibilityElement(children: .combine)
+                        .accessibilityAddTraits(index == selection ? [.isButton, .isSelected] : .isButton)
+                        .id(service.id)
                     }
                 }
-                .padding(.horizontal, 8)
-                .frame(height: 28)
-                .background(index == selection ? palette.accentSoftColor : Color.clear)
-                .contentShape(Rectangle())
-                .onTapGesture { onChoose(index) }
-                .onHover { if $0 { selection = index } }
-                .accessibilityElement(children: .combine)
-                .accessibilityAddTraits(index == selection ? [.isButton, .isSelected] : .isButton)
+            }
+            .frame(height: pickerHeight)
+            .onChange(of: selection) { _, newIndex in
+                guard services.indices.contains(newIndex) else { return }
+                withAnimation(.easeInOut(duration: 0.1)) {
+                    proxy.scrollTo(services[newIndex].id, anchor: nil)
+                }
             }
         }
         .background(palette.cardColor)
@@ -1953,29 +2738,6 @@ private struct AddressSearchPicker: View {
         .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.35), lineWidth: 0.5))
         .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
         .onHover(perform: onHover)
-    }
-
-    private func label(_ engine: SearchEngine) -> String {
-        switch engine {
-        case .google: return "Google에서 '\(shown)' 검색"
-        case .naver: return "네이버에서 '\(shown)' 검색"
-        case .youtube: return "YouTube에서 '\(shown)' 검색"
-        }
-    }
-
-    @ViewBuilder private func icon(_ engine: SearchEngine) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 4)
-        switch engine {
-        case .google:
-            Text("G").font(.system(size: 13, weight: .bold)).foregroundColor(Color(red: 0.26, green: 0.52, blue: 0.96))
-                .frame(width: 20, height: 20).background(shape.fill(Color.white)).overlay(shape.stroke(Color.secondary.opacity(0.3), lineWidth: 0.5))
-        case .naver:
-            Text("N").font(.system(size: 13, weight: .heavy)).foregroundColor(.white)
-                .frame(width: 20, height: 20).background(shape.fill(Color(red: 0.01, green: 0.78, blue: 0.35)))
-        case .youtube:
-            Image(systemName: "play.fill").font(.system(size: 9)).foregroundColor(.white)
-                .frame(width: 20, height: 20).background(shape.fill(Color.red))
-        }
     }
 }
 

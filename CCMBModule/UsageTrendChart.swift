@@ -233,6 +233,11 @@ final class UsageTrendPlotView: NSView {
     var showsAxisLabels: Bool = true {
         didSet { needsDisplay = true }
     }
+    /// No marker on an exact-zero half hour, and a dot or ring on every
+    /// positive one so that tiny amounts stay distinct from the baseline.
+    var marksOnlyPositive: Bool = false {
+        didSet { needsDisplay = true }
+    }
 
     private var currentPlotHeight: CGFloat {
         customPlotHeight ?? Self.plotHeight
@@ -445,7 +450,8 @@ final class UsageTrendPlotView: NSView {
                 let points = run.map {
                     TrendPoint(
                         location: NSPoint(x: x(for: $0, now: now, in: rect), y: y(for: $0.amount, yMax: yMax, in: rect)),
-                        isEdge: $0.isEdge
+                        isEdge: $0.isEdge,
+                        isPositive: $0.amount > 0
                     )
                 }
                 drawRun(points, color: entry.color, baseline: rect.maxY, top: rect.minY, context: context)
@@ -471,6 +477,7 @@ final class UsageTrendPlotView: NSView {
         /// The running half hour or a cut-short oldest one: drawn hollow and
         /// linked with a dashed stroke, because it is not a full 30 minutes.
         let isEdge: Bool
+        let isPositive: Bool
     }
 
     private func drawRun(_ points: [TrendPoint], color: NSColor, baseline: CGFloat, top: CGFloat, context: CGContext) {
@@ -519,7 +526,7 @@ final class UsageTrendPlotView: NSView {
             }
             link.stroke()
         }
-        for point in points where point.isEdge {
+        for point in points where point.isEdge || marksOnlyPositive {
             drawMarker(point, color: color)
         }
     }
@@ -527,15 +534,17 @@ final class UsageTrendPlotView: NSView {
     /// Hollow ring for a half hour that is not complete; a small dot for an
     /// isolated complete one that has no neighbour to be joined to.
     private func drawMarker(_ point: TrendPoint, color: NSColor) {
+        if marksOnlyPositive && !point.isPositive { return }
         let dot = NSRect(x: point.location.x - 2.5, y: point.location.y - 2.5, width: 5, height: 5)
         if point.isEdge {
             let ring = NSBezierPath(ovalIn: dot)
             color.setStroke()
-            ring.lineWidth = 1.2
+            ring.lineWidth = marksOnlyPositive ? 1.6 : 1.2
             ring.stroke()
         } else {
             color.setFill()
-            NSBezierPath(ovalIn: dot.insetBy(dx: 0.5, dy: 0.5)).fill()
+            let inset: CGFloat = marksOnlyPositive ? 0.25 : 0.5
+            NSBezierPath(ovalIn: dot.insetBy(dx: inset, dy: inset)).fill()
         }
     }
 

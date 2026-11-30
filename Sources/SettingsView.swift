@@ -351,7 +351,37 @@ public struct SettingsView: View {
         case .serverStatus:
             CCMBStatusView(onOpenSettings: { store.section = .serverStatusSettings })
         case .serverStatusSettings:
-            CCMBSettingsView()
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Button {
+                        store.section = .serverStatus
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.backward")
+                            Text("서버 현황")
+                        }
+                        .font(.caption)
+                        .padding(.horizontal, 8)
+                        .frame(height: 24)
+                        .background(Capsule().fill(palette.card))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("서버 현황으로 돌아가기")
+
+                    Text("서버 현황 설정")
+                        .font(.subheadline.bold())
+                        .foregroundColor(palette.text)
+
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .frame(height: 44)
+                .background(palette.card)
+
+                Divider()
+
+                CCMBSettingsView()
+            }
         case .clipboardHistory:
             ClipboardHistoryBrowserPane()
         case .help:

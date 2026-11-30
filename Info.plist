@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>BarobogiBuildStamp</key>
-	<string>202611292223</string>
+	<string>202611302029</string>
 	<key>CFBundleDisplayName</key>
 	<string>한툴</string>
 	<key>CFBundleDocumentTypes</key>
@@ -52,6 +52,22 @@
 				<string>public.image</string>
 			</array>
 		</dict>
+		<dict>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>torrent</string>
+			</array>
+			<key>CFBundleTypeName</key>
+			<string>토렌트 파일</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>org.bittorrent.torrent</string>
+			</array>
+		</dict>
 	</array>
 	<key>CFBundleExecutable</key>
 	<string>HanTool</string>
@@ -64,7 +80,7 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.36.6</string>
+	<string>1.40.4</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
@@ -80,9 +96,9 @@
 		</dict>
 	</array>
 	<key>CFBundleVersion</key>
-	<string>202611292223</string>
+	<string>202612010722</string>
 	<key>HTDBuildStamp</key>
-	<string>202611292223</string>
+	<string>202611302029</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.utilities</string>
 	<key>LSMinimumSystemVersion</key>
@@ -95,7 +111,7 @@
 		<true/>
 	</dict>
 	<key>NSAppleEventsUsageDescription</key>
-	<string>'선택한 메일 번역'(메뉴 막대, ⌃⌥⇧⌘M, Mail 위 번역 버튼, Mail › 서비스 › '메일 전체 번역')을 실행할 때에만 Mail에서 현재 선택된 메시지의 원본을 읽어 번역합니다. 기본 번역 방식은 이 Mac 안에서 처리하며, 외부 AI(ChatGPT·Claude·Gemini) 또는 사용자가 선택한 웹 번역 서비스(DeepL·Google·Papago)를 고르고 전송에 동의한 경우에만 제목·본문·이미지 글자를 해당 서비스로 보냅니다. 메시지를 보내거나 수정하지 않으며 메일 파일을 별도로 저장하지 않습니다.</string>
+	<string>'선택한 메일 번역' 기능 실행 시 Mail에서 선택된 메시지를 읽거나, 주소창의 터미널 관련 단축키(예: 홈브로) 실행 시 독립된 새 터미널 창을 안전하게 띄우기 위해 Apple Events를 사용합니다.</string>
 	<key>NSDesktopFolderUsageDescription</key>
 	<string>요청하신 문서를 바탕화면에 저장하기 위해 접근합니다.</string>
 	<key>NSHighResolutionCapable</key>

@@ -241,6 +241,23 @@ struct MainWindowKeyMonitor: NSViewRepresentable {
                     return event
                 }
 
+                if event.type == .keyDown {
+                    let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+                    // Cmd + W: physical W key (keyCode 13) so it also works on a Korean layout (where the character is "ㅈ")
+                    if flags == .command, event.keyCode == 13 || event.charactersIgnoringModifiers?.lowercased() == "w" {
+                        if event.isARepeat {
+                            return nil
+                        }
+                        if targetWindow?.attachedSheet != nil {
+                            return event
+                        }
+                        Task { @MainActor [weak self] in
+                            self?.appModel?.handleCloseBrowserShortcut()
+                        }
+                        return nil
+                    }
+                }
+
                 #if HTT_HOST
                 if HTDHostExport.shared.hostedToolID != nil {
                     self.sideBackDownSeen = false
@@ -268,24 +285,8 @@ struct MainWindowKeyMonitor: NSViewRepresentable {
                     return nil
                 }
 
-                guard event.type == .keyDown else {
-                    return event
-                }
-
+                guard event.type == .keyDown else { return event }
                 let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
-
-                // Cmd + W: physical W key (keyCode 13) so it also works on a Korean layout (where the character is "ㅈ")
-                if flags == .command, event.keyCode == 13 || event.charactersIgnoringModifiers?.lowercased() == "w" {
-                    #if HTT_HOST
-                    if HTDHostExport.shared.hostedToolID != nil {
-                        return event
-                    }
-                    #endif
-                    Task { @MainActor [weak self] in
-                        self?.appModel?.handleCloseBrowserShortcut()
-                    }
-                    return nil
-                }
 
                 // Cmd + Left Arrow (keyCode 123) or Cmd + [ (physical key 33, so it also works on a Korean layout)
                 if flags == .command, event.keyCode == 123 || event.keyCode == 33 {
@@ -430,15 +431,7 @@ struct MainWindowKeyMonitor: NSViewRepresentable {
         }
 
         @MainActor @objc func handleCloseMenu(_ sender: Any?) {
-            #if HTT_HOST
-            if HTDHostExport.shared.hostedToolID != nil {
-                if let action = originalAction {
-                    NSApp.sendAction(action, to: originalTarget, from: sender)
-                }
-                return
-            }
-            #endif
-            if let window = attachedView?.window, NSApp.keyWindow === window || NSApp.mainWindow === window {
+            if let window = attachedView?.window, NSApp.keyWindow === window, window.attachedSheet == nil {
                 Task { @MainActor [weak self] in
                     self?.appModel?.handleCloseBrowserShortcut()
                 }

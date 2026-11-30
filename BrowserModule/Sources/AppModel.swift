@@ -1,6 +1,7 @@
 import Foundation
 import Darwin
 import SwiftUI
+import Combine
 import AppKit
 import WebKit
 import UniformTypeIdentifiers
@@ -90,6 +91,11 @@ public struct ConnectionRecovery: Equatable {
 
 @MainActor
 public final class AppModel: ObservableObject {
+    let visitHistory: VisitHistoryStore
+    private let browserSessionStore: BrowserSessionStore
+    /// True while a saved session may still be waiting for the first browser screen of this process. Until then a quit
+    /// (background / menu-bar-only run) leaves the saved file untouched.
+    private var browserSessionPending = true
     @Published public var jobs: [JobRecord] = []
     /// Job id → refusals seen by that job's last failed run (see ConnectionRecovery).
     @Published public private(set) var connectionRecoveries: [String: ConnectionRecovery] = [:]
@@ -164,11 +170,17 @@ public final class AppModel: ObservableObject {
     public let session: SessionManager
     /// Separately installed HTT translation extension (see BrowserExtensions.swift); created on first use.
     lazy var extensions: BrowserExtensionManager = BrowserExtensionManager(appModel: self, persists: config.usesUserDefaults)
-    /// Open browser tabs (memory only: addresses and titles are never saved). Each tab is its own LoginBrowserModel
-    /// with its own WebView, history, candidates and callbacks; they share this app's one session store.
+    /// Open browser tabs (written to disk only by `saveBrowserSession`, once per normal quit). Each tab is its own
+    /// LoginBrowserModel with its own WebView, history, candidates and callbacks; they share this app's one session store.
     @Published private(set) var tabs: [LoginBrowserModel]
     @Published private(set) var selectedTabID: UUID
     static let maxTabs = 20
+    /// Hard bound including explicit external addresses: those may go over `maxTabs` by one request's worth, so that
+    /// a full restored session neither loses a saved tab nor swallows the address the user just asked to open.
+    static let maxOpenTabs = maxTabs + maxExternalURLsPerRequest
+    /// Bound of saved and restored tabs, and of what the lounge may open: its bulk lists (up to 30) are added next to
+    /// the tabs already open, so a saved session can be larger than the limits above and must come back whole.
+    static let maxSessionTabs = 100
     /// Whether the browser tab overview grid is shown over the browser content area (memory only).
     @Published public private(set) var isTabOverviewPresented: Bool = false
     /// Lightweight bounded in-memory page snapshots keyed by tabID (never persisted to disk).
@@ -181,6 +193,11 @@ public final class AppModel: ObservableObject {
     @Published private(set) var tabThumbnails: [UUID: TabThumbnailEntry] = [:]
     private var tabThumbnailGeneration: [UUID: Int] = [:]
     private var tabThumbnailCaptures: Set<UUID> = []
+    /// 미리보기를 위해 한 번에 불러오는 뒤쪽 라운지 탭 수.
+    private static let maxPreviewLoads = 2
+    private var previewRequests: Set<UUID> = []
+    private var previewLoads: [UUID: Date] = [:]
+    private var previewPump: Task<Void, Never>?
     private static let maxThumbnailWidth: CGFloat = 320
     /// Tab whose address field should take input focus once its view is attached (built-in New Tab only).
     /// BrowserPane consumes and clears it; it is never persisted.
@@ -267,6 +284,8 @@ public final class AppModel: ObservableObject {
     @Published public var isMediaCandidatePresented: Bool = false
     /// Set when a specific '하나' command routed explicitly to Hana while a non-Hana provider is selected.
     @Published public var temporaryShowHanaPanel: Bool = false
+    /// Transient queue of batch tabs opened for navigation across candidate panels.
+    @Published private var batchMediaTabs: [(id: UUID, url: URL)] = []
     /// Sanitized diagnostic trace (memory ring + `<storeDirectory>/Diagnostics`), see Diagnostics.swift.
     let diagnostics: DiagnosticsStore
     /// True from pressing '진단 로그 내보내기' until the ZIP is written or the save panel is dismissed.
@@ -346,6 +365,9 @@ public final class AppModel: ObservableObject {
         var hosts = 0
     }
     private var autoRecoveryBudgets: [String: AutoRecoveryBudget] = [:]
+    private var jobTransportRoutes: [String: BrowsingRoute] = [:]
+    private var jobStoreIsAlternate: [String: Bool] = [:]
+    private var jobDirectRetried: [String: Bool] = [:]
     /// Job id → generation of an automatic retry that waits for the helper's `policyApplied` (kept out of the queue
     /// until then; removed by cancel/pause/delete/retry/quit, so a late acknowledgement starts nothing).
     private var autoRecoveryWaiting: [String: Int] = [:]
@@ -401,6 +423,8 @@ public final class AppModel: ObservableObject {
         self.tabs = [firstTab]
         self.selectedTabID = firstTab.tabID
         self.addressFocusRequest = AddressFocusRequest(tabID: firstTab.tabID, attemptId: nil, isNewTab: true)   // launch: built-in New Tab takes address focus
+        self.visitHistory = VisitHistoryStore(directory: configuration.storeDirectory)
+        self.browserSessionStore = BrowserSessionStore(directory: configuration.storeDirectory)
         self.config = configuration
         self.session = SessionManager(persistent: configuration.usesUserDefaults)
         self.siteRoutes = SiteRouteRules(persists: configuration.usesUserDefaults)
@@ -471,6 +495,111 @@ public final class AppModel: ObservableObject {
         if let existingIssue = session.loginContinuityAccessIssue {
             browser.notice = existingIssue
         }
+        // 하나 계정 동기화(이 Mac 에서 켠 경우에만 동작). 격리 실행에는 두지 않는다.
+        if configuration.usesUserDefaults {
+            profileSync = HanaProfileSync(appModel: self, directory: configuration.storeDirectory)
+            let store = LoungeStore(transport: HanaLoungeTransport(), origin: .hana, preferences: preferences,
+                                    directory: configuration.storeDirectory.appendingPathComponent("Lounge", isDirectory: true),
+                                    defaults: HTDBrowserDefaults.standard, locate: {
+                let locator = OneShotLocation()
+                guard case .success(let found) = await locator.fetch(timeout: 30) else { return nil }
+                return .rounded(latitude: found.latitude, longitude: found.longitude)
+            })
+            store.reader = LoungeReaderHost(origin: .hana, dataStore: HanaPanelHost.shared.webView.configuration.websiteDataStore)
+            attachLounge(store)
+            store.start(cookieStore: HanaPanelHost.shared.webView.configuration.websiteDataStore.httpCookieStore)
+        }
+    }
+
+    private(set) var profileSync: HanaProfileSync?
+
+    // MARK: - 라운지(네이티브 화면)
+
+    private(set) var lounge: LoungeStore?
+    /// 라운지가 지금 탭의 페이지 자리에 보이는지. 탭과 페이지는 그대로 남는다.
+    @Published private(set) var isLoungePresented = false
+    private var loungeObservation: AnyCancellable?
+
+    func attachLounge(_ store: LoungeStore) {
+        lounge = store
+        store.onNotice = { [weak self] text in self?.browser.notice = text }
+        store.reader?.tabRoom = { [weak self] in self?.loungeTabRoom ?? 0 }
+        loungeObservation = store.$isOpen.removeDuplicates().sink { [weak self] open in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if open {
+                    if self.selectedTab != .browser { self.selectedTab = .browser }
+                    if self.isTabOverviewPresented { self.isTabOverviewPresented = false }
+                    self.clearAddressFocusRequest()
+                    self.isMediaCandidatePresented = false
+                    self.browserWindow?.makeFirstResponder(nil)
+                }
+                self.isLoungePresented = open
+            }
+        }
+    }
+
+    /// 실행 뒤 처음 보이는 한브라 화면은 라운지다(되살린 탭은 뒤에 그대로 있다). 한 번만 정한다.
+    private var awaitsFirstBrowserScreen = true
+
+    /// 한브라 화면이 보일 때마다 부른다. 그보다 먼저 사용자가 주소·탭을 직접 골랐으면 그 선택을 덮지 않는다.
+    func browserScreenDidAppear() {
+        guard awaitsFirstBrowserScreen else { return }
+        setLoungePresented(true)
+    }
+
+    func setLoungePresented(_ presented: Bool) {
+        guard let lounge else { return }
+        awaitsFirstBrowserScreen = false
+        if presented { lounge.open() } else if isLoungePresented { lounge.close() }
+    }
+
+    /// 두 번 누르기 단축키: 보던 페이지와 라운지를 번갈아 보인다. 탭·페이지·모아보기 위치는 그대로다.
+    func toggleLounge() {
+        guard lounge != nil else { return }
+        if isLoungePresented {
+            setLoungePresented(false)
+            requestAddressFocus(for: browser, isExplicit: true)
+        } else {
+            setLoungePresented(true)
+        }
+    }
+
+    var loungeTabRoom: Int { max(0, Self.maxSessionTabs - tabs.count) }
+
+    /// 라운지(모아보기·함께 나누기)에서 고른 글: 이 창의 일반 탭으로 고른 순서대로 지금 탭 뒤에 열고 첫 글을 보인다.
+    /// 보던 탭은 그대로 두며, 뒤의 탭은 되살린 탭처럼 고를 때, 또는 탭 전체보기에 카드가 보일 때 불러온다.
+    func openLoungeLinks(_ links: [LoungeLink]) {
+        restoreBrowserSessionIfNeeded()
+        var seen = Set<String>()
+        let targets = links.compactMap { link -> (title: String, url: URL)? in
+            guard BrowserWebAddress.isWeb(link.url), let url = URL(string: link.url),
+                  seen.insert(link.url).inserted else { return nil }
+            return (link.title, url)
+        }
+        let added = targets.prefix(loungeTabRoom).map { target -> LoginBrowserModel in
+            let tab = LoginBrowserModel()
+            tab.appModel = self
+            tab.restoreDeferred(target.url, title: target.title)
+            tab.previewsInOverview = true
+            return tab
+        }
+        let full = "열린 탭이 \(Self.maxSessionTabs)개라 일부 글을 열지 못했습니다. 탭을 닫고 다시 열어 주세요."
+        guard let first = added.first else {
+            if !targets.isEmpty { browser.notice = full }
+            return
+        }
+        let index = tabs.firstIndex { $0.tabID == selectedTabID }.map { $0 + 1 } ?? tabs.count
+        tabs.insert(contentsOf: added, at: index)
+        for tab in added { extensions.tabOpened(tab) }
+        selectTab(first.tabID)
+        if added.count < targets.count { first.notice = full }
+    }
+
+    /// 지금 페이지를 가리는 화면(탭 모아 보기·라운지)을 걷는다.
+    func dismissPageOverlays() {
+        if isTabOverviewPresented { setTabOverviewPresented(false) }
+        setLoungePresented(false)
     }
 
     /// Owner of the common planner trigger for every chat host (Hana panel and the third-party panel, catalog and custom
@@ -563,6 +692,61 @@ public final class AppModel: ObservableObject {
         extensions.tabActivated(freshTab, previous: nil)
         self.selectedTab = .browser
         requestAddressFocus(for: freshTab, isNewTab: true, isExplicit: true)
+    }
+
+    // MARK: - Browser session (normal quit → next launch)
+
+    /// Called at a normal app quit, before any tab is torn down. Closing the browser window or ⌘Q already reset the
+    /// tabs to one start page, so nothing the user closed is written.
+    func saveBrowserSession() {
+        guard !browserSessionPending else { return }
+        let selected = tabs.firstIndex { $0.tabID == selectedTabID } ?? 0
+        browserSessionStore.save(BrowserSessionStore.session(tabs.map(\.sessionEntry), selected: selected))
+    }
+
+    /// The windows are about to close without the user closing them (update relaunch request): keep what is open now
+    /// for the next browser screen, in this process or the next one.
+    func holdBrowserSession() {
+        saveBrowserSession()
+        browserSessionPending = true
+    }
+
+    /// First browser screen (or the first external address, whichever comes first): recreates the saved tabs in order.
+    /// No page is loaded here; each web tab loads only when it is shown.
+    func restoreBrowserSessionIfNeeded() {
+        guard browserSessionPending else { return }
+        browserSessionPending = false
+        guard let saved = browserSessionStore.consume(maxTabs: Self.maxSessionTabs), !saved.tabs.isEmpty,
+              tabs.count == 1, tabs[0].isShowingHome, tabs[0].address.isEmpty else { return }
+        let entries = saved.tabs
+        let active = max(0, min(saved.activeIndex, entries.count - 1))
+        let restored = entries.map { entry -> LoginBrowserModel in
+            let tab = LoginBrowserModel()
+            tab.appModel = self
+            if let raw = entry.url, let url = URL(string: raw) {
+                tab.restoreDeferred(url, title: entry.title ?? "")
+            } else {
+                tab.skipStartPage = true
+            }
+            return tab
+        }
+        cancelPendingPopupBurstFocus()
+        clearAllTabThumbnails()
+        tabOpeners.removeAll()
+        for tab in tabs {
+            tab.teardown()
+            extensions.tabClosed(tab)
+        }
+        tabs = restored
+        let current = restored[active]
+        selectedTabID = current.tabID
+        for tab in restored { extensions.tabOpened(tab) }
+        extensions.tabActivated(current, previous: nil)
+        if current.isShowingHome {
+            requestAddressFocus(for: current, isNewTab: true, isExplicit: true)
+        } else {
+            clearAddressFocusRequest()
+        }
     }
 
     // MARK: - Connection assist / login session
@@ -779,6 +963,7 @@ public final class AppModel: ObservableObject {
     private func resetAutoRecovery(_ jobId: String) {
         autoRecoveryBudgets[jobId] = nil
         autoRecoveryWaiting[jobId] = nil
+        jobDirectRetried[jobId] = nil
     }
 
     // MARK: - Speed test (user-started, bounded, on the current connection path)
@@ -1100,7 +1285,8 @@ public final class AppModel: ObservableObject {
     /// Resets the other tabs that sit on the same store as the tab about to replace that store (their pages stay as
     /// remembered addresses only). Tabs on the other route's store are not touched.
     func teardownOtherTabs(usingPrimaryStore primary: Bool, except keep: LoginBrowserModel) {
-        for tab in allBrowserTabs where tab !== keep && tab.usesPrimaryStore == primary { tab.teardown() }
+        // A restored tab not shown yet holds no view on either store; tearing it down would only drop its address.
+        for tab in allBrowserTabs where tab !== keep && !tab.restoresOnActivate && tab.usesPrimaryStore == primary { tab.teardown() }
     }
 
     // MARK: - Per-site connection route
@@ -1227,6 +1413,7 @@ public final class AppModel: ObservableObject {
 
     public func setTabOverviewPresented(_ presented: Bool) {
         if presented {
+            setLoungePresented(false)
             if selectedTab != .browser {
                 selectedTab = .browser
             }
@@ -1294,6 +1481,7 @@ public final class AppModel: ObservableObject {
         let tabID = tab.tabID
         guard tabs.contains(where: { $0.tabID == tabID }), !tab.isShowingHome,
               let currentURL = tab.currentURL?.absoluteString,
+              !tab.isUnseenPreview || tab.previewPageReady,
               let webView = tab.webView, webView.fullscreenState == .notInFullscreen else { return }
         let expectedAttempt = tab.logicalAttemptId
         if !force, let entry = tabThumbnails[tabID],
@@ -1388,9 +1576,45 @@ public final class AppModel: ObservableObject {
         }
     }
 
+    /// 탭 전체보기에 아직 불러오지 않은 라운지 탭의 카드가 보였다.
+    func requestTabPreview(_ id: UUID) {
+        guard isTabOverviewPresented, tabs.contains(where: { $0.tabID == id && $0.previewsInOverview }) else { return }
+        previewRequests.insert(id)
+        guard previewPump == nil else { return }
+        previewPump = Task { @MainActor [weak self] in
+            while let self, self.isTabOverviewPresented, self.advanceTabPreviews() {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+            self?.previewPump = nil
+            if self?.isTabOverviewPresented == false { self?.previewRequests.removeAll() }
+        }
+    }
+
+    func cancelTabPreviewRequest(_ id: UUID) {
+        previewRequests.remove(id)
+    }
+
+    /// 끝났거나 실패했거나 오래 걸리는 것은 자리에서 빼고, 보이는 카드를 탭 순서대로 이어서 불러온다. 남은 일이 없으면 false.
+    private func advanceTabPreviews() -> Bool {
+        previewLoads = previewLoads.filter { id, started in
+            guard let tab = tabs.first(where: { $0.tabID == id }) else { return false }
+            return tab.isUnseenPreview && tab.lastError == nil && tabThumbnails[id] == nil
+                && Date().timeIntervalSince(started) < 10
+        }
+        while previewLoads.count < Self.maxPreviewLoads,
+              let tab = tabs.first(where: { previewRequests.contains($0.tabID) }) {
+            previewRequests.remove(tab.tabID)
+            guard tab.previewsInOverview else { continue }
+            previewLoads[tab.tabID] = Date()
+            tab.loadForOverviewPreview()
+        }
+        return !previewLoads.isEmpty || tabs.contains { previewRequests.contains($0.tabID) }
+    }
+
     /// "+": a blank tab with the usual start behaviour (built-in home or the user's start page).
     @discardableResult
     func newTab(explicitURL: Bool = false) -> LoginBrowserModel? {
+        setLoungePresented(false)
         if isTabOverviewPresented {
             isTabOverviewPresented = false
         }
@@ -1415,7 +1639,7 @@ public final class AppModel: ObservableObject {
 
     /// Opens http(s) addresses handed over by the OS (normal tabs of this app only; no private mode, no downloads).
     /// Each address passes `BrowserPreferences.validateWebURL` (credentials, control characters, overlong, other
-    /// schemes are dropped). A blank/home tab is reused first; otherwise a new tab is added while `maxTabs` allows.
+    /// schemes are dropped). A blank/home tab is reused first; otherwise a new tab is added while `maxOpenTabs` allows.
     /// Routing is `LoginBrowserModel.open`'s own: the destination's explicit choice, else the global default.
     /// Returns how many were opened and how many were not (invalid, duplicate, over the list bound or the tab cap).
     @discardableResult
@@ -1447,17 +1671,23 @@ public final class AppModel: ObservableObject {
         }
         let candidates = Array(valid.prefix(Self.maxExternalURLsPerRequest))
         var opened = 0
+        // Saved tabs come first, so these addresses open on top of them in either launch order.
+        restoreBrowserSessionIfNeeded()
         selectedTab = .browser
+        if !candidates.isEmpty { setLoungePresented(false) }
         for url in candidates {
             let current = browser
             if current.isShowingHome {   // blank/home tab: open() drops its stale home view
                 current.open(url)
-            } else if tabs.count < Self.maxTabs, let tab = newTab(explicitURL: true) {
+            } else if tabs.count < Self.maxOpenTabs, let tab = newTab(explicitURL: true) {
                 tab.open(url)
             } else {
                 continue
             }
             opened += 1
+        }
+        if opened < candidates.count {
+            browser.notice = "열린 탭이 \(Self.maxOpenTabs)개라 일부 주소를 열지 못했습니다. 탭을 닫고 다시 열어 주세요."
         }
         return (opened, max(0, rawURLs.count - opened))
     }
@@ -1465,6 +1695,7 @@ public final class AppModel: ObservableObject {
     /// Switching only changes which tab is shown: no page, view, candidate list or session is touched.
     func selectTab(_ id: UUID) {
         cancelPendingPopupBurstFocus()
+        setLoungePresented(false)
         if isTabOverviewPresented {
             isTabOverviewPresented = false
         }
@@ -1586,37 +1817,49 @@ public final class AppModel: ObservableObject {
             setAIPanelOpen(false)
             return
         }
+        #if HTT_HOST
+        if HTDHostExport.shared.hostedToolID != nil {
+            HTDHostExport.shared.showBrowser()
+            return
+        }
+        #endif
+        if UnifiedNavigationModel.shared.destination != .browser {
+            #if HTT_HOST
+            HTDHostExport.shared.showBrowser()
+            #else
+            UnifiedNavigationModel.shared.navigateTo(
+                destination: .browser,
+                appModel: self,
+                selectTool: { _ in },
+                clearTool: {}
+            )
+            #endif
+            return
+        }
         switch selectedTab {
         case .browser:
-            closeTab(selectedTabID)
-        case .queue:
-            selectedTab = .browser
-        case .saw:
-            if let pid = sawWorkspace.selectedProjectID {
-                let session = sawWorkspace.session(for: pid)
-                let isPlannerFocused: Bool = {
-                    guard let keyWin = NSApp.keyWindow,
-                          let firstResp = keyWin.firstResponder as? NSView else { return false }
-                    var curr: NSView? = firstResp
-                    while let c = curr {
-                        if String(describing: type(of: c)).contains("WKWebView") && session.showingPlannerSurface {
-                            return true
-                        }
-                        curr = c.superview
-                    }
-                    return false
-                }()
-
-                if isPlannerFocused && session.showingPlannerSurface {
-                    session.showingPlannerSurface = false
-                } else if let activeTabID = session.selectedTabID {
-                    session.closeTab(id: activeTabID)
-                } else if session.showingPlannerSurface {
-                    session.showingPlannerSurface = false
-                }
+            // 라운지가 보이면 ⌘W 는 뒤의 탭이 아니라 라운지를 닫는다.
+            if isLoungePresented {
+                setLoungePresented(false)
+                return
             }
+            // 하나뿐인 빈 '새 탭'에서는 창을 닫지 않고, 그 탭을 둔 채 같은 창에 라운지를 보인다.
+            if lounge != nil, tabs.count == 1, browser.isShowingHome {
+                setLoungePresented(true)
+                return
+            }
+            closeTab(selectedTabID)
         default:
-            break
+            #if HTT_HOST
+            HTDHostExport.shared.showBrowser()
+            #else
+            UnifiedNavigationModel.shared.navigateTo(
+                destination: .browser,
+                appModel: self,
+                selectTool: { _ in },
+                clearTool: {}
+            )
+            #endif
         }
     }
 
@@ -1651,12 +1894,155 @@ public final class AppModel: ObservableObject {
 
     // MARK: - Queue & Job Lifecycle
 
+    func validateBeegWebURL(_ rawURL: String) -> (validated: String, url: URL)? {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let validated = BrowserPreferences.validateWebURL(trimmed),
+              let url = URL(string: validated),
+              let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              comps.user == nil, comps.password == nil,
+              let scheme = comps.scheme?.lowercased(), (scheme == "http" || scheme == "https"),
+              (comps.port == nil || (scheme == "http" ? comps.port == 80 : comps.port == 443)),
+              let host = comps.host?.lowercased(), (host == "beeg.com" || host == "www.beeg.com"),
+              comps.percentEncodedPath.range(of: "^/(?:video/)?-?[0-9]+/?$", options: .regularExpression) != nil else {
+            return nil
+        }
+        return (validated, url)
+    }
+
+    private func routeBeegURLToBrowser(_ rawURL: String) -> (matched: Bool, handled: Bool) {
+        guard let (validated, url) = validateBeegWebURL(rawURL) else {
+            return (false, false)
+        }
+
+        let handled: Bool
+        if let existingTab = tabs.first(where: { $0.currentURL == url }) {
+            selectTab(existingTab.tabID)
+            handled = true
+        } else {
+            handled = openExternalURLs([validated]).opened > 0
+        }
+
+        if handled {
+            selectedTab = .browser
+            isMediaCandidatePresented = true
+            return (true, true)
+        } else {
+            showAlert("탭 한도에 도달하여 브라우저에서 주소를 열 수 없습니다.")
+            return (true, false)
+        }
+    }
+
+    func nextBatchMediaTarget(for model: LoginBrowserModel) -> (id: UUID, url: URL)? {
+        let existingMap = Dictionary(uniqueKeysWithValues: tabs.map { ($0.tabID, $0) })
+
+        func matches(_ entry: (id: UUID, url: URL), tab: LoginBrowserModel) -> Bool {
+            if let current = tab.currentURL {
+                return current == entry.url
+            }
+            return tab.address == entry.url.absoluteString
+        }
+
+        guard batchMediaTabs.contains(where: { $0.id == model.tabID && matches($0, tab: model) }),
+              let currentIndex = batchMediaTabs.firstIndex(where: { $0.id == model.tabID }) else {
+            return nil
+        }
+
+        let nextIndex = batchMediaTabs.index(after: currentIndex)
+        for i in nextIndex..<batchMediaTabs.endIndex {
+            let entry = batchMediaTabs[i]
+            if let tab = existingMap[entry.id], matches(entry, tab: tab) {
+                return entry
+            }
+        }
+        return nil
+    }
+
+    func advanceNextBatchMediaTab(for model: LoginBrowserModel) {
+        guard let target = nextBatchMediaTarget(for: model) else { return }
+        selectTab(target.id)
+        selectedTab = .browser
+        isMediaCandidatePresented = true
+    }
+
     /// Ingests dropped or batch URLs immediately: validates scheme/host/credentials,
     /// enqueues as analysis-only jobs, keeps the current tab, and starts queue processing.
     @discardableResult
     public func addJobs(from urlStrings: [String]) -> Int {
-        var addedJobs: [JobRecord] = []
+        if urlStrings.count == 1, let single = urlStrings.first {
+            let route = routeBeegURLToBrowser(single)
+            if route.matched {
+                return route.handled ? 1 : 0
+            }
+        }
+
+        var beegURLs: [(validated: String, url: URL)] = []
+        var nonBeegStrings: [String] = []
+        var seenBeegURLs = Set<URL>()
+
         for raw in urlStrings {
+            if let parsed = validateBeegWebURL(raw) {
+                if !seenBeegURLs.contains(parsed.url) {
+                    seenBeegURLs.insert(parsed.url)
+                    beegURLs.append(parsed)
+                }
+            } else {
+                nonBeegStrings.append(raw)
+            }
+        }
+
+        var handledBeegCount = 0
+        if !beegURLs.isEmpty {
+            let originalSelectedTabID = selectedTabID
+            let wasCandidatePresented = (selectedTab == .browser && isMediaCandidatePresented)
+
+            var newBatchEntries: [(id: UUID, url: URL)] = []
+            var hitCap = false
+
+            for item in beegURLs {
+                if let existing = tabs.first(where: {
+                    $0.currentURL == item.url || ($0.currentURL == nil && $0.address == item.validated)
+                }) {
+                    newBatchEntries.append((id: existing.tabID, url: item.url))
+                    handledBeegCount += 1
+                } else if tabs.count < Self.maxTabs {
+                    if let tab = newTab(explicitURL: true) {
+                        tab.open(item.validated)
+                        newBatchEntries.append((id: tab.tabID, url: item.url))
+                        handledBeegCount += 1
+                    }
+                } else {
+                    hitCap = true
+                }
+            }
+
+            for entry in newBatchEntries {
+                if let existingIndex = batchMediaTabs.firstIndex(where: { $0.id == entry.id }) {
+                    batchMediaTabs[existingIndex] = entry
+                } else {
+                    batchMediaTabs.append(entry)
+                }
+            }
+
+            let validTabIDs = Set(tabs.map { $0.tabID })
+            batchMediaTabs.removeAll { !validTabIDs.contains($0.id) }
+
+            if hitCap {
+                showAlert("탭 한도에 도달하여 브라우저에서 주소를 열 수 없습니다.")
+            }
+
+            if wasCandidatePresented, tabs.contains(where: { $0.tabID == originalSelectedTabID }) {
+                selectTab(originalSelectedTabID)
+                selectedTab = .browser
+                isMediaCandidatePresented = true
+            } else if let firstEntry = newBatchEntries.first {
+                selectTab(firstEntry.id)
+                selectedTab = .browser
+                isMediaCandidatePresented = true
+            }
+        }
+
+        var addedJobs: [JobRecord] = []
+        for raw in nonBeegStrings {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty, trimmed.count <= 4096 else { continue }
             guard let url = URL(string: trimmed),
@@ -1681,17 +2067,28 @@ public final class AppModel: ObservableObject {
             }
             addedJobs.append(newJob)
         }
-        guard !addedJobs.isEmpty else { return 0 }
+        guard !addedJobs.isEmpty else { return handledBeegCount }
         jobs.insert(contentsOf: addedJobs, at: 0)
         selectedJobId = addedJobs.first?.id
+        for j in addedJobs {
+            jobStoreIsAlternate[j.id] = false
+        }
         persistJobs()
         processQueue()
-        return addedJobs.count
+        return addedJobs.count + handledBeegCount
     }
 
     public func addJobFromInput() {
         let trimmed = urlInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+
+        let route = routeBeegURLToBrowser(trimmed)
+        if route.matched {
+            if route.handled {
+                urlInput = ""
+            }
+            return
+        }
 
         guard let url = URL(string: trimmed), let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https", let host = url.host, !host.isEmpty else {
@@ -1714,6 +2111,7 @@ public final class AppModel: ObservableObject {
         }
         jobs.insert(newJob, at: 0)
         selectedJobId = newJob.id
+        jobStoreIsAlternate[newJob.id] = false
         urlInput = ""
         persistJobs()
         processQueue()
@@ -1721,10 +2119,6 @@ public final class AppModel: ObservableObject {
 
     /// "이 페이지를 다운로드에 사용" from the login window: the job is bound to that page's site and session.
     func addJobFromLoginPage(_ url: URL, route sourceRoute: BrowsingRoute? = nil) {
-        if let refusal = routeMismatchMessage(sourceRoute) {
-            showAlert(refusal)
-            return
-        }
         guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
               let host = url.host, let site = siteDomain(forHost: host) else {
             showAlert("이 페이지 주소는 다운로드에 사용할 수 없습니다.")
@@ -1734,6 +2128,7 @@ public final class AppModel: ObservableObject {
         newJob.useLoginSession = true
         newJob.loginSite = site
         newJob.sourceRoute = sourceRoute?.rawValue
+        newJob.originStoreIsAlternate = sourceRoute.map { !isPrimaryRoute($0) } ?? false
         newJob.autoConfirm = true
         // Hostname of the browser's native current page (diagnostics only; fromBrowser meaning is unchanged).
         newJob.pageHost = DiagSanitize.host(url.host)
@@ -1743,6 +2138,10 @@ public final class AppModel: ObservableObject {
         }
         jobs.insert(newJob, at: 0)
         selectedJobId = newJob.id
+        jobStoreIsAlternate[newJob.id] = sourceRoute.map { !isPrimaryRoute($0) } ?? false
+        if let route = sourceRoute {
+            jobTransportRoutes[newJob.id] = route
+        }
         persistJobs()
         processQueue()
     }
@@ -1753,10 +2152,6 @@ public final class AppModel: ObservableObject {
     /// Cookie header). Returns the new job id.
     func addJobFromBrowserMedia(_ media: URL, pageURL: URL, refererURL: URL? = nil, title: String,
                                 route sourceRoute: BrowsingRoute? = nil) -> String? {
-        if let refusal = routeMismatchMessage(sourceRoute) {
-            showAlert(refusal)
-            return nil
-        }
         guard let scheme = media.scheme?.lowercased(), scheme == "http" || scheme == "https",
               let host = media.host, !host.isEmpty else {
             showAlert("이 영상 주소는 받을 수 없습니다 (http/https 주소만 가능합니다).")
@@ -1770,6 +2165,7 @@ public final class AppModel: ObservableObject {
         var newJob = JobRecord(sourceURL: media.absoluteString, destinationFolder: destinationFolder, title: shownTitle)
         newJob.fromBrowser = true
         newJob.sourceRoute = sourceRoute?.rawValue
+        newJob.originStoreIsAlternate = sourceRoute.map { !isPrimaryRoute($0) } ?? false
         newJob.autoConfirm = true
         newJob.pageReferer = MediaDiscovery.referer(page: refererURL ?? pageURL, media: media)
         // Hostnames of the browser's native top page / chosen frame (not page-script values), for diagnostics only.
@@ -1792,16 +2188,13 @@ public final class AppModel: ObservableObject {
         }
         jobs.insert(newJob, at: 0)
         selectedJobId = newJob.id
+        jobStoreIsAlternate[newJob.id] = sourceRoute.map { !isPrimaryRoute($0) } ?? false
+        if let route = sourceRoute {
+            jobTransportRoutes[newJob.id] = route
+        }
         persistJobs()
         processQueue()
         return newJob.id
-    }
-
-    /// Downloads always run on the global route. A browser tab on the other route (site rule or inherited) cannot hand
-    /// its page over: the job would silently take another path than the page used. Nil = fine.
-    private func routeMismatchMessage(_ source: BrowsingRoute?) -> String? {
-        guard let source, source != defaultRoute else { return nil }
-        return "이 탭은 '\(source.label)'(으)로 열려 있지만 다운로드는 전체 연결 설정('\(defaultRoute.label)')으로만 진행됩니다. 경로가 달라 다른 연결로 몰래 받지 않도록 대기열에 추가하지 않았습니다. 전체 연결 도움 설정을 이 탭과 맞춘 뒤 다시 시도해 주세요."
     }
 
     public func processQueue() {
@@ -1890,34 +2283,60 @@ public final class AppModel: ObservableObject {
     ///  * login session attached → cookies of the bound site only, fetched from the live session right now
     /// Fails the run visibly instead of silently running on another path or logged out.
     private func prepareContext(for job: JobRecord, run: ActiveRun, launch: @escaping ([String: Any]) -> Void) {
-        // The route captured at enqueue must still be the global one (the switch may have changed since): never run a
-        // job on another path than its page used, and never read another store's cookies.
-        if let raw = job.sourceRoute {
-            guard let captured = BrowsingRoute(rawValue: raw), captured == defaultRoute else {
-                abortRun(run, message: "이 작업은 '\(BrowsingRoute(rawValue: raw)?.label ?? raw)' 탭에서 추가되었지만 현재 전체 연결 설정은 '\(defaultRoute.label)'입니다. 경로가 달라 시작하지 않았습니다. 연결 설정을 맞춘 뒤 다시 시도해 주세요.")
-                return
-            }
+        var route = jobTransportRoutes[job.id] ?? (job.sourceRoute.flatMap(BrowsingRoute.init(rawValue:)) ?? defaultRoute)
+        if route != .assist, dependencyPlans[job.id] != nil {
+            route = .assist
+            jobTransportRoutes[job.id] = .assist
         }
-        guard connection.enabled else {
-            if dependencyPlans[job.id] != nil {
-                dependencyPlans[job.id] = nil
-                abortRun(run, message: "이 영상은 HTTPS 연결 도움을 통해서만 받을 수 있습니다. 연결 도움을 켠 뒤 다시 시도해 주세요.")
-                return
-            }
+        guard route == .assist else {
             prepareSessionContext(for: job, run: run, base: [:], launch: launch)
             return
         }
+
+        let helper = prepareAssistRoute()
+        if !helper.isReady {
+            if helper.isFailed {
+                abortRun(run, message: "HTTPS 연결 도움을 시작하지 못했습니다. 위의 연결 도움 상태를 확인해 주세요.")
+                return
+            }
+            Task { @MainActor [weak self] in
+                guard let self = self, self.activeRuns[job.id] === run else { return }
+                if run.userStopped {
+                    self.activeRuns.removeValue(forKey: job.id)
+                    self.persistJobs()
+                    self.processQueue()
+                    return
+                }
+                var waited = 0
+                while !helper.isReady && !helper.isFailed && waited < 160 {
+                    try? await Task.sleep(nanoseconds: 50_000_000)
+                    waited += 1
+                }
+                guard self.activeRuns[job.id] === run else { return }
+                guard helper.isReady else {
+                    self.abortRun(run, message: "HTTPS 연결 도움이 준비되지 않아 시작하지 않았습니다. 위의 연결 도움 상태를 확인해 주세요.")
+                    return
+                }
+                self.continuePrepareAssistContext(for: job, run: run, helper: helper, launch: launch)
+            }
+            return
+        }
+        continuePrepareAssistContext(for: job, run: run, helper: helper, launch: launch)
+    }
+
+    private func continuePrepareAssistContext(for job: JobRecord, run: ActiveRun, helper: ConnectionManager,
+                                              launch: @escaping ([String: Any]) -> Void) {
         runSerial += 1
         run.proxyClient = "j\(runSerial)"
-        run.helperGeneration = connection.generation
-        guard let proxy = connection.engineProxyURL(client: run.proxyClient) else {
+        run.helperGeneration = helper.generation
+        guard let proxy = helper.engineProxyURL(client: run.proxyClient) else {
             abortRun(run, message: "HTTPS 연결 도움이 준비되지 않아 시작하지 않았습니다. 위의 연결 도움 상태를 확인해 주세요.")
             return
         }
 
         if run.kind == .download && job.runMode == .full {
             if let plan = dependencyPlans[job.id] {
-                if plan.jobId != job.id || plan.generation != job.generation || plan.helperGeneration != connection.generation {
+                if plan.jobId != job.id || plan.generation != job.generation || plan.helperGeneration != helper.generation {
                     // wrong/stale generation/helper: discard rather than apply
                     dependencyPlans[job.id] = nil
                 } else {
@@ -1931,12 +2350,12 @@ public final class AppModel: ObservableObject {
                         abortRun(run, message: "유효하지 않은 추가 서버 주소가 포함되어 다운로드를 시작하지 않았습니다.")
                         return
                     }
-                    guard connection.isReady else {
+                    guard helper.isReady else {
                         dependencyPlans[job.id] = nil
                         abortRun(run, message: "HTTPS 연결 도움이 준비되지 않아 추가 서버를 허용하지 못했습니다. 연결 도움 상태를 확인해 주세요.")
                         return
                     }
-                    let needed = plan.hosts.filter { !connection.covers(host: $0) }
+                    let needed = plan.hosts.filter { !helper.covers(host: $0) }
                     if !needed.isEmpty {
                         let budget = autoRecoveryBudgets[job.id] ?? AutoRecoveryBudget()
                         if budget.hosts + needed.count > Self.autoRecoveryMaxHosts {
@@ -1944,7 +2363,7 @@ public final class AppModel: ObservableObject {
                             abortRun(run, message: "다운로드에 필요한 추가 서버(\(needed.count)개)가 자동 허용 한도(작업당 최대 \(Self.autoRecoveryMaxHosts)개 중 남은 \(max(0, Self.autoRecoveryMaxHosts - budget.hosts))개)를 초과하여 다운로드를 시작하지 않았습니다. 직접 주소를 확인해 주세요.")
                             return
                         }
-                        let sent = connection.allowPlannedHosts(needed)
+                        let sent = helper.allowPlannedHosts(needed)
                         guard !sent.isEmpty, Set(sent) == Set(needed) else {
                             dependencyPlans[job.id] = nil
                             abortRun(run, message: "추가 서버 허용을 연결 도움에 전달하지 못해 다운로드를 시작하지 않았습니다.")
@@ -1957,9 +2376,9 @@ public final class AppModel: ObservableObject {
             }
         }
 
-        connection.allowSite(forURL: job.sourceURL)
+        helper.allowSite(forURL: job.sourceURL)
         // The engine may only start once the helper confirmed this site's policy (no first-request race).
-        connection.awaitPolicyApplied { [weak self] problem in
+        helper.awaitPolicyApplied { [weak self] problem in
             guard let self = self, self.activeRuns[run.jobId] === run else { return }
             if run.userStopped {
                 self.activeRuns.removeValue(forKey: run.jobId)
@@ -1971,7 +2390,7 @@ public final class AppModel: ObservableObject {
                 self.abortRun(run, message: problem)
                 return
             }
-            guard self.connection.engineProxyURL(client: run.proxyClient) == proxy else {
+            guard helper.engineProxyURL(client: run.proxyClient) == proxy else {
                 self.abortRun(run, message: "기다리는 동안 연결 도움이 다시 시작되어 시작하지 않았습니다. '다시 시도'를 눌러 주세요.")
                 return
             }
@@ -1990,7 +2409,8 @@ public final class AppModel: ObservableObject {
            let safe = validateSafeRetryPageURL(page, fromBrowser: false, hasPageProvenance: true) {
             context["pageURL"] = safe
         }
-        let requested = DiagAttachment(proxy: connection.enabled, referrer: job.pageReferer != nil,
+        let isProxy = context["proxy"] != nil
+        let requested = DiagAttachment(proxy: isProxy, referrer: job.pageReferer != nil,
                                        session: job.useLoginSession, userAgent: job.useLoginSession)
         let launch: ([String: Any]) -> Void = { [weak self] ctx in
             self?.debugLastContextKeys = ctx.keys.sorted()
@@ -2007,9 +2427,15 @@ public final class AppModel: ObservableObject {
             return
         }
         let base = context
-        // Downloads run on the global route only, so cookies come from the primary store (checked above: a job
-        // captured on another route never reaches here). The route is not recomputed and the alternate store is never read.
-        let fromAlternate = false
+        let fromAlternate: Bool
+        if let explicit = job.originStoreIsAlternate ?? jobStoreIsAlternate[job.id] {
+            fromAlternate = explicit
+        } else if job.fromBrowser && job.useLoginSession {
+            abortRun(run, message: "이전 버전에서 추가된 브라우저 로그인 작업의 저장소를 확인할 수 없습니다. 브라우저에서 다시 선택해 주세요.")
+            return
+        } else {
+            fromAlternate = false
+        }
         Task { @MainActor [weak self] in
             let exported = await self?.session.cookiePayload(site: site, fromAlternate: fromAlternate)
             guard let self = self, self.activeRuns[run.jobId] === run else { return }
@@ -2046,8 +2472,8 @@ public final class AppModel: ObservableObject {
         guard (payload["extractor"] as? String)?.lowercased() == "generic",
               (payload["mediaId"] as? String)?.hasPrefix("pageembed-") == true,
               payload["isLive"] as? Bool == false else { return nil }
-        guard connection.enabled, connection.isReady, run.helperGeneration > 0,
-              run.helperGeneration == connection.generation else {
+        guard let helper = connectionManager(for: .assist), helper.enabled, helper.isReady,
+              run.helperGeneration > 0, run.helperGeneration == helper.generation else {
             return nil
         }
         guard let rawList = payload["dependencyHosts"] as? [Any] else {
@@ -2087,16 +2513,35 @@ public final class AppModel: ObservableObject {
         }
         jobs[index].availableFormats = formats
 
-        let videoOnly = formats.filter { $0.isVideoOnly }.sorted { ($0.height ?? 0) > ($1.height ?? 0) }
+        let videoOnly = formats.filter { $0.isVideoOnly }.sorted {
+            if ($0.height ?? 0) != ($1.height ?? 0) {
+                return ($0.height ?? 0) > ($1.height ?? 0)
+            }
+            if ($0.fps ?? 0) != ($1.fps ?? 0) {
+                return ($0.fps ?? 0) > ($1.fps ?? 0)
+            }
+            return ($0.tbr ?? 0) > ($1.tbr ?? 0)
+        }
         let audioOnly = formats.filter { $0.isAudioOnly }.sorted { ($0.tbr ?? 0) > ($1.tbr ?? 0) }
-        let muxed = formats.filter { $0.isMuxed }.sorted { ($0.height ?? 0) > ($1.height ?? 0) }
+        let muxed = formats.filter { $0.isMuxed }.sorted {
+            if ($0.height ?? 0) != ($1.height ?? 0) {
+                return ($0.height ?? 0) > ($1.height ?? 0)
+            }
+            if ($0.fps ?? 0) != ($1.fps ?? 0) {
+                return ($0.fps ?? 0) > ($1.fps ?? 0)
+            }
+            return ($0.tbr ?? 0) > ($1.tbr ?? 0)
+        }
         jobs[index].selectedVideoFormatId = nil
         jobs[index].selectedAudioFormatId = nil
-        if let bestVideo = videoOnly.first, (bestVideo.height ?? 0) >= (muxed.first?.height ?? 0) || muxed.isEmpty {
+        if let bestVideo = videoOnly.first, !audioOnly.isEmpty, ((bestVideo.height ?? 0) >= (muxed.first?.height ?? 0) || muxed.isEmpty) {
             jobs[index].selectedVideoFormatId = bestVideo.formatId
             jobs[index].selectedAudioFormatId = audioOnly.first?.formatId
         } else if let bestMux = muxed.first {
             jobs[index].selectedVideoFormatId = bestMux.formatId
+        } else if let bestVideo = videoOnly.first {
+            // No audio available anywhere, pick best video-only
+            jobs[index].selectedVideoFormatId = bestVideo.formatId
         } else if let bestAudio = audioOnly.first {
             jobs[index].selectedAudioFormatId = bestAudio.formatId
         }
@@ -2442,7 +2887,6 @@ public final class AppModel: ObservableObject {
                 }
             } else {
                 dependencyPlans[run.jobId] = nil
-                jobs[index].autoConfirm = false
                 failJob(index, run: run, result: result, defaultMessage: "영상 정보를 분석하지 못했습니다.")
             }
 
@@ -2884,9 +3328,46 @@ public final class AppModel: ObservableObject {
                 message = "HTTPS 연결 도움이 이 작업의 연결을 막았습니다: \(hosts).\(why) (엔진 메시지: \(engineMessage))"
             }
         }
+        if startDirectFallbackRetry(index: index, run: run, result: result) { return }
         jobs[index].state = .failed
         jobs[index].stateMessage = redactPersistedText(message)
         jobs[index].pendingDownload = false
+        jobs[index].autoConfirm = false
+    }
+
+    private func startDirectFallbackRetry(index: Int, run: ActiveRun, result: EngineTaskResult) -> Bool {
+        let job = jobs[index]
+        guard run.kind != .publish, run.restoreStateOnStop == nil,
+              !run.userStopped, !job.urlWasRedacted,
+              (!result.cancelled || result.timedOut),
+              result.terminatedBySignal == nil,
+              run.proxyClient.isEmpty,
+              jobDirectRetried[job.id] != true else {
+            return false
+        }
+        let isTimeout = result.timedOut
+        let detail = (run.terminalPayload["detail"] as? String ?? "").lowercased()
+        let msg = (run.terminalPayload["message"] as? String ?? "").lowercased()
+        let combined = msg + " " + detail
+        let resetMarkers = ["connection reset", "reset by peer", "econnreset", "connection refused", "network unreachable", "network is unreachable", "timed out", "timeout"]
+        let isReset = resetMarkers.contains(where: { combined.contains($0) })
+        guard isTimeout || isReset else { return false }
+
+        let authMarkers = ["http error 401", "http error 403", "http error 407", "login", "log in", "sign in", "sign-in", "cookie", "authenticat", "password", "private video", "members-only", "premium"]
+        if authMarkers.contains(where: { combined.contains($0) }) { return false }
+
+        jobDirectRetried[job.id] = true
+        jobTransportRoutes[job.id] = .assist
+        let hadAutoConfirm = job.autoConfirm
+        requeueForRetry(index)
+        if hadAutoConfirm {
+            jobs[index].autoConfirm = true
+        }
+        jobs[index].stateMessage = "직접 연결 응답 시간 초과 또는 재설정으로 HTTPS 연결 도움으로 자동 재시도 중입니다."
+        jobs[index].updatedAt = Date()
+        persistJobs()
+        processQueue()
+        return true
     }
 
     private func acceptVerified(index: Int, payload: [String: Any]) -> Bool {
@@ -3151,6 +3632,17 @@ public final class AppModel: ObservableObject {
             showAlert("보안을 위해 주소의 일부가 저장되지 않아 다시 받을 수 없습니다. 주소를 새로 입력해 주세요.")
             return
         }
+
+        if jobs[index].state == .failed,
+           jobs[index].runMode == .full,
+           !jobs[index].fromBrowser,
+           !jobs[index].pendingPublish {
+            let route = routeBeegURLToBrowser(jobs[index].sourceURL)
+            if route.matched {
+                return
+            }
+        }
+
         requeueForRetry(index)
         persistJobs()
         processQueue()
@@ -3250,12 +3742,25 @@ public final class AppModel: ObservableObject {
         return URL(fileURLWithPath: path)
     }
 
+    private func isTorrentJob(_ job: JobRecord) -> Bool {
+        job.sourceURL.hasPrefix("torrent://")
+    }
+
+    private func existingTorrentOutput(_ path: String) -> URL? {
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return nil }
+        let kind = st.st_mode & S_IFMT
+        guard kind == S_IFREG || kind == S_IFDIR else { return nil }
+        return URL(fileURLWithPath: path)
+    }
+
     public func openInFinder(jobId: String) {
         guard let job = jobs.first(where: { $0.id == jobId }), let mediaPath = job.publishedMediaPath else {
             showAlert("저장된 파일 경로 정보를 찾을 수 없습니다.")
             return
         }
-        guard let url = existingRegularFile(mediaPath) else {
+        let resolvedURL = isTorrentJob(job) ? existingTorrentOutput(mediaPath) : existingRegularFile(mediaPath)
+        guard let url = resolvedURL else {
             showAlert("파일이 존재하지 않거나 저장 볼륨이 분리되어 있습니다.")
             return
         }
@@ -3267,7 +3772,8 @@ public final class AppModel: ObservableObject {
             showAlert("저장된 파일 경로 정보를 찾을 수 없습니다.")
             return
         }
-        guard let url = existingRegularFile(mediaPath) else {
+        let resolvedURL = isTorrentJob(job) ? existingTorrentOutput(mediaPath) : existingRegularFile(mediaPath)
+        guard let url = resolvedURL else {
             showAlert("파일이 존재하지 않거나 저장 볼륨이 분리되어 있습니다.")
             return
         }
@@ -3305,10 +3811,17 @@ public final class AppModel: ObservableObject {
             run.handle?.cancel()
         }
 
+        var skippedTorrentDirectory = false
         if removeFile {
+            let torrentJob = isTorrentJob(job)
             for path in [job.publishedMediaPath].compactMap({ $0 }) + job.publishedSubtitlePaths {
                 if let url = existingRegularFile(path) {
                     try? FileManager.default.trashItem(at: url, resultingItemURL: nil)
+                } else if torrentJob {
+                    var st = stat()
+                    if lstat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR {
+                        skippedTorrentDirectory = true
+                    }
                 }
             }
         }
@@ -3319,6 +3832,9 @@ public final class AppModel: ObservableObject {
         resetAutoRecovery(jobId)
         if selectedJobId == jobId { selectedJobId = nil }
         persistJobs()
+        if skippedTorrentDirectory {
+            setDropFeedback("토렌트 폴더는 사용자 파일 보호를 위해 삭제하지 않고 목록 기록만 지웠습니다.")
+        }
     }
 
     /// A file-download record whose owned `.HanTool-<UUID>.part` folder may still hold received data is never dropped
@@ -3498,6 +4014,12 @@ public final class AppModel: ObservableObject {
     }
 
     // MARK: - Persistence & Reconciliation
+
+    public func recordCompletedTorrentJob(_ record: JobRecord) {
+        guard !jobs.contains(where: { $0.id == record.id }) else { return }
+        jobs.insert(record, at: 0)
+        persistJobs()
+    }
 
     private func persistJobs() {
         do {

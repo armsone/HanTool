@@ -23,48 +23,92 @@ public struct CCMBStatusView: View {
 
     @ViewBuilder
     private var headerView: some View {
-        HStack(alignment: .center, spacing: 8) {
-            Text("서버 현황")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundColor(.primary)
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("서버 현황")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundColor(.primary)
+                Text("놀이터 서버(NAS) 및 Mac 환경의 AI 사용량·연결 상태를 확인합니다.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.httMuted)
+            }
 
             Spacer()
 
             if !integration.isEnabled {
-                Text("꺼짐")
+                Text("모니터링 꺼짐")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.httMuted)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
                     .background(.httSurface2)
-                    .cornerRadius(4)
+                    .cornerRadius(6)
             } else if isNASUnconfigured {
                 Text("놀이터(NAS) · 주소 미설정")
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.httMuted)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
+                    .foregroundStyle(.httWarn)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
                     .background(.httSurface2)
-                    .cornerRadius(4)
+                    .cornerRadius(6)
             } else {
-                HStack(spacing: 4) {
+                HStack(spacing: 6) {
                     Text(sourceTitle)
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.httMuted)
                     if let statusText = connectionStatusText {
                         Text("· \(statusText)")
-                            .font(.system(size: 11, weight: .regular))
+                            .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(connectionStatusColor)
                     }
                 }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
                 .background(.httSurface2)
-                .cornerRadius(4)
+                .cornerRadius(6)
             }
+
+            Button {
+                integration.showDashboard()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "macwindow.on.rectangle")
+                    Text("대시보드 패널")
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(!integration.isEnabled)
+
+            Button {
+                if integration.dataSource == CCMBIntegration.sourceNAS {
+                    integration.checkConnection()
+                } else {
+                    integration.restartRuntime()
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.clockwise")
+                    Text("상태 새로고침")
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(!integration.isEnabled)
+
+            Button {
+                onOpenSettings()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "gearshape")
+                    Text("설정")
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .frame(height: 44)
     }
 
     private var isNASUnconfigured: Bool {
@@ -143,14 +187,84 @@ public struct CCMBStatusView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .padding(24)
         } else {
-            ScrollView([.horizontal, .vertical]) {
-                InlineStatusRepresentable()
-                    .id("\(integration.isEnabled)-\(integration.dataSource)-\(integration.serverTarget)-\(integration.runtimeGeneration)")
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
-                    .frame(maxWidth: .infinity, alignment: .center)
+            VStack(spacing: 0) {
+                // 빠른 상태 요약 카드 행 (3초 안에 읽힘)
+                HStack(spacing: 12) {
+                    summaryCard(
+                        title: "연결 대상",
+                        value: sourceTitle,
+                        subtitle: integration.dataSource == CCMBIntegration.sourceNAS
+                            ? (integration.serverTarget.isEmpty ? "주소 미설정" : integration.serverTarget)
+                            : "현재 Mac 로컬 수집",
+                        icon: integration.dataSource == CCMBIntegration.sourceNAS ? "server.rack" : "desktopcomputer",
+                        statusColor: .httMuted
+                    )
+
+                    summaryCard(
+                        title: "세션 인증 상태",
+                        value: connectionStatusText ?? (integration.isEnabled ? "정상 작동 중" : "정지"),
+                        subtitle: integration.dataSource == CCMBIntegration.sourceNAS ? "HTTPS API 세션" : "시스템 런타임",
+                        icon: "lock.shield",
+                        statusColor: connectionStatusColor
+                    )
+
+                    summaryCard(
+                        title: "갱신 상태",
+                        value: integration.isRunning ? "자동 수집 중" : "대기 중",
+                        subtitle: "메뉴 막대: \(integration.showMenuBar ? "표시 켜짐" : "숨김")",
+                        icon: "arrow.triangle.2.circlepath",
+                        statusColor: integration.isRunning ? HTTStyle(.success) : HTTStyle(.warn)
+                    )
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 6)
+
+                Divider()
+
+                ScrollView([.horizontal, .vertical]) {
+                    InlineStatusRepresentable()
+                        .id("\(integration.isEnabled)-\(integration.dataSource)-\(integration.serverTarget)-\(integration.runtimeGeneration)")
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                }
             }
         }
+    }
+
+    private func summaryCard(title: String, value: String, subtitle: String, icon: String, statusColor: HTTStyle) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: icon)
+                .font(.system(size: 16))
+                .foregroundStyle(statusColor)
+                .frame(width: 28, height: 28)
+                .background(.httSurface2)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.httMuted)
+                Text(value)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.primary)
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.httMuted)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(.httSurface)
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color.primary.opacity(0.06), lineWidth: 1)
+        )
     }
 }
 

@@ -385,6 +385,8 @@ private struct TabOverviewCard: View {
             }
         }
         .accessibilityElement(children: .contain)
+        .onAppear { appModel.requestTabPreview(tab.tabID) }
+        .onDisappear { appModel.cancelTabPreviewRequest(tab.tabID) }
     }
 
     @ViewBuilder

@@ -85,6 +85,16 @@ final class MailWindowCoordinator: NSObject, NSWindowDelegate {
         presentWorkbenchWindow()
     }
 
+    /// 모듈 메인 브라우저 및 비서(Hana/AI 패널)를 열고 메인 창을 앞으로 가져온다.
+    func openBrowserAssistant() {
+        abandonSuspendedCapture()
+        dismissCaptureOverlayIfNeeded()
+        store.showsHostedBrowser = false
+        UnifiedBrowserManager.shared.showBrowser()
+        presentWorkbenchWindow()
+        UnifiedBrowserManager.shared.showAssistantInBrowser()
+    }
+
     /// 모듈 내 네이티브 작업 공간(브라우저/Planner 등)이 선택되었을 때(호스트 도구 해제 시) 잠시 내린 캡처를 포기하고 캡처 오버레이를 닫는다.
     func nativeWorkspaceDidSelect() {
         abandonSuspendedCapture()

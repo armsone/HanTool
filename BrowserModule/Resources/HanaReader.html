@@ -1,0 +1,917 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="hana-native-bulk-key" content="">
+  <title>모아보기</title>
+  <script>
+    // link의 error는 버블링하지 않으므로 capture로, stylesheet보다 먼저 등록
+    document.addEventListener('error', function(event) {
+      if (event.target.rel === 'stylesheet') event.target.dataset.failed = 'true';
+    }, true);
+
+    // Cross-platform Bulk Open Interceptor:
+    // Captures window.open calls during trusted click events on bulk controls (.reader-bulk-btn, .row-ordinal, #bulkStatusMsg button)
+    // Synchronously forwards external HTTPS URLs to native ordered internal browser via prompt transaction
+    (function() {
+      var bulkKeyMeta = document.querySelector('meta[name="hana-native-bulk-key"]');
+      var bulkKey = bulkKeyMeta ? (bulkKeyMeta.getAttribute('content') || '') : '';
+      var originalOpen = window.open;
+      var bulkCaptureActive = false;
+      var bulkCount = 0;
+      var MAX_BULK = 30;
+
+      function isBulkActionElement(target) {
+        if (!target || !target.closest) return false;
+        return !!(target.closest('.reader-bulk-btn') ||
+                  target.closest('.row-ordinal') ||
+                  target.closest('#bulkStatusMsg button'));
+      }
+
+      function isSingleInternalActionElement(target) {
+        if (!window.__HANA_IOS_INTERNAL_BROWSER__ && !window.__HANA_ANDROID_INTERNAL_BROWSER__) return false;
+        if (!target || !target.closest) return false;
+        return !!(target.closest('.reader-row-main') ||
+                  target.closest('.reader-related-link'));
+      }
+
+      document.addEventListener('click', function(e) {
+        if (!e.isTrusted) return;
+
+        var ordinalEl = e.target && e.target.closest ? e.target.closest('.row-ordinal') : null;
+        var isBulk = isBulkActionElement(e.target);
+        var isSingle = isSingleInternalActionElement(e.target);
+        if (!isBulk && !isSingle && !ordinalEl) return;
+
+        bulkCaptureActive = true;
+        bulkCount = 0;
+        try {
+          window.prompt('HANA_BULK_BEGIN', bulkKey);
+        } catch (_) {}
+
+        // Schedule explicit finish once the current synchronous event turn ends
+        setTimeout(function() {
+          if (bulkCaptureActive) {
+            try {
+              window.prompt('HANA_BULK_END', bulkKey);
+            } catch (_) {}
+            bulkCaptureActive = false;
+            bulkCount = 0;
+          }
+        }, 0);
+
+        // Ordinal click max 10 unread posts integration for iOS & Android
+        if (ordinalEl) {
+          var btn10 = document.getElementById('btnBulkUnread10');
+          if (btn10) {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            btn10.click();
+            return;
+          }
+        }
+      }, true);
+
+      window.open = function(url, target, features) {
+        // Outside bulk gesture, preserve untouched originalOpen behavior
+        if (!bulkCaptureActive) {
+          return originalOpen.call(window, url, target, features);
+        }
+
+        // Inside bulk gesture: accept only _blank attempts
+        if (target !== '_blank') {
+          return null;
+        }
+
+        // Cap check: never call system fallback inside bulk gesture
+        if (bulkCount >= MAX_BULK) {
+          return null;
+        }
+
+        var urlString = String(url || '');
+        if (!/^https:\/\/[^/]+/i.test(urlString)) {
+          return null;
+        }
+
+        var payload = 'HANA_BULK_OPEN:' + urlString;
+        var res = null;
+        try {
+          res = window.prompt(payload, bulkKey);
+        } catch (_) {
+          res = null;
+        }
+
+        if (res === 'HANA_BULK_ACK') {
+          bulkCount++;
+          // Return detached popup-compatible proxy so executeBulkOpen win.opener checks succeed
+          return {
+            opener: null,
+            closed: false,
+            close: function() {},
+            focus: function() {},
+            blur: function() {},
+            postMessage: function() {}
+          };
+        }
+
+        // Rejection or failure: return null and never fall back to originalOpen/system browser
+        return null;
+      };
+    })();
+  </script>
+  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/reader.css">
+  <style>
+    :root {
+      --reader-bg: var(--paper, #ffffff);
+      --reader-text: var(--ink, #1a1a1a);
+      --reader-card: var(--card, #ffffff);
+      --reader-line: var(--line, #e2e8f0);
+      --reader-warn-text: var(--warn-ink, #92400e);
+      --reader-warn-line: var(--warn-line, #fef3c7);
+      --reader-warn-bg: var(--approval-bg, #fffbeb);
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      min-height: 100%;
+      background-color: var(--reader-bg);
+      color: var(--reader-text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      -webkit-font-smoothing: antialiased;
+      -webkit-text-size-adjust: 100%;
+    }
+
+    body {
+      overflow-x: hidden;
+      overflow-y: auto;
+      padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
+      box-sizing: border-box;
+    }
+
+    #readerContainer {
+      display: flex;
+      flex-direction: column;
+      width: 100%;
+      max-width: 100%;
+      margin: 0 auto;
+      box-sizing: border-box;
+    }
+
+    #readerContainer[hidden] {
+      display: none;
+    }
+
+    .adapter-fallback-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin: 12px;
+      padding: 10px 14px;
+      border-radius: 8px;
+      background-color: var(--reader-warn-bg);
+      border: 1px solid var(--reader-warn-line);
+      color: var(--reader-warn-text);
+      font-size: 13px;
+      line-height: 1.4;
+    }
+
+    .adapter-fallback-banner[hidden] {
+      display: none;
+    }
+
+    .adapter-fallback-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .adapter-fallback-btn {
+      appearance: none;
+      border: 1px solid currentColor;
+      background: transparent;
+      color: inherit;
+      padding: 4px 10px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    /* Main article row adaptation: single-line title with ellipsis, small right-aligned time, hide author */
+    body:has(#adapterAssetFallback) .reader-row:has(> .reader-row-main.app-adapted) {
+      height: auto;
+      min-height: 48px;
+      padding-block: 2px;
+      align-items: center;
+    }
+
+    body:has(#adapterAssetFallback) .reader-row:has(> .reader-row-main.app-adapted) a {
+      min-height: 44px;
+      display: inline-flex;
+      align-items: center;
+    }
+
+    .reader-row-main.app-adapted {
+      display: grid !important;
+      grid-template-areas: "thumb title meta";
+      grid-template-columns: auto minmax(0, 1fr) auto;
+      align-items: center;
+      min-height: 48px;
+      column-gap: 8px;
+      row-gap: 0;
+    }
+
+    .reader-row-main.app-adapted > .row-thumb-cell {
+      grid-area: thumb;
+    }
+
+    .reader-row-main.app-adapted > .row-title {
+      grid-area: title;
+      min-width: 0;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .reader-row-main.app-adapted > .row-title > .row-title-link {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      display: inline-block;
+    }
+
+    .reader-row-main.app-adapted > .row-title > .row-title-link > .row-title-text {
+      display: inline !important;
+      white-space: nowrap !important;
+      overflow: hidden !important;
+      text-overflow: ellipsis !important;
+      -webkit-line-clamp: unset !important;
+      -webkit-box-orient: unset !important;
+    }
+
+    body:has(#adapterAssetFallback) #readerList .reader-row-main .row-title-text {
+      font-weight: 400 !important;
+    }
+
+    .reader-row-main.app-adapted > .row-meta-wrap {
+      grid-area: meta;
+      display: flex !important;
+      align-items: center;
+      gap: 8px;
+      margin-left: auto;
+      margin-top: 0 !important;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .reader-row-main.app-adapted > .row-meta-wrap .row-time-author {
+      font-size: 11px;
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Hide direct unadapted time/comments duplicates in adapted rows */
+    .reader-row-main.app-adapted > .row-time-author,
+    .reader-row-main.app-adapted > .row-comments {
+      display: none !important;
+    }
+
+    /* iOS/Android native theme slot: reserve compact room at far right of first controls row when app marker is present */
+    body.hana-ios-app .reader-toolbar-bar .reader-toolbar-row,
+    html.hana-android-app .reader-toolbar-bar .reader-toolbar-row {
+      box-sizing: border-box !important;
+      max-width: 100% !important;
+      padding-right: 48px !important;
+      position: relative;
+    }
+
+    /* iOS & Android digest 3-line clamp override */
+    body.hana-ios-app .digest-summary-paragraph.is-collapsible.is-collapsed,
+    html.hana-android-app .digest-summary-paragraph.is-collapsible.is-collapsed {
+      -webkit-line-clamp: 3 !important;
+    }
+  </style>
+  <script src="/reader.js" defer></script>
+</head>
+<body>
+  <div id="adapterAssetFallback" class="adapter-fallback-banner" role="alert" hidden>
+    <span id="adapterAssetFallbackMsg">모아보기 스크립트를 불러오지 못했습니다. 다시 시도해 주세요.</span>
+    <div class="adapter-fallback-actions">
+      <button type="button" class="adapter-fallback-btn" id="adapterRetryBtn">다시 시도</button>
+    </div>
+  </div>
+
+<div id="readerContainer" class="reader-container" hidden>
+            <div id="readerMainView" class="reader-main-view">
+            <!-- 제어 툴바: 카테고리 칩 + 활성 출처 뱃지 + 액션 -->
+            <div class="reader-toolbar-bar">
+              <div class="reader-toolbar-row">
+                <!-- 1차 고정 카테고리 (전체 · 뉴스 · 커뮤 · GitHub · AI) -->
+                <div id="primaryCategories" class="reader-chips-row" role="tablist" aria-label="주요 카테고리">
+                  <button class="reader-chip active" type="button" role="tab" aria-selected="true" data-category="all">전체</button>
+                  <button class="reader-chip" type="button" role="tab" aria-selected="false" data-category="news">뉴스</button>
+                  <button class="reader-chip" type="button" role="tab" aria-selected="false" data-category="community">커뮤</button>
+                  <button class="reader-chip" type="button" role="tab" aria-selected="false" data-category="github">GitHub</button>
+                  <button class="reader-chip" type="button" role="tab" aria-selected="false" data-category="ai">AI</button>
+                </div>
+
+                <!-- 출처 필터 활성화 시 컴팩트하게 노출되는 선택 뱃지 -->
+                <div id="activeSourceBadge" class="active-source-badge" hidden>
+                  <span id="activeSourceName"></span>
+                  <button id="clearSourceBtn" type="button" class="badge-clear-btn" aria-label="출처 필터 해제">✕</button>
+                </div>
+
+                <div class="reader-toolbar-spacer"></div>
+
+                <div class="reader-actions-group">
+                  <a href="/reader/briefing" class="btn small ghost reader-briefing-link" title="외부 비서 브리핑 사용법">브리핑 사용법</a>
+                  <button id="readerRefreshBtn" class="btn small ghost" type="button" title="수집 새로고침">↻</button>
+                </div>
+              </div>
+
+              <!-- 보조 툴바: 정렬 + 일괄 열기 (2개 명시적 버튼) + 건수 표시 -->
+              <div class="reader-subtoolbar-row">
+                <div class="reader-sort-group" role="radiogroup" aria-label="정렬">
+                  <button id="sortLatest" class="sort-btn active" type="button" role="radio" aria-checked="true" data-sort="latest">최신</button>
+                  <button id="sortPopular" class="sort-btn" type="button" role="radio" aria-checked="false" data-sort="popular">인기</button>
+                  <button id="sortImportant" class="sort-btn" type="button" role="radio" aria-checked="false" data-sort="important">중요</button>
+                  <button id="sortUnread" class="sort-btn" type="button" aria-pressed="false" data-sort="unread">읽은 글 포함</button>
+                </div>
+
+                <!-- 일괄 열기 버튼 2개 그룹: 안읽은글 [10][20][30], 읽은글포함 [10][20][30] -->
+                <div class="reader-bulk-group" role="group" aria-label="안읽은글 일괄 열기">
+                  <span class="reader-bulk-label">안읽은글</span>
+                  <button id="btnBulkUnread10" class="btn small reader-bulk-btn" type="button" data-count="10" data-include-read="false" title="안 읽은 글 최대 10개 일괄 열기" aria-label="안읽은글 10개 열기">10</button>
+                  <button id="btnBulkUnread20" class="btn small reader-bulk-btn primary" type="button" data-count="20" data-include-read="false" title="안 읽은 글 최대 20개 일괄 열기" aria-label="안읽은글 20개 열기">20</button>
+                  <button id="btnBulkUnread30" class="btn small reader-bulk-btn" type="button" data-count="30" data-include-read="false" title="안 읽은 글 최대 30개 일괄 열기" aria-label="안읽은글 30개 열기">30</button>
+                </div>
+                <div class="reader-bulk-group" role="group" aria-label="읽은글포함 일괄 열기">
+                  <span class="reader-bulk-label">읽은글포함</span>
+                  <button id="btnBulkAll10" class="btn small reader-bulk-btn" type="button" data-count="10" data-include-read="true" title="읽은 글 포함 최대 10개 일괄 열기" aria-label="읽은글포함 10개 열기">10</button>
+                  <button id="btnBulkAll20" class="btn small reader-bulk-btn" type="button" data-count="20" data-include-read="true" title="읽은 글 포함 최대 20개 일괄 열기" aria-label="읽은글포함 20개 열기">20</button>
+                  <button id="btnBulkAll30" class="btn small reader-bulk-btn" type="button" data-count="30" data-include-read="true" title="읽은 글 포함 최대 30개 일괄 열기" aria-label="읽은글포함 30개 열기">30</button>
+                </div>
+
+                <span id="bulkStatusMsg" class="bulk-status-msg" role="status" aria-live="polite"></span>
+
+                <div class="reader-count-box">
+                  <span id="itemCountInfo" class="reader-count-text"></span>
+                </div>
+              </div>
+            </div>
+
+            <!-- 출처 상태 패널 (접기/펼치기) - 출처 카탈로그는 이 안에만 존재 -->
+            <details id="sourceStatusPanel" class="source-status-panel">
+              <summary id="sourceStatusSummary" class="source-status-summary">출처 수집 현황</summary>
+              <div class="source-status-content">
+                <div id="sourceCollectorMeta" class="collector-meta"></div>
+                <div class="source-table-wrap">
+                  <table class="source-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">출처</th>
+                        <th scope="col">분류</th>
+                        <th scope="col">상태</th>
+                        <th scope="col">수집 글 수</th>
+                        <th scope="col">최근 수집 성공</th>
+                      </tr>
+                    </thead>
+                    <tbody id="sourceTableBody"></tbody>
+                  </table>
+                </div>
+              </div>
+            </details>
+
+            <!-- 상태 알림 배너 -->
+            <div id="offlineNotice" class="reader-notice warn" hidden>네트워크에 연결되어 있지 않습니다. 이전에 저장된 목록을 표시합니다.</div>
+            <div id="readerLoading" class="reader-state-box" hidden>
+              <div class="reader-spinner" aria-hidden="true"></div>
+              <p>글 목록을 불러오는 중입니다...</p>
+            </div>
+            <div id="readerError" class="reader-state-box error" hidden>
+              <p id="readerErrorText">글 목록을 불러오지 못했습니다.</p>
+              <button id="readerRetryBtn" class="btn small" type="button">다시 시도</button>
+            </div>
+            <div id="readerEmpty" class="reader-state-box empty" hidden>
+              <p>표시할 글이 없습니다.</p>
+            </div>
+
+            <!-- 브리핑 패널 (Gemini 브리핑 연결) -->
+            <section id="readerDigestPanel" class="reader-digest-panel" aria-label="브리핑">
+              <div class="digest-header">
+                <div class="digest-header-main">
+                  <h2 class="digest-title">브리핑</h2>
+                  <span id="digestStatusBadge" class="digest-badge" hidden></span>
+                  <span id="digestProviderBadge" class="digest-provider-badge">Gemini</span>
+                  <span id="digestGeneratedAt" class="digest-time" hidden></span>
+                </div>
+                <div class="digest-header-actions">
+                  <button id="btnRegenerateDigest" class="btn small ghost digest-regen-btn" type="button" title="브리핑 다시 생성">다시 생성</button>
+                </div>
+              </div>
+
+              <!-- 알림/상태 안내 -->
+              <div id="digestStateNotice" class="digest-state-notice" hidden></div>
+
+              <!-- 단일 문단 요약 영역 -->
+              <div id="digestSummaryArea" class="digest-summary-area">
+                <p id="digestSummaryParagraph" class="digest-summary-paragraph"></p>
+              </div>
+            </section>
+
+            <!-- 고밀도 읽기 목록 (한 행 당 1줄 컴팩트 데스크톱) -->
+            <div id="readerList" class="reader-list" role="feed" aria-busy="false"></div>
+
+            <!-- 페이지네이션 바 (100개/페이지) -->
+            <nav id="readerPaginationNav" class="pagination-bar reader-pagination" aria-label="모아보기 목록 페이지" hidden>
+              <button id="btnReaderPrevPage" class="btn small ghost" type="button">이전</button>
+              <span id="readerPageInfo" class="page-info">1 / 1</span>
+              <button id="btnReaderNextPage" class="btn small ghost" type="button">다음</button>
+            </nav>
+            </div>
+
+            <!-- 브리핑/외부사용 안내 뷰 (공개 안내 상태) -->
+            <section id="readerBriefingView" class="reader-briefing-view" hidden aria-label="브리핑 사용법">
+              <div class="briefing-nav-bar">
+                <a href="/reader" id="btnReaderBriefingBack" class="reader-back-link" title="모아보기로 돌아가기">
+                  <span class="back-arrow" aria-hidden="true">←</span>
+                  <span class="reader-brand-title">모아보기로 돌아가기</span>
+                </a>
+              </div>
+              <article class="briefing-article">
+                <h1 class="briefing-title">로그인한 하나와 브리핑 사용하기</h1>
+                <p class="briefing-lead">
+                  놀이터에 로그인한 사람과 같은 계정 권한으로 동작하는 하나가 수집된 뉴스·기사 정보를 읽는 API입니다. 기존 로그인 세션이 필요하며, 별도의 키나 토큰은 발급하지 않습니다. 외부 비로그인 비서는 사용할 수 없습니다.
+                </p>
+
+                <!-- API 엔드포인트 주소 -->
+                <section class="briefing-section">
+                  <h2>1. 기본 엔드포인트 주소</h2>
+                  <div class="code-copy-box">
+                    <code id="briefingBaseUrl" class="copyable-code">/api/briefing</code>
+                    <button id="copyBaseUrlBtn" class="btn small" type="button" data-copy-target="briefingBaseUrl">주소 복사</button>
+                  </div>
+                  <p class="briefing-note">
+                    ※ 별도 API 키 없이 기존 놀이터 로그인 세션으로 조회합니다. 백그라운드에서 이미 안전하게 수집된 캐시 사본만을 반환하므로 요청 시 외부 사이트로의 연결이나 부하를 유발하지 않습니다.
+                  </p>
+                </section>
+
+                <!-- 비서에게 전달할 요청 프롬프트 예시 -->
+                <section class="briefing-section">
+                  <h2>2. 놀이터 안의 하나에게 요청하기</h2>
+                  <p class="section-desc">놀이터에 로그인한 하나에게 “모아보기에서 AI 뉴스 10개를 출처와 함께 브리핑해줘” 또는 “모아보기 전체 20개를 정리해줘”라고 요청하세요. 아래 주소는 같은 놀이터 로그인 세션이 있는 브라우저에서만 열립니다. 외부 ChatGPT·Claude에는 로그인 권한이 전달되지 않습니다.</p>
+
+                  <div class="prompt-example-card">
+                    <div class="prompt-example-header">
+                      <span class="example-badge">추천 요청 1</span>
+                      <span class="example-title">최신 AI 뉴스 10개 브리핑</span>
+                    </div>
+                    <p id="promptExample1" class="prompt-example-text">이 주소에서 AI 뉴스 10개를 읽고 출처 링크와 함께 브리핑해줘: <span class="dynamic-url" data-param="?category=ai&limit=10&sort=latest"></span></p>
+                    <div class="prompt-example-actions">
+                      <button class="btn small primary" type="button" data-copy-target="promptExample1">요청 문구 복사</button>
+                    </div>
+                  </div>
+
+                  <div class="prompt-example-card">
+                    <div class="prompt-example-header">
+                      <span class="example-badge">추천 요청 2</span>
+                      <span class="example-title">전체 주요 뉴스 20개 요약</span>
+                    </div>
+                    <p id="promptExample2" class="prompt-example-text">이 주소에서 최근 뉴스 20개를 읽고 핵심 내용을 출처별로 요약해줘: <span class="dynamic-url" data-param="?category=all&limit=20"></span></p>
+                    <div class="prompt-example-actions">
+                      <button class="btn small primary" type="button" data-copy-target="promptExample2">요청 문구 복사</button>
+                    </div>
+                  </div>
+                </section>
+
+                <!-- 지원 파라미터 규격 -->
+                <section class="briefing-section">
+                  <h2>3. 파라미터 규격 (Query Parameters)</h2>
+                  <div class="table-scroll-wrap">
+                    <table class="briefing-spec-table">
+                      <thead>
+                        <tr>
+                          <th scope="col">파라미터</th>
+                          <th scope="col">기본값</th>
+                          <th scope="col">허용 범위</th>
+                          <th scope="col">설명</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <tr>
+                          <td><code>limit</code></td>
+                          <td><code>20</code></td>
+                          <td>1 ~ 100 (정수)</td>
+                          <td>가져올 글의 개수 (권장: 10 또는 20)</td>
+                        </tr>
+                        <tr>
+                          <td><code>category</code></td>
+                          <td><code>all</code></td>
+                          <td><code>all</code>, <code>ai</code>, <code>news</code>, <code>github</code>, <code>community</code></td>
+                          <td>특정 카테고리만 한정 (기본값 all은 전체)</td>
+                        </tr>
+                        <tr>
+                          <td><code>sort</code></td>
+                          <td><code>latest</code></td>
+                          <td><code>latest</code>, <code>popular</code></td>
+                          <td>최신순(latest) 또는 반응/댓글순(popular)</td>
+                        </tr>
+                        <tr>
+                          <td><code>source</code></td>
+                          <td>(생략)</td>
+                          <td>등록된 출처 ID (예: <code>dailyaithread</code>, <code>yonhap-news</code> 등)</td>
+                          <td>특정 발행 출처 한 곳만 한정</td>
+                        </tr>
+                        <tr>
+                          <td><code>offset</code></td>
+                          <td><code>0</code></td>
+                          <td>0 이상의 정수</td>
+                          <td>결과 시작 위치</td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </section>
+
+                <!-- 응답 데이터 및 제공 한계 안내 -->
+                <section class="briefing-section">
+                  <h2>4. 응답 형태와 정직한 제공 한계</h2>
+                  <ul class="briefing-limits-list">
+                    <li>
+                      <strong>메타데이터 전용 제공:</strong>
+                      원문 전체 본문이나 유료 기사 전문을 크롤링하지 않으며, 출처가 공개 제공한 제목(<code>title</code>), 원문 링크(<code>url</code>), 출처(<code>source</code>, <code>sourceName</code>), 작성일(<code>publishedAt</code>), 제공 요약문(<code>sourceProvidedSummary</code>), 반응수만을 정직하게 투영합니다. AI가 자체 창작한 해설(<code>commentary</code>)은 제공되지 않습니다.
+                    </li>
+                    <li>
+                      <strong>출처 편중 방지 (다양성):</strong>
+                      특정 한 언론사나 커뮤니티가 브리핑 전체를 독점하지 않도록 복수 출처의 글을 공정하게 안배(diversity)하여 제공합니다.
+                    </li>
+                    <li>
+                      <strong>정직한 신선도 및 수량 정보:</strong>
+                      조건에 맞는 글이 요청한 limit보다 적을 경우, 허위 데이터를 채우지 않고 실제 가용 수량(<code>available</code>), 반환 수량(<code>returned</code>), 최종 캐시 갱신 시각(<code>cacheUpdatedAt</code>), 신선도 상태(<code>freshness: { stale, ageSeconds }</code>)를 솔직하게 반환합니다.
+                    </li>
+                  </ul>
+                </section>
+              </article>
+            </section>
+          </div>
+
+  <script>
+    (function() {
+      var fallbackBanner = document.getElementById('adapterAssetFallback');
+      var retryBtn = document.getElementById('adapterRetryBtn');
+      var isRetrying = false;
+
+      function isReaderLoaded() {
+        return typeof window.HanstreeReader !== 'undefined';
+      }
+
+      function hideFallback() {
+        if (fallbackBanner) fallbackBanner.hidden = true;
+      }
+
+      function showFallback() {
+        if (fallbackBanner) fallbackBanner.hidden = false;
+      }
+
+      var initialScript = document.querySelector('script[src="/reader.js"]');
+      if (initialScript) {
+        initialScript.addEventListener('error', function() {
+          if (!isReaderLoaded()) {
+            showFallback();
+          }
+        });
+        initialScript.addEventListener('load', function() {
+          hideFallback();
+        });
+      }
+
+      function renewFailedStyles() {
+        document.querySelectorAll('link[data-failed]').forEach(function(link) {
+          link.removeAttribute('data-failed');
+          link.href = link.getAttribute('href').split('?')[0] + '?retry=' + Date.now();
+        });
+      }
+
+      var readerRetryBtn = document.getElementById('readerRetryBtn');
+      if (readerRetryBtn) readerRetryBtn.addEventListener('click', renewFailedStyles);
+
+      if (retryBtn) {
+        retryBtn.addEventListener('click', function() {
+          renewFailedStyles();
+          if (isReaderLoaded()) {
+            hideFallback();
+            return;
+          }
+          if (isRetrying) {
+            return;
+          }
+          isRetrying = true;
+          if (retryBtn) retryBtn.disabled = true;
+
+          var script = document.createElement('script');
+          script.src = '/reader.js?retry=' + Date.now();
+          script.async = true;
+          script.onload = function() {
+            isRetrying = false;
+            if (retryBtn) retryBtn.disabled = false;
+            if (isReaderLoaded()) {
+              hideFallback();
+            } else {
+              showFallback();
+            }
+          };
+          script.onerror = function() {
+            isRetrying = false;
+            if (retryBtn) retryBtn.disabled = false;
+            showFallback();
+          };
+          document.head.appendChild(script);
+        });
+      }
+
+      window.addEventListener('popstate', function(event) {
+        if (window.HanstreeReader && typeof window.HanstreeReader.handlePopState === 'function') {
+          window.HanstreeReader.handlePopState(event);
+        }
+      });
+
+      // App-only adaptation for main article rows: remove author, display small time on right, single-line title ellipsis
+      function adaptMainRow(rowMain) {
+        if (!rowMain || rowMain.classList.contains('app-adapted')) return;
+
+        // Ordinal title & aria update for dynamically rendered rows (10 unread posts)
+        var rowEl = rowMain.closest ? rowMain.closest('.reader-row') : null;
+        if (rowEl) {
+          var ordinalBtn = rowEl.querySelector('.row-ordinal');
+          if (ordinalBtn) {
+            var ordNum = (ordinalBtn.textContent || '').trim();
+            ordinalBtn.setAttribute('title', '안 읽은 글 최대 10개 일괄 열기');
+            ordinalBtn.setAttribute('aria-label', ordNum ? (ordNum + '번 글, 안읽은글 10개 열기') : '안읽은글 10개 열기');
+          }
+        }
+
+        var metaWrap = rowMain.querySelector('.row-meta-wrap');
+        if (!metaWrap) return;
+
+        var timeEl = metaWrap.querySelector('.row-time-author');
+        if (!timeEl) return;
+
+        var rawText = timeEl.textContent || '';
+        var lastCommaIdx = rawText.lastIndexOf(',');
+        if (lastCommaIdx === -1) return;
+
+        var authorPrefix = rawText.slice(0, lastCommaIdx).trim();
+        var compactedTime = rawText.slice(lastCommaIdx + 1).trim();
+        timeEl.textContent = compactedTime;
+
+        var titleAttr = timeEl.getAttribute('title');
+        if (titleAttr) {
+          if (titleAttr.startsWith(authorPrefix)) {
+            timeEl.setAttribute('title', titleAttr.slice(authorPrefix.length).replace(/^[\s·,]+/, '').trim());
+          } else {
+            timeEl.removeAttribute('title');
+          }
+        }
+
+        // Hide comment placeholder '-' if supplied
+        var commentEl = metaWrap.querySelector('.row-comments');
+        if (commentEl && (commentEl.textContent || '').trim() === '-') {
+          commentEl.style.display = 'none';
+        }
+
+        rowMain.classList.add('app-adapted');
+      }
+
+      function adaptAllCurrentRows() {
+        var list = document.getElementById('readerList');
+        if (!list) return;
+        var rows = list.querySelectorAll(':scope > .reader-group-item > .reader-row > .reader-row-main');
+        for (var i = 0; i < rows.length; i++) {
+          adaptMainRow(rows[i]);
+        }
+      }
+
+      function initReaderRowObserver() {
+        var list = document.getElementById('readerList');
+        if (!list) return;
+
+        var observer = new MutationObserver(function(mutations) {
+          for (var i = 0; i < mutations.length; i++) {
+            var mut = mutations[i];
+            if (mut.type === 'childList' && mut.addedNodes && mut.addedNodes.length > 0) {
+              for (var j = 0; j < mut.addedNodes.length; j++) {
+                var node = mut.addedNodes[j];
+                if (node.nodeType === Node.ELEMENT_NODE && node.classList.contains('reader-group-item')) {
+                  var rowMain = node.querySelector(':scope > .reader-row > .reader-row-main');
+                  if (rowMain) adaptMainRow(rowMain);
+                }
+              }
+            }
+          }
+        });
+
+        observer.observe(list, { childList: true, subtree: false });
+        adaptAllCurrentRows();
+      }
+
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', initReaderRowObserver);
+      } else {
+        initReaderRowObserver();
+      }
+    })();
+
+    // Cross-platform Digest Body Tap Toggle Integration (iOS & Android)
+    (function() {
+      function initDigestBodyToggle() {
+        var isApp = (document.body && document.body.classList.contains('hana-ios-app')) ||
+                    (document.documentElement && document.documentElement.classList.contains('hana-android-app'));
+        if (!isApp) return;
+
+        var paragraph = document.getElementById('digestSummaryParagraph');
+        if (!paragraph || paragraph.dataset.hanaDigestBound) return;
+        paragraph.dataset.hanaDigestBound = 'true';
+
+        paragraph.addEventListener('click', function(e) {
+          if (e.target && e.target.closest && e.target.closest('a, button, input, select, textarea')) return;
+          var sel = window.getSelection ? window.getSelection() : null;
+          if (sel && sel.toString().length > 0) return;
+
+          var toggleBtn = document.getElementById('digestToggleBtn');
+          if (toggleBtn && !toggleBtn.hidden && toggleBtn.style.display !== 'none') {
+            toggleBtn.click();
+          }
+        });
+      }
+
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', initDigestBodyToggle);
+      } else {
+        initDigestBodyToggle();
+      }
+    })();
+
+    // Pull-down-to-refresh on main 모아보기 screen starting at very top
+    (function() {
+      // If iOS native pull-to-refresh marker is present, skip web touch delivery
+      if (window.__HANA_IOS_NATIVE_PULL__) return;
+
+      var startY = 0;
+      var startX = 0;
+      var tracking = false;
+      var touchId = null;
+      var isDominantPull = false;
+      var THRESHOLD = 64;
+
+      function isElementVisible(el) {
+        if (!el || el.hidden) return false;
+        var style = window.getComputedStyle ? window.getComputedStyle(el) : null;
+        if (style && (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0')) {
+          return false;
+        }
+        return el.offsetParent !== null || (style && style.position === 'fixed');
+      }
+
+      function isQualifyingState() {
+        if (typeof window.HanstreeReader === 'undefined') return false;
+
+        var container = document.getElementById('readerContainer');
+        var mainView = document.getElementById('readerMainView');
+        var briefingView = document.getElementById('readerBriefingView');
+        var fallbackBanner = document.getElementById('adapterAssetFallback');
+        var refreshBtn = document.getElementById('readerRefreshBtn');
+
+        if (!container || !isElementVisible(container)) return false;
+        if (!mainView || !isElementVisible(mainView)) return false;
+        if (briefingView && isElementVisible(briefingView)) return false;
+        if (fallbackBanner && isElementVisible(fallbackBanner)) return false;
+        if (!refreshBtn || refreshBtn.disabled || !isElementVisible(refreshBtn)) return false;
+
+        return true;
+      }
+
+      function getScrollTop() {
+        return Math.max(
+          window.pageYOffset || 0,
+          document.documentElement ? document.documentElement.scrollTop : 0,
+          document.body ? document.body.scrollTop : 0
+        );
+      }
+
+      function resetTracking() {
+        tracking = false;
+        touchId = null;
+        isDominantPull = false;
+        startY = 0;
+        startX = 0;
+      }
+
+      document.addEventListener('touchstart', function(e) {
+        if (e.touches.length !== 1) {
+          resetTracking();
+          return;
+        }
+
+        var touch = e.touches[0];
+        var mainView = document.getElementById('readerMainView');
+        if (!mainView || !mainView.contains(touch.target)) {
+          resetTracking();
+          return;
+        }
+
+        if (getScrollTop() > 1) {
+          resetTracking();
+          return;
+        }
+
+        if (!isQualifyingState()) {
+          resetTracking();
+          return;
+        }
+
+        tracking = true;
+        touchId = touch.identifier;
+        startY = touch.clientY;
+        startX = touch.clientX;
+        isDominantPull = false;
+      }, { passive: true });
+
+      document.addEventListener('touchmove', function(e) {
+        if (!tracking) return;
+
+        var touch = null;
+        for (var i = 0; i < e.changedTouches.length; i++) {
+          if (e.changedTouches[i].identifier === touchId) {
+            touch = e.changedTouches[i];
+            break;
+          }
+        }
+        if (!touch) return;
+
+        var deltaY = touch.clientY - startY;
+        var deltaX = touch.clientX - startX;
+
+        if (deltaY < 0) {
+          resetTracking();
+          return;
+        }
+
+        if (Math.abs(deltaX) > Math.abs(deltaY) && Math.abs(deltaX) > 10) {
+          resetTracking();
+          return;
+        }
+
+        if (deltaY > 10 && Math.abs(deltaY) > Math.abs(deltaX) * 1.5) {
+          isDominantPull = true;
+          if (e.cancelable) {
+            e.preventDefault();
+          }
+        }
+      }, { passive: false });
+
+      document.addEventListener('touchend', function(e) {
+        if (!tracking) return;
+
+        var touch = null;
+        for (var i = 0; i < e.changedTouches.length; i++) {
+          if (e.changedTouches[i].identifier === touchId) {
+            touch = e.changedTouches[i];
+            break;
+          }
+        }
+        if (!touch) {
+          resetTracking();
+          return;
+        }
+
+        var deltaY = touch.clientY - startY;
+        var deltaX = touch.clientX - startX;
+        var wasDominantPull = isDominantPull && (deltaY >= THRESHOLD) && (Math.abs(deltaY) > Math.abs(deltaX) * 1.5);
+
+        resetTracking();
+
+        if (wasDominantPull && isQualifyingState()) {
+          var refreshBtn = document.getElementById('readerRefreshBtn');
+          if (refreshBtn && !refreshBtn.disabled && isElementVisible(refreshBtn)) {
+            refreshBtn.click();
+          }
+        }
+      }, { passive: true });
+
+      document.addEventListener('touchcancel', function() {
+        resetTracking();
+      }, { passive: true });
+    })();
+  </script>
+</body>
+</html>

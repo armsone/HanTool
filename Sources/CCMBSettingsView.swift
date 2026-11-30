@@ -26,86 +26,180 @@ public struct CCMBSettingsView: View {
 
     public var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                headerView
-                statusBannerView
-                featureTogglesSection
-                dataSourceSection
-                if integration.dataSource == CCMBIntegration.sourceNAS {
-                    playgroundTargetSection
-                }
+            VStack(alignment: .leading, spacing: 16) {
+                targetAndAuthCard
+                monitoringAndDisplayCard
                 lifecycleProtectionNote
             }
-            .padding(24)
+            .padding(20)
         }
         .background(palette.bg)
     }
 
-    // MARK: - 상단 헤더
+    // MARK: - 1. 대상 및 연결·인증 그룹 (Target & Authentication)
 
-    private var headerView: some View {
-        HStack(spacing: 12) {
-            HTTIconView(id: "device_files", size: 28)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("서버 현황")
-                    .font(.title2.weight(.bold))
-                Text("서버 연결 및 모니터링 환경을 설정합니다.")
-                    .font(.subheadline)
+    private var targetAndAuthCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                HTTIconView(id: "device_files", size: 18)
+                Text("수집 대상 및 서버 연결")
+                    .font(.subheadline.bold())
+                    .foregroundStyle(palette.text)
+                Spacer()
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("데이터 소스")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(palette.muted)
+
+                Picker("데이터 소스", selection: Binding(
+                    get: { integration.dataSource },
+                    set: { integration.setDataSource($0) }
+                )) {
+                    Text("놀이터 서버").tag(CCMBIntegration.sourceNAS)
+                    Text("이 Mac (로컬 수집)").tag(CCMBIntegration.sourceLocalMac)
+                }
+                .pickerStyle(.segmented)
+
+                Text(integration.dataSource == CCMBIntegration.sourceNAS
+                     ? "놀이터 서버의 웹 연결을 통해 AI 사용량과 작업 상태를 수집합니다 (기본값)."
+                     : "현재 실행 중인 로컬 Mac의 지원 항목을 직접 수집합니다. Gemini·Grok은 별도 CLI 설치 없이 앱 내 제공사 화면에서 확인할 수 있습니다.")
+                    .font(.caption2)
                     .foregroundStyle(palette.muted)
             }
-            Spacer()
-        }
-    }
 
-    // MARK: - 현재 상태 및 대시보드 진입 배너
+            if integration.dataSource == CCMBIntegration.sourceNAS {
+                Divider()
 
-    private var statusBannerView: some View {
-        HStack(alignment: .center, spacing: 14) {
-            Image(systemName: integration.isEnabled ? "server.rack" : "pause.circle")
-                .font(.system(size: 24))
-                .foregroundStyle(integration.isEnabled ? palette.accent : palette.muted)
+                VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("놀이터 주소")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(palette.muted)
+                        Text("놀이터 서버의 HTTPS 웹 주소(예: https://nas.example.com:8443)를 입력하세요.")
+                            .font(.caption2)
+                            .foregroundStyle(palette.muted)
+                    }
 
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 8) {
-                    Text(integration.statusSummary)
-                        .font(.headline)
-                    if integration.isEnabled {
-                        Text(integration.isRunning ? "기능 켜짐" : "기능 꺼짐")
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background((integration.isRunning ? HTTStyle(.success) : HTTStyle(.warn)).opacity(0.15))
-                            .foregroundStyle(integration.isRunning ? HTTStyle(.success) : HTTStyle(.warn))
-                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                    HStack(spacing: 8) {
+                        TextField("https://nas.example.com:8443 또는 https://host/alfred", text: $integration.targetDraft)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.body)
+
+                        Button("적용") {
+                            integration.applyTargetDraft()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.regular)
+                        .disabled(isApplyDisabled)
+                    }
+
+                    HStack(spacing: 8) {
+                        Button("연결 확인") {
+                            integration.checkConnection()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(!targetValidation.isValid)
+
+                        Button("로그인") {
+                            integration.openLoginWindow()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(!targetValidation.isValid)
+
+                        Spacer()
+                    }
+
+                    connectionStatusView
+
+                    if case .invalid(let message) = targetValidation {
+                        HStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.httDanger)
+                            Text(message)
+                                .font(.caption)
+                                .foregroundStyle(.httDanger)
+                        }
+                    } else if integration.targetDraft.isEmpty {
+                        Text("주소가 비어 있으면 연결을 시도하지 않는 안전한 미설정 상태가 유지됩니다.")
+                            .font(.caption2)
+                            .foregroundStyle(palette.muted)
+                    } else if integration.targetDraft != integration.serverTarget {
+                        Text("수정된 주소가 아직 적용되지 않았습니다. '적용' 버튼을 눌러주세요.")
+                            .font(.caption2)
+                            .foregroundStyle(.httWarn)
+                    } else {
+                        Text("현재 적용된 주소: \(integration.serverTarget)")
+                            .font(.caption2)
+                            .foregroundStyle(palette.muted)
                     }
                 }
-                Text(integration.statusDescription)
-                    .font(.caption)
-                    .foregroundStyle(palette.muted)
             }
-
-            Spacer()
-
-            Button {
-                integration.showDashboard()
-            } label: {
-                Label("대시보드 패널 열기", systemImage: "macwindow.on.rectangle")
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(!integration.isEnabled)
-            .help("서버 현황 모니터링 창을 엽니다. 메뉴 막대 아이콘이 숨겨져 있어도 열 수 있습니다.")
         }
         .padding(16)
         .background(palette.card)
         .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 
-    // MARK: - 기능 활성화 및 메뉴 막대 토글
+    // MARK: - 2. 모니터링 및 화면 표시 그룹 (Monitoring & Display)
 
-    private var featureTogglesSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("기능 제어")
-                .font(.headline)
+    private var monitoringAndDisplayCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                Image(systemName: "gauge.with.dots.needle.bottom.50percent")
+                    .font(.system(size: 16))
+                    .foregroundStyle(palette.accent)
+                Text("모니터링 및 표시 제어")
+                    .font(.subheadline.bold())
+                    .foregroundStyle(palette.text)
+                Spacer()
+            }
+
+            // 통합 상태 및 대시보드 진입 뷰
+            HStack(alignment: .center, spacing: 12) {
+                Image(systemName: integration.isEnabled ? "server.rack" : "pause.circle")
+                    .font(.system(size: 20))
+                    .foregroundStyle(integration.isEnabled ? palette.accent : palette.muted)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(integration.statusSummary)
+                            .font(.subheadline.bold())
+                        if integration.isEnabled {
+                            Text(integration.isRunning ? "동작 중" : "일시 정지")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background((integration.isRunning ? HTTStyle(.success) : HTTStyle(.warn)).opacity(0.15))
+                                .foregroundStyle(integration.isRunning ? HTTStyle(.success) : HTTStyle(.warn))
+                                .clipShape(RoundedRectangle(cornerRadius: 4))
+                        }
+                    }
+                    Text(integration.statusDescription)
+                        .font(.caption2)
+                        .foregroundStyle(palette.muted)
+                }
+
+                Spacer()
+
+                Button {
+                    integration.showDashboard()
+                } label: {
+                    Label("대시보드 패널 열기", systemImage: "macwindow.on.rectangle")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.regular)
+                .disabled(!integration.isEnabled)
+                .help("서버 현황 모니터링 창을 엽니다. 메뉴 막대 아이콘이 숨겨져 있어도 열 수 있습니다.")
+            }
+            .padding(12)
+            .background(palette.bg.opacity(0.5))
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+
+            Divider()
 
             VStack(alignment: .leading, spacing: 12) {
                 Toggle(isOn: Binding(
@@ -116,7 +210,7 @@ public struct CCMBSettingsView: View {
                         Text("서버 현황 모니터링 켜기")
                             .font(.body.weight(.medium))
                         Text("백그라운드에서 주기적으로 서버 상태를 수집합니다. 끄면 모든 수집 및 관련 창이 종료됩니다.")
-                            .font(.caption)
+                            .font(.caption2)
                             .foregroundStyle(palette.muted)
                     }
                 }
@@ -132,119 +226,16 @@ public struct CCMBSettingsView: View {
                         Text("메뉴 막대에 상태 아이콘 표시")
                             .font(.body.weight(.medium))
                         Text("macOS 메뉴 막대에 AI 사용량·남은 한도 요약 아이콘을 표시합니다. 끄더라도 모니터링은 유지되며 위 버튼으로 대시보드를 열 수 있습니다.")
-                            .font(.caption)
+                            .font(.caption2)
                             .foregroundStyle(palette.muted)
                     }
                 }
                 .toggleStyle(.checkbox)
             }
-            .padding(16)
-            .background(palette.card)
-            .clipShape(RoundedRectangle(cornerRadius: 10))
         }
-    }
-
-    // MARK: - 수집 대상 (데이터 소스)
-
-    private var dataSourceSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("수집 대상 (데이터 소스)")
-                .font(.headline)
-
-            VStack(alignment: .leading, spacing: 10) {
-                Picker("데이터 소스", selection: Binding(
-                    get: { integration.dataSource },
-                    set: { integration.setDataSource($0) }
-                )) {
-                    Text("놀이터 서버").tag(CCMBIntegration.sourceNAS)
-                    Text("이 Mac (로컬 수집)").tag(CCMBIntegration.sourceLocalMac)
-                }
-                .pickerStyle(.segmented)
-
-                Text(integration.dataSource == CCMBIntegration.sourceNAS
-                     ? "놀이터 서버의 웹 연결을 통해 AI 사용량과 작업 상태를 수집합니다 (기본값)."
-                     : "현재 실행 중인 로컬 Mac의 지원 항목을 직접 수집합니다. Gemini·Grok은 별도 CLI 설치 없이 앱 내 제공사 화면에서 확인할 수 있습니다.")
-                    .font(.caption)
-                    .foregroundStyle(palette.muted)
-            }
-            .padding(16)
-            .background(palette.card)
-            .clipShape(RoundedRectangle(cornerRadius: 10))
-        }
-    }
-
-    // MARK: - 놀이터 서버 설정
-
-    private var playgroundTargetSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("놀이터 서버 설정")
-                .font(.headline)
-
-            VStack(alignment: .leading, spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("놀이터 주소")
-                        .font(.subheadline.weight(.medium))
-                    Text("놀이터 서버의 HTTPS 웹 주소(예: https://nas.example.com:8443)를 입력하세요. SSH 설정이나 터미널 명령어 구성 없이 바로 연결됩니다.")
-                        .font(.caption)
-                        .foregroundStyle(palette.muted)
-                }
-
-                HStack(spacing: 8) {
-                    TextField("https://nas.example.com:8443 또는 https://host/alfred", text: $integration.targetDraft)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.body)
-
-                    Button("적용") {
-                        integration.applyTargetDraft()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(isApplyDisabled)
-                }
-
-                HStack(spacing: 8) {
-                    Button("연결 확인") {
-                        integration.checkConnection()
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(!targetValidation.isValid)
-
-                    Button("로그인") {
-                        integration.openLoginWindow()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!targetValidation.isValid)
-
-                    Spacer()
-                }
-
-                connectionStatusView
-
-                if case .invalid(let message) = targetValidation {
-                    HStack(spacing: 6) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.httDanger)
-                        Text(message)
-                            .font(.caption)
-                            .foregroundStyle(.httDanger)
-                    }
-                } else if integration.targetDraft.isEmpty {
-                    Text("주소가 비어 있으면 연결을 시도하지 않는 안전한 미설정 상태가 유지됩니다.")
-                        .font(.caption)
-                        .foregroundStyle(palette.muted)
-                } else if integration.targetDraft != integration.serverTarget {
-                    Text("수정된 주소가 아직 적용되지 않았습니다. '적용' 버튼을 눌러주세요.")
-                        .font(.caption)
-                        .foregroundStyle(.httWarn)
-                } else {
-                    Text("현재 적용된 주소: \(integration.serverTarget)")
-                        .font(.caption)
-                        .foregroundStyle(palette.muted)
-                }
-            }
-            .padding(16)
-            .background(palette.card)
-            .clipShape(RoundedRectangle(cornerRadius: 10))
-        }
+        .padding(16)
+        .background(palette.card)
+        .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 
     @ViewBuilder

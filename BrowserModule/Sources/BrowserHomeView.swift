@@ -69,6 +69,21 @@ struct BrowserHomeView: View {
         preferences.bookmarks.filter { $0.categoryID == categoryID }
     }
 
+    private func loungeActions(for item: BookmarkItem) -> [LoungeMenuAction] {
+        guard let lounge = appModel.lounge else { return [] }
+        var actions = [LoungeMenuAction(title: "라운지에 추천…") { lounge.recommend(title: item.title, url: item.url) }]
+        if lounge.shelf.binding(categoryID: item.categoryID) != nil {
+            actions.append(LoungeMenuAction(title: "라운지 공유 분류에서 빼기 (공유 해제)") { lounge.removeFromShelf(bookmarkID: item.id) })
+        } else if !lounge.shelf.bindings.isEmpty {
+            actions.append(LoungeMenuAction(title: "라운지 공유 분류에 넣기 (회원에게 공개)") {
+                Task { await lounge.addToShelf(bookmarkID: item.id) }
+            })
+        } else {
+            actions.append(LoungeMenuAction(title: "라운지에서 공유 분류 만들기…") { lounge.open() })
+        }
+        return actions
+    }
+
     private func canMoveBookmark(_ item: BookmarkItem, by offset: Int) -> Bool {
         let items = bookmarks(for: item.categoryID)
         guard let idx = items.firstIndex(where: { $0.id == item.id }) else { return false }
@@ -198,18 +213,49 @@ struct BrowserHomeView: View {
         }
     }
 
+    private static let topAnchorID = "BrowserHomeScrollTopAnchor"
+    private static let bottomAnchorID = "BrowserHomeScrollBottomAnchor"
+
     var body: some View {
-        ScrollView {
-            VStack(spacing: 24) {
-                startPageSettingsCard
-                bookmarksVerticalSections
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(spacing: 24) {
+                    Color.clear
+                        .frame(height: 0)
+                        .id(Self.topAnchorID)
+                    startPageSettingsCard
+                    bookmarksVerticalSections
+                    Color.clear
+                        .frame(height: 0)
+                        .id(Self.bottomAnchorID)
+                }
+                .padding(.horizontal, 28)
+                .padding(.vertical, 32)
+                .frame(maxWidth: 1040)
+                .frame(maxWidth: .infinity)
             }
-            .padding(.horizontal, 28)
-            .padding(.vertical, 32)
-            .frame(maxWidth: 1040)
-            .frame(maxWidth: .infinity)
+            .coordinateSpace(name: coordinateSpaceName)
+            .background(
+                HomeGestureOverlay(
+                    appModel: appModel,
+                    model: model,
+                    onScrollTop: {
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            proxy.scrollTo(Self.topAnchorID, anchor: .top)
+                        }
+                    },
+                    onScrollBottom: {
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+                        }
+                    },
+                    onCloseTab: { [weak appModel, weak model] in
+                        guard let app = appModel, let m = model else { return }
+                        app.closeTab(m.tabID)
+                    }
+                )
+            )
         }
-        .coordinateSpace(name: coordinateSpaceName)
         .onPreferenceChange(BookmarkItemGeometryPreferenceKey.self) { geometries in
             self.itemGeometries = geometries
         }
@@ -298,7 +344,11 @@ struct BrowserHomeView: View {
         .sheet(item: $shareSheetMode) { mode in
             ShareCodeSheet(
                 mode: mode,
-                makeCode: { try preferences.exportShareCode() },
+                categories: preferences.categories,
+                hasUncategorized: !bookmarks(for: nil).isEmpty,
+                makeCode: { ids, uncategorized in
+                    try preferences.exportShareCode(categoryIDs: ids, includeUncategorized: uncategorized)
+                },
                 onImport: { code in try preferences.importShareCode(code) },
                 onClose: { shareSheetMode = nil }
             )
@@ -416,8 +466,8 @@ struct BrowserHomeView: View {
                     Divider()
                     Button("즐겨찾기 가져오기…") { importBookmarks() }
                     Divider()
-                    Button("HTD 공유 코드 만들기…") { shareSheetMode = .export }
-                    Button("HTD 공유 코드로 가져오기…") { shareSheetMode = .importCode }
+                    Button("공유 코드 만들기…") { shareSheetMode = .export }
+                    Button("공유 코드로 가져오기…") { shareSheetMode = .importCode }
                 }
                 .controlSize(.small)
                 .fixedSize(horizontal: true, vertical: false)
@@ -554,6 +604,13 @@ struct BrowserHomeView: View {
                 .help("\(title)의 즐겨찾기 \(items.count)개 모두 새 탭으로 열기")
                 .accessibilityLabel("\(title) 즐겨찾기 \(items.count)개 모두 새 탭으로 열기")
 
+                if appModel.lounge?.shelf.binding(categoryID: categoryID) != nil {
+                    Text("라운지 공유 · 넣은 항목이 회원에게 보입니다")
+                        .font(.caption2)
+                        .foregroundColor(palette.accentColor)
+                        .lineLimit(1)
+                }
+
                 Spacer()
 
                 if categoryID == nil && !items.isEmpty {
@@ -602,6 +659,11 @@ struct BrowserHomeView: View {
                         }
                         if let onMoveDown = onMoveDown {
                             Button("아래로 이동", action: onMoveDown).disabled(!canMoveDown)
+                        }
+                        if let lounge = appModel.lounge, let categoryID, lounge.shelf.binding(categoryID: categoryID) == nil {
+                            Divider()
+                            Button("라운지에 모음 올리기…") { lounge.recommendCategory(categoryID: categoryID) }
+                                .disabled(items.isEmpty)
                         }
                         if let onDelete = onDelete {
                             Divider()
@@ -685,7 +747,8 @@ struct BrowserHomeView: View {
                                     onDragEnded: { loc in
                                         updateDropTarget(for: loc)
                                         commitDrop()
-                                    }
+                                    },
+                                    loungeActions: loungeActions(for: item)
                                 )
                                 .background(
                                     GeometryReader { itemGeo in
@@ -856,6 +919,13 @@ struct CategoryChip: View {
 
 // MARK: - Bookmark Tile
 
+/// 즐겨찾기 메뉴의 라운지 항목.
+struct LoungeMenuAction: Identifiable {
+    var title: String
+    var run: () -> Void
+    var id: String { title }
+}
+
 struct BookmarkTileView: View {
     let item: BookmarkItem
     let categories: [BookmarkCategory]
@@ -872,6 +942,9 @@ struct BookmarkTileView: View {
     let onAssignCategory: (UUID?) -> Void
     var onDragChanged: ((CGPoint) -> Void)? = nil
     var onDragEnded: ((CGPoint) -> Void)? = nil
+    var loungeActions: [LoungeMenuAction] = []
+    /// 라운지에서 회원이 나눈 사이트: 같은 카드에 열기만 둔다(내 즐겨찾기가 아니므로 편집·이동·삭제 없음).
+    var isReadOnly = false
 
     @Environment(\.bkPalette) private var palette
     @ObservedObject private var appearanceManager = BookmarkAppearanceManager.shared
@@ -950,15 +1023,16 @@ struct BookmarkTileView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(.trailing, 50)
+                .padding(.trailing, isReadOnly ? 0 : 50)
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("즐겨찾기: \(item.title), \(item.host)")
+            .accessibilityLabel("\(isReadOnly ? "공유 사이트" : "즐겨찾기"): \(item.title), \(item.host)")
             .accessibilityAction(named: "열기", onOpen)
 
+            if !isReadOnly {
             HStack(spacing: 2) {
                 // Drag handle with SwiftUI DragGesture in named coordinate space
                 Image(systemName: "line.3.horizontal")
@@ -987,6 +1061,10 @@ struct BookmarkTileView: View {
                     orderButtons
                     Divider()
                     categoryMenu
+                    if !loungeActions.isEmpty {
+                        Divider()
+                        ForEach(loungeActions) { Button($0.title, action: $0.run) }
+                    }
                     Divider()
                     Button("삭제", role: .destructive, action: onDelete)
                 } label: {
@@ -1003,6 +1081,7 @@ struct BookmarkTileView: View {
             }
             .padding(10)
             .fixedSize(horizontal: true, vertical: false)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .opacity(isDraggingSelf ? 0.35 : 1.0)
@@ -1024,12 +1103,18 @@ struct BookmarkTileView: View {
         .onHover { isHovering = $0 }
         .contextMenu {
             Button("열기", action: onOpen)
-            Button("즐겨찾기 편집", action: onEdit)
-            orderButtons
-            Divider()
-            categoryMenu
-            Divider()
-            Button("삭제", role: .destructive, action: onDelete)
+            if !isReadOnly {
+                Button("즐겨찾기 편집", action: onEdit)
+                orderButtons
+                Divider()
+                categoryMenu
+                if !loungeActions.isEmpty {
+                    Divider()
+                    ForEach(loungeActions) { Button($0.title, action: $0.run) }
+                }
+                Divider()
+                Button("삭제", role: .destructive, action: onDelete)
+            }
         }
         .task(id: item.url) {
             appearanceManager.loadIfNeeded(for: item.url)
@@ -1987,7 +2072,7 @@ struct CategoryRenameSheet: View {
     }
 }
 
-// MARK: - HTD Share Code Sheet
+// MARK: - Share Code Sheet
 
 enum ShareCodeSheetMode: String, Identifiable {
     case export
@@ -1997,18 +2082,86 @@ enum ShareCodeSheetMode: String, Identifiable {
 
 struct ShareCodeSheet: View {
     let mode: ShareCodeSheetMode
-    let makeCode: () throws -> String
-    let onImport: (String) throws -> Int
+    let categories: [BookmarkCategory]
+    let hasUncategorized: Bool
+    let makeCode: (Set<UUID>, Bool) throws -> String
+    let onImport: (String) throws -> ShareImportResult
     let onClose: () -> Void
     @Environment(\.bkPalette) private var palette
     @State private var code = ""
+    @State private var selectedIDs: Set<UUID>
+    @State private var includeUncategorized = true
     @State private var resultText: String?
     @State private var errorText: String?
     @State private var importDone = false
 
+    init(mode: ShareCodeSheetMode, categories: [BookmarkCategory], hasUncategorized: Bool,
+         makeCode: @escaping (Set<UUID>, Bool) throws -> String,
+         onImport: @escaping (String) throws -> ShareImportResult, onClose: @escaping () -> Void) {
+        self.mode = mode
+        self.categories = categories
+        self.hasUncategorized = hasUncategorized
+        self.makeCode = makeCode
+        self.onImport = onImport
+        self.onClose = onClose
+        // Every fresh opening starts with everything selected.
+        _selectedIDs = State(initialValue: Set(categories.map { $0.id }))
+    }
+
+    private var hasSelection: Bool {
+        (hasUncategorized && includeUncategorized) || categories.contains { selectedIDs.contains($0.id) }
+    }
+
+    /// A code made for an earlier selection or earlier data is never shown or copied again.
+    private func discardCode() {
+        code = ""
+        resultText = nil
+        errorText = nil
+    }
+
+    private var categorySelection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("공유할 분류")
+                .font(.caption.bold())
+                .foregroundColor(palette.textColor)
+            if categories.isEmpty && !hasUncategorized {
+                Text("공유할 분류나 즐겨찾기가 없습니다.")
+                    .font(.caption)
+                    .foregroundColor(palette.textColor)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if hasUncategorized {
+                            Toggle("미분류", isOn: Binding(
+                                get: { includeUncategorized },
+                                set: { includeUncategorized = $0; discardCode() }
+                            ))
+                        }
+                        ForEach(categories) { cat in
+                            Toggle(cat.name, isOn: Binding(
+                                get: { selectedIDs.contains(cat.id) },
+                                set: { isOn in
+                                    if isOn { selectedIDs.insert(cat.id) } else { selectedIDs.remove(cat.id) }
+                                    discardCode()
+                                }
+                            ))
+                        }
+                    }
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+                }
+                .frame(height: min(CGFloat(categories.count + (hasUncategorized ? 1 : 0)) * 22 + 14, 150))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(palette.borderColor, lineWidth: 1))
+                .accessibilityLabel("공유할 분류 선택")
+            }
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(mode == .export ? "HTD 공유 코드 만들기" : "HTD 공유 코드로 가져오기")
+            Text(mode == .export ? "공유 코드 만들기" : "공유 코드로 가져오기")
                 .font(.headline.bold())
                 .foregroundColor(palette.textColor)
 
@@ -2018,24 +2171,31 @@ struct ShareCodeSheet: View {
                 .fixedSize(horizontal: false, vertical: true)
 
             if mode == .export {
+                categorySelection
                 TextEditor(text: .constant(code))
                     .font(.system(.caption2, design: .monospaced))
                     .frame(height: 140)
                     .overlay(RoundedRectangle(cornerRadius: 6).stroke(palette.borderColor, lineWidth: 1))
-                    .accessibilityLabel("생성된 HTD 공유 코드")
+                    .accessibilityLabel("생성된 공유 코드")
             } else {
+                Text("이름이 같은 분류는 합치며, 같은 분류에 같은 주소가 있으면 가져온 제목으로 덮어씁니다.")
+                    .font(.caption)
+                    .foregroundColor(palette.textColor)
+                    .fixedSize(horizontal: false, vertical: true)
                 TextEditor(text: $code)
                     .font(.system(.caption2, design: .monospaced))
                     .frame(height: 140)
                     .overlay(RoundedRectangle(cornerRadius: 6).stroke(palette.borderColor, lineWidth: 1))
-                    .accessibilityLabel("HTD 공유 코드 붙여넣기")
+                    .accessibilityLabel("공유 코드 붙여넣기")
             }
 
             if let resultText = resultText {
                 Text(resultText).font(.caption).foregroundColor(palette.textColor)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if let errorText = errorText {
                 Text(errorText).font(.caption).foregroundColor(palette.dangerColor)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             HStack {
@@ -2045,17 +2205,19 @@ struct ShareCodeSheet: View {
                 if mode == .export {
                     Button(code.isEmpty ? "코드 만들어 복사" : "다시 복사") {
                         do {
-                            if code.isEmpty { code = try makeCode() }
+                            // Always rebuilt from the current selection and data.
+                            code = try makeCode(selectedIDs, hasUncategorized && includeUncategorized)
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(code, forType: .string)
                             resultText = "클립보드에 복사했습니다."
                             errorText = nil
                         } catch {
+                            discardCode()
                             errorText = error.localizedDescription
-                            resultText = nil
                         }
                     }
                     .buttonStyle(.bkProminent)
+                    .disabled(!hasSelection)
                 } else {
                     Button("붙여넣기") {
                         if let text = NSPasteboard.general.string(forType: .string) { code = text }
@@ -2064,8 +2226,7 @@ struct ShareCodeSheet: View {
                     .disabled(importDone)
                     Button("가져오기") {
                         do {
-                            let count = try onImport(code)
-                            resultText = "\(count)개 즐겨찾기를 가져왔습니다."
+                            resultText = try onImport(code).message
                             errorText = nil
                             importDone = true
                         } catch {
@@ -2081,6 +2242,9 @@ struct ShareCodeSheet: View {
         .padding(18)
         .frame(width: 460)
         .background(palette.cardColor)
+        .onChange(of: categories) { _, _ in
+            if mode == .export { discardCode() }
+        }
     }
 }
 
@@ -2219,5 +2383,245 @@ private extension BrowserHomeView {
             alert.informativeText = error.localizedDescription
         }
         alert.runModal()
+    }
+}
+
+// MARK: - Native Mouse Gesture Support for BrowserHomeView
+
+private struct HomeGestureOverlay: NSViewRepresentable {
+    let appModel: AppModel
+    let model: LoginBrowserModel
+    let onScrollTop: () -> Void
+    let onScrollBottom: () -> Void
+    let onCloseTab: () -> Void
+
+    func makeNSView(context: Context) -> HomeGestureHostView {
+        let view = HomeGestureHostView()
+        view.appModel = appModel
+        view.model = model
+        view.onScrollTop = onScrollTop
+        view.onScrollBottom = onScrollBottom
+        view.onCloseTab = onCloseTab
+        return view
+    }
+
+    func updateNSView(_ nsView: HomeGestureHostView, context: Context) {
+        nsView.appModel = appModel
+        nsView.model = model
+        nsView.onScrollTop = onScrollTop
+        nsView.onScrollBottom = onScrollBottom
+        nsView.onCloseTab = onCloseTab
+    }
+}
+
+private final class HomeGestureHostView: NSView {
+    override var isFlipped: Bool { true }
+
+    weak var appModel: AppModel?
+    weak var model: LoginBrowserModel?
+    var onScrollTop: (() -> Void)?
+    var onScrollBottom: (() -> Void)?
+    var onCloseTab: (() -> Void)?
+
+    private var deferredRightMouseDownEvent: NSEvent?
+    private var isGestureTracking = false
+    private var gesturePoints: [CGPoint] = []
+    private var gestureTrailLayer: CAShapeLayer?
+    private var gestureTrailPath: CGMutablePath?
+    private var globalMonitor: Any?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setupMonitor()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        setupMonitor()
+    }
+
+    deinit {
+        if let monitor = globalMonitor {
+            NSEvent.removeMonitor(monitor)
+        }
+    }
+
+    private func setupMonitor() {
+        globalMonitor = NSEvent.addLocalMonitorForEvents(matching: [.rightMouseDown, .rightMouseDragged, .rightMouseUp]) { [weak self] event in
+            guard let self = self else { return event }
+            return self.handleEvent(event)
+        }
+    }
+
+    private func clearGestureTrail() {
+        gestureTrailLayer?.removeFromSuperlayer()
+        gestureTrailLayer = nil
+        gestureTrailPath = nil
+        gesturePoints.removeAll(keepingCapacity: false)
+    }
+
+    private func appendGestureTrailPoint(_ pt: CGPoint, startPt: CGPoint) {
+        if gesturePoints.isEmpty {
+            gesturePoints.append(startPt)
+        }
+        if let last = gesturePoints.last {
+            let ddx = pt.x - last.x
+            let ddy = pt.y - last.y
+            if (ddx * ddx + ddy * ddy) >= 4.0 {
+                if gesturePoints.count < 256 {
+                    gesturePoints.append(pt)
+                }
+            }
+        }
+        let dx = pt.x - startPt.x
+        let dy = pt.y - startPt.y
+        if gestureTrailPath == nil {
+            guard (dx * dx + dy * dy) >= 16.0 else { return }
+            let path = CGMutablePath()
+            path.move(to: startPt)
+            path.addLine(to: pt)
+            gestureTrailPath = path
+
+            let layer = CAShapeLayer()
+            layer.fillColor = nil
+            layer.strokeColor = NSColor.systemTeal.cgColor
+            layer.lineWidth = 3.5
+            layer.lineCap = .round
+            layer.lineJoin = .round
+            layer.path = path
+            layer.frame = bounds
+            layer.zPosition = 1000
+
+            self.wantsLayer = true
+            self.layer?.addSublayer(layer)
+            gestureTrailLayer = layer
+        } else if let path = gestureTrailPath, let layer = gestureTrailLayer {
+            path.addLine(to: pt)
+            layer.path = path
+        }
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            clearGestureTrail()
+            isGestureTracking = false
+            deferredRightMouseDownEvent = nil
+        }
+    }
+
+    private func canHandleGestures() -> Bool {
+        guard let win = window,
+              let app = appModel,
+              let currentModel = model,
+              app.preferences.mouseGesturesEnabled,
+              app.selectedTab == .browser,
+              app.browser === currentModel,
+              currentModel.isShowingHome,
+              win.isKeyWindow || NSApp.keyWindow === win,
+              !(win is NSPanel),
+              win.attachedSheet == nil else {
+            return false
+        }
+        return true
+    }
+
+    private var isReplayingEvent = false
+
+    private func handleEvent(_ event: NSEvent) -> NSEvent? {
+        guard event.window === window else { return event }
+        if isReplayingEvent { return event }
+
+        switch event.type {
+        case .rightMouseDown:
+            clearGestureTrail()
+            guard canHandleGestures() else {
+                deferredRightMouseDownEvent = nil
+                isGestureTracking = false
+                return event
+            }
+
+            let loc = convert(event.locationInWindow, from: nil)
+            guard bounds.contains(loc) else {
+                deferredRightMouseDownEvent = nil
+                isGestureTracking = false
+                return event
+            }
+
+            deferredRightMouseDownEvent = event
+            isGestureTracking = true
+            gesturePoints = [loc]
+            // Absorb the event during gesture tracking to delay context menu
+            return nil
+
+        case .rightMouseDragged:
+            guard isGestureTracking, let downEvent = deferredRightMouseDownEvent else {
+                return event
+            }
+
+            let startPt = convert(downEvent.locationInWindow, from: nil)
+            let currPt = convert(event.locationInWindow, from: nil)
+            appendGestureTrailPoint(currPt, startPt: startPt)
+            return nil
+
+        case .rightMouseUp:
+            guard isGestureTracking, let downEvent = deferredRightMouseDownEvent else {
+                clearGestureTrail()
+                isGestureTracking = false
+                deferredRightMouseDownEvent = nil
+                return event
+            }
+
+            let trackedPoints = gesturePoints
+            clearGestureTrail()
+            isGestureTracking = false
+            deferredRightMouseDownEvent = nil
+
+            let startPt = convert(downEvent.locationInWindow, from: nil)
+            let endPt = convert(event.locationInWindow, from: nil)
+            let endInView = bounds.contains(endPt)
+
+            var pointsForRecognition = trackedPoints
+            if pointsForRecognition.isEmpty {
+                pointsForRecognition = [startPt, endPt]
+            } else if let last = pointsForRecognition.last, last != endPt {
+                pointsForRecognition.append(endPt)
+            }
+
+            let direction = endInView ? MouseGestureRecognizer.recognizeGesture(points: pointsForRecognition) : nil
+
+            guard let recognizedDirection = direction else {
+                // Not recognized as gesture: replay deferred right click so standard context menu appears
+                if canHandleGestures(), let targetWin = window {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self = self, self.canHandleGestures(), self.window === targetWin else { return }
+                        self.isReplayingEvent = true
+                        targetWin.sendEvent(downEvent)
+                        targetWin.sendEvent(event)
+                        self.isReplayingEvent = false
+                    }
+                }
+                return nil
+            }
+
+            guard canHandleGestures(), bounds.contains(startPt), endInView else {
+                return nil
+            }
+
+            switch recognizedDirection {
+            case .up:
+                onScrollTop?()
+            case .down:
+                onScrollBottom?()
+            case .closeTab:
+                onCloseTab?()
+            default:
+                break
+            }
+            return nil
+
+        default:
+            return event
+        }
     }
 }

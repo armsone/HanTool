@@ -254,6 +254,31 @@ xcrun swiftc \
   "$BROWSER_DIR/NativeHost/main.swift" \
   "$ROOT_DIR/Sources/BrowserProtocol.swift"
 
+echo "==> 토렌트 도우미 빌드 (HTTTorrentHelper)"
+TORRENT_ENGINE_DIR="$ROOT_DIR/BrowserModule/TorrentPeerEngine"
+GO_CMD="${GO_BINARY:-go}"
+if ! command -v "$GO_CMD" >/dev/null 2>&1; then
+  echo "오류: Go 툴체인을 찾을 수 없습니다 ($GO_CMD). Go 1.26.0 이상이 필요합니다." >&2
+  exit 1
+fi
+(
+  cd "$TORRENT_ENGINE_DIR"
+  CGO_ENABLED=0 "$GO_CMD" build -trimpath -ldflags="-s -w" -o "$APP_BUNDLE/Contents/Helpers/HTTTorrentHelper" .
+)
+# 토렌트 라이브러리 라이선스 복사
+if [ -d "$APP_BUNDLE/Contents/Resources" ]; then
+  mkdir -p "$APP_BUNDLE/Contents/Resources/Licenses"
+  TORRENT_MOD_DIR=""
+  if TORRENT_MOD_DIR_RESOLVED="$(cd "$TORRENT_ENGINE_DIR" && "$GO_CMD" list -m -f '{{.Dir}}' github.com/anacrolix/torrent 2>/dev/null)" && [ -n "$TORRENT_MOD_DIR_RESOLVED" ]; then
+    TORRENT_MOD_DIR="$TORRENT_MOD_DIR_RESOLVED"
+  fi
+  if [ -z "$TORRENT_MOD_DIR" ] || [ ! -f "$TORRENT_MOD_DIR/LICENSE" ]; then
+    echo "오류: anacrolix/torrent 라이선스 파일을 찾을 수 없습니다 ($TORRENT_MOD_DIR)." >&2
+    exit 1
+  fi
+  cp "$TORRENT_MOD_DIR/LICENSE" "$APP_BUNDLE/Contents/Resources/Licenses/torrent-LICENSE.txt"
+fi
+
 echo "==> 브라우저 확장 파일 준비 (버전 $APP_VERSION)"
 ICON_DIR="$BUILD_DIR/browser-icons"
 rm -rf "$ICON_DIR"
@@ -414,9 +439,13 @@ codesign "${SIGN_ARGS[@]}" "$FW/Versions/B/Autoupdate"
 codesign "${SIGN_ARGS[@]}" "$FW/Versions/B/Updater.app"
 codesign "${SIGN_ARGS[@]}" "$FW"
 
-echo "==> 브라우저 도우미·Safari 확장 서명"
+echo "==> 브라우저 도우미·토렌트 도우미·Safari 확장 서명"
 # 도우미: 권한 없음(hardened runtime). 앱 엔진은 이 식별자 + 같은 팀 서명만 연결을 받는다.
 codesign "${SIGN_ARGS[@]}" --identifier "$HELPER_ID" "$APP_BUNDLE/Contents/Helpers/SMTBrowserHost"
+TORRENT_HELPER_ID="com.local.screentranslator.torrent-helper"
+if [ -f "$APP_BUNDLE/Contents/Helpers/HTTTorrentHelper" ]; then
+  codesign "${SIGN_ARGS[@]}" --identifier "$TORRENT_HELPER_ID" "$APP_BUNDLE/Contents/Helpers/HTTTorrentHelper"
+fi
 # Safari 확장: 앱 샌드박스만(앱 그룹·임시 예외 없음)
 plutil -lint "$SAFARI_ENTITLEMENTS" >/dev/null
 codesign "${SIGN_ARGS[@]}" --entitlements "$SAFARI_ENTITLEMENTS" --identifier "$SAFARI_ID" "$SAFARI_APPEX"

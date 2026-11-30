@@ -13,6 +13,7 @@ public final class UnifiedBrowserManager {
     private var isUpdatingFromModule = false
     private var isUpdatingFromHost = false
     private var isInitialized = false
+    private var hasRequestedAccountThemeRefresh = false
     private var hostedToolCancellable: AnyCancellable?
 
     private init() {}
@@ -41,10 +42,26 @@ public final class UnifiedBrowserManager {
             }
             isInitialized = true
             subscribeToHostedToolChanges()
+            if TorrentResumeStore.hasPendingEntries() {
+                _ = HTDHostExport.shared
+            }
+        }
+        if !hasRequestedAccountThemeRefresh {
+            hasRequestedAccountThemeRefresh = true
             // 브라우저 구성(AppModel)이 만들어진 다음 차례에 계정 테마를 읽는다.
             DispatchQueue.main.async { HTTThemeCenter.shared.requestAccountRefresh() }
         }
         return true
+    }
+
+    /// 백그라운드 시작 시 토렌트 감시 폴더가 켜져 있거나 이어받을 토렌트 작업이 있고 무프롬프트 준비가 끝난 경우 모듈을 초기화한다.
+    public func restoreTorrentWatchFolderIfEnabled() {
+        guard !isInitialized else { return }
+        guard TorrentWatchFolderManager.isSavedWatchFolderEnabled() || TorrentResumeStore.hasPendingEntries() else { return }
+        guard BrowserDataMigration.isReadyWithoutPrompt else { return }
+        isInitialized = true
+        subscribeToHostedToolChanges()
+        _ = HTDHostExport.shared
     }
 
     /// 모듈이 소유한 캐시된 단일 컨트롤러(내부에 통합 바깥 사이드바 + 브라우저/Planner + 주입된 단일 불투명 toolView 포함)를 반환한다.
@@ -58,6 +75,20 @@ public final class UnifiedBrowserManager {
             guard key == "browser" else { return nil }
             return AnyView(AISettingsView(scope: .browser))
         }
+        HTDHostExport.shared.hostedShortcutSettings = (
+            read: {
+                ["shortcut.browser": BrowserDoubleTapShortcut.shared.browserModifier.rawValue,
+                 "shortcut.assistant": BrowserDoubleTapShortcut.shared.assistantModifier.rawValue]
+            },
+            write: { values in
+                let shortcut = BrowserDoubleTapShortcut.shared
+                if let value = values["shortcut.browser"].flatMap(BrowserDoubleTapModifier.init(rawValue:)), value != shortcut.browserModifier {
+                    shortcut.browserModifier = value
+                }
+                if let value = values["shortcut.assistant"].flatMap(BrowserDoubleTapModifier.init(rawValue:)), value != shortcut.assistantModifier {
+                    shortcut.assistantModifier = value
+                }
+            })
         HTDHostExport.shared.hostedImageTextRecognizer = { image in
             let regions = try await ImageTextRecognizer.recognize(image, assetID: "page-view")
             return regions.map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: "\n")
@@ -81,10 +112,23 @@ public final class UnifiedBrowserManager {
         HTDHostExport.shared.showTool(toolID)
     }
 
-    /// Reuse the existing shortcut action without changing its key detector.
-    public func showAssistantIfBrowserVisible() -> Bool {
+    /// 실제 보이는 비서 패널을 닫고 주소줄 포커스로 복귀한다.
+    @discardableResult
+    public func closeAssistantIfVisible(requireActiveWindow: Bool = true) -> Bool {
         guard isInitialized else { return false }
-        return HTDHostExport.shared.showAssistantIfBrowserVisible()
+        return HTDHostExport.shared.closeAssistantIfVisible(requireActiveWindow: requireActiveWindow)
+    }
+    /// 브라우저가 앞에 보일 때만 보던 페이지와 라운지를 번갈아 보인다.
+    public func toggleLoungeIfBrowserFrontmost() -> Bool {
+        guard isInitialized else { return false }
+        return HTDHostExport.shared.toggleLoungeIfBrowserFrontmost()
+    }
+
+    /// 브라우저 창에서 비서를 열고 입력 포커스를 부여한다.
+    @discardableResult
+    public func showAssistantInBrowser() -> Bool {
+        guard ensureReady() else { return false }
+        return HTDHostExport.shared.showAssistantInBrowser()
     }
 
     /// 호스트에서 모듈 메인 브라우저 경로 열기를 요청한다.
@@ -92,7 +136,6 @@ public final class UnifiedBrowserManager {
         guard ensureReady() else { return }
         HTDHostExport.shared.showBrowser(urls: urls)
     }
-
     /// 모듈의 바깥 사이드바/레일에서 도구가 선택되었을 때의 콜백 처리. (재귀 호출 방지)
     private func handleToolSelectedFromModule(_ toolID: String) {
         guard !isUpdatingFromHost else { return }
@@ -174,6 +217,18 @@ public final class UnifiedBrowserManager {
     public var hasActiveWork: Bool {
         guard isInitialized else { return false }
         return HTDHostExport.shared.hasActiveWork
+    }
+
+    /// 정상 종료 직전: 열려 있는 브라우저 탭 저장(브라우저를 준비한 적이 없으면 저장 파일을 그대로 둔다).
+    public func saveBrowserSession() {
+        guard isInitialized else { return }
+        HTDHostExport.shared.saveBrowserSession()
+    }
+
+    /// 업데이트 재실행 요청으로 창을 닫기 직전 현재 탭 보관.
+    public func holdBrowserSession() {
+        guard isInitialized else { return }
+        HTDHostExport.shared.holdBrowserSession()
     }
 
     /// 앱 종료 시 모듈 정상 셧다운

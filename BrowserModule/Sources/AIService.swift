@@ -189,6 +189,8 @@ public final class AIServiceStore: ObservableObject {
     @Published public private(set) var enabledServiceIDs: Set<String> = []
 
     private let storeURL: URL
+    /// 계정 동기화용: 파일 없이 시작했거나 온전히 읽지 못했는지.
+    private(set) var syncHealth: ProfileLocalHealth = .ok
 
     public init(storeDirectory: URL) {
         self.storeURL = storeDirectory.appendingPathComponent("ai-services.json")
@@ -324,26 +326,59 @@ public final class AIServiceStore: ObservableObject {
         persist()
     }
 
-    private func persist() {
+    /// 파일 없이 시작한 상태를 파일로 남긴다. 읽지 못한 파일은 건드리지 않는다.
+    func materializeForSync() {
+        guard syncHealth == .fresh else { return }
+        if FileManager.default.fileExists(atPath: storeURL.path) || persist() { syncHealth = .ok }
+    }
+
+    /// 동기화 결과를 적용한다. 규칙에 맞지 않는 서비스가 있거나 저장에 실패하면 아무것도 바꾸지 않는다.
+    /// 지금 고른 서비스는 이 Mac 값이며, 사라지거나 꺼진 경우에만 옮긴다.
+    func applySynced(custom: [AIService], enabled: Set<String>) -> Bool {
+        guard custom.count <= Self.maxCustomServices else { return false }
+        var valid: [AIService] = []
+        for s in custom {
+            guard s.id.hasPrefix("custom-"),
+                  case .success(let val) = Self.validateCustom(name: s.name, urlString: s.homeURL, existing: CuratedAIServices.all + valid, editingID: s.id) else { return false }
+            valid.append(AIService(id: s.id, name: val.name, homeURL: val.url, serviceDescription: s.serviceDescription,
+                                   restrictions: "공식 웹 로그인 필요 · 수동 웹 대화", isCurated: false))
+        }
+        let previous = (customServices, enabledServiceIDs, selectedServiceID)
+        let wasEnabled = enabledServiceIDs.contains(selectedServiceID)
+        customServices = valid
+        enabledServiceIDs = enabled.intersection(allServices.map { $0.id })
+        if !allServices.contains(where: { $0.id == selectedServiceID }) || (wasEnabled && !enabledServiceIDs.contains(selectedServiceID)) {
+            selectedServiceID = allServices.first(where: { enabledServiceIDs.contains($0.id) })?.id ?? CuratedAIServices.hanaID
+        }
+        if persist() { return true }
+        (customServices, enabledServiceIDs, selectedServiceID) = previous
+        return false
+    }
+
+    @discardableResult
+    private func persist() -> Bool {
         var data = AIServiceStorageData()
         data.selectedServiceID = selectedServiceID
         data.customServices = customServices
         data.enabledServiceIDs = Array(enabledServiceIDs)
 
+        var written = false
         if let encoded = try? JSONEncoder().encode(data) {
-            try? encoded.write(to: storeURL, options: .atomic)
+            written = (try? encoded.write(to: storeURL, options: .atomic)) != nil
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: storeURL.path)
         }
         HTDBrowserDefaults.standard.set(selectedServiceID, forKey: Self.selectedServiceStorageKey)
+        return written
     }
 
     private func load() {
         if let savedID = HTDBrowserDefaults.standard.string(forKey: Self.selectedServiceStorageKey), !savedID.isEmpty {
             self.selectedServiceID = savedID
         }
-        guard FileManager.default.fileExists(atPath: storeURL.path),
-              let data = try? Data(contentsOf: storeURL),
+        guard FileManager.default.fileExists(atPath: storeURL.path) else { syncHealth = .fresh; return }
+        guard let data = try? Data(contentsOf: storeURL),
               let decoded = try? JSONDecoder().decode(AIServiceStorageData.self, from: data) else {
+            syncHealth = .damaged
             return
         }
         var valid: [AIService] = []
@@ -360,6 +395,7 @@ public final class AIServiceStore: ObservableObject {
             }
         }
         self.customServices = valid
+        if valid.count != decoded.customServices.count { syncHealth = .damaged }
         if allServices.contains(where: { $0.id == decoded.selectedServiceID }) {
             self.selectedServiceID = decoded.selectedServiceID
         } else if !allServices.contains(where: { $0.id == self.selectedServiceID }) {

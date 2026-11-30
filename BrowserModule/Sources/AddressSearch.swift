@@ -3,6 +3,7 @@ import HTTThemeCore
 import AppKit
 import MapKit
 import CoreLocation
+import UniformTypeIdentifiers
 
 // MARK: - Text helpers
 
@@ -92,6 +93,10 @@ enum AddressTemplate {
         return nil
     }
 
+    static func isUsable(_ template: String) -> Bool {
+        !template.isEmpty && validate(template) == nil
+    }
+
     static func url(_ template: String, query: String) -> URL? {
         guard template.hasPrefix("https://"), !query.isEmpty else { return nil }
         let s = template.replacingOccurrences(of: placeholder, with: encode(query))
@@ -111,17 +116,20 @@ struct AddressService: Identifiable, Codable, Equatable {
     /// Empty = this site has no known stable search address: typing `name 검색어` is then an ordinary search.
     var searchTemplate: String
     var enabled: Bool
+    /// 추천 검색: listed under the address field for ordinary search words. Independent of `enabled`.
+    var recommended: Bool
 
-    init(id: String, name: String, aliases: [String] = [], homeURL: String, searchTemplate: String = "", enabled: Bool = true) {
+    init(id: String, name: String, aliases: [String] = [], homeURL: String, searchTemplate: String = "", enabled: Bool = true, recommended: Bool = false) {
         self.id = id
         self.name = name
         self.aliases = aliases
         self.homeURL = homeURL
         self.searchTemplate = searchTemplate
         self.enabled = enabled
+        self.recommended = recommended
     }
 
-    enum CodingKeys: String, CodingKey { case id, name, aliases, homeURL, searchTemplate, enabled }
+    enum CodingKeys: String, CodingKey { case id, name, aliases, homeURL, searchTemplate, enabled, recommended }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -131,32 +139,38 @@ struct AddressService: Identifiable, Codable, Equatable {
         self.homeURL = try c.decodeIfPresent(String.self, forKey: .homeURL) ?? ""
         self.searchTemplate = try c.decodeIfPresent(String.self, forKey: .searchTemplate) ?? ""
         self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        // Settings saved before 추천 검색 existed have no key: the default sites are listed, custom ones are not.
+        self.recommended = try c.decodeIfPresent(Bool.self, forKey: .recommended)
+            ?? AddressServiceDefaults.defaultRecommendedIDs.contains(id)
     }
 
     var isBuiltin: Bool { AddressServiceDefaults.builtinIDs.contains(id) }
     var allNames: [String] { [name] + aliases }
     var supportsSearch: Bool { !searchTemplate.isEmpty }
+    var canRecommend: Bool { AddressTemplate.isUsable(searchTemplate) }
 }
 
 enum AddressServiceDefaults {
     static let mapID = "map"
+    /// Listed order follows `all`: Google, 네이버, YouTube, 쿠팡.
+    static let defaultRecommendedIDs: Set<String> = ["google", "naver", "youtube", "coupang"]
 
     static let all: [AddressService] = [
         AddressService(id: "google", name: "Google", aliases: ["구글"],
                        homeURL: "https://www.google.com/",
-                       searchTemplate: "https://www.google.com/search?q={query}"),
+                       searchTemplate: "https://www.google.com/search?q={query}", recommended: true),
         AddressService(id: "naver", name: "네이버", aliases: ["naver"],
                        homeURL: "https://www.naver.com/",
-                       searchTemplate: "https://search.naver.com/search.naver?where=nexearch&query={query}&sm=top_hty&fbm=0&ie=utf8"),
+                       searchTemplate: "https://search.naver.com/search.naver?where=nexearch&query={query}&sm=top_hty&fbm=0&ie=utf8", recommended: true),
         AddressService(id: "youtube", name: "YouTube", aliases: ["유튜브"],
                        homeURL: "https://www.youtube.com/",
-                       searchTemplate: "https://www.youtube.com/results?search_query={query}"),
+                       searchTemplate: "https://www.youtube.com/results?search_query={query}", recommended: true),
         AddressService(id: "images", name: "이미지", aliases: ["images", "image", "구글이미지"],
                        homeURL: "https://www.google.com/imghp",
                        searchTemplate: "https://www.google.com/search?q={query}&tbm=isch"),
         AddressService(id: "coupang", name: "쿠팡", aliases: ["coupang"],
                        homeURL: "https://www.coupang.com/",
-                       searchTemplate: "https://www.coupang.com/np/search?q={query}"),
+                       searchTemplate: "https://www.coupang.com/np/search?q={query}", recommended: true),
         AddressService(id: mapID, name: "지도", aliases: ["map", "navermap", "네이버지도"],
                        homeURL: "https://map.naver.com/",
                        searchTemplate: "https://map.naver.com/p/search/{query}"),
@@ -185,6 +199,8 @@ struct AddressServiceDraft: Equatable {
     var homeURL = ""
     var searchTemplate = ""
     var enabled = true
+    /// Off until the user turns it on; saved as off while the search address cannot be used.
+    var recommended = false
 
     init() {}
 
@@ -194,10 +210,50 @@ struct AddressServiceDraft: Equatable {
         homeURL = s.homeURL
         searchTemplate = s.searchTemplate
         enabled = s.enabled
+        recommended = s.recommended
+    }
+
+    var canRecommend: Bool {
+        AddressTemplate.isUsable(searchTemplate.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 }
 
-// MARK: - App Shortcuts
+// MARK: - App Shortcuts & Steps
+
+enum ShortcutStepKind: String, Codable, CaseIterable, Equatable {
+    case text
+    case tab
+    case `return`
+
+    var displayName: String {
+        switch self {
+        case .text: return "텍스트 입력"
+        case .tab: return "Tab 키"
+        case .return: return "Return(Enter) 키"
+        }
+    }
+}
+
+struct ShortcutStep: Identifiable, Codable, Equatable {
+    var id: String
+    var kind: ShortcutStepKind
+    var text: String
+
+    init(id: String = UUID().uuidString, kind: ShortcutStepKind = .text, text: String = "") {
+        self.id = id
+        self.kind = kind
+        self.text = text
+    }
+
+    enum CodingKeys: String, CodingKey { case id, kind, text }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        kind = try c.decodeIfPresent(ShortcutStepKind.self, forKey: .kind) ?? .text
+        text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+    }
+}
 
 struct AppShortcut: Identifiable, Codable, Equatable {
     var id: String
@@ -205,26 +261,42 @@ struct AppShortcut: Identifiable, Codable, Equatable {
     var appPath: String
     var bundleIdentifier: String
     var displayName: String
+    var steps: [ShortcutStep]
 
-    init(id: String = UUID().uuidString, alias: String, appPath: String, bundleIdentifier: String = "", displayName: String = "") {
+    init(id: String = UUID().uuidString, alias: String, appPath: String, bundleIdentifier: String = "", displayName: String = "", steps: [ShortcutStep] = []) {
         self.id = id
         self.alias = alias
         self.appPath = appPath
         self.bundleIdentifier = bundleIdentifier
         self.displayName = displayName.isEmpty ? (URL(fileURLWithPath: appPath).deletingPathExtension().lastPathComponent) : displayName
+        self.steps = steps
+    }
+
+    enum CodingKeys: String, CodingKey { case id, alias, appPath, bundleIdentifier, displayName, steps }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        alias = try c.decodeIfPresent(String.self, forKey: .alias) ?? ""
+        appPath = try c.decodeIfPresent(String.self, forKey: .appPath) ?? ""
+        bundleIdentifier = try c.decodeIfPresent(String.self, forKey: .bundleIdentifier) ?? ""
+        let name = try c.decodeIfPresent(String.self, forKey: .displayName) ?? ""
+        displayName = name.isEmpty ? (URL(fileURLWithPath: appPath).deletingPathExtension().lastPathComponent) : name
+        steps = try c.decodeIfPresent([ShortcutStep].self, forKey: .steps) ?? []
     }
 }
 
 private struct AddressSearchData: Codable {
-    var version = 1
+    var version = 2
     var services: [AddressService] = []
     var directionsEnabled = true
     var departFromCurrentLocation = true
     var appShortcuts: [AppShortcut] = []
+    var homebrewInstalledMarker: Bool = false
 
     init() {}
 
-    enum CodingKeys: String, CodingKey { case version, services, directionsEnabled, departFromCurrentLocation, appShortcuts }
+    enum CodingKeys: String, CodingKey { case version, services, directionsEnabled, departFromCurrentLocation, appShortcuts, homebrewInstalledMarker }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -233,6 +305,7 @@ private struct AddressSearchData: Codable {
         directionsEnabled = try c.decodeIfPresent(Bool.self, forKey: .directionsEnabled) ?? true
         departFromCurrentLocation = try c.decodeIfPresent(Bool.self, forKey: .departFromCurrentLocation) ?? true
         appShortcuts = try c.decodeIfPresent([AppShortcut].self, forKey: .appShortcuts) ?? []
+        homebrewInstalledMarker = try c.decodeIfPresent(Bool.self, forKey: .homebrewInstalledMarker) ?? false
     }
 }
 
@@ -249,11 +322,14 @@ final class AddressSearchStore: ObservableObject {
     @Published private(set) var directionsEnabled = true
     @Published private(set) var departFromCurrentLocation = true
     @Published private(set) var appShortcuts: [AppShortcut] = []
+    @Published private(set) var homebrewInstalledMarker: Bool = false
 
     /// Set when an existing address-search.json could not be read. The file is left untouched until the user's first
     /// explicit save, which must first make a fresh, uniquely named copy of that exact file.
     private var unreadableFilePending = false
     @Published private(set) var loadWarning: String?
+    /// 계정 동기화용: 파일 없이 시작했거나 온전히 읽지 못했는지.
+    private(set) var syncHealth: ProfileLocalHealth = .ok
 
     private let storeURL: URL
 
@@ -322,7 +398,8 @@ final class AddressSearchStore: ObservableObject {
             return .failure(ValidationError(message: p))
         }
         let service = AddressService(id: id ?? "custom-\(UUID().uuidString)", name: name, aliases: aliases,
-                                     homeURL: home, searchTemplate: template, enabled: draft.enabled)
+                                     homeURL: home, searchTemplate: template, enabled: draft.enabled,
+                                     recommended: draft.recommended && AddressTemplate.isUsable(template))
         if let c = conflict(of: service, with: services, apps: apps) { return .failure(ValidationError(message: c)) }
         return .success(service)
     }
@@ -336,12 +413,9 @@ final class AddressSearchStore: ObservableObject {
         return f != s
     }
 
-    /// Address of one of the three picker engines: the edited template while it is enabled and valid, else the built-in one.
-    func pickerTemplate(forServiceID id: String) -> String {
-        if let s = service(id: id), s.enabled, s.supportsSearch, AddressTemplate.validate(s.searchTemplate) == nil {
-            return s.searchTemplate
-        }
-        return AddressServiceDefaults.factory(id)?.searchTemplate ?? ""
+    /// The 추천 검색 rows, in site list order. The one source for what the address field shows and opens.
+    var recommendedSearches: [AddressService] {
+        services.filter { $0.recommended && $0.canRecommend }
     }
 
     // MARK: Changes (each returns a short error message, nil on success)
@@ -374,6 +448,29 @@ final class AddressSearchStore: ObservableObject {
         return commit(services: next)
     }
 
+    func setRecommended(id: String, _ recommended: Bool) -> String? {
+        guard let index = services.firstIndex(where: { $0.id == id }) else { return "사이트를 찾을 수 없습니다." }
+        guard !recommended || services[index].canRecommend else {
+            return "추천 검색은 {query}가 들어간 검색 주소가 있어야 켤 수 있습니다."
+        }
+        var next = services
+        next[index].recommended = recommended
+        return commit(services: next)
+    }
+
+    /// Puts site `id` just before or after `targetID`. One write per completed move; an unchanged order writes nothing.
+    func move(id: String, to targetID: String, after: Bool) -> String? {
+        var next = services
+        guard let from = next.firstIndex(where: { $0.id == id }), service(id: targetID) != nil else {
+            return "사이트를 찾을 수 없습니다."
+        }
+        guard id != targetID else { return nil }
+        let moved = next.remove(at: from)
+        guard let target = next.firstIndex(where: { $0.id == targetID }) else { return "사이트를 찾을 수 없습니다." }
+        next.insert(moved, at: after ? target + 1 : target)
+        return next == services ? nil : commit(services: next)
+    }
+
     func delete(id: String) -> String? {
         guard let s = service(id: id), !s.isBuiltin else { return "기본 사이트는 삭제할 수 없습니다." }
         return commit(services: services.filter { $0.id != id })
@@ -404,11 +501,33 @@ final class AddressSearchStore: ObservableObject {
         commit(services: services, directions: on)
     }
 
+    /// 파일 없이 시작한 상태를 파일로 남긴다. 읽지 못한 파일은 건드리지 않는다.
+    func materializeForSync() {
+        guard syncHealth == .fresh else { return }
+        if FileManager.default.fileExists(atPath: storeURL.path) || commit(services: services) == nil { syncHealth = .ok }
+    }
+
+    /// 동기화 결과를 적용한다. 규칙에 맞지 않는 사이트가 하나라도 있으면 아무것도 바꾸지 않는다.
+    /// 이 Mac 의 앱 바로가기는 그대로 둔다.
+    func applySynced(services next: [AddressService], directions: Bool, depart: Bool) -> Bool {
+        guard !unreadableFilePending else { return false }
+        for s in next {
+            let template = s.searchTemplate
+            guard s.isBuiltin || s.id.hasPrefix("custom-"), Self.aliasProblem(s.name) == nil,
+                  s.aliases.count <= Self.maxAliasesPerService, s.aliases.allSatisfy({ Self.aliasProblem($0) == nil }),
+                  BrowserPreferences.validateWebURL(s.homeURL) != nil,
+                  template.isEmpty || AddressTemplate.validate(template) == nil else { return false }
+        }
+        let clean = Self.sanitized(next)
+        guard Set(next.map { $0.id }).isSubset(of: Set(clean.map { $0.id })) else { return false }
+        return commit(services: clean, directions: directions, depart: depart) == nil
+    }
+
     func setDepartFromCurrentLocation(_ on: Bool) -> String? {
         commit(services: services, depart: on)
     }
 
-    func addAppShortcut(alias: String, appURL: URL) -> String? {
+    func addAppShortcut(alias: String, appURL: URL, steps: [ShortcutStep] = []) -> String? {
         let trimmedAlias = alias.trimmingCharacters(in: .whitespacesAndNewlines)
         if let problem = Self.aliasProblem(trimmedAlias) { return problem }
         let key = AddressText.fold(trimmedAlias)
@@ -423,25 +542,75 @@ final class AddressSearchStore: ObservableObject {
         }
         let bundleID = Bundle(url: appURL)?.bundleIdentifier ?? ""
         let name = appURL.deletingPathExtension().lastPathComponent
-        let shortcut = AppShortcut(alias: trimmedAlias, appPath: appURL.path, bundleIdentifier: bundleID, displayName: name)
+        let shortcut = AppShortcut(alias: trimmedAlias, appPath: appURL.path, bundleIdentifier: bundleID, displayName: name, steps: steps)
         return commit(services: services, appShortcuts: appShortcuts + [shortcut])
+    }
+
+    func updateAppShortcut(id: String, alias: String, appURL: URL, steps: [ShortcutStep]) -> String? {
+        guard let index = appShortcuts.firstIndex(where: { $0.id == id }) else {
+            return "단축키를 찾을 수 없습니다."
+        }
+        let trimmedAlias = alias.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let problem = Self.aliasProblem(trimmedAlias) { return problem }
+        let key = AddressText.fold(trimmedAlias)
+        if let conflictService = services.first(where: { $0.allNames.contains { AddressText.fold($0) == key } }) {
+            return "'\(trimmedAlias)'는 사이트 '\(conflictService.name)'에서 이미 쓰고 있습니다."
+        }
+        if appShortcuts.contains(where: { $0.id != id && AddressText.fold($0.alias) == key }) {
+            return "이미 등록된 별명입니다."
+        }
+        guard appURL.pathExtension.lowercased() == "app" || FileManager.default.fileExists(atPath: appURL.path) else {
+            return "유효한 응용 프로그램 번들이 아닙니다."
+        }
+        let bundleID = Bundle(url: appURL)?.bundleIdentifier ?? ""
+        let name = appURL.deletingPathExtension().lastPathComponent
+        var next = appShortcuts
+        next[index] = AppShortcut(id: id, alias: trimmedAlias, appPath: appURL.path, bundleIdentifier: bundleID, displayName: name, steps: steps)
+        return commit(services: services, appShortcuts: next)
+    }
+
+    static func defaultHomebrewShortcut() -> AppShortcut {
+        let alias = "홈브로"
+        let terminalPath = "/System/Applications/Utilities/Terminal.app"
+        let fallbackPath = "/Applications/Utilities/Terminal.app"
+        let appPath = FileManager.default.fileExists(atPath: terminalPath) ? terminalPath : (FileManager.default.fileExists(atPath: fallbackPath) ? fallbackPath : terminalPath)
+        let bundleID = "com.apple.Terminal"
+        let brewCommand = "brew update && brew upgrade --greedy --yes && brew autoremove && brew cleanup && brew doctor && exit"
+        let steps = [ShortcutStep(kind: .text, text: brewCommand)]
+        return AppShortcut(alias: alias, appPath: appPath, bundleIdentifier: bundleID, displayName: "Terminal", steps: steps)
+    }
+
+    func installHomebrewDefaultShortcut() -> String? {
+        let alias = "홈브로"
+        let key = AddressText.fold(alias)
+        if appShortcuts.contains(where: { AddressText.fold($0.alias) == key }) {
+            return "이미 '홈브로' 단축키가 등록되어 있습니다."
+        }
+        if let conflictService = services.first(where: { $0.allNames.contains { AddressText.fold($0) == key } }) {
+            return "'\(alias)'는 사이트 '\(conflictService.name)'에서 이미 쓰고 있습니다."
+        }
+        let shortcut = Self.defaultHomebrewShortcut()
+        return commit(services: services, appShortcuts: appShortcuts + [shortcut], homebrewMarker: true)
     }
 
     func deleteAppShortcut(id: String) -> String? {
         commit(services: services, appShortcuts: appShortcuts.filter { $0.id != id })
     }
 
-    private func commit(services next: [AddressService], directions: Bool? = nil, depart: Bool? = nil, appShortcuts nextShortcuts: [AppShortcut]? = nil) -> String? {
+    private func commit(services next: [AddressService], directions: Bool? = nil, depart: Bool? = nil, appShortcuts nextShortcuts: [AppShortcut]? = nil, homebrewMarker: Bool? = nil) -> String? {
         var data = AddressSearchData()
+        data.version = 2
         data.services = next
         data.directionsEnabled = directions ?? directionsEnabled
         data.departFromCurrentLocation = depart ?? departFromCurrentLocation
         data.appShortcuts = nextShortcuts ?? appShortcuts
+        data.homebrewInstalledMarker = homebrewMarker ?? homebrewInstalledMarker
         if let error = persist(data) { return error }
         services = next
         directionsEnabled = data.directionsEnabled
         departFromCurrentLocation = data.departFromCurrentLocation
         appShortcuts = data.appShortcuts
+        homebrewInstalledMarker = data.homebrewInstalledMarker
         return nil
     }
 
@@ -485,7 +654,26 @@ final class AddressSearchStore: ObservableObject {
     }
 
     private func load() {
-        guard FileManager.default.fileExists(atPath: storeURL.path) else { return }
+        guard FileManager.default.fileExists(atPath: storeURL.path) else {
+            // New store: auto-seed 홈브로 immediately with persisted marker
+            let initialServices = AddressServiceDefaults.all
+            let initialHomebrew = Self.defaultHomebrewShortcut()
+            var data = AddressSearchData()
+            data.version = 2
+            data.services = initialServices
+            data.directionsEnabled = true
+            data.departFromCurrentLocation = true
+            data.appShortcuts = [initialHomebrew]
+            data.homebrewInstalledMarker = true
+            _ = persist(data)
+            services = initialServices
+            directionsEnabled = true
+            departFromCurrentLocation = true
+            appShortcuts = [initialHomebrew]
+            homebrewInstalledMarker = true
+            syncHealth = .fresh
+            return
+        }
         do {
             let attr = try FileManager.default.attributesOfItem(atPath: storeURL.path)
             if let size = attr[.size] as? Int64, size > Int64(Self.maxFileSizeBytes) {
@@ -493,20 +681,51 @@ final class AddressSearchStore: ObservableObject {
             }
             let decoded = try JSONDecoder().decode(AddressSearchData.self, from: try Data(contentsOf: storeURL))
             services = Self.sanitized(decoded.services)
+            let aliasCounts = Dictionary(services.map { ($0.id, $0.aliases.count) }, uniquingKeysWith: { first, _ in first })
+            // 저장된 사이트나 별칭이 빠졌으면 '삭제'로 동기화하지 않는다.
+            if decoded.services.contains(where: { (aliasCounts[$0.id] ?? -1) < $0.aliases.count }) {
+                syncHealth = .damaged
+            }
             directionsEnabled = decoded.directionsEnabled
             departFromCurrentLocation = decoded.departFromCurrentLocation
-            appShortcuts = decoded.appShortcuts
+            var shortcuts = decoded.appShortcuts
+            var marker = decoded.homebrewInstalledMarker
+
+            // Auto-seed 홈브로 on migrated stores if not previously marked, preserving alias conflicts
+            if !marker {
+                let alias = "홈브로"
+                let key = AddressText.fold(alias)
+                let aliasTakenByShortcut = shortcuts.contains { AddressText.fold($0.alias) == key }
+                let aliasTakenByService = services.contains { $0.allNames.contains { AddressText.fold($0) == key } }
+                if !aliasTakenByShortcut && !aliasTakenByService {
+                    shortcuts.append(Self.defaultHomebrewShortcut())
+                }
+                marker = true
+                var updatedData = AddressSearchData()
+                updatedData.version = 2
+                updatedData.services = services
+                updatedData.directionsEnabled = directionsEnabled
+                updatedData.departFromCurrentLocation = departFromCurrentLocation
+                updatedData.appShortcuts = shortcuts
+                updatedData.homebrewInstalledMarker = true
+                _ = persist(updatedData)
+            }
+
+            appShortcuts = shortcuts
+            homebrewInstalledMarker = marker
         } catch {
             // Unreadable file: run on the defaults and leave the file alone. persist() backs it up (uniquely) before
             // the first explicit save replaces it, and refuses to save if that backup fails.
             NSLog("[HttpsDown] failed to load address-search.json")
             unreadableFilePending = true
+            syncHealth = .damaged
             loadWarning = "저장된 주소창 설정을 읽지 못해 기본값을 쓰고 있습니다. 설정을 바꾸거나 '전체 기본값 복원'을 하면 기존 파일을 별도 백업한 뒤 새로 저장합니다."
         }
     }
 
     /// Stored services → usable ones: all built-ins always exist (a bad field falls back to its default),
     /// custom ones with an invalid field are dropped, and an alias another service already took is removed.
+    /// Built-ins are checked first (they keep their names); the saved list order is then restored.
     private static func sanitized(_ stored: [AddressService]) -> [AddressService] {
         var taken = Set<String>()
         var result: [AddressService] = []
@@ -537,6 +756,7 @@ final class AddressSearchStore: ObservableObject {
             } else {
                 out.searchTemplate = fallback?.searchTemplate ?? ""
             }
+            out.recommended = s.recommended && out.canRecommend
             taken.formUnion(keys)
             return out
         }
@@ -551,7 +771,19 @@ final class AddressSearchStore: ObservableObject {
                   let c = clean(s, fallback: nil) else { continue }
             result.append(c)
         }
-        return result
+        let savedPosition = Dictionary(stored.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: { first, _ in first })
+        var ordered = result.filter { savedPosition[$0.id] != nil }
+            .sorted { savedPosition[$0.id, default: 0] < savedPosition[$1.id, default: 0] }
+        // A built-in the file does not have yet goes after the one that precedes it in the default list.
+        var previousID: String?
+        for factory in AddressServiceDefaults.all {
+            if savedPosition[factory.id] == nil, let missing = result.first(where: { $0.id == factory.id }) {
+                let index = ordered.firstIndex { $0.id == previousID }.map { $0 + 1 } ?? 0
+                ordered.insert(missing, at: index)
+            }
+            previousID = factory.id
+        }
+        return ordered
     }
 }
 
@@ -586,7 +818,7 @@ enum AddressCommand: Equatable {
     case openAI
     case openApp(AppShortcut)
     case route(RouteRequest)
-    /// Ordinary search words: the Google / 네이버 / YouTube choice.
+    /// Ordinary search words: the 추천 검색 choice.
     case pickEngine(String)
     /// Short message for the user; nothing is opened or sent anywhere.
     case invalid(String)
@@ -602,6 +834,15 @@ enum AddressCommandResolver {
     static func resolve(_ raw: String, store: AddressSearchStore) -> AddressCommand {
         let text = AddressText.normalizedInput(raw)
         if text.isEmpty { return .empty }
+
+        if TorrentMagnet.looksLikeMagnetInput(raw) {
+            switch TorrentMagnet.parse(raw) {
+            case .failure(let err):
+                return .invalid(err.message)
+            case .success:
+                return .invalid("마그넷 주소는 토렌트 다운로드로 연결됩니다.")
+            }
+        }
 
         if AddressInput.classify(text) == .url {
             if !text.contains("://"), AddressText.looksLikeAccount(text) { return .invalid(accountMessage) }
@@ -634,6 +875,10 @@ enum AddressCommandResolver {
 
         // An exact registered app alias entered by itself launches the chosen app
         if let shortcut = store.appShortcuts.first(where: { AddressText.fold($0.alias) == foldedKey }) {
+            // 다른 Mac 에서 맞춘 사이트 이름·별칭이 이 Mac 의 앱 바로가기와 겹치면 어느 쪽인지 알 수 없으므로 실행하지 않는다.
+            if let site = store.services.first(where: { $0.enabled && $0.allNames.contains { AddressText.fold($0) == foldedKey } }) {
+                return .invalid("'\(shortcut.alias)'은(는) 앱 바로가기와 사이트 '\(site.name)'에서 함께 쓰여 실행하지 않았습니다. 주소창 설정에서 한쪽 이름이나 별칭을 바꿔 주세요.")
+            }
             return .openApp(shortcut)
         }
 
@@ -1196,6 +1441,107 @@ private extension AddressRouteFlow.Phase {
     }
 }
 
+// MARK: - Site icon
+
+/// The site's own favicon from the shared bookmark icon cache; a neutral globe until (or unless) there is one.
+struct SiteFaviconView: View {
+    let homeURL: String
+    @ObservedObject private var appearanceManager = BookmarkAppearanceManager.shared
+
+    var body: some View {
+        Group {
+            if let favicon = appearanceManager.appearance(for: homeURL)?.favicon {
+                Image(nsImage: favicon).resizable().interpolation(.high).scaledToFit()
+            } else {
+                Image(systemName: "globe").foregroundStyle(.secondary)
+            }
+        }
+        .frame(width: 20, height: 20)
+        .task(id: homeURL) { appearanceManager.loadIfNeeded(for: homeURL) }
+        .accessibilityHidden(true)
+    }
+}
+
+// MARK: - Site row reordering
+
+// A row is dragged with the pointer alone (no system drag session), so nothing can leave the settings screen.
+
+/// Where the dragged row lands if the mouse button is released now.
+private struct SiteDropTarget: Equatable {
+    let rowID: String
+    let after: Bool
+}
+
+private struct SiteDrag: Equatable {
+    let id: String
+    /// Stays valid while the list scrolls under a pointer that does not move.
+    var windowPoint: CGPoint
+    /// nil = outside the list: releasing here changes nothing.
+    var target: SiteDropTarget?
+}
+
+/// Measured list geometry, all in the site list's coordinate space. A plain reference: measuring never redraws.
+@MainActor
+private final class SiteListGeometry {
+    var rows: [String: CGRect] = [:]
+    /// Fills the list, so it shares its coordinates and reaches the enclosing scroll view.
+    weak var anchor: NSView?
+
+    private static let slack: CGFloat = 24
+    private static let scrollEdge: CGFloat = 36
+    private static let scrollStep: CGFloat = 12
+
+    /// The gap nearest to `point`: above the first row whose middle is below it, otherwise after the last row.
+    func target(at point: CGPoint, order: [String]) -> SiteDropTarget? {
+        guard let anchor else { return nil }
+        let reach = anchor.bounds.insetBy(dx: -Self.slack, dy: -Self.slack)
+        let seen = anchor.visibleRect.insetBy(dx: -Self.slack, dy: -Self.slack)
+        guard reach.contains(point), seen.contains(point) else { return nil }
+        if let id = order.first(where: { rows[$0].map { point.y < $0.midY } ?? false }) {
+            return SiteDropTarget(rowID: id, after: false)
+        }
+        return order.last.map { SiteDropTarget(rowID: $0, after: true) }
+    }
+
+    /// Scrolls one step while the pointer is held at the top or bottom edge and more of the list is hidden there.
+    func autoscroll(windowPoint: CGPoint) {
+        guard let anchor else { return }
+        let point = anchor.convert(windowPoint, from: nil)
+        let visible = anchor.visibleRect
+        guard !visible.isEmpty, point.x >= -Self.slack, point.x <= anchor.bounds.maxX + Self.slack else { return }
+        let above = visible.minY + Self.scrollEdge - point.y
+        let below = point.y - (visible.maxY - Self.scrollEdge)
+        let strip: CGRect
+        if below > 0, visible.maxY < anchor.bounds.maxY - 0.5 {
+            let step = max(1, Self.scrollStep * min(1, below / Self.scrollEdge))
+            strip = CGRect(x: visible.minX, y: visible.maxY + step - 1, width: 1, height: 1)
+        } else if above > 0, visible.minY > anchor.bounds.minY + 0.5 {
+            let step = max(1, Self.scrollStep * min(1, above / Self.scrollEdge))
+            strip = CGRect(x: visible.minX, y: visible.minY - step, width: 1, height: 1)
+        } else {
+            return
+        }
+        anchor.scrollToVisible(strip)
+    }
+}
+
+private struct SiteListAnchor: NSViewRepresentable {
+    let geometry: SiteListGeometry
+
+    final class AnchorView: NSView {
+        override var isFlipped: Bool { true }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    func makeNSView(context: Context) -> AnchorView {
+        let view = AnchorView()
+        geometry.anchor = view
+        return view
+    }
+
+    func updateNSView(_ view: AnchorView, context: Context) { geometry.anchor = view }
+}
+
 // MARK: - Settings ("주소창·검색" part of the sidebar)
 
 struct AddressEditorTarget: Identifiable {
@@ -1209,8 +1555,24 @@ struct AddressSearchSettingsView: View {
     @Environment(\.bkPalette) private var palette
     @State private var editing: AddressEditorTarget?
     @State private var showingAddApp = false
+    @State private var editingShortcut: AppShortcut?
     @State private var message: String?
     @State private var confirmRestoreAll = false
+    @State private var drag: SiteDrag?
+    /// Falls back to false when the system cancels a drag without ending it.
+    @GestureState private var dragIsLive = false
+    @State private var siteList = SiteListGeometry()
+    /// A failed row change is also shown right under that row.
+    @State private var rowError: (id: String, text: String)?
+
+    private static let siteListSpace = "address-site-list"
+    private static let siteRowHeight: CGFloat = 44
+    private static let shortcutColumnWidth: CGFloat = 60
+    private static let recommendColumnWidth: CGFloat = 64
+    private static let editColumnWidth: CGFloat = 52
+    /// Wide windows keep names next to their controls; narrower ones shrink every card of this screen.
+    private static let contentMaxWidth: CGFloat = 520
+    private static let appNameMaxWidth: CGFloat = 260
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -1236,17 +1598,34 @@ struct AddressSearchSettingsView: View {
             // 2. 바로가기 사이트 (incl 사이트 추가)
             GroupBox("바로가기 사이트") {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("스위치는 이름 입력 바로가기만 켜고 끕니다. 그 외 입력의 Google·네이버·YouTube 3행 선택은 항상 나옵니다.")
+                    Text("이름 부분을 끌어 순서를 바꿉니다(추천 검색에도 적용). '바로가기'는 이름 입력, '추천 검색'은 일반 검색어 목록에 표시하며 {query} 검색 주소가 필요합니다. 직접 추가한 사이트는 '수정'에서 삭제합니다.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                    ForEach(store.services) { service in
-                        row(service)
+                        .fixedSize(horizontal: false, vertical: true)
+                    VStack(spacing: 0) {
+                        HStack(spacing: 8) {
+                            Text("사이트").frame(maxWidth: .infinity, alignment: .leading)
+                            Text("바로가기").frame(width: Self.shortcutColumnWidth)
+                            Text("추천 검색").frame(width: Self.recommendColumnWidth)
+                            Color.clear.frame(width: Self.editColumnWidth, height: 1)
+                        }
+                        .font(.caption.bold())
+                        .foregroundStyle(.secondary)
+                        .padding(.bottom, 4)
                         Divider()
+                        ForEach(store.services) { service in
+                            row(service)
+                        }
                     }
+                    .background(SiteListAnchor(geometry: siteList))
+                    .coordinateSpace(.named(Self.siteListSpace))
+                    .onChange(of: dragIsLive) { _, live in
+                        if !live { drag = nil }
+                    }
+                    .task(id: drag?.id) { await autoscrollWhileDragging() }
                     HStack {
                         Button("사이트 추가") { editing = AddressEditorTarget(serviceID: nil) }
                             .buttonStyle(.bordered)
-                        Spacer()
                         Button("기본 사이트 모두 기본값으로") { confirmRestoreAll = true }
                             .buttonStyle(.bordered)
                     }
@@ -1255,14 +1634,16 @@ struct AddressSearchSettingsView: View {
                     }
                 }
                 .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            // 3. 앱 바로가기 (incl 앱 추가)
+            // 3. 앱 바로가기 (incl 앱 추가 및 홈브로 기본 등록)
             GroupBox("앱 바로가기") {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("앱을 추가해 두고 주소창에 이름(예: 카카오톡)만 입력하면 해당 앱이 바로 실행됩니다.")
+                    Text("주소창에 이름(예: 카카오톡, 홈브로)을 입력하면 앱을 실행하고 등록한 단계(텍스트/Tab/Return)를 입력합니다.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
 
                     if store.appShortcuts.isEmpty {
                         Text("등록된 앱 바로가기가 없습니다.")
@@ -1273,36 +1654,59 @@ struct AddressSearchSettingsView: View {
                         ForEach(store.appShortcuts) { shortcut in
                             HStack(spacing: 8) {
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(shortcut.alias)
-                                        .font(.subheadline.bold())
+                                    HStack(spacing: 6) {
+                                        Text(shortcut.alias)
+                                            .font(.subheadline.bold())
+                                        if !shortcut.steps.isEmpty {
+                                            Text("\(shortcut.steps.count)단계")
+                                                .font(.caption2)
+                                                .padding(.horizontal, 4)
+                                                .padding(.vertical, 1)
+                                                .background(RoundedRectangle(cornerRadius: 4).fill(palette.surface2Color))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
                                     Text(shortcut.displayName)
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
                                 }
-                                Spacer()
+                                .frame(maxWidth: Self.appNameMaxWidth, alignment: .leading)
+                                Button("수정") {
+                                    editingShortcut = shortcut
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
                                 Button("삭제") {
                                     message = store.deleteAppShortcut(id: shortcut.id)
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
+                                Spacer(minLength: 0)
                             }
                             Divider()
                         }
                     }
 
-                    HStack {
+                    HStack(spacing: 8) {
                         Button("앱 추가") {
+                            editingShortcut = nil
                             showingAddApp = true
                         }
                         .buttonStyle(.bordered)
-                        Spacer()
+
+                        Button("홈브로 기본값 설치") {
+                            message = store.installHomebrewDefaultShortcut()
+                        }
+                        .buttonStyle(.bordered)
+                        .help("터미널 새 창에서 brew 업데이트 명령어를 입력 대기하는 '홈브로' 단축키를 설치합니다.")
                     }
                     if let message {
                         Text(message).font(.caption).foregroundColor(palette.dangerColor)
                     }
                 }
                 .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
 
             // 4. 입력 예시
@@ -1320,7 +1724,7 @@ struct AddressSearchSettingsView: View {
                     example("길찾기 부산서면", "현재 위치에서 부산서면까지")
                     example("길찾기 장항동, 부산서면", "출발지, 도착지")
                     example("카카오톡", "등록된 카카오톡 앱 바로 실행")
-                    example("그 밖의 검색어", "Google · 네이버 · YouTube 중에서 고르기")
+                    example("그 밖의 검색어", "추천 검색 목록에서 고르기")
                 }
                 .padding(8)
             }
@@ -1346,52 +1750,163 @@ struct AddressSearchSettingsView: View {
                 .padding(8)
             }
         }
+        .frame(maxWidth: Self.contentMaxWidth, alignment: .leading)
         .sheet(item: $editing) { target in
             AddressServiceEditorSheet(store: store, serviceID: target.serviceID) { editing = nil }
                 .byungkiThemed(palette)
         }
         .sheet(isPresented: $showingAddApp) {
-            AddressAppEditorSheet(store: store) {
+            AddressAppEditorSheet(store: store, shortcut: nil) {
                 showingAddApp = false
             }
             .byungkiThemed(palette)
         }
+        .sheet(item: $editingShortcut) { shortcut in
+            AddressAppEditorSheet(store: store, shortcut: shortcut) {
+                editingShortcut = nil
+            }
+            .byungkiThemed(palette)
+        }
         .confirmationDialog("기본 사이트 \(AddressServiceDefaults.all.count)개를 기본값으로 되돌릴까요?", isPresented: $confirmRestoreAll) {
-            Button("기본값으로 되돌리기") { message = store.restoreAllDefaults() }
+            Button("기본값으로 되돌리기") {
+                rowError = nil
+                message = store.restoreAllDefaults()
+            }
             Button("취소", role: .cancel) {}
         }
     }
 
+    /// Columns: draggable site identity, 바로가기, 추천 검색, 수정.
     private func row(_ service: AddressService) -> some View {
-        HStack(spacing: 8) {
-            Toggle("\(service.name) 바로가기 사용", isOn: Binding(
-                get: { service.enabled },
-                set: { message = store.setEnabled(id: service.id, $0) }))
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.small)
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    identity(service)
+                    Toggle("바로가기", isOn: Binding(
+                        get: { service.enabled },
+                        set: { report(store.setEnabled(id: service.id, $0), row: service.id) }))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .frame(width: Self.shortcutColumnWidth)
+                        .accessibilityLabel("\(service.name) 바로가기")
+                    Toggle("추천 검색", isOn: Binding(
+                        get: { service.recommended && service.canRecommend },
+                        set: { report(store.setRecommended(id: service.id, $0), row: service.id) }))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .disabled(!service.canRecommend)
+                        .frame(width: Self.recommendColumnWidth)
+                        .help(service.canRecommend ? "일반 검색어를 입력할 때 이 사이트를 검색 목록에 보여 줍니다."
+                                                   : "{query}가 들어간 검색 주소가 있어야 켤 수 있습니다. '수정'에서 입력하세요.")
+                        .accessibilityLabel("\(service.name) 추천 검색")
+                    Button("수정") { editing = AddressEditorTarget(serviceID: service.id) }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .frame(width: Self.editColumnWidth)
+                        .accessibilityLabel("\(service.name) 수정")
+                }
+                .frame(height: Self.siteRowHeight)
+                Divider()
+            }
+            .background(palette.accentColor.opacity(drag?.id == service.id ? 0.16 : 0))
+            .overlay(alignment: drag?.target?.after == true ? .bottom : .top) {
+                if drag?.target?.rowID == service.id {
+                    Capsule().fill(palette.accentColor).frame(height: 4).allowsHitTesting(false)
+                }
+            }
+            if let rowError, rowError.id == service.id {
+                Text(rowError.text).font(.caption).foregroundColor(palette.dangerColor).padding(.vertical, 2)
+            }
+        }
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(Self.siteListSpace)) } action: {
+            siteList.rows[service.id] = $0
+        }
+    }
+
+    /// Grip, favicon, name and home address: the whole area is the drag handle. The context menu moves without dragging.
+    private func identity(_ service: AddressService) -> some View {
+        let index = store.services.firstIndex { $0.id == service.id } ?? 0
+        let last = store.services.count - 1
+        return HStack(spacing: 8) {
+            Image(systemName: "line.3.horizontal")
+                .foregroundStyle(.secondary)
+                .frame(width: 16)
+                .accessibilityHidden(true)
+            SiteFaviconView(homeURL: service.homeURL)
             VStack(alignment: .leading, spacing: 2) {
-                Text(service.name).font(.subheadline.bold())
-                Text("\(URL(string: service.homeURL)?.host ?? service.homeURL) · \(service.supportsSearch ? "검색 가능" : "홈만")")
+                Text(service.name).font(.subheadline.bold()).lineLimit(1)
+                Text(verbatim: service.homeURL)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .truncationMode(.middle)
             }
-            Spacer()
-            if store.isModified(service) {
-                Button("기본값") { message = store.restoreDefault(id: service.id) }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-            }
-            Button("수정") { editing = AddressEditorTarget(serviceID: service.id) }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            if !service.isBuiltin {
-                Button("삭제") { message = store.delete(id: service.id) }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-            }
+            Spacer(minLength: 0)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        .pointerStyle(drag == nil ? .grabIdle : .grabActive)
+        .gesture(
+            DragGesture(minimumDistance: 4, coordinateSpace: .named(Self.siteListSpace))
+                .updating($dragIsLive) { _, live, _ in live = true }
+                .onChanged { dragMoved(service.id, to: $0.location) }
+                .onEnded { dragEnded(service.id, at: $0.location) }
+        )
+        .help("끌어서 순서 바꾸기 · \(service.homeURL)")
+        .contextMenu {
+            Button("맨 위로 이동") { move(service.id, toIndex: 0) }.disabled(index == 0)
+            Button("위로 이동") { move(service.id, toIndex: index - 1) }.disabled(index == 0)
+            Button("아래로 이동") { move(service.id, toIndex: index + 1) }.disabled(index >= last)
+            Button("맨 아래로 이동") { move(service.id, toIndex: last) }.disabled(index >= last)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityAction(named: "위로 이동") { move(service.id, toIndex: index - 1) }
+        .accessibilityAction(named: "아래로 이동") { move(service.id, toIndex: index + 1) }
+    }
+
+    private func dragMoved(_ id: String, to location: CGPoint) {
+        guard let anchor = siteList.anchor else { return }
+        drag = SiteDrag(id: id, windowPoint: anchor.convert(location, to: nil),
+                        target: siteList.target(at: location, order: store.services.map(\.id)))
+    }
+
+    /// The only place a drag changes the order: a release inside the list.
+    private func dragEnded(_ id: String, at location: CGPoint) {
+        drag = nil
+        if let target = siteList.target(at: location, order: store.services.map(\.id)) {
+            move(id, to: target.rowID, after: target.after)
+        }
+    }
+
+    /// Keeps the list moving and the insertion line current while the pointer rests at an edge or the wheel scrolls.
+    private func autoscrollWhileDragging() async {
+        while !Task.isCancelled, let current = drag {
+            siteList.autoscroll(windowPoint: current.windowPoint)
+            if let anchor = siteList.anchor {
+                let target = siteList.target(at: anchor.convert(current.windowPoint, from: nil),
+                                             order: store.services.map(\.id))
+                if drag?.target != target { drag?.target = target }
+            }
+            try? await Task.sleep(for: .milliseconds(16))
+        }
+    }
+
+    /// Moves a site so that it ends up at row `index`.
+    private func move(_ id: String, toIndex index: Int) {
+        guard store.services.indices.contains(index),
+              let from = store.services.firstIndex(where: { $0.id == id }), from != index else { return }
+        move(id, to: store.services[index].id, after: index > from)
+    }
+
+    private func move(_ id: String, to targetID: String, after: Bool) {
+        report(store.move(id: id, to: targetID, after: after), row: id)
+    }
+
+    private func report(_ error: String?, row id: String) {
+        message = error
+        rowError = error.map { (id: id, text: $0) }
     }
 
     private func example(_ input: String, _ result: String) -> some View {
@@ -1404,23 +1919,27 @@ struct AddressSearchSettingsView: View {
 
 struct AddressAppEditorSheet: View {
     @ObservedObject var store: AddressSearchStore
+    let shortcut: AppShortcut?
     let onClose: () -> Void
     @State private var alias = ""
     @State private var selectedAppURL: URL?
+    @State private var steps: [ShortcutStep] = []
     @State private var errorMessage: String?
     @Environment(\.bkPalette) private var palette
+
+    private var isEditing: Bool { shortcut != nil }
 
     private var appName: String? {
         selectedAppURL?.deletingPathExtension().lastPathComponent
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("앱 추가").font(.headline)
+        VStack(alignment: .leading, spacing: 14) {
+            Text(isEditing ? "앱 단축키 수정" : "앱 단축키 추가").font(.headline)
 
             VStack(alignment: .leading, spacing: 4) {
                 Text("이름(별칭)").font(.caption).foregroundStyle(.secondary)
-                TextField("예: 카카오톡", text: $alias)
+                TextField("예: 카카오톡, 홈브로", text: $alias)
                     .textFieldStyle(.roundedBorder)
             }
 
@@ -1446,6 +1965,117 @@ struct AddressAppEditorSheet: View {
                 .background(RoundedRectangle(cornerRadius: 6).fill(palette.surface2Color))
             }
 
+            // Ordered repeatable steps
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("실행 후 입력 단계 (선택)").font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Menu("단계 추가 +") {
+                        Button("텍스트 입력 추가") {
+                            steps.append(ShortcutStep(kind: .text, text: ""))
+                        }
+                        Button("Tab 키 추가") {
+                            steps.append(ShortcutStep(kind: .tab))
+                        }
+                        Button("Return(Enter) 키 추가") {
+                            steps.append(ShortcutStep(kind: .return))
+                        }
+                    }
+                    .menuStyle(.borderlessButton)
+                    .font(.caption)
+                }
+
+                if steps.isEmpty {
+                    Text("추가된 입력 단계가 없습니다. 앱만 실행됩니다.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 4)
+                } else {
+                    ScrollView {
+                        VStack(spacing: 6) {
+                            ForEach(Array(steps.enumerated()), id: \.element.id) { index, step in
+                                HStack(spacing: 6) {
+                                    Text("\(index + 1)")
+                                        .font(.caption2.monospaced())
+                                        .frame(width: 16)
+                                        .foregroundStyle(.secondary)
+
+                                    switch step.kind {
+                                    case .text:
+                                        HStack(spacing: 4) {
+                                            Text("텍스트")
+                                                .font(.caption2)
+                                                .padding(.horizontal, 4)
+                                                .padding(.vertical, 2)
+                                                .background(RoundedRectangle(cornerRadius: 4).fill(palette.surface2Color))
+                                            TextField("입력할 텍스트", text: Binding(
+                                                get: { steps[index].text },
+                                                set: { steps[index].text = $0 }
+                                            ))
+                                            .textFieldStyle(.roundedBorder)
+                                        }
+                                    case .tab:
+                                        HStack {
+                                            Text("Tab 키 입력")
+                                                .font(.caption)
+                                            Spacer()
+                                        }
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(RoundedRectangle(cornerRadius: 4).fill(palette.surface2Color))
+                                    case .return:
+                                        HStack {
+                                            Text("Return(Enter) 키 입력")
+                                                .font(.caption)
+                                            Spacer()
+                                        }
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(RoundedRectangle(cornerRadius: 4).fill(palette.surface2Color))
+                                    }
+
+                                    // Controls: Up, Down, Delete
+                                    Button {
+                                        guard index > 0 else { return }
+                                        steps.swapAt(index, index - 1)
+                                    } label: {
+                                        Image(systemName: "chevron.up")
+                                            .font(.caption2)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(index == 0)
+                                    .help("위로 이동")
+
+                                    Button {
+                                        guard index < steps.count - 1 else { return }
+                                        steps.swapAt(index, index + 1)
+                                    } label: {
+                                        Image(systemName: "chevron.down")
+                                            .font(.caption2)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(index == steps.count - 1)
+                                    .help("아래로 이동")
+
+                                    Button {
+                                        steps.remove(at: index)
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .font(.caption2)
+                                            .foregroundColor(palette.dangerColor)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("삭제")
+                                }
+                            }
+                        }
+                        .padding(4)
+                    }
+                    .frame(maxHeight: 150)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(palette.cardColor))
+                }
+            }
+
             if let error = errorMessage {
                 Text(error).font(.caption).foregroundColor(palette.dangerColor)
             }
@@ -1464,7 +2094,13 @@ struct AddressAppEditorSheet: View {
                         errorMessage = "실행할 앱을 선택해 주세요."
                         return
                     }
-                    if let err = store.addAppShortcut(alias: trimmed, appURL: appURL) {
+                    let err: String?
+                    if let existing = shortcut {
+                        err = store.updateAppShortcut(id: existing.id, alias: trimmed, appURL: appURL, steps: steps)
+                    } else {
+                        err = store.addAppShortcut(alias: trimmed, appURL: appURL, steps: steps)
+                    }
+                    if let err {
                         errorMessage = err
                     } else {
                         onClose()
@@ -1474,7 +2110,14 @@ struct AddressAppEditorSheet: View {
             }
         }
         .padding(16)
-        .frame(width: 400)
+        .frame(width: 480)
+        .onAppear {
+            if let shortcut {
+                alias = shortcut.alias
+                selectedAppURL = URL(fileURLWithPath: shortcut.appPath)
+                steps = shortcut.steps
+            }
+        }
     }
 
     private func chooseAppFile() {
@@ -1503,6 +2146,7 @@ struct AddressServiceEditorSheet: View {
     @State private var draft = AddressServiceDraft()
     @State private var loaded = false
     @State private var saveError: String?
+    @State private var confirmDelete = false
 
     private var problem: String? {
         if case .failure(let e) = AddressSearchStore.validate(draft, editing: serviceID, among: store.services, apps: store.appShortcuts) { return e.message }
@@ -1520,14 +2164,35 @@ struct AddressServiceEditorSheet: View {
                 .textFieldStyle(.roundedBorder)
             TextField("검색 주소 (선택, 검색어 자리에 {query})", text: $draft.searchTemplate)
                 .textFieldStyle(.roundedBorder)
-            Toggle("바로가기 사용", isOn: $draft.enabled)
+            Text(verbatim: "검색 결과 주소에서 검색어 자리를 {query}로 바꿔 넣으세요. 예) https://example.com/search?q={query}")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 16) {
+                Toggle("바로가기 사용", isOn: $draft.enabled)
+                Toggle("추천 검색", isOn: Binding(
+                    get: { draft.recommended && draft.canRecommend },
+                    set: { draft.recommended = $0 }))
+                    .disabled(!draft.canRecommend)
+            }
+            if !draft.canRecommend {
+                Text(verbatim: "추천 검색은 올바른 {query} 검색 주소(https://)를 입력해야 켤 수 있습니다.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if let text = saveError ?? (draft == AddressServiceDraft() ? nil : problem) {
                 Text(text).font(.caption).foregroundStyle(.httDanger)
             }
             HStack {
-                if let id = serviceID, let current = store.service(id: id), store.isModified(current) {
-                    Button("기본값으로") {
-                        if let f = AddressServiceDefaults.factory(id) { draft = AddressServiceDraft(f) }
+                if let id = serviceID, let current = store.service(id: id) {
+                    if !current.isBuiltin {
+                        Button("사이트 삭제…", role: .destructive) { confirmDelete = true }
+                    } else if store.isModified(current) {
+                        Button("이 사이트 기본값 불러오기") {
+                            if let f = AddressServiceDefaults.factory(id) { draft = AddressServiceDraft(f) }
+                        }
+                        .help("입력란을 기본값으로 채웁니다. '저장'을 눌러야 적용됩니다.")
                     }
                 }
                 Spacer()
@@ -1546,6 +2211,15 @@ struct AddressServiceEditorSheet: View {
             loaded = true
         }
         .onChange(of: draft) { _, _ in saveError = nil }
+        .confirmationDialog("이 사이트를 삭제할까요?", isPresented: $confirmDelete) {
+            Button("삭제", role: .destructive) { delete() }
+            Button("취소", role: .cancel) {}
+        }
+    }
+
+    private func delete() {
+        guard let id = serviceID else { return }
+        if let error = store.delete(id: id) { saveError = error } else { onClose() }
     }
 
     private func save() {

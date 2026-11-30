@@ -5,6 +5,8 @@ import Combine
 
 fileprivate struct SidebarDividerStyleInstaller: NSViewRepresentable {
     var onDoubleClick: () -> Void = {}
+    var preferredWidth: CGFloat?
+    var onSavedWidth: (CGFloat) -> Void = { _ in }
 
     func makeNSView(context: Context) -> StyleInspectorView {
         let view = StyleInspectorView()
@@ -13,6 +15,8 @@ fileprivate struct SidebarDividerStyleInstaller: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: StyleInspectorView, context: Context) {
+        nsView.preferredWidth = preferredWidth
+        nsView.onSavedWidth = onSavedWidth
         nsView.onDoubleClick = onDoubleClick
         nsView.scheduleInspection()
     }
@@ -22,6 +26,9 @@ fileprivate struct SidebarDividerStyleInstaller: NSViewRepresentable {
         private let grip = PlannerNativeResizeHandle()
         private var dragStartPosition: CGFloat?
         private var lastExpandedWidth: CGFloat?
+        private var wasPinned = false
+        var preferredWidth: CGFloat?
+        var onSavedWidth: (CGFloat) -> Void = { _ in }
         var onDoubleClick: () -> Void = {}
 
         override init(frame frameRect: NSRect) {
@@ -88,6 +95,7 @@ fileprivate struct SidebarDividerStyleInstaller: NSViewRepresentable {
         }
 
         private func setupGrip() {
+            grip.tracksSidebarEdge = true
             grip.onDoubleClick = { [weak self] in
                 guard let self = self else { return }
                 let split = self.observedSplit
@@ -96,7 +104,7 @@ fileprivate struct SidebarDividerStyleInstaller: NSViewRepresentable {
                     self.lastExpandedWidth = width
                 }
                 self.onDoubleClick()
-                guard !wasExpanded, let saved = self.lastExpandedWidth else { return }
+                guard !wasExpanded, let saved = self.preferredWidth ?? self.lastExpandedWidth else { return }
                 // 접힘 -> 펼침: 마지막으로 수동 선택한 펼친 너비를 복원한다.
                 for delay in [0.05, 0.2] {
                     DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
@@ -139,7 +147,10 @@ fileprivate struct SidebarDividerStyleInstaller: NSViewRepresentable {
                     split.setPosition(target, ofDividerAt: 0)
                     split.adjustSubviews()
                     let width = split.arrangedSubviews[0].frame.width
-                    if width >= 200 { self.lastExpandedWidth = width }
+                    if width >= 200 {
+                        self.lastExpandedWidth = width
+                        self.onSavedWidth(width)
+                    }
                 }
                 self.dragStartPosition = nil
                 self.updateGripFrame()
@@ -147,7 +158,7 @@ fileprivate struct SidebarDividerStyleInstaller: NSViewRepresentable {
         }
 
         private func updateGripFrame() {
-            guard let split = observedSplit, let container = split.superview else {
+            guard let split = observedSplit, let splitParent = split.superview else {
                 grip.isHidden = true
                 return
             }
@@ -156,13 +167,22 @@ fileprivate struct SidebarDividerStyleInstaller: NSViewRepresentable {
                 return
             }
             let firstPane = split.arrangedSubviews[0]
+            let pinned = firstPane.frame.width >= 200
+            grip.sidebarCursorEnabled = pinned
+            let container = pinned ? (split.window?.contentView ?? splitParent) : splitParent
+            let restoreWidth = pinned && !wasPinned ? preferredWidth : nil
+            wasPinned = pinned
+            if let restoreWidth, abs(firstPane.frame.width - restoreWidth) >= 0.5 {
+                split.setPosition(min(260, max(200, restoreWidth)), ofDividerAt: 0)
+                split.adjustSubviews()
+            }
             if firstPane.isHidden || firstPane.frame.width <= 0 || split.isSubviewCollapsed(firstPane) {
                 grip.isHidden = true
                 return
             }
             let dividerThickness = split.dividerThickness
             let dividerCenterX = firstPane.frame.maxX + (dividerThickness / 2.0)
-            let gripWidth: CGFloat = 16.0
+            let gripWidth: CGFloat = pinned ? 28 : 16
             let splitRect = NSRect(
                 x: dividerCenterX - (gripWidth / 2.0),
                 y: 0,
@@ -173,7 +193,9 @@ fileprivate struct SidebarDividerStyleInstaller: NSViewRepresentable {
             if grip.frame != parentRect {
                 grip.frame = parentRect
             }
-            container.addSubview(grip, positioned: .above, relativeTo: split)
+            if grip.superview !== container || (pinned && container.subviews.last !== grip) {
+                container.addSubview(grip, positioned: .above, relativeTo: pinned ? nil : split)
+            }
             grip.isHidden = false
         }
 
@@ -198,10 +220,19 @@ public struct MainView: View {
     @State private var actualRootWidth: CGFloat = 1120
     @State private var sidebarEdgeX: CGFloat = 0
     @State private var collapsedRailWidth: CGFloat = 60
+    @State private var expandedSidebarWidth: CGFloat = 220
     @State private var controlBarWidth: CGFloat = 0
     #if HTT_HOST
     @AppStorage("hantool.sidebar.isExpanded") private var isSidebarExpanded: Bool = true
     @State private var isSidebarHovered: Bool = false
+    @AppStorage("hantool.sidebar.preferredExpandedWidth") private var preferredSidebarWidth: Double = 0
+    @State private var dragStartWidth: CGFloat?
+    @State private var dragWidth: CGFloat?
+    private var isPreviewing: Bool { !isSidebarExpanded && (isSidebarHovered || dragStartWidth != nil) }
+    private var displaySidebarWidth: CGFloat {
+        if isSidebarExpanded { return expandedSidebarWidth }
+        return dragWidth ?? (preferredSidebarWidth > 0 ? min(260, max(200, preferredSidebarWidth)) : expandedSidebarWidth)
+    }
     private var columnVisibility: NavigationSplitViewVisibility {
         get { isSidebarExpanded ? .all : .detailOnly }
         nonmutating set {
@@ -243,20 +274,22 @@ public struct MainView: View {
         ZStack(alignment: .topLeading) {
             HSplitView {
                 if isSidebarExpanded {
-                    HierarchicalSidebarView(appModel: appModel, navModel: navModel, onRequestDownloadInput: {
-                        appModel.requestDownloadInputFocus()
-                    }, isCompact: false, isHoverPreviewing: false, onToggleSidebar: {
-                        columnVisibility = (columnVisibility == .detailOnly) ? .all : .detailOnly
-                    })
-                    .frame(minWidth: 200, idealWidth: 220, maxWidth: 260, maxHeight: .infinity)
-                    .clipped()
-                    .background(
-                        GeometryReader { geo in
-                            Color.clear
-                                .onAppear { sidebarEdgeX = geo.frame(in: .global).maxX }
-                                .onChange(of: geo.frame(in: .global).maxX) { sidebarEdgeX = $0 }
-                        }
-                    )
+                    Color.clear
+                        .frame(minWidth: 200, idealWidth: 220, maxWidth: 260, maxHeight: .infinity)
+                        .background(
+                            GeometryReader { geo in
+                                Color.clear
+                                    .onAppear {
+                                        let width = geo.size.width
+                                        if width > 0 { expandedSidebarWidth = width }
+                                        sidebarEdgeX = geo.frame(in: .global).maxX
+                                    }
+                                    .onChange(of: geo.size.width) { width in
+                                        if width > 0 { expandedSidebarWidth = width }
+                                    }
+                                    .onChange(of: geo.frame(in: .global).maxX) { sidebarEdgeX = $0 }
+                            }
+                        )
                 } else {
                     Color.clear
                         .frame(minWidth: 55, idealWidth: 60, maxWidth: 68, maxHeight: .infinity)
@@ -283,22 +316,43 @@ public struct MainView: View {
                 }
             }
 
-            if !isSidebarExpanded {
-                HierarchicalSidebarView(appModel: appModel, navModel: navModel, onRequestDownloadInput: {
-                    appModel.requestDownloadInputFocus()
-                }, isCompact: !isSidebarHovered, isHoverPreviewing: isSidebarHovered, onToggleSidebar: {
-                    columnVisibility = .all
-                })
-                .frame(width: isSidebarHovered ? 220 : (collapsedRailWidth > 0 ? collapsedRailWidth : 60))
-                .frame(maxHeight: .infinity)
-                .background(palette.cardColor)
-                .shadow(color: isSidebarHovered ? Color.black.opacity(0.18) : Color.clear, radius: 8, x: 3, y: 0)
-                .contentShape(Rectangle())
-                .onHover { hovering in
+            HierarchicalSidebarView(appModel: appModel, navModel: navModel, onRequestDownloadInput: {
+                appModel.requestDownloadInputFocus()
+            }, isCompact: !isSidebarExpanded && !isPreviewing, isHoverPreviewing: isPreviewing, contentWidth: displaySidebarWidth, onToggleSidebar: {
+                columnVisibility = (columnVisibility == .detailOnly) ? .all : .detailOnly
+            })
+            .frame(width: (isSidebarExpanded || isPreviewing) ? displaySidebarWidth : (collapsedRailWidth > 0 ? collapsedRailWidth : 60), alignment: .leading)
+            .frame(maxHeight: .infinity, alignment: .topLeading)
+            .clipped()
+            .overlay(alignment: .trailing) {
+                if isPreviewing {
+                    PlannerNativeResizeDivider(
+                        onBegan: { dragStartWidth = displaySidebarWidth },
+                        onChanged: { delta in
+                            if let start = dragStartWidth { dragWidth = min(260, max(200, start + delta)) }
+                        },
+                        onEnded: { delta in
+                            if let start = dragStartWidth { preferredSidebarWidth = min(260, max(200, start + delta)) }
+                            dragStartWidth = nil
+                            dragWidth = nil
+                        },
+                        drawsSeparator: false,
+                        tracksSidebarEdge: true
+                    )
+                    .frame(width: 20)
+                    .contentShape(Rectangle())
+                    .pointerStyle(.columnResize)
+                    .accessibilityLabel("사이드바 너비 조절")
+                }
+            }
+            .shadow(color: isPreviewing ? Color.black.opacity(0.18) : Color.clear, radius: 8, x: 3, y: 0)
+            .contentShape(Rectangle())
+            .onHover { hovering in
+                if !isSidebarExpanded {
                     isSidebarHovered = hovering
                 }
-                .zIndex(100)
             }
+            .zIndex(100)
         }
         .onDisappear {
             isSidebarHovered = false
@@ -318,6 +372,8 @@ public struct MainView: View {
         )
         .background(SidebarDividerStyleInstaller(onDoubleClick: {
             columnVisibility = (columnVisibility == .detailOnly) ? .all : .detailOnly
+        }, preferredWidth: preferredSidebarWidth > 0 ? preferredSidebarWidth : nil, onSavedWidth: { width in
+            preferredSidebarWidth = width
         }).frame(width: 0, height: 0).allowsHitTesting(false).accessibilityHidden(true))
         .modifier(HideToolbarTitle())
         .toolbar {
@@ -497,8 +553,10 @@ public struct MainView: View {
                         }
                     )
                     Divider()
-                    HeaderAddressBar(appModel: appModel)
-                    Divider()
+                    if navModel.downloadTab != .torrent {
+                        HeaderAddressBar(appModel: appModel)
+                        Divider()
+                    }
                 } else if navModel.destination == .settings {
                     HStack(spacing: 8) {
                         Button {
@@ -521,9 +579,19 @@ public struct MainView: View {
                         .buttonStyle(.plain)
                         .accessibilityLabel("작업으로 복귀")
 
-                        let ownerTitle = (navModel.settingsOwner ?? .browser).rawValue
-                        Text("\(ownerTitle) > 설정")
-                            .font(.caption.bold())
+                        let headerTitle: String = {
+                            if navModel.settingsOwner == .browser {
+                                return "브라우저 및 주소창 설정"
+                            } else if navModel.settingsOwner == .server {
+                                return "서버 현황 설정"
+                            } else if let owner = navModel.settingsOwner {
+                                return "\(owner.rawValue) 설정"
+                            } else {
+                                return "설정"
+                            }
+                        }()
+                        Text(headerTitle)
+                            .font(.subheadline.bold())
                             .foregroundColor(palette.textColor)
 
                         Spacer()
@@ -554,23 +622,89 @@ public struct MainView: View {
                         }
                     )
                     Divider()
-                } else if navModel.destination == .macManagement || navModel.destination == .usbDrives {
-                    MacManagementHeaderView(
-                        activeChild: Binding(
-                            get: { navModel.destination == .usbDrives ? "cleanUSB" : navModel.activeMacManagementChild },
-                            set: { navModel.activeMacManagementChild = $0 }
-                        ),
-                        onSelectChild: { childID in
-                            navModel.selectMacManagementChild(childID, selectTool: selectTool)
-                        },
-                        onOpenMacSettings: {
+                } else if navModel.destination == .macManagement {
+                    HStack(alignment: .center, spacing: 16) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Mac 관리")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundColor(palette.textColor)
+                            Text("시스템 상태 확인 및 개발 캐시 정리를 수행합니다.")
+                                .font(.system(size: 11))
+                                .foregroundColor(palette.mutedColor)
+                        }
+
+                        Spacer()
+
+                        Button("Mac 관리 설정") {
                             navModel.selectSettingsTab(.macSettings, appModel: appModel, selectTool: selectTool, clearTool: clearHostedTool)
                         }
-                    )
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(height: BrowserView.headerHeight)
+                    .background(palette.cardColor)
+                    Divider()
+                } else if navModel.destination == .usbDrives {
+                    HStack(alignment: .center, spacing: 16) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("USB 드라이브")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundColor(palette.textColor)
+                            Text("외장 USB 볼륨 검색, 정크 파일 정리 및 안전 추출을 수행합니다.")
+                                .font(.system(size: 11))
+                                .foregroundColor(palette.mutedColor)
+                        }
+
+                        Spacer()
+
+                        Button("Mac 관리 설정") {
+                            navModel.selectSettingsTab(.macSettings, appModel: appModel, selectTool: selectTool, clearTool: clearHostedTool)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(height: BrowserView.headerHeight)
+                    .background(palette.cardColor)
+                    Divider()
+                } else if navModel.destination == .clipboardHistory {
+                    HStack(alignment: .center, spacing: 16) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("클립보드")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundColor(palette.textColor)
+                            Text("복사한 텍스트와 이미지를 로컬에 안전하게 보관하고 관리합니다.")
+                                .font(.system(size: 11))
+                                .foregroundColor(palette.mutedColor)
+                        }
+
+                        Spacer()
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(height: BrowserView.headerHeight)
+                    .background(palette.cardColor)
+                    Divider()
+                } else if navModel.destination == .help {
+                    HStack(alignment: .center, spacing: 16) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("사용 안내")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundColor(palette.textColor)
+                            Text("작업별 핵심 단계와 단축키, 안전 수칙을 확인합니다.")
+                                .font(.system(size: 11))
+                                .foregroundColor(palette.mutedColor)
+                        }
+
+                        Spacer()
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(height: BrowserView.headerHeight)
+                    .background(palette.cardColor)
                     Divider()
                 }
 
-                if let feedback = appModel.dropFeedback {
+                if let feedback = appModel.dropFeedback, navModel.destination == .browser || navModel.destination == .downloads {
                     HStack(spacing: 8) {
                         Image(systemName: "info.circle.fill")
                             .foregroundColor(palette.accentColor)
@@ -617,6 +751,9 @@ public struct MainView: View {
                         .opacity(isBrowserActive ? 1 : 0)
                         .allowsHitTesting(isBrowserActive)
                         .accessibilityHidden(!isBrowserActive)
+                        // 이 보기는 다른 화면 뒤에도 남아 있으므로, 실제로 보일 때만 알린다(첫 화면은 라운지).
+                        .onAppear { if isBrowserActive { appModel.browserScreenDidAppear() } }
+                        .onChange(of: isBrowserActive) { active in if active { appModel.browserScreenDidAppear() } }
 
                     let isSawActive = navModel.destination == .planner && hostedToolID == nil
                     if hasOpenedSAW || navModel.destination == .planner {
@@ -630,18 +767,19 @@ public struct MainView: View {
                     }
 
                     let isAIActive = navModel.destination == .settings && navModel.settingsTab == .aiConnections && hostedToolID == nil
-                    AIServiceSettingsView(appModel: appModel)
+                    AIServiceSettingsView(appModel: appModel, isActive: isAIActive)
                         .frame(width: max(proxy.size.width, 1), alignment: .topLeading)
                         .opacity(isAIActive ? 1 : 0)
                         .allowsHitTesting(isAIActive)
                         .accessibilityHidden(!isAIActive)
-
                     let isDownloadsActive = navModel.destination == .downloads && hostedToolID == nil
                     Group {
                         if navModel.downloadTab == .queue {
                             QueueListView(appModel: appModel)
-                        } else {
+                        } else if navModel.downloadTab == .history {
                             HistoryListView(appModel: appModel)
+                        } else if navModel.downloadTab == .torrent {
+                            TorrentPeerDownloadFlowView(appModel: appModel, isEmbedded: true)
                         }
                     }
                     .frame(width: max(proxy.size.width, 1), alignment: .topLeading)
@@ -651,11 +789,17 @@ public struct MainView: View {
 
                     let currentSettingsOwner = navModel.settingsOwner ?? .browser
                     let isWebSettingsActive = navModel.destination == .settings && (currentSettingsOwner == .browser || navModel.settingsTab == .webSettings) && hostedToolID == nil
-                    SettingsView(appModel: appModel, owner: .browser, browserPane: navModel.browserSettingsPane)
-                        .frame(width: max(proxy.size.width, 1), alignment: .topLeading)
-                        .opacity(isWebSettingsActive ? 1 : 0)
-                        .allowsHitTesting(isWebSettingsActive)
-                        .accessibilityHidden(!isWebSettingsActive)
+                    Group {
+                        if isWebSettingsActive && navModel.browserSettingsPane == .history {
+                            VisitHistoryView(appModel: appModel, navModel: navModel, store: appModel.visitHistory)
+                        } else {
+                            SettingsView(appModel: appModel, owner: .browser, browserPane: navModel.browserSettingsPane)
+                        }
+                    }
+                    .frame(width: max(proxy.size.width, 1), alignment: .topLeading)
+                    .opacity(isWebSettingsActive ? 1 : 0)
+                    .allowsHitTesting(isWebSettingsActive)
+                    .accessibilityHidden(!isWebSettingsActive)
 
                     let isDownloadSettingsActive = navModel.destination == .settings && (currentSettingsOwner == .downloads || navModel.settingsTab == .downloadSettings) && hostedToolID == nil
                     SettingsView(appModel: appModel, owner: .downloads)
@@ -922,6 +1066,7 @@ struct CompactSidebarRail: View {
     var expand: () -> Void
     var onRevealProject: (() -> Void)? = nil
     @Environment(\.bkPalette) private var palette
+    @ObservedObject private var torrentSession = TorrentPeerDownloadSession.shared
 
     #if HTT_HOST
     @ObservedObject private var hostExport = HTDHostExport.shared
@@ -943,6 +1088,34 @@ struct CompactSidebarRail: View {
 
     private var activeQueueCount: Int {
         appModel.jobs.filter { !$0.state.isTerminal || $0.state == .interrupted || $0.state == .selectionChanged }.count
+    }
+
+    private var isNativeDownloadLive: Bool {
+        appModel.jobs.contains { $0.state.isActive }
+    }
+
+    private var isTorrentLive: Bool {
+        torrentSession.tasks.contains { $0.state == .running }
+    }
+
+    private var downloadsAggregateProgress: SidebarProgressState {
+        SidebarProgressCalculator.calculateAggregate(jobs: appModel.jobs, torrentTasks: torrentSession.tasks)
+    }
+
+    private var plannerProgress: SidebarProgressState {
+        isPlannerLive ? .indeterminate : .idle
+    }
+
+    private var isPlannerLive: Bool {
+        appModel.sawWorkspace.store.projects.contains { proj in
+            guard !proj.archived else { return false }
+            guard let sess = appModel.sawWorkspace.existingSession(for: proj.id) else { return false }
+            return sess.runStatus == "running" || sess.runStatus == "userControl"
+        }
+    }
+
+    private var isDownloadsAggregateLive: Bool {
+        isNativeDownloadLive || isTorrentLive
     }
 
     var body: some View {
@@ -987,6 +1160,15 @@ struct CompactSidebarRail: View {
     @ViewBuilder
     private func railButton(_ dest: MainNavDestination) -> some View {
         let isSelected = navModel.destination == dest
+        let iconColor: Color = isSelected ? palette.accentColor : palette.textColor.opacity(0.8)
+        let rowProgress: SidebarProgressState = {
+            switch dest {
+            case .downloads: return downloadsAggregateProgress
+            case .planner: return plannerProgress
+            default: return .idle
+            }
+        }()
+
         Button {
             navModel.navigateTo(
                 destination: dest,
@@ -997,13 +1179,14 @@ struct CompactSidebarRail: View {
         } label: {
             Image(systemName: dest.iconName)
                 .font(.system(size: 16))
-                .foregroundColor(isSelected ? palette.accentColor : palette.textColor.opacity(0.8))
-                .frame(width: 40, height: 36)
+                .foregroundColor(iconColor)
+                .frame(width: 40, height: 36, alignment: .center)
                 .contentShape(Rectangle())
                 .background(
                     RoundedRectangle(cornerRadius: 8)
                         .fill(isSelected ? palette.accentSoftColor : Color.clear)
                 )
+                .sidebarRowProgress(rowProgress, horizontalInset: 4)
                 .overlay(alignment: .topTrailing) {
                     if dest == .downloads && activeQueueCount > 0 {
                         Text("\(activeQueueCount)")
@@ -1017,6 +1200,7 @@ struct CompactSidebarRail: View {
         .buttonStyle(.plain)
         .help(dest == .downloads && activeQueueCount > 0 ? "다운로드 (\(activeQueueCount)개 진행 중)" : dest.rawValue)
         .accessibilityLabel(dest == .downloads && activeQueueCount > 0 ? "\(dest.rawValue), 진행 중 \(activeQueueCount)개" : dest.rawValue)
+        .accessibilityValue(rowProgress.accessibilityDescription)
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
     }
 }
@@ -1352,7 +1536,7 @@ struct BrowserPopupSwitch: View {
             .padding(.horizontal, 8)
             .frame(height: 26)
             .background(Capsule().fill(palette.surfaceColor))
-            .help("현재 도메인에만 적용되며 새로고침 후 반영됩니다.")
+            .help("현재 사이트의 팝업을 허용합니다. 끄면 팝업을 열 때 물어봅니다.")
         }
     }
 }
@@ -1435,11 +1619,15 @@ struct AIPanelSwitch: View {
                     Label("설정", systemImage: "gearshape")
                 }
             } label: {
-                Text("비서").fixedSize()
-                    .font(.caption.bold())
-                    .foregroundColor(palette.textColor)
+                HStack(spacing: 3) {
+                    Text("비서").fixedSize().font(.caption.bold())
+                    Image(systemName: "chevron.down").font(.caption2.bold())
+                }
+                .foregroundColor(palette.textColor)
             }
-            .menuStyle(.borderlessButton)
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
             .fixedSize()
             .help("기본 AI 서비스 빠른 선택 (\(selectedName))")
             .accessibilityLabel("기본 AI 서비스 빠른 선택 메뉴 (\(selectedName))")
@@ -2430,15 +2618,17 @@ struct HistoryCardView: View {
                 }
                 .buttonStyle(.bordered)
 
-                Button("주소 복사") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(job.sourceURL, forType: .string)
-                    appModel.alertMessage = job.urlWasRedacted
-                        ? "보안을 위해 일부가 제거된 주소가 복사되었습니다. 원래 주소와 다를 수 있습니다."
-                        : "원본 주소가 클립보드에 복사되었습니다."
-                    appModel.showingAlert = true
+                if !job.sourceURL.hasPrefix("torrent://") {
+                    Button("주소 복사") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(job.sourceURL, forType: .string)
+                        appModel.alertMessage = job.urlWasRedacted
+                            ? "보안을 위해 일부가 제거된 주소가 복사되었습니다. 원래 주소와 다를 수 있습니다."
+                            : "원본 주소가 클립보드에 복사되었습니다."
+                        appModel.showingAlert = true
+                    }
+                    .buttonStyle(.bordered)
                 }
-                .buttonStyle(.bordered)
 
                 Button("로그 저장") {
                     appModel.exportDiagnostics(jobId: job.id)
@@ -2494,27 +2684,52 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 20) {
                 switch owner {
                 case .browser:
-                    switch browserPane {
-                    case .address:
-                        AddressSearchSettingsView(store: appModel.preferences.addressSearch)
-                    case .general:
-                    // Section 2: Connection assist
-                    ConnectionSettingsSection(appModel: appModel, connection: appModel.connection)
+                    VStack(alignment: .leading, spacing: 16) {
+                        if let sync = appModel.profileSync {
+                            ProfileSyncSettingsSection(appModel: appModel, coordinator: sync.coordinator)
+                        }
 
-                    // Section 3: Login session
-                    LoginSettingsSection(appModel: appModel, session: appModel.session)
+                        // Section: 주소창 명령 (Directly reachable & clearly labeled)
+                        GroupBox("주소창 명령") {
+                            VStack(alignment: .leading, spacing: 12) {
+                                Text("주소창 검색 엔진, 길찾기 설정, 앱 바로가기 및 사이트 바로가기를 관리합니다.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                AddressSearchSettingsView(store: appModel.preferences.addressSearch)
+                            }
+                            .padding(8)
+                        }
 
-                    // Section 3a: Cache cleanup
-                    CacheSettingsSection(appModel: appModel)
+                        // Section: 브라우저 설정 (Directly reachable & clearly labeled)
+                        GroupBox("브라우저 설정") {
+                            VStack(alignment: .leading, spacing: 16) {
+                                // Connection assist
+                                ConnectionSettingsSection(appModel: appModel, connection: appModel.connection)
 
-                    // Section 3b: Popups & Redirection
-                    PopupSitePermissionsSection()
+                                Divider()
 
-                    #if HTT_HOST
-                    if let hostedSettings = HTDHostExport.shared.hostedFeatureSettings?("browser") {
-                        hostedSettings
-                    }
-                    #endif
+                                // Login session
+                                LoginSettingsSection(appModel: appModel, session: appModel.session)
+
+                                Divider()
+
+                                // Cache cleanup
+                                CacheSettingsSection(appModel: appModel)
+
+                                Divider()
+
+                                // Popups & Redirection
+                                PopupSitePermissionsSection()
+
+                                #if HTT_HOST
+                                if let hostedSettings = HTDHostExport.shared.hostedFeatureSettings?("browser") {
+                                    Divider()
+                                    hostedSettings
+                                }
+                                #endif
+                            }
+                            .padding(8)
+                        }
                     }
 
                 case .downloads:
@@ -2829,7 +3044,7 @@ struct PopupSitePermissionsSection: View {
     var body: some View {
         GroupBox("팝업 및 리디렉션") {
             VStack(alignment: .leading, spacing: 10) {
-                Text("사용자가 클릭하지 않아도 창을 자동으로 띄우는(window.open) 사이트를 관리합니다. 사용자가 직접 클릭한 링크나 버튼은 허용 목록과 관계없이 언제나 정상 작동합니다.")
+                Text("한브라에서 팝업을 바로 열 수 있는 사이트를 관리합니다. 허용하지 않은 사이트는 창을 열기 전에 물어봅니다.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

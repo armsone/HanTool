@@ -63,6 +63,7 @@ final class UpdaterManager: NSObject, SPUUpdaterDelegate {
     private(set) var hasPendingInstall = false
 
     private var pendingInstall: (() -> Void)?
+    private var relaunchRequested = false
     private var terminationObserver: NSObjectProtocol?
 
     /// 업데이트 설치 전에 HTT 안의 브라우저가 실행 중이면, 받는 중인 파일을 잃지 않도록
@@ -117,6 +118,17 @@ final class UpdaterManager: NSObject, SPUUpdaterDelegate {
 
     nonisolated func updater(_ updater: SPUUpdater, willInstallUpdate item: SUAppcastItem) {
         MainActor.assumeIsolated { hasPendingInstall = true }
+    }
+
+    /// Sparkle이 '설치 후 재실행'을 위해 종료를 요청하기 직전에 호출한다.
+    nonisolated func updaterWillRelaunchApplication(_ updater: SPUUpdater) {
+        MainActor.assumeIsolated { relaunchRequested = true }
+    }
+
+    /// 방금 받은 종료 요청이 업데이트 재실행용인지 한 번만 확인한다.
+    func consumeRelaunchRequest() -> Bool {
+        defer { relaunchRequested = false }
+        return relaunchRequested
     }
 
     private func finishPostponedInstall() {

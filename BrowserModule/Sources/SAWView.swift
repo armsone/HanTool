@@ -276,7 +276,13 @@ final class PlannerNativeResizeHandle: NSView {
     var onEnded: ((CGFloat) -> Void)?
     var onDoubleClick: (() -> Void)?
 
+    var drawsSeparator = true
+    var tracksSidebarEdge = false
+    var sidebarCursorEnabled = true
+    private var sidebarCursorMonitor: Any?
+    private weak var cursorOwnerWindow: NSWindow?
     private var startWindowX: CGFloat?
+    private var resizeTrackingArea: NSTrackingArea?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -301,6 +307,113 @@ final class PlannerNativeResizeHandle: NSView {
         addCursorRect(bounds, cursor: .resizeLeftRight)
     }
 
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if let sidebarCursorMonitor { NSEvent.removeMonitor(sidebarCursorMonitor) }
+        sidebarCursorMonitor = nil
+        releaseSidebarCursor()
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        installResizeTrackingArea()
+        guard tracksSidebarEdge, window != nil else { return }
+        sidebarCursorMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .cursorUpdate, .leftMouseDragged, .leftMouseUp]) { [weak self] event in
+            guard let self, let window = self.window else { return event }
+            guard event.window === window else {
+                self.releaseSidebarCursor()
+                return event
+            }
+            let point = self.convert(event.locationInWindow, from: nil)
+            guard self.sidebarCursorEnabled else { self.releaseSidebarCursor(); return event }
+            let overEdge = !self.isHiddenOrHasHiddenAncestor && self.bounds.contains(point)
+            if overEdge {
+                if self.cursorOwnerWindow == nil {
+                    window.disableCursorRects()
+                    self.cursorOwnerWindow = window
+                }
+                NSCursor.columnResize.set()
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, let window = self.cursorOwnerWindow,
+                          self.bounds.contains(self.convert(window.mouseLocationOutsideOfEventStream, from: nil)) else { return }
+                    NSCursor.columnResize.set()
+                }
+            } else {
+                self.releaseSidebarCursor()
+                // 고정 방식이 바뀌며 새 핸들이 생기면 이전 핸들의 커서가 남을 수 있다.
+                // 메뉴 안쪽은 일반 화살표로 복구하고 웹 콘텐츠 위의 커서는 WebKit에 맡긴다.
+                if point.x < self.bounds.minX, point.y >= self.bounds.minY, point.y < self.bounds.maxY {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, let window = self.window, !self.isHiddenOrHasHiddenAncestor else { return }
+                        let position = window.mouseLocationOutsideOfEventStream
+                        let local = self.convert(position, from: nil)
+                        if position.x >= 0, local.x < self.bounds.minX,
+                           local.y >= self.bounds.minY, local.y < self.bounds.maxY {
+                            NSCursor.arrow.set()
+                        }
+                    }
+                }
+            }
+            return event
+        }
+    }
+
+    private func releaseSidebarCursor() {
+        guard let window = cursorOwnerWindow else { return }
+        cursorOwnerWindow = nil
+        window.enableCursorRects()
+        window.invalidateCursorRects(for: self)
+        NSCursor.arrow.set()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        releaseSidebarCursor()
+        super.mouseExited(with: event)
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        installResizeTrackingArea()
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        installResizeTrackingArea()
+    }
+
+    private func installResizeTrackingArea() {
+        let rect = bounds
+        if window != nil, !rect.isEmpty, resizeTrackingArea?.rect == rect { return }
+        if let old = resizeTrackingArea { removeTrackingArea(old) }
+        resizeTrackingArea = nil
+        guard window != nil, !rect.isEmpty else { return }
+        let area = NSTrackingArea(rect: rect,
+                                  options: [.cursorUpdate, .mouseEnteredAndExited, .mouseMoved, .activeAlways],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area)
+        resizeTrackingArea = area
+        window?.invalidateCursorRects(for: self)
+    }
+
+    private func ownsPointer(at location: NSPoint) -> Bool {
+        guard let root = window?.contentView, !isHiddenOrHasHiddenAncestor else { return false }
+        return root.hitTest(root.convert(location, from: nil)) === self
+    }
+
+    private func updateResizeCursor(for event: NSEvent) {
+        guard bounds.contains(convert(event.locationInWindow, from: nil)), ownsPointer(at: event.locationInWindow) else { return }
+        NSCursor.resizeLeftRight.set()
+        // SwiftUI와 WebKit이 같은 이동 이벤트의 뒤에서 커서를 바꾸어도 경계 위에서는 조절 커서가 남는다.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let window = self.window, self.ownsPointer(at: window.mouseLocationOutsideOfEventStream) else { return }
+            NSCursor.resizeLeftRight.set()
+        }
+    }
+
+    override func cursorUpdate(with event: NSEvent) { updateResizeCursor(for: event) }
+    override func mouseEntered(with event: NSEvent) { updateResizeCursor(for: event) }
+    override func mouseMoved(with event: NSEvent) { updateResizeCursor(for: event) }
+
     override var isOpaque: Bool { false }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -308,6 +421,7 @@ final class PlannerNativeResizeHandle: NSView {
         // native backing surface explicitly when SwiftUI recomposites it.
         NSColor.clear.setFill()
         dirtyRect.fill(using: .copy)
+        guard drawsSeparator else { return }
         NSColor.htt(HTTThemeSnapshot.app.line2).setFill()
         let separatorWidth: CGFloat = 1.0
         let separatorRect = NSRect(
@@ -326,6 +440,7 @@ final class PlannerNativeResizeHandle: NSView {
             return
         }
         startWindowX = event.locationInWindow.x
+        NSCursor.resizeLeftRight.set()
         onBegan?()
     }
 
@@ -333,6 +448,7 @@ final class PlannerNativeResizeHandle: NSView {
         guard let startX = startWindowX else { return }
         let delta = event.locationInWindow.x - startX
         onChanged?(delta)
+        NSCursor.resizeLeftRight.set()
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -340,6 +456,10 @@ final class PlannerNativeResizeHandle: NSView {
         let delta = event.locationInWindow.x - startX
         startWindowX = nil
         onEnded?(delta)
+        if !bounds.intersection(visibleRect).contains(convert(event.locationInWindow, from: nil)) {
+            NSCursor.arrow.set()
+        }
+        window?.invalidateCursorRects(for: self)
     }
 }
 
@@ -348,11 +468,20 @@ struct PlannerNativeResizeDivider: NSViewRepresentable {
     var onChanged: (CGFloat) -> Void
     var onEnded: (CGFloat) -> Void
 
+    var drawsSeparator = true
+    var tracksSidebarEdge = false
+    var accessibilityName: String? = nil
+    var onDoubleClick: (() -> Void)? = nil
+
     func makeNSView(context: Context) -> PlannerNativeResizeHandle {
         let view = PlannerNativeResizeHandle(frame: .zero)
+        if let accessibilityName { view.setAccessibilityLabel(accessibilityName) }
+        view.drawsSeparator = drawsSeparator
+        view.tracksSidebarEdge = tracksSidebarEdge
         view.onBegan = onBegan
         view.onChanged = onChanged
         view.onEnded = onEnded
+        view.onDoubleClick = onDoubleClick
         return view
     }
 
@@ -360,6 +489,7 @@ struct PlannerNativeResizeDivider: NSViewRepresentable {
         nsView.onBegan = onBegan
         nsView.onChanged = onChanged
         nsView.onEnded = onEnded
+        nsView.onDoubleClick = onDoubleClick
     }
 }
 
@@ -615,22 +745,29 @@ struct SAWView: View {
 
     private var headerView: some View {
         HStack(spacing: 12) {
+            Text("플래너")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundColor(palette.textColor)
+
             Button {
                 isProjectPickerPresented.toggle()
             } label: {
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     SAWTelescopeIcon()
-                        .frame(width: 20, height: 20)
+                        .frame(width: 16, height: 16)
 
-                    Text(workspace.selectedProject.map { sawDisplayProjectTitle($0) } ?? "플래너")
-                        .font(.system(size: 16, weight: .bold))
+                    Text(workspace.selectedProject.map { sawDisplayProjectTitle($0) } ?? "프로젝트 선택")
+                        .font(.system(size: 13, weight: .semibold))
                         .foregroundColor(palette.textColor)
                         .lineLimit(1)
 
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 10, weight: .semibold))
                         .foregroundColor(palette.textColor.opacity(0.7))
                 }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(RoundedRectangle(cornerRadius: 6).fill(palette.surface2Color))
             }
             .buttonStyle(.plain)
             .help("프로젝트 목록")
@@ -654,8 +791,8 @@ struct SAWView: View {
             .help(isTaskPanelFolded ? "플래너 펼치기" : "플래너 접기")
             .accessibilityLabel(isTaskPanelFolded ? "플래너 펼치기" : "플래너 접기")
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 16)
+        .frame(height: 44)
         .background(palette.cardColor)
     }
 
@@ -2295,8 +2432,9 @@ struct SAWComposerView: View {
 
 // MARK: - Native Text Editor Helper
 
+/// 라운지의 한마디·답글 입력도 함께 쓴다(Return 보내기, Shift+Return 줄바꿈, 조합 중인 글자는 보내지 않음).
 @MainActor
-private struct SAWNativeTextEditor: NSViewRepresentable {
+struct SAWNativeTextEditor: NSViewRepresentable {
     @Binding var text: String
     @Binding var isFocused: Bool
     @Binding var calculatedHeight: CGFloat
@@ -2452,7 +2590,7 @@ private struct SAWNativeTextEditor: NSViewRepresentable {
 }
 
 @MainActor
-private final class SAWAutoHeightScrollView: NSScrollView {
+final class SAWAutoHeightScrollView: NSScrollView {
     var onWidthChange: (() -> Void)?
     private var lastObservedWidth: CGFloat = 0
 
@@ -2467,7 +2605,7 @@ private final class SAWAutoHeightScrollView: NSScrollView {
 }
 
 @MainActor
-private final class SAWNativeTextView: NSTextView {
+final class SAWNativeTextView: NSTextView {
     weak var coordinator: SAWNativeTextEditor.Coordinator?
     var onSubmit: (() -> Void)?
     var canSubmit: (() -> Bool)?

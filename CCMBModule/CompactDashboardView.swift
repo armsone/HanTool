@@ -654,6 +654,7 @@ final class CompactGeminiCardView: CompactAccountCardBaseView {
         divider.layer?.backgroundColor = CCMBDashPalette.divider.cgColor
 
         quotaBar.tint = color
+        plotView.marksOnlyPositive = true
         [sessionColumn, divider, weekColumn, quotaBar].forEach(addSubview)
     }
 

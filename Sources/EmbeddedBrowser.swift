@@ -28,6 +28,14 @@ public enum EmbeddedBrowser {
         MailWindowCoordinator.shared.openBrowserMain(urls: validURLs)
     }
 
+    /// '비서 열기'. 브라우저 창을 전면으로 가져오고 비서 입력창에 포커스한다.
+    public static func openAssistant() {
+        guard UnifiedBrowserManager.shared.ensureReady() else {
+            return
+        }
+        MailWindowCoordinator.shared.openBrowserAssistant()
+    }
+
     /// 실행 인자(argv0 제외)에 지원하지 않는 비공개 플래그가 있는지 확인.
     private static func hasUnsupportedPrivateFlag(_ arguments: [String]) -> Bool {
         let flags: Set<String> = ["--private", "-private", "--inprivate"]

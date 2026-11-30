@@ -305,6 +305,7 @@ public struct JobRecord: Identifiable, Codable {
     /// (including a route the tab merely inherited). Optional additive key: older files simply lack it. A job only
     /// runs while this equals the app's global route; it is never recomputed and no other store's cookies are used.
     public var sourceRoute: String?
+    public var originStoreIsAlternate: Bool?
     /// Runtime only (never persisted): Referer of the page the candidate was found on, sent with this job's requests.
     public var pageReferer: String?
     /// Hostnames only (validated by `DiagSanitize.host`) of the browser's top page and of the chosen embedded frame, for
@@ -343,7 +344,7 @@ public struct JobRecord: Identifiable, Codable {
         case pendingDownload, pendingPublish, runMode
         case progressPercent, downloadedBytes, totalBytes, speed, eta, phase
         case destinationFolder, workDirectory, publishedMediaPath, publishedSubtitlePaths, manifest, createdAt, updatedAt
-        case isLive, liveStatus, recordLimitSeconds, useLoginSession, loginSite, fromBrowser, pageHost, frameHost, sourceRoute
+        case isLive, liveStatus, recordLimitSeconds, useLoginSession, loginSite, fromBrowser, pageHost, frameHost, sourceRoute, originStoreIsAlternate
         case retryPageURL, browserPageReference
         case filePartDirectory, filePartFile, filePartFinished
     }
@@ -391,6 +392,7 @@ public struct JobRecord: Identifiable, Codable {
         loginSite = try c.decodeIfPresent(String.self, forKey: .loginSite)
         fromBrowser = try c.decodeIfPresent(Bool.self, forKey: .fromBrowser) ?? false
         sourceRoute = try c.decodeIfPresent(String.self, forKey: .sourceRoute)
+        originStoreIsAlternate = try c.decodeIfPresent(Bool.self, forKey: .originStoreIsAlternate)
         pageHost = DiagSanitize.host(try c.decodeIfPresent(String.self, forKey: .pageHost))
         frameHost = DiagSanitize.host(try c.decodeIfPresent(String.self, forKey: .frameHost))
         let decodedRetry = try c.decodeIfPresent(String.self, forKey: .retryPageURL)
@@ -457,6 +459,7 @@ public struct JobRecord: Identifiable, Codable {
         try c.encodeIfPresent(loginSite, forKey: .loginSite)
         try c.encode(fromBrowser, forKey: .fromBrowser)
         try c.encodeIfPresent(sourceRoute, forKey: .sourceRoute)
+        try c.encodeIfPresent(originStoreIsAlternate, forKey: .originStoreIsAlternate)
         try c.encodeIfPresent(DiagSanitize.host(pageHost), forKey: .pageHost)
         try c.encodeIfPresent(DiagSanitize.host(frameHost), forKey: .frameHost)
         if let ref = retryPageURL,

@@ -2,7 +2,13 @@ import AppKit
 import ApplicationServices
 import Combine
 
-/// HTD 브라우저를 두 번 눌러 호출하는 보조키 종류.
+/// 단축키로 호출할 대상 기능 (한브라 / 비서)
+enum BrowserDoubleTapAction {
+    case browser
+    case assistant
+}
+
+/// 단축키 보조키 종류 (Command 두 번 / Shift 두 번 / 사용 안 함)
 enum BrowserDoubleTapModifier: String, CaseIterable, Identifiable {
     case off = "off"
     case command = "command"
@@ -22,23 +28,44 @@ enum BrowserDoubleTapModifier: String, CaseIterable, Identifiable {
     }
 }
 
-/// HTD 브라우저 호출용 전역 보조키 2회 연속 탭 제스처 감지기.
-/// - 기본값은 Command 두 번(왼쪽 또는 오른쪽 단독), Shift 두 번으로 변경 가능.
-/// - 기존 ⇧⌃⌥⌘B 조합 단축키를 건드리지 않으며 손쉬운 사용 권한 우회나 강제 요청을 하지 않음.
-/// - NSEvent local/global .flagsChanged 및 .keyDown, .leftMouseDown 등을 감시하여 순수한 보조키 더블탭만 인식.
+/// 한브라 및 비서 호출용 전역 보조키 2회 연속 탭 제스처 감지기.
+/// - 한브라 / 비서 각각 Command 두 번, Shift 두 번 또는 사용 안 함 선택 가능.
+/// - 기존 단일 설정(BrowserDoubleTapModifier)에서 양쪽 모두 같은 기존 값으로 기본 설정.
+/// - 달리 지정하면 반복해도 항상 지정 기능만 열고 주소줄 또는 비서 명령 입력에 포커스.
+/// - 같은 키면 첫 호출은 항상 주소줄, 다음 호출은 비서, 다음은 주소줄 순환.
+/// - 숨김·다른 앱에서도 창을 열고 정확한 입력을 준비. 한브라 전용 키는 브라우저가 앞에 보일 때 라운지와 번갈아 보임.
+/// - 비지정 키/혼합/단축조합 오작동 방지.
 @MainActor
 final class BrowserDoubleTapShortcut: ObservableObject {
     static let shared = BrowserDoubleTapShortcut()
 
-    private let userDefaultsKey = "BrowserDoubleTapModifier"
+    private let legacyUserDefaultsKey = "BrowserDoubleTapModifier"
+    private let browserUserDefaultsKey = "BrowserDoubleTapBrowserModifier"
+    private let assistantUserDefaultsKey = "BrowserDoubleTapAssistantModifier"
+
     private let maxTapDuration: TimeInterval = 0.35
     private let maxTapInterval: TimeInterval = 0.35
 
-    @Published var selectedModifier: BrowserDoubleTapModifier {
+    @Published var browserModifier: BrowserDoubleTapModifier {
         didSet {
-            UserDefaults.standard.set(selectedModifier.rawValue, forKey: userDefaultsKey)
+            UserDefaults.standard.set(browserModifier.rawValue, forKey: browserUserDefaultsKey)
             resetGesture()
+            cycleState = .browserNext
         }
+    }
+
+    @Published var assistantModifier: BrowserDoubleTapModifier {
+        didSet {
+            UserDefaults.standard.set(assistantModifier.rawValue, forKey: assistantUserDefaultsKey)
+            resetGesture()
+            cycleState = .browserNext
+        }
+    }
+
+    /// 레거시 호환용 연산 프로퍼티
+    var selectedModifier: BrowserDoubleTapModifier {
+        get { browserModifier }
+        set { browserModifier = newValue }
     }
 
     @Published private(set) var isAccessibilityTrusted: Bool = false
@@ -55,18 +82,35 @@ final class BrowserDoubleTapShortcut: ObservableObject {
     // 제스처 상태 추적
     private enum GesturePhase {
         case idle
-        case firstPressed(keyCode: UInt16, timestamp: TimeInterval)
-        case firstReleased(keyCode: UInt16, pressTimestamp: TimeInterval, releaseTimestamp: TimeInterval)
-        case secondPressed(keyCode: UInt16, firstPressTimestamp: TimeInterval, firstReleaseTimestamp: TimeInterval, secondPressTimestamp: TimeInterval)
+        case firstPressed(keyCode: UInt16, modifier: BrowserDoubleTapModifier, timestamp: TimeInterval)
+        case firstReleased(keyCode: UInt16, modifier: BrowserDoubleTapModifier, pressTimestamp: TimeInterval, releaseTimestamp: TimeInterval)
+        case secondPressed(keyCode: UInt16, modifier: BrowserDoubleTapModifier, firstPressTimestamp: TimeInterval, firstReleaseTimestamp: TimeInterval, secondPressTimestamp: TimeInterval)
     }
 
     private var phase: GesturePhase = .idle
     private var lastHandledEventTimestamp: TimeInterval = -1.0
     private var isStarted = false
 
+    // 같은 키 지정 시 첫 호출은 항상 주소줄, 다음은 비서, 다음은 주소줄 순환
+    private enum CycleNext {
+        case browserNext
+        case assistantNext
+    }
+    private var cycleState: CycleNext = .browserNext
+
     private init() {
-        let saved = UserDefaults.standard.string(forKey: userDefaultsKey)
-        self.selectedModifier = saved.flatMap(BrowserDoubleTapModifier.init(rawValue:)) ?? .command
+        // 기존 단일 설정에서 양쪽 모두 같은 기존 값으로 기본 설정
+        let legacySaved = UserDefaults.standard.string(forKey: legacyUserDefaultsKey)
+        let defaultVal = legacySaved.flatMap(BrowserDoubleTapModifier.init(rawValue:)) ?? .command
+
+        let savedBrowser = UserDefaults.standard.string(forKey: browserUserDefaultsKey)
+        let bMod = savedBrowser.flatMap(BrowserDoubleTapModifier.init(rawValue:)) ?? defaultVal
+
+        let savedAssistant = UserDefaults.standard.string(forKey: assistantUserDefaultsKey)
+        let aMod = savedAssistant.flatMap(BrowserDoubleTapModifier.init(rawValue:)) ?? defaultVal
+
+        self.browserModifier = bMod
+        self.assistantModifier = aMod
         self.isAccessibilityTrusted = AXIsProcessTrusted()
     }
 
@@ -144,7 +188,8 @@ final class BrowserDoubleTapShortcut: ObservableObject {
     }
 
     private func handleFlagsChanged(_ event: NSEvent) {
-        guard selectedModifier != .off else {
+        // 두 기능 모두 사용 안 함이면 무시
+        guard browserModifier != .off || assistantModifier != .off else {
             resetGesture()
             return
         }
@@ -158,26 +203,23 @@ final class BrowserDoubleTapShortcut: ObservableObject {
 
         let keyCode = event.keyCode
 
-        // 유효한 물리 키코드 확인:
+        // 물리 키코드 확인:
         // Command: 54 (오른쪽 Command), 55 (왼쪽 Command)
         // Shift: 56 (왼쪽 Shift), 60 (오른쪽 Shift)
-        let isValidKey: Bool
-        let targetFlag: NSEvent.ModifierFlags
+        let isCommandKey = (keyCode == 54 || keyCode == 55)
+        let isShiftKey = (keyCode == 56 || keyCode == 60)
 
-        switch selectedModifier {
-        case .command:
-            isValidKey = (keyCode == 54 || keyCode == 55)
-            targetFlag = .command
-        case .shift:
-            isValidKey = (keyCode == 56 || keyCode == 60)
-            targetFlag = .shift
-        case .off:
+        guard isCommandKey || isShiftKey else {
+            // 다른 보조키(Option, Control, CapsLock, Fn 등) 누름/뗌이면 시퀀스 즉시 무효화
             resetGesture()
             return
         }
 
-        guard isValidKey else {
-            // 다른 보조키(Option, Control, CapsLock 등)가 눌렸거나 다른 키코드면 시퀀스 무효화
+        let eventMod: BrowserDoubleTapModifier = isCommandKey ? .command : .shift
+        let targetFlag: NSEvent.ModifierFlags = isCommandKey ? .command : .shift
+
+        // 해당 보조키가 브라우저나 비서 중 적어도 하나에 활성화되어 있는지 확인
+        guard browserModifier == eventMod || assistantModifier == eventMod else {
             resetGesture()
             return
         }
@@ -186,7 +228,7 @@ final class BrowserDoubleTapShortcut: ObservableObject {
         let isPressed = flags.contains(targetFlag)
 
         // 대상 보조키 이외에 다른 보조키(Option, Control 등)가 함께 켜져 있는지 확인
-        // (단일 보조키 단독 조작만 유효)
+        // (단일 보조키 단독 조작만 유효, 혼합/단축조합 오작동 방지)
         let nonTargetFlags = flags.subtracting(targetFlag)
         if !nonTargetFlags.isEmpty {
             resetGesture()
@@ -196,62 +238,58 @@ final class BrowserDoubleTapShortcut: ObservableObject {
         switch phase {
         case .idle:
             if isPressed {
-                phase = .firstPressed(keyCode: keyCode, timestamp: timestamp)
+                phase = .firstPressed(keyCode: keyCode, modifier: eventMod, timestamp: timestamp)
             }
 
-        case .firstPressed(let firstCode, let pressTime):
+        case .firstPressed(let firstCode, let firstMod, let pressTime):
             if !isPressed {
-                if keyCode == firstCode {
+                if keyCode == firstCode && eventMod == firstMod {
                     let duration = timestamp - pressTime
                     if duration <= maxTapDuration {
-                        phase = .firstReleased(keyCode: keyCode, pressTimestamp: pressTime, releaseTimestamp: timestamp)
+                        phase = .firstReleased(keyCode: keyCode, modifier: eventMod, pressTimestamp: pressTime, releaseTimestamp: timestamp)
                     } else {
-                        // 너무 길게 누르고 있었음 (길게 누름 무효화)
+                        // 너무 길게 누르고 있었음
                         resetGesture()
                     }
                 } else {
-                    // 다른 키코드 뗌 (예: 왼쪽 Command 누르고 오른쪽 Command 뗌 등)
                     resetGesture()
                 }
             } else {
-                // 이미 눌려있는 상태에서 또 다른 누름(예: 다른 쪽 동시 누름 등)
                 resetGesture()
             }
 
-        case .firstReleased(let firstCode, let pressTime1, let releaseTime1):
+        case .firstReleased(let firstCode, let firstMod, let pressTime1, let releaseTime1):
             if isPressed {
-                if keyCode == firstCode {
+                if keyCode == firstCode && eventMod == firstMod {
                     let interval = timestamp - releaseTime1
                     if interval <= maxTapInterval {
                         phase = .secondPressed(
                             keyCode: keyCode,
+                            modifier: eventMod,
                             firstPressTimestamp: pressTime1,
                             firstReleaseTimestamp: releaseTime1,
                             secondPressTimestamp: timestamp
                         )
                     } else {
-                        // 1차 탭 뗌과 2차 탭 누름 사이 간격이 너무 긺 -> 새로운 1차 누름으로 취급
-                        phase = .firstPressed(keyCode: keyCode, timestamp: timestamp)
+                        // 간격 초과 -> 새로운 1차 누름으로 시작
+                        phase = .firstPressed(keyCode: keyCode, modifier: eventMod, timestamp: timestamp)
                     }
                 } else {
                     // 다른 물리키 누름 -> 새 1차 누름으로 시작
-                    phase = .firstPressed(keyCode: keyCode, timestamp: timestamp)
+                    phase = .firstPressed(keyCode: keyCode, modifier: eventMod, timestamp: timestamp)
                 }
             } else {
-                // 릴리즈 상태에서 알 수 없는 뗌 이벤트
                 resetGesture()
             }
 
-        case .secondPressed(let secondCode, _, _, let pressTime2):
+        case .secondPressed(let secondCode, let secondMod, _, _, let pressTime2):
             if !isPressed {
-                if keyCode == secondCode {
+                if keyCode == secondCode && eventMod == secondMod {
                     let duration = timestamp - pressTime2
-                    // 2차 누름 지속시간 확인
                     if duration <= maxTapDuration {
-                        // 2회 완전한 누름+뗌 완료!
-                        // 3연타 방지 및 단일 실행 보장을 위해 먼저 초기화 후 실행
+                        // 2회 완전한 누름+뗌 완료
                         resetGesture()
-                        triggerBrowserOpen()
+                        triggerDoubleTapAction(for: eventMod)
                     } else {
                         resetGesture()
                     }
@@ -264,9 +302,31 @@ final class BrowserDoubleTapShortcut: ObservableObject {
         }
     }
 
-    private func triggerBrowserOpen() {
-        if !UnifiedBrowserManager.shared.showAssistantIfBrowserVisible() {
-            EmbeddedBrowser.open()
+    private func triggerDoubleTapAction(for modifier: BrowserDoubleTapModifier) {
+        let isBrowserKey = (browserModifier == modifier)
+        let isAssistantKey = (assistantModifier == modifier)
+
+        if isBrowserKey && isAssistantKey {
+            // 같은 키: 첫 주소줄(패널이 열려 있으면 닫기), 다음 비서 열기, 다음 닫고 주소줄 순환
+            switch cycleState {
+            case .browserNext:
+                cycleState = .assistantNext
+                EmbeddedBrowser.open()
+                UnifiedBrowserManager.shared.closeAssistantIfVisible(requireActiveWindow: false)
+            case .assistantNext:
+                cycleState = .browserNext
+                EmbeddedBrowser.openAssistant()
+            }
+        } else if isBrowserKey {
+            // 한브라 전용 키: 브라우저가 이미 앞에 있으면 보던 페이지 ↔ 라운지, 그 밖에는 기존대로 열고 주소줄에 포커스
+            if !UnifiedBrowserManager.shared.toggleLoungeIfBrowserFrontmost() {
+                EmbeddedBrowser.open()
+            }
+        } else if isAssistantKey {
+            // 다른 키: 비서 키 누를 때 활성 한브라에 비서 패널이 실제 보이면 비서만 닫고 주소줄 포커스, 아니면 기존 openAssistant()로 열기
+            if !UnifiedBrowserManager.shared.closeAssistantIfVisible() {
+                EmbeddedBrowser.openAssistant()
+            }
         }
     }
 }

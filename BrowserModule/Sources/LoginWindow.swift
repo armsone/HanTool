@@ -22,6 +22,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
     /// Popup tabs one document may open (a new document starts over) and the page-level pop-up budget.
     private static let maxPopupsPerDocument = 3
     private var popupsOpened = 0
+    private var showingPopupPrompt = false
     private var popupDocumentGeneration = -1
     /// The tab's own user content controller (script + message handler); never the opener's.
     private var ownedUCC: WKUserContentController?
@@ -62,6 +63,8 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
     private var authorizedExternalHTMLURL: URL?
     /// The committed main-frame URL of this tab's webView, reset at view install/teardown/home.
     @Published public private(set) var popupCommittedURL: URL?
+    /// The last URL recorded into visit history for this tab, preventing duplicate records on commit+finish or KVO.
+    private var lastRecordedVisitURL: URL?
     @Published var pageTitle = ""
     @Published var isLoading = false
     /// Optional project workspace and ID when this tab is owned by a SAW project session.
@@ -227,6 +230,15 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
 
     private var observations: [NSKeyValueObservation] = []
     private var pendingURL: URL?
+    /// A tab recreated from the saved session: `pendingURL` is opened like an entered address when first shown.
+    private(set) var restoresOnActivate = false
+    /// 라운지에서 연 뒤쪽 탭: 탭 전체보기에 카드가 보이면 불러와 미리보기를 만들 수 있다(저장하지 않는다).
+    var previewsInOverview = false
+    /// 미리보기용으로만 불러왔고 아직 화면에 보인 적 없는 상태: 소리·방문 기록·팝업·파일 저장·자동 입력은 하지 않는다.
+    private(set) var isUnseenPreview = false
+    /// 미리보기용 페이지가 다 열렸다. 그 전의 빈 화면은 미리보기로 남기지 않는다.
+    private(set) var previewPageReady = false
+    private var previewSource: (url: URL, title: String)?
     /// The original action was a link with the HTML `download` attribute: the replayed load on `pendingURL` stays a save.
     private var pendingAsDownload = false
     /// Which start page applies when this tab starts up empty (first tab of a window = new window, "+" tab = new tab).
@@ -336,10 +348,10 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         }
     }
 
-    private static let adWallAuthPathWords = ["login", "log-in", "logon", "signin", "sign-in", "signup", "sign-up",
+    static let adWallAuthPathWords = ["login", "log-in", "logon", "signin", "sign-in", "signup", "sign-up",
                                               "auth", "oauth", "sso", "saml", "account", "password", "passwd",
                                               "logout", "register", "verify", "captcha", "checkout", "payment"]
-    private static let adWallAuthHostLabels: Set<String> = ["login", "auth", "accounts", "account", "sso", "signin", "id", "secure"]
+    static let adWallAuthHostLabels: Set<String> = ["login", "auth", "accounts", "account", "sso", "signin", "id", "secure"]
     private static let adWallAuthQueryNames: Set<String> = ["code", "token", "access_token", "id_token", "state", "ticket",
                                                             "password", "samlresponse", "saml", "sessionid", "session"]
 
@@ -501,12 +513,51 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
     /// The tab became visible (also called each time the browser screen appears; the activation epoch only changes
     /// in `didDeactivate`, so re-showing the same tab never drops its own pending recovery).
     func activate() {
+        previewsInOverview = false
+        let wasUnseen = isUnseenPreview
+        isUnseenPreview = false
+        startUp()
+        if wasUnseen { showUnseenPreview() }
+    }
+
+    /// 아직 보지 않은 라운지 탭을 선택·화면 이동 없이 보통 탭과 같은 방식으로 불러온다.
+    func loadForOverviewPreview() {
+        guard previewsInOverview, restoresOnActivate, let url = pendingURL else { return }
+        previewsInOverview = false
+        previewSource = (url, pageTitle)
+        isUnseenPreview = true
+        startUp()
+    }
+
+    /// 미리보기로 불러 둔 페이지를 처음 보일 때 미뤄 둔 일을 한다.
+    private func showUnseenPreview() {
+        guard let webView else { return }
+        webView.setAllMediaPlaybackSuspended(false, completionHandler: nil)
+        guard popupCommittedURL != nil else { return }   // 아직 열리는 중이면 didCommit 이 기록한다.
+        recordVisitIfNeeded(for: webView.url, title: webView.title ?? pageTitle)
+        if previewPageReady { armGoogleFill() }
+    }
+
+    /// 화면에 띄울 수 없는 응답(파일 저장)은 보기 전 상태로 되돌린다. 탭을 고르면 보통 탭처럼 연다.
+    private func revertUnseenPreview() {
+        guard let source = previewSource else { return }
+        teardown()
+        isUnseenPreview = false
+        restoreDeferred(source.url, title: source.title)
+    }
+
+    private func startUp() {
         wanted = true
         if !hasStartedUp {
             hasStartedUp = true
             if let pending = pendingURL {
                 isShowingHome = false
-                prepare()
+                if restoresOnActivate {
+                    restoresOnActivate = false
+                    open(pending.absoluteString)
+                } else {
+                    prepare()
+                }
             } else if skipStartPage {
                 isShowingHome = true
                 prepare()
@@ -525,6 +576,26 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             // Tab switch: preserve current state (page, session, or home)
             prepare()
         }
+    }
+
+    /// Remembers a saved page without creating a view or loading anything (see `activate`).
+    func restoreDeferred(_ url: URL, title: String) {
+        pendingURL = url
+        address = url.absoluteString
+        pageTitle = title
+        isShowingHome = false
+        restoresOnActivate = true
+    }
+
+    /// What a normal quit saves for this tab. nil = left out: a project (SAW) tab, a form / POST result, or an
+    /// address that is not an ordinary http(s) page.
+    var sessionEntry: BrowserSession.Tab? {
+        guard sawProjectID == nil else { return nil }
+        if isShowingHome { return BrowserSession.Tab() }
+        // `address` covers the moment between handing a URL to a new view and the view reporting it.
+        guard currentMainFrameMethod == "GET",
+              let url = currentURL ?? pendingURL ?? lastMainFrameURL ?? URL(string: address) else { return nil }
+        return BrowserSessionStore.safeTab(url.absoluteString, title: pageTitle)
     }
 
     /// Builds the WebView only once the session store exists with the current connection policy applied.
@@ -584,12 +655,11 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         lastMainFrameURL = nil
         let config = WKWebViewConfiguration()
         config.websiteDataStore = store
-        // Start with fresh WKPreferences with automatic false; enabled only on didCommit when exact URL allowed.
+        // Ordinary tabs receive popup requests in the UI delegate so the user can authorize them.
         config.preferences = WKPreferences()
-        config.preferences.javaScriptCanOpenWindowsAutomatically = false
+        config.preferences.javaScriptCanOpenWindowsAutomatically = onOpenSAWPopup == nil
         config.preferences.isElementFullscreenEnabled = true
-        // The translation extension's controller is bound to the primary store only.
-        if primary { app.extensions.attach(to: config, store: store) }
+        app.extensions.attach(to: config)
         installDiscovery(into: config)
         Self.installAliExpressSearchPatch(into: config)
         PageAudioController.shared.prepareConfiguration(config)
@@ -690,6 +760,35 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             )
             return
         }
+        if (body["kind"] as? String) == "magnetClick" {
+            // A trusted click on a magnet link of the visible main-browser tab: the only way a page starts a torrent.
+            guard sawProjectID == nil,
+                  let app = appModel,
+                  app.browser === self,
+                  app.selectedTab == .browser,
+                  let window = wv.window,
+                  window.isVisible,
+                  let link = body["link"] as? String,
+                  TorrentMagnet.looksLikeMagnetInput(link),
+                  let page = wv.url,
+                  let pageScheme = page.scheme?.lowercased(),
+                  pageScheme == "http" || pageScheme == "https",
+                  let pageHost = page.host?.lowercased(),
+                  let committed = popupCommittedURL,
+                  committed.scheme?.lowercased() == pageScheme,
+                  committed.host?.lowercased() == pageHost,
+                  message.frameInfo.securityOrigin.protocol == pageScheme,
+                  message.frameInfo.securityOrigin.host.lowercased() == pageHost else { return }
+
+            lastError = nil
+            switch app.startMagnetDownload(link) {
+            case .enqueued, .retried, .alreadyActive:
+                notice = nil
+            case .invalid(let reason), .failed(let reason):
+                notice = reason
+            }
+            return
+        }
         if (body["kind"] as? String) == "externalAppClick" {
             guard sawProjectID == nil,
                   let app = appModel,
@@ -778,6 +877,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
 
     private func install(_ wv: WKWebView, mode: Int?, route: BrowsingRoute, primary: Bool) {
         popupCommittedURL = nil
+        lastRecordedVisitURL = nil
         viewRoute = route
         usesPrimaryStore = primary
         wv.customUserAgent = SessionManager.userAgent
@@ -788,6 +888,8 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         observe(wv)
         webView = wv
         PageAudioController.shared.register(webView: wv, model: self)
+        previewPageReady = false
+        if isUnseenPreview { wv.setAllMediaPlaybackSuspended(true, completionHandler: nil) }
         newDocument()
     }
 
@@ -1203,6 +1305,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             wv.observe(\.url) { v, _ in
                 let u = v.url
                 let vid = ObjectIdentifier(v)
+                let itemURL = v.backForwardList.currentItem?.url
                 Self.hop(ref) { m in
                     guard let current = m.webView, ObjectIdentifier(current) == vid, !m.isShowingHome else { return }
                     let old = m.currentURL
@@ -1212,7 +1315,24 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
                         m.address = u.absoluteString
                         m.appModel?.session.noteVisited(u)
                     }
-                    // Same-document page change (history.pushState): the candidate list belongs to the old page.
+                    // Same-document page change (history.pushState/replaceState/hash): record visit and refresh candidates.
+                    // Must not rely on !isLoading alone because SPA route changes can occur while resources/images are still loading after document commit.
+                    // Only record when a real top-level document has already committed and there is no active uncommitted provisional navigation.
+                    if old != nil, old != u {
+                        if m.popupCommittedURL != nil, itemURL == u {
+                            m.recordVisitIfNeeded(for: u, title: current.title ?? m.pageTitle)
+                        } else if let candURL = u {
+                            let candAddr = candURL.absoluteString
+                            current.evaluateJavaScript("window.location.href", in: nil, in: .defaultClient) { [weak current, weak m] result in
+                                guard case .success(let value) = result, let href = value as? String, href == candAddr else { return }
+                                DispatchQueue.main.async {
+                                    guard let cur = current, let model = m,
+                                          candURL == cur.url, model.webView === cur, !model.isShowingHome, old != nil else { return }
+                                    model.recordVisitIfNeeded(for: candURL, title: cur.title ?? model.pageTitle)
+                                }
+                            }
+                        }
+                    }
                     if !m.isLoading, old != nil, Self.withoutFragment(old) != Self.withoutFragment(u) { m.newDocument() }
                     m.syncHistoryState()   // pushState changes the back list without always firing a canGoBack change
                 }
@@ -1485,6 +1605,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         webView?.stopLoading()
         isShowingHome = true
         popupCommittedURL = nil
+        lastRecordedVisitURL = nil
         address = ""
         isLoading = false
         progress = 0
@@ -1593,6 +1714,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         hasStartedUp = false
         isShowingHome = true
         pendingURL = nil
+        restoresOnActivate = false
         pendingAsDownload = false
         policyTicket += 1
         recoveryInProgress = false
@@ -1603,6 +1725,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         progress = 0
         currentURL = nil
         popupCommittedURL = nil
+        lastRecordedVisitURL = nil
         currentNavigation = nil
         safeRetryRequest = nil
         directFallbackHost = nil
@@ -1679,18 +1802,43 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         for item in items {
             guard let d = item as? [String: Any],
                   let kind = d["kind"] as? String, kind.count < 16,
-                  let source = d["source"] as? String, source == "element" || source == "resource" else { continue }
+                  let source = d["source"] as? String, source == "element" || source == "resource" || source == "metadata" else { continue }
             let title = Self.cleanTitle(d["title"] as? String)
-            let obsSource: MediaCandidate.ObservationSource = source == "element" ? .element : (source == "resource" ? .resource : .navigation)
+            let thumb = MediaDiscovery.validateThumbnail(rawThumbnail: d["thumbnail"] as? String)
+            let domId = (d["domId"] as? String).flatMap { $0.count < 64 ? $0 : nil }
+            let reportedWidth = ((d["reportedWidth"] as? NSNumber)?.intValue).flatMap { (1...32768).contains($0) ? $0 : nil }
+            let reportedHeight = ((d["reportedHeight"] as? NSNumber)?.intValue).flatMap { (1...32768).contains($0) ? $0 : nil }
+            let isMaster = (d["isMaster"] as? Bool) ?? false
+            let sourceDesc = (d["sourceDescription"] as? String).flatMap { $0.count < 256 ? $0 : nil }
+            let matchedElId = (d["matchedElementId"] as? String).flatMap { $0.count < 64 ? $0 : nil }
+            let matchedAlt = (d["matchedImageAlt"] as? String).flatMap { $0.count < 256 ? $0 : nil }
+            let canHighlight = (d["canHighlightOnPage"] as? Bool) ?? false
+            let rawMasterURL = d["masterURL"] as? String
+            let parsedMasterURL: URL?
+            if let rawM = rawMasterURL, let v = MediaDiscovery.validate(rawURL: rawM, reportedKind: "hls", source: source) {
+                parsedMasterURL = v.0
+            } else {
+                parsedMasterURL = nil
+            }
+            let obsSource: MediaCandidate.ObservationSource
+            if source == "element" {
+                obsSource = .element
+            } else if source == "resource" {
+                obsSource = .resource
+            } else if source == "metadata" {
+                obsSource = .metadata
+            } else {
+                obsSource = .navigation
+            }
             if kind == "blob" {
                 if source == "element" {
-                    addCandidate(url: nil, kind: .blob, title: title, isMainFrame: frame.isMainFrame, frameHost: frameHost, page: page, frameURL: frameURL, observationSource: obsSource)
+                    addCandidate(url: nil, kind: .blob, title: title, isMainFrame: frame.isMainFrame, frameHost: frameHost, page: page, frameURL: frameURL, observationSource: obsSource, thumbnailDataURL: thumb, domElementId: domId, reportedWidth: reportedWidth, reportedHeight: reportedHeight, masterURL: parsedMasterURL, isMasterPlaylist: isMaster, sourceDescription: sourceDesc, matchedElementId: matchedElId, matchedImageAlt: matchedAlt, canHighlightOnPage: canHighlight)
                 }
                 continue
             }
             guard let raw = d["url"] as? String,
                   let valid = MediaDiscovery.validate(rawURL: raw, reportedKind: kind, source: source) else { continue }
-            addCandidate(url: valid.0, kind: valid.1, title: title, isMainFrame: frame.isMainFrame, frameHost: frameHost, page: page, frameURL: frameURL, observationSource: obsSource)
+            addCandidate(url: valid.0, kind: valid.1, title: title, isMainFrame: frame.isMainFrame, frameHost: frameHost, page: page, frameURL: frameURL, observationSource: obsSource, thumbnailDataURL: thumb, domElementId: domId, reportedWidth: reportedWidth, reportedHeight: reportedHeight, masterURL: parsedMasterURL, isMasterPlaylist: isMaster, sourceDescription: sourceDesc, matchedElementId: matchedElId, matchedImageAlt: matchedAlt, canHighlightOnPage: canHighlight)
         }
     }
 
@@ -1699,22 +1847,51 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         return redactPersistedText(String(s.trimmingCharacters(in: .whitespaces).prefix(200)))
     }
 
-    private func addCandidate(url: URL?, kind: MediaCandidate.Kind, title: String, isMainFrame: Bool, frameHost: String, page: URL, frameURL: URL? = nil, observationSource: MediaCandidate.ObservationSource = .navigation) {
-        let id = url?.absoluteString ?? "blob|\(frameHost)"
+    private func addCandidate(url: URL?, kind: MediaCandidate.Kind, title: String, isMainFrame: Bool, frameHost: String, page: URL, frameURL: URL? = nil, observationSource: MediaCandidate.ObservationSource = .navigation, thumbnailDataURL: String? = nil, domElementId: String? = nil, reportedWidth: Int? = nil, reportedHeight: Int? = nil, masterURL: URL? = nil, isMasterPlaylist: Bool = false, sourceDescription: String? = nil, matchedElementId: String? = nil, matchedImageAlt: String? = nil, canHighlightOnPage: Bool = false) {
+        let id = url?.absoluteString ?? "blob|\(frameHost)|\(domElementId ?? "")"
         let fallback = url.map { $0.lastPathComponent.isEmpty ? ($0.host ?? "영상") : $0.lastPathComponent } ?? "영상"
         if let idx = candidates.firstIndex(where: { $0.id == id }) {
             let existing = candidates[idx]
             guard url != nil, existing.url != nil else { return }
-            guard existing.observationSource == .resource && observationSource == .element else { return }
             guard existing.url == url, existing.pageURL == page, existing.sessionToken == sessionToken, existing.generation == generation else {
                 return
             }
+
+            // Provenance / priority:
+            // .element > .resource > .metadata
+            let resolvedObsSource: MediaCandidate.ObservationSource
             let resolvedKind: MediaCandidate.Kind
-            if existing.kind == .element {
-                resolvedKind = kind
-            } else {
+            let resolvedIsMainFrame: Bool
+            let resolvedFrameHost: String
+            let resolvedFrameURL: URL?
+
+            if existing.observationSource == .metadata && (observationSource == .resource || observationSource == .element) {
+                resolvedObsSource = observationSource
+                resolvedKind = (existing.kind == .element) ? kind : (kind == .element ? existing.kind : kind)
+                resolvedIsMainFrame = isMainFrame
+                resolvedFrameHost = frameHost
+                resolvedFrameURL = frameURL
+            } else if existing.observationSource == .resource && observationSource == .element {
+                resolvedObsSource = .element
+                resolvedKind = (existing.kind == .element) ? kind : existing.kind
+                resolvedIsMainFrame = isMainFrame
+                resolvedFrameHost = frameHost
+                resolvedFrameURL = frameURL
+            } else if observationSource == .metadata && (existing.observationSource == .resource || existing.observationSource == .element) {
+                // Incoming is low confidence metadata; do not crowd out or overwrite existing provenance
+                resolvedObsSource = existing.observationSource
                 resolvedKind = existing.kind
+                resolvedIsMainFrame = existing.isMainFrame
+                resolvedFrameHost = existing.frameHost
+                resolvedFrameURL = existing.frameURL
+            } else {
+                resolvedObsSource = existing.observationSource
+                resolvedKind = (existing.kind == .element && kind != .element) ? kind : existing.kind
+                resolvedIsMainFrame = existing.isMainFrame
+                resolvedFrameHost = existing.frameHost
+                resolvedFrameURL = existing.frameURL
             }
+
             let oldTitle = existing.title
             let resolvedTitle: String
             if (oldTitle.isEmpty || oldTitle == fallback || oldTitle == "영상" || oldTitle == "내장 플레이어 영상") && !title.isEmpty && title != "영상" && title != "내장 플레이어 영상" {
@@ -1722,25 +1899,127 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             } else {
                 resolvedTitle = oldTitle
             }
+
+            let resolvedDomId = existing.domElementId ?? domElementId
+            let resolvedW = max(existing.reportedWidth ?? 0, reportedWidth ?? 0)
+            let resolvedH = max(existing.reportedHeight ?? 0, reportedHeight ?? 0)
+            let resolvedMasterURL = existing.masterURL ?? masterURL
+            let resolvedIsMaster = existing.isMasterPlaylist || isMasterPlaylist
+            let resolvedSourceDesc = sourceDescription ?? existing.sourceDescription
+            let resolvedMatchedElId = matchedElementId ?? existing.matchedElementId
+            let resolvedMatchedAlt = matchedImageAlt ?? existing.matchedImageAlt
+            let resolvedCanHighlight = canHighlightOnPage || existing.canHighlightOnPage
+
+            // Thumbnail enrichment: never associate thumbnail from different frames when merging.
+            // Compare isMainFrame, frameHost, frameURL before copying or retaining previous thumbnail if moving provenance.
+            let resolvedThumbnail: String?
+            if existing.observationSource != resolvedObsSource ||
+                existing.isMainFrame != resolvedIsMainFrame ||
+                existing.frameHost != resolvedFrameHost ||
+                existing.frameURL != resolvedFrameURL {
+                if existing.isMainFrame == resolvedIsMainFrame &&
+                    existing.frameHost == resolvedFrameHost &&
+                    existing.frameURL == resolvedFrameURL {
+                    resolvedThumbnail = existing.thumbnailDataURL ?? thumbnailDataURL
+                } else {
+                    // Frame/provenance changed across frames: do not copy or retain mismatched thumbnail across frames
+                    resolvedThumbnail = thumbnailDataURL
+                }
+            } else {
+                resolvedThumbnail = existing.thumbnailDataURL ?? thumbnailDataURL
+            }
+
+            // Avoid unnecessary repeated candidate assignments on equal values
+            if existing.observationSource == resolvedObsSource &&
+                existing.kind == resolvedKind &&
+                existing.title == resolvedTitle &&
+                existing.isMainFrame == resolvedIsMainFrame &&
+                existing.frameHost == resolvedFrameHost &&
+                existing.frameURL == resolvedFrameURL &&
+                existing.thumbnailDataURL == resolvedThumbnail &&
+                existing.domElementId == resolvedDomId &&
+                (existing.reportedWidth ?? 0) == resolvedW &&
+                (existing.reportedHeight ?? 0) == resolvedH &&
+                existing.masterURL == resolvedMasterURL &&
+                existing.isMasterPlaylist == resolvedIsMaster &&
+                existing.sourceDescription == resolvedSourceDesc &&
+                existing.matchedElementId == resolvedMatchedElId &&
+                existing.matchedImageAlt == resolvedMatchedAlt &&
+                existing.canHighlightOnPage == resolvedCanHighlight {
+                return
+            }
+
             candidates[idx] = MediaCandidate(
                 id: existing.id,
                 url: existing.url,
                 kind: resolvedKind,
                 title: resolvedTitle,
                 pageURL: existing.pageURL,
-                isMainFrame: isMainFrame,
-                frameHost: frameHost,
-                frameURL: frameURL,
-                observationSource: .element,
+                isMainFrame: resolvedIsMainFrame,
+                frameHost: resolvedFrameHost,
+                frameURL: resolvedFrameURL,
+                observationSource: resolvedObsSource,
                 sessionToken: existing.sessionToken,
-                generation: existing.generation
+                generation: existing.generation,
+                thumbnailDataURL: resolvedThumbnail,
+                domElementId: resolvedDomId,
+                reportedWidth: resolvedW > 0 ? resolvedW : nil,
+                reportedHeight: resolvedH > 0 ? resolvedH : nil,
+                masterURL: resolvedMasterURL,
+                isMasterPlaylist: resolvedIsMaster,
+                sourceDescription: resolvedSourceDesc,
+                matchedElementId: resolvedMatchedElId,
+                matchedImageAlt: resolvedMatchedAlt,
+                canHighlightOnPage: resolvedCanHighlight
             )
             return
         }
-        guard candidates.count < MediaDiscovery.maxCandidates else { return }
+
+        // Reserve capacity for real videos: evict metadata if cap for real items
+        if candidates.count >= MediaDiscovery.maxCandidates {
+            if observationSource == .element || observationSource == .resource {
+                if let metaIdx = candidates.firstIndex(where: { $0.observationSource == .metadata }) {
+                    candidates.remove(at: metaIdx)
+                } else {
+                    return
+                }
+            } else {
+                return
+            }
+        }
+
         candidates.append(MediaCandidate(
             id: id, url: url, kind: kind, title: title.isEmpty ? fallback : title, pageURL: page,
-            isMainFrame: isMainFrame, frameHost: frameHost, frameURL: frameURL, observationSource: observationSource, sessionToken: sessionToken, generation: generation))
+            isMainFrame: isMainFrame, frameHost: frameHost, frameURL: frameURL, observationSource: observationSource, sessionToken: sessionToken, generation: generation, thumbnailDataURL: thumbnailDataURL,
+            domElementId: domElementId, reportedWidth: reportedWidth, reportedHeight: reportedHeight,
+            masterURL: masterURL, isMasterPlaylist: isMasterPlaylist,
+            sourceDescription: sourceDescription, matchedElementId: matchedElementId, matchedImageAlt: matchedImageAlt, canHighlightOnPage: canHighlightOnPage))
+    }
+
+    /// "페이지에서 보기": scrolls to and highlights the matched <video> or <a><img> element on the page
+    func highlightCandidateOnPage(_ c: MediaCandidate) {
+        guard c.sessionToken == sessionToken, c.generation == generation, let wv = webView else { return }
+        guard let targetId = c.matchedElementId ?? c.domElementId, !targetId.isEmpty else { return }
+        // Verify identifier safety (strict alphanumeric/underscore/hyphen only)
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+        guard targetId.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return }
+
+        let world = WKContentWorld.world(name: MediaDiscovery.worldName)
+        let js = "if (window.__hdHighlightElement) { window.__hdHighlightElement('\(targetId)'); } 0;"
+
+        // If candidate is from an embedded frame, evaluate in that frame if known; otherwise in main frame and all reporting frames
+        if !c.isMainFrame {
+            for frame in reportingFrames {
+                if frame.securityOrigin.host == c.frameHost || frame.request.url == c.frameURL {
+                    wv.evaluateJavaScript(js, in: frame, in: world, completionHandler: nil)
+                    return
+                }
+            }
+        }
+        wv.evaluateJavaScript(js, in: nil, in: world, completionHandler: nil)
+        for frame in reportingFrames {
+            wv.evaluateJavaScript(js, in: frame, in: world, completionHandler: nil)
+        }
     }
 
     /// "다시 찾기": clears the list, restarts the bounded search window and asks the discovery script of the main frame
@@ -1787,7 +2066,8 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
     var bulkSendableCandidates: [MediaCandidate] {
         var seen = Set<String>()
         var result: [MediaCandidate] = []
-        for c in candidates where c.supported {
+        // Apply primary candidate list to bulk send to avoid sending duplicate renditions or clutter
+        for c in primaryCandidates where c.supported {
             guard let url = c.url else { continue }
             if let existing = queuedJobs[c.id], appModel?.jobs.contains(where: { $0.id == existing }) == true { continue }
             var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
@@ -1802,6 +2082,111 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             if result.count >= 200 { break }
         }
         return result
+    }
+
+    /// Primary candidates: one primary selectable preview per actual video, picking highest usable rendition
+    /// with sound and preventing duplicate rendition links or ancillary clutter.
+    var primaryCandidates: [MediaCandidate] {
+        var groups: [String: [MediaCandidate]] = [:]
+        var groupOrder: [String] = []
+
+        // Pass 1: element candidates or genuine candidates that have a distinct positive group key
+        // Resource-only tiny extras default to secondary when genuine candidates are available
+        let hasGenuineCandidates = candidates.contains { $0.observationSource == .element || $0.kind == .hls || $0.kind == .dash || ($0.reportedHeight ?? 0) >= 360 }
+
+        for c in candidates {
+            if hasGenuineCandidates && c.observationSource == .resource && c.kind == .file && (c.reportedHeight ?? 0) < 360 && c.domElementId == nil {
+                // Ancillary resource-only tiny extras go straight to secondary if genuine candidates exist
+                continue
+            }
+            let key = c.distinctVideoKey
+            if groups[key] == nil {
+                groupOrder.append(key)
+                groups[key] = [c]
+            } else {
+                groups[key]?.append(c)
+            }
+        }
+
+        // If no primary groups were formed (e.g. only resource candidates on page), allow all
+        if groupOrder.isEmpty {
+            for c in candidates {
+                let key = c.distinctVideoKey
+                if groups[key] == nil {
+                    groupOrder.append(key)
+                    groups[key] = [c]
+                } else {
+                    groups[key]?.append(c)
+                }
+            }
+        }
+
+        var primaries: [MediaCandidate] = []
+        for key in groupOrder {
+            guard let items = groups[key], !items.isEmpty else { continue }
+            // Pick highest usable rendition:
+            // Within each proven HLS group, explicitly prefer supported verified master above any variant, independent of score.
+            let sorted = items.sorted { a, b in
+                if a.supported != b.supported { return a.supported && !b.supported }
+                let aIsProvenHlsMaster = a.supported && a.kind == .hls && a.isMasterPlaylist
+                let bIsProvenHlsMaster = b.supported && b.kind == .hls && b.isMasterPlaylist
+                if aIsProvenHlsMaster != bIsProvenHlsMaster {
+                    return aIsProvenHlsMaster && !bIsProvenHlsMaster
+                }
+                return a.usabilityScore > b.usabilityScore
+            }
+            if let best = sorted.first {
+                primaries.append(best)
+            }
+        }
+
+        // Suppress unsupported blob placeholder in frame where selectable supported media exists
+        // Swift exclusivity: avoid mutating primaries while a closure captures and reads it.
+        let supportedPrimaries = primaries.filter(\.supported)
+        let hasSelectableMediaInFrame: (Bool, String, URL?) -> Bool = { isMain, fHost, fURL in
+            supportedPrimaries.contains { $0.isMainFrame == isMain && $0.frameHost == fHost && $0.frameURL == fURL }
+        }
+        return primaries.filter { candidate in
+            candidate.supported || !hasSelectableMediaInFrame(candidate.isMainFrame, candidate.frameHost, candidate.frameURL)
+        }
+    }
+
+    /// Secondary candidates: alternative renditions or formats for videos that have multiple candidates
+    var secondaryCandidates: [MediaCandidate] {
+        let primaryCandidatesList = primaryCandidates
+        let primaryIDs = Set(primaryCandidatesList.map(\.id))
+        let remaining = candidates.filter { !primaryIDs.contains($0.id) }
+
+        // Find which frames and DOM elements have proven selectable media
+        let hasSelectableMediaInFrame: (Bool, String, URL?) -> Bool = { isMain, fHost, fURL in
+            primaryCandidatesList.contains { $0.supported && $0.isMainFrame == isMain && $0.frameHost == fHost && $0.frameURL == fURL }
+        }
+        let provenDomIds = Set(primaryCandidatesList.compactMap(\.domElementId))
+        let provenMasterURLs = Set(primaryCandidatesList.compactMap { c -> String? in
+            if c.isMasterPlaylist, let u = c.url { return u.absoluteString }
+            return c.masterURL?.absoluteString
+        })
+        let provenFamilyKeys = Set(primaryCandidatesList.map(\.distinctVideoKey))
+
+        return remaining.filter { c in
+            // Suppress unsupported blob placeholder in frame where selectable media exists
+            if !c.supported && hasSelectableMediaInFrame(c.isMainFrame, c.frameHost, c.frameURL) {
+                return false
+            }
+            // Secondary must not re-show resolved family
+            if provenFamilyKeys.contains(c.distinctVideoKey) {
+                return false
+            }
+            // Suppress child variants whose master playlist is already selected as primary
+            if let m = c.masterURL, provenMasterURLs.contains(m.absoluteString) {
+                return false
+            }
+            // Suppress other proven DOM sibling renditions in secondary as user wants exactly one visible video
+            if let domId = c.domElementId, provenDomIds.contains(domId) {
+                return false
+            }
+            return true
+        }
     }
 
     /// "전체를 다운로드로 보내기": runs the per-item `saveCandidate` (same provenance checks, no recording intent)
@@ -2084,6 +2469,13 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         if handleClaudeGoogleAuthHandoffIfNeeded(webView, navigationAction, url: url) {
             return .cancel
         }
+        if scheme == "magnet" {
+            // `LinkMenuCapture` takes over a real click on a magnet link before WebKit navigates. What still arrives
+            // here (script, redirect, hidden or unverifiable frame, new-window request) never starts a download and
+            // never opens a tab or another app.
+            lastError = "자동으로 열렸거나 확인할 수 없는 마그넷 요청은 받지 않았습니다. 받으려면 마그넷 링크를 직접 눌러 주세요."
+            return .cancel
+        }
         if url.scheme?.lowercased() == "file" {
             if navigationAction.targetFrame?.isMainFrame == true {
                 if let authURL = authorizedPlannerReportURL,
@@ -2260,6 +2652,10 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             .value(forHTTPHeaderField: "Content-Disposition")?.lowercased()
             .trimmingCharacters(in: .whitespaces).hasPrefix("attachment") == true
         if navigationResponse.isForMainFrame && (!navigationResponse.canShowMIMEType || isAttachment) {
+            if isUnseenPreview {
+                revertUnseenPreview()
+                return .cancel
+            }
             // Ordinary file (zip, dmg, pdf attachment, ...): WebKit saves it itself via a WKDownload (see below).
             return .download
         }
@@ -2281,13 +2677,27 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             outstandingClaudeHandoffAttemptID = nil
             claudeManualAuthGrant = nil
             popupCommittedURL = nil
-            webView.configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
+            webView.configuration.preferences.javaScriptCanOpenWindowsAutomatically = onOpenSAWPopup == nil
             guard !isShowingHome else { return }
             isShowingHome = false
             clearDirectRetryOffer()
             currentNavigation = navigation
             pageStartedAt = Date()
         }
+    }
+
+    private func recordVisitIfNeeded(for url: URL?, title: String) {
+        guard let url = url else { return }
+        // Distinguish a real opened top-level page in a user-facing browser tab
+        // from subresources/placeholder home/no real page or hidden background tooling.
+        guard !isShowingHome, !isUnseenPreview else { return }
+        guard appModel?.tabs.contains(where: { $0 === self }) == true else { return }
+        guard self.webView != nil else { return }
+        if let last = lastRecordedVisitURL, last == url {
+            return
+        }
+        lastRecordedVisitURL = url
+        appModel?.visitHistory.recordVisit(urlString: url.absoluteString, title: title)
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
@@ -2304,7 +2714,10 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         popupCommittedURL = committedURL
         // Dynamically update javaScriptCanOpenWindowsAutomatically for committed top-level opener
         let isCommittedAllowed = PopupSitePermissions.shared.isAllowed(url: committedURL)
-        webView.configuration.preferences.javaScriptCanOpenWindowsAutomatically = isCommittedAllowed
+        webView.configuration.preferences.javaScriptCanOpenWindowsAutomatically = onOpenSAWPopup == nil || isCommittedAllowed
+
+        lastRecordedVisitURL = nil
+        recordVisitIfNeeded(for: committedURL, title: webView.title ?? pageTitle)
 
         if let pending = pendingResponseCandidate, let kind = pendingResponseKind,
            Self.withoutFragment(webView.url) == pending.absoluteString {
@@ -2329,8 +2742,10 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             }
         }
         guard webView === self.webView, !isShowingHome else { return }
+        recordVisitIfNeeded(for: webView.url, title: webView.title ?? pageTitle)
+        previewPageReady = true
         appModel?.captureTabThumbnail(for: self, force: true)
-        armGoogleFill()
+        if !isUnseenPreview { armGoogleFill() }
         scheduleAdWallChecks(for: webView)
         BrowserAdHideManager.shared.reapply(for: self)
     }
@@ -2440,12 +2855,11 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
     }
 
     /// Pop-up / target=_blank requests open in a NEW tab of this browser (http/https or an about:blank placeholder
-    /// only). This page and its view are never navigated by the request: WebKit performs the one original request
-    /// (method and body included) in the returned view. `javaScriptCanOpenWindowsAutomatically` is false by default,
-    /// and enabled only when the committed top-level opener is allowlisted in PopupSitePermissions.
+    /// only). WebKit performs the original request (method and body included) in the returned view.
     /// The checks below add the app-level limits.
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        guard !isUnseenPreview else { return nil }
         if let url = navigationAction.request.url,
            handleClaudeGoogleAuthHandoffIfNeeded(webView, navigationAction, url: url) {
             return nil
@@ -2517,38 +2931,48 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         guard webView === self.webView, let app = appModel, app.tabs.contains(where: { $0 === self }),
               app.browser === self, app.selectedTab == .browser, !isShowingHome else { return nil }
 
-        // Popup initiation check:
-        // When automatic window.open is enabled on view preferences, WebKit permits automatic popups.
-        // Guard popup creation using public sourceFrame API:
-        // Require main frame, HTTP(S), sourceFrame.securityOrigin.host exactly matching the committed allowlisted host, same scheme.
-        // Under the enabled gate, verify the allowlist again so removal applies immediately, and reject source mismatches.
-        let isAutomaticAllowed = webView.configuration.preferences.javaScriptCanOpenWindowsAutomatically
-        if isAutomaticAllowed {
-            guard let committed = popupCommittedURL,
-                  let committedHost = committed.host, !committedHost.isEmpty,
-                  let committedScheme = committed.scheme?.lowercased(),
-                  committedScheme == "http" || committedScheme == "https",
-                  PopupSitePermissions.shared.isAllowed(url: committed) else {
-                return nil
-            }
-            let sourceFrame = navigationAction.sourceFrame
-            guard sourceFrame.isMainFrame else {
-                return nil
-            }
-            let origin = sourceFrame.securityOrigin
-            guard origin.`protocol`.lowercased() == committedScheme,
-                  origin.host.caseInsensitiveCompare(committedHost) == .orderedSame else {
-                return nil
-            }
-        }
-
         guard let url = navigationAction.request.url, let scheme = url.scheme?.lowercased() else { return nil }
         let isBlank = url.absoluteString == "about:blank"
         guard scheme == "http" || scheme == "https" || isBlank else {
             lastError = "이 브라우저에서는 http/https 웹 페이지만 열 수 있습니다. 다른 앱이나 파일을 여는 요청은 막았습니다."
             return nil
         }
-        // Click handlers using window.open are .other, so navigation-type quotas also block user clicks.
+        guard let committed = popupCommittedURL, let host = committed.host?.lowercased(),
+              ["http", "https"].contains(committed.scheme?.lowercased() ?? "") else { return nil }
+        let origin = navigationAction.sourceFrame.securityOrigin
+        let source = origin.host.lowercased()
+        let sourceScheme = origin.`protocol`.lowercased()
+        let isNaverPay = host == "orders.pay.naver.com" && committed.scheme == "https"
+        let sameOrigin = source == host && sourceScheme == committed.scheme?.lowercased()
+            && (origin.port == 0 ? (sourceScheme == "https" ? 443 : 80) : origin.port)
+                == (committed.port ?? (sourceScheme == "https" ? 443 : 80))
+        let paymentFrame = isNaverPay && sourceScheme == "https" && [0, 443].contains(origin.port)
+            && (source == "pay.naver.com" || source.hasSuffix(".pay.naver.com"))
+        let trustedFrame = sameOrigin || paymentFrame
+        // The user's explicit permission for the committed top-level site also covers its embedded frames.
+        // Frame trust only limits who may be offered the persistent grant below.
+        let allowed = PopupSitePermissions.shared.isAllowed(url: committed)
+        if !allowed {
+            guard !showingPopupPrompt else { return nil }
+            let document = generation
+            showingPopupPrompt = true
+            defer { showingPopupPrompt = false }
+            let prompt = NSAlert()
+            prompt.messageText = "팝업을 열까요?"
+            let requester = source.isEmpty ? "삽입된 화면" : source
+            prompt.informativeText = "현재 사이트: " + host + "\n요청한 화면: " + requester
+                + "\n열릴 주소: " + (url.host ?? "빈 창 (다음 단계에서 이동)")
+            prompt.addButton(withTitle: "이번만 허용")
+            prompt.addButton(withTitle: "차단").keyEquivalent = "\u{1b}"
+            if trustedFrame { prompt.addButton(withTitle: "이 사이트 항상 허용") }
+            let decision = prompt.runModal()
+            guard webView === self.webView, app.browser === self, app.selectedTab == .browser,
+                  generation == document, popupCommittedURL == committed else { return nil }
+            if decision == .alertThirdButtonReturn && trustedFrame {
+                PopupSitePermissions.shared.add(input: host)
+            } else if decision != .alertFirstButtonReturn { return nil }
+        }
+        let keepOpenerSelected = allowed && !isNaverPay
         let targetURL = isBlank ? nil : url
         if let target = targetURL, let needed = routeNeeded(forHost: target.host, app: app, forNewTab: true), needed != viewRoute {
             // The destination's explicit choice outranks this page's route. WebKit's configuration for the new window is
@@ -2559,7 +2983,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
                 lastError = "새 창의 사이트는 \(needed.label)(으)로 열도록 설정되어 있지만, \(method) 요청은 다른 연결로 안전하게 다시 보낼 수 없어 열지 않았습니다."
                 return nil
             }
-            if app.openRoutedTab(from: self, url: target, route: needed, keepOpenerSelected: isAutomaticAllowed) == nil {
+            if app.openRoutedTab(from: self, url: target, route: needed, keepOpenerSelected: keepOpenerSelected) == nil {
                 lastError = "새 탭을 열지 못했습니다. 열려 있는 탭을 닫고 다시 시도해 주세요."
             }
             return nil
@@ -2583,7 +3007,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         }
         guard let newTab = app.openPopupTab(from: self, configuration: configuration, targetURL: targetURL,
                                             mode: mode, route: viewRoute, primaryStore: usesPrimaryStore,
-                                            keepOpenerSelected: isAutomaticAllowed) else {
+                                            keepOpenerSelected: keepOpenerSelected) else {
             return nil
         }
         return newTab.webView
@@ -2609,11 +3033,11 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         guard webView == nil, let app = appModel else { return nil }
         sessionToken += 1
         recoveryEnabled = true
-        // Start with fresh WKPreferences with automatic false; enabled only on didCommit when exact URL allowed.
+        // Ordinary tabs receive popup requests in the UI delegate so the user can authorize them.
         configuration.preferences = WKPreferences()
-        configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
+        configuration.preferences.javaScriptCanOpenWindowsAutomatically = onOpenSAWPopup == nil
         configuration.preferences.isElementFullscreenEnabled = true
-        if primaryStore { app.extensions.attach(to: configuration, store: configuration.websiteDataStore) }
+        app.extensions.attach(to: configuration)
         installDiscovery(into: configuration)
         Self.installAliExpressSearchPatch(into: configuration)
         guard configuration.userContentController !== openerUCC else {
@@ -2666,6 +3090,20 @@ enum LinkMenuCapture {
                 if (n.hasAttribute('download')) return null;
                 var raw = (typeof n.href === 'string') ? n.href : n.getAttribute('href');
                 try { return new URL(raw, n.baseURI).href; } catch (err) { return null; }
+              }
+            }
+            return null;
+          }
+          // The clicked link when it is a magnet link (a `download` attribute does not change that). Trackers make
+          // magnet links long, so only a bound well above the app's own limit applies; the app validates the text.
+          function findMagnetLink(e) {
+            if (!sameOriginChain()) return null;
+            var path = e.composedPath ? e.composedPath() : [e.target];
+            for (var i = 0; i < path.length && i < 60; i++) {
+              var n = path[i];
+              if (n && n.nodeType === 1 && (n.localName === 'a' || n.localName === 'area') && n.getAttribute('href') !== null) {
+                var raw = String((typeof n.href === 'string') ? n.href : n.getAttribute('href')).trim();
+                return raw.slice(0, 7).toLowerCase() === 'magnet:' ? raw.slice(0, 16384) : null;
               }
             }
             return null;
@@ -2725,6 +3163,14 @@ enum LinkMenuCapture {
                 window.webkit.messageHandlers.\(handlerName).postMessage({ kind: 'claudeManualAuthClick' });
               } catch (err) {}
               if (authTarget.type === 'claudeAnchor') return;
+            }
+            var magnet = findMagnetLink(e);
+            if (magnet) {
+              e.preventDefault();
+              try {
+                window.webkit.messageHandlers.\(handlerName).postMessage({ kind: 'magnetClick', link: magnet });
+              } catch (err) {}
+              return;
             }
             var href = findAnchor(e);
             if (!href || !isCustomAppScheme(href)) return;

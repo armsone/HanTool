@@ -46,11 +46,12 @@ private struct SidebarUsageBar: View {
     }
 }
 
-/// 펼친 사이드바: "남은 사용량" 접이식 제목 + 5행(라벨 / 진행 막대 / 남은 %).
+/// 사이드바 남은 사용량: 모든 모드 공통 저장된 펼침 상태, 같은 고정 높이 header(26) · rows(17).
 struct SidebarUsageSection: View {
     @ObservedObject private var store = SidebarUsageStore.shared
     @Environment(\.bkPalette) private var palette
-    @State private var isExpanded = true
+    @AppStorage("SidebarUsageCompactExpanded", store: HTDBrowserDefaults.standard) private var isExpanded = false
+    var isCompact: Bool = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -58,99 +59,72 @@ struct SidebarUsageSection: View {
             Button {
                 isExpanded.toggle()
             } label: {
-                HStack(spacing: 6) {
-                    Text("남은 사용량")
-                        .lineLimit(1)
-                    Spacer(minLength: 0)
-                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                HStack(spacing: 0) {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.up")
                         .font(.system(size: 9, weight: .regular))
                         .foregroundColor(palette.mutedColor)
-                        .frame(width: 10)
+                        .frame(width: 55, alignment: .center)
+                    if !isCompact {
+                        Text("남은 사용량")
+                            .font(.system(size: 12, weight: .regular))
+                            .foregroundColor(palette.textColor)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
                 }
-                .font(.system(size: 12, weight: .regular))
-                .foregroundColor(palette.textColor)
-                .padding(.horizontal, 10)
                 .frame(height: 26)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .help(isExpanded ? "남은 사용량 숨기기" : "남은 사용량 보기")
             .accessibilityLabel("남은 사용량 \(isExpanded ? "접기" : "펼치기")")
             if isExpanded {
                 VStack(spacing: 0) {
                     ForEach(0..<sidebarUsageRows.count, id: \.self) { index in
                         let value = store.remaining[index]
-                        HStack(spacing: 6) {
-                            Text(sidebarUsageRows[index].full)
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                                .frame(width: 66, alignment: .leading)
-                            SidebarUsageBar(fraction: min(max(value ?? 0, 0), 100) / 100)
-                            Text(sidebarUsagePercentText(value))
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                                .monospacedDigit()
-                                .frame(width: 34, alignment: .trailing)
-                        }
-                        .frame(height: 17)
-                        .font(.system(size: 11, weight: .regular))
-                        .foregroundColor(palette.textColor)
-                        .accessibilityElement(children: .ignore)
-                        .accessibilityLabel("\(sidebarUsageRows[index].full) 남은 사용량")
-                        .accessibilityValue(value == nil ? "정보 없음" : sidebarUsagePercentText(value))
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.bottom, 8)
-            }
-        }
-    }
-}
-
-/// 접힌 레일: 5행 압축 표시. 각 행은 라벨+% 한 줄. 기본 닫힘, 같은 자리의 화살표 버튼으로 열고 닫으며 상태는 저장.
-struct SidebarUsageCompact: View {
-    @ObservedObject private var store = SidebarUsageStore.shared
-    @Environment(\.bkPalette) private var palette
-    @AppStorage("SidebarUsageCompactExpanded", store: HTDBrowserDefaults.standard) private var isExpanded = false
-
-    var body: some View {
-        VStack(spacing: 0) {
-            Divider()
-            Button {
-                isExpanded.toggle()
-            } label: {
-                Image(systemName: isExpanded ? "chevron.down" : "chevron.up")
-                    .font(.system(size: 9, weight: .regular))
-                    .foregroundColor(palette.mutedColor)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 18)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help(isExpanded ? "남은 사용량 숨기기" : "남은 사용량 보기")
-            .accessibilityLabel(isExpanded ? "남은 사용량 숨기기" : "남은 사용량 보기")
-            .accessibilityHint("CX, CL, G1, G2, G3 남은 사용량 표시를 \(isExpanded ? "닫습니다" : "엽니다")")
-            if isExpanded {
-                VStack(spacing: 2) {
-                    ForEach(0..<sidebarUsageRows.count, id: \.self) { index in
-                        HStack(spacing: 4) {
-                            Text(sidebarUsageRows[index].short)
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                                .frame(width: 18, alignment: .leading)
-                            Text(sidebarUsagePercentText(store.remaining[index]))
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                                .monospacedDigit()
-                                .frame(width: 30, alignment: .trailing)
-                        }
+                        if isCompact {
+                            HStack(spacing: 4) {
+                                Text(sidebarUsageRows[index].short)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .frame(width: 18, alignment: .leading)
+                                Text(sidebarUsagePercentText(value))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .monospacedDigit()
+                                    .frame(width: 30, alignment: .trailing)
+                            }
+                            .frame(width: 55, height: 17, alignment: .center)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                             .font(.system(size: 9, weight: .regular))
                             .foregroundColor(palette.textColor)
                             .accessibilityElement(children: .ignore)
-                            .accessibilityLabel("\(sidebarUsageRows[index].full) 남은 사용량 \(store.remaining[index] == nil ? "정보 없음" : sidebarUsagePercentText(store.remaining[index]))")
+                            .accessibilityLabel("\(sidebarUsageRows[index].full) 남은 사용량")
+                            .accessibilityValue(value == nil ? "정보 없음" : sidebarUsagePercentText(value))
+                        } else {
+                            HStack(spacing: 6) {
+                                Text(sidebarUsageRows[index].full)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .frame(width: 66, alignment: .leading)
+                                SidebarUsageBar(fraction: min(max(value ?? 0, 0), 100) / 100)
+                                Text(sidebarUsagePercentText(value))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .monospacedDigit()
+                                    .frame(width: 34, alignment: .trailing)
+                            }
+                            .frame(height: 17)
+                            .font(.system(size: 11, weight: .regular))
+                            .foregroundColor(palette.textColor)
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel("\(sidebarUsageRows[index].full) 남은 사용량")
+                            .accessibilityValue(value == nil ? "정보 없음" : sidebarUsagePercentText(value))
+                        }
                     }
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.bottom, 6)
+                .padding(.horizontal, isCompact ? 0 : 10)
+                .padding(.bottom, 8)
             }
         }
     }

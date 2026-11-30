@@ -51,6 +51,7 @@ public enum SettingsHubTab: String, CaseIterable, Identifiable {
 
 /// Child screens under the sidebar "브라우저" item. `general` is the remaining browser settings (브라우저 설정).
 public enum BrowserSettingsPane: String, CaseIterable, Identifiable {
+    case history
     case general
     case address
 
@@ -137,6 +138,7 @@ public enum SettingsLeaf: String, CaseIterable, Identifiable {
 
 public enum DownloadHubTab: String, CaseIterable, Identifiable {
     case queue = "진행 중"
+    case torrent = "토렌트"
     case history = "완료기록"
 
     public var id: String { rawValue }
@@ -425,7 +427,9 @@ public final class UnifiedNavigationModel: ObservableObject {
                 activeSettingsLeaf = nil
             case .queue:
                 destination = .downloads
-                downloadTab = .queue
+                if downloadTab != .torrent {
+                    downloadTab = .queue
+                }
                 settingsOwner = nil
                 activeSettingsLeaf = nil
             case .history:
@@ -826,6 +830,8 @@ public final class UnifiedNavigationModel: ObservableObject {
             appModel.selectedTab = .queue
         case .history:
             appModel.selectedTab = .history
+        case .torrent:
+            appModel.selectedTab = .queue
         }
     }
 
@@ -1118,14 +1124,22 @@ public struct TranslationHeaderView: View {
         self.onOpenWebSettings = onOpenWebSettings
     }
 
+    private var activeChildTitle: String {
+        switch activeChild {
+        case "mail": return "메일·이미지 번역"
+        case "screen": return "화면 번역"
+        default: return "번역"
+        }
+    }
+
     public var body: some View {
         HStack(alignment: .center, spacing: 16) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("번역")
-                    .font(.system(size: 20, weight: .bold))
+                Text("번역 · \(activeChildTitle)")
+                    .font(.system(size: 14, weight: .bold))
                     .foregroundColor(palette.textColor)
                 Text("메일·이미지 번역과 화면 번역을 바로 실행합니다.")
-                    .font(.system(size: 12))
+                    .font(.system(size: 11))
                     .foregroundColor(palette.mutedColor)
             }
 
@@ -1145,8 +1159,8 @@ public struct TranslationHeaderView: View {
                         Text(opt.title)
                             .font(.system(size: 12, weight: isSelected ? .bold : .regular))
                             .foregroundColor(isSelected ? palette.onAccentColor : palette.textColor)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 6)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 4)
                             .background(
                                 RoundedRectangle(cornerRadius: 6)
                                     .fill(isSelected ? palette.accentColor : Color.clear)
@@ -1157,14 +1171,14 @@ public struct TranslationHeaderView: View {
                     .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
             }
-            .padding(3)
+            .padding(2)
             .background(
                 RoundedRectangle(cornerRadius: 8)
                     .fill(palette.surface2Color)
             )
         }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 16)
+        .frame(height: BrowserView.headerHeight)
         .background(palette.cardColor)
     }
 }
@@ -1185,61 +1199,65 @@ public struct InputHelperHeaderView: View {
         self.onOpenInputSettings = onOpenInputSettings
     }
 
+    private var activeChildTitle: String {
+        switch activeChild {
+        case "input.appLanguage": return "앱별 언어 전환"
+        case "input.koreanTypo": return "한글 오타 교정"
+        case "input.personalDictionary": return "개인 사전"
+        case "input.trackpad": return "트랙패드 잠금"
+        default: return "입력 도우미"
+        }
+    }
+
     public var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            // Upper row: Title & description
+        HStack(alignment: .center, spacing: 16) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("입력 도우미")
-                    .font(.system(size: 20, weight: .bold))
+                Text("입력 도우미 · \(activeChildTitle)")
+                    .font(.system(size: 14, weight: .bold))
                     .foregroundColor(palette.textColor)
                 Text("앱별 언어 전환, 오타 교정, 사전, 트랙패드 잠금을 관리합니다.")
-                    .font(.system(size: 12))
+                    .font(.system(size: 11))
                     .foregroundColor(palette.mutedColor)
             }
 
-            // Lower row: Four function tabs + input settings button
-            HStack(alignment: .center, spacing: 12) {
-                ScrollView(.horizontal, showsIndicators: true) {
-                    HStack(spacing: 4) {
-                        let options: [(id: String, title: String)] = [
-                            ("input.appLanguage", "앱별 언어 전환"),
-                            ("input.koreanTypo", "한글 오타 교정"),
-                            ("input.personalDictionary", "개인 사전"),
-                            ("input.trackpad", "트랙패드 잠금")
-                        ]
-                        ForEach(options, id: \.id) { opt in
-                            let isSelected = activeChild == opt.id
-                            Button {
-                                activeChild = opt.id
-                                onSelectChild(opt.id)
-                            } label: {
-                                Text(opt.title)
-                                    .font(.system(size: 12, weight: isSelected ? .bold : .regular))
-                                    .foregroundColor(isSelected ? palette.onAccentColor : palette.textColor)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 6)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 6)
-                                            .fill(isSelected ? palette.accentColor : Color.clear)
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(opt.title)
-                            .accessibilityAddTraits(isSelected ? .isSelected : [])
-                        }
-                    }
-                    .padding(3)
-                    .background(
-                        RoundedRectangle(cornerRadius: 8)
-                            .fill(palette.surface2Color)
-                    )
-                }
+            Spacer()
 
-                Spacer()
+            HStack(spacing: 4) {
+                let options: [(id: String, title: String)] = [
+                    ("input.appLanguage", "앱별 언어 전환"),
+                    ("input.koreanTypo", "한글 오타 교정"),
+                    ("input.personalDictionary", "개인 사전"),
+                    ("input.trackpad", "트랙패드 잠금")
+                ]
+                ForEach(options, id: \.id) { opt in
+                    let isSelected = activeChild == opt.id
+                    Button {
+                        activeChild = opt.id
+                        onSelectChild(opt.id)
+                    } label: {
+                        Text(opt.title)
+                            .font(.system(size: 12, weight: isSelected ? .bold : .regular))
+                            .foregroundColor(isSelected ? palette.onAccentColor : palette.textColor)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .fill(isSelected ? palette.accentColor : Color.clear)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(opt.title)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                }
             }
+            .padding(2)
+            .background(
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(palette.surface2Color)
+            )
         }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 16)
+        .frame(height: BrowserView.headerHeight)
         .background(palette.cardColor)
     }
 }
@@ -1264,10 +1282,10 @@ public struct MacManagementHeaderView: View {
         HStack(alignment: .center, spacing: 16) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Mac 관리")
-                    .font(.system(size: 20, weight: .bold))
+                    .font(.system(size: 14, weight: .bold))
                     .foregroundColor(palette.textColor)
                 Text("시스템 상태 확인, 개발 캐시 정리 및 외장 USB 정리를 수행합니다.")
-                    .font(.system(size: 12))
+                    .font(.system(size: 11))
                     .foregroundColor(palette.mutedColor)
             }
 
@@ -1287,8 +1305,8 @@ public struct MacManagementHeaderView: View {
                         Text(opt.title)
                             .font(.system(size: 12, weight: isSelected ? .bold : .regular))
                             .foregroundColor(isSelected ? palette.onAccentColor : palette.textColor)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 6)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 4)
                             .background(
                                 RoundedRectangle(cornerRadius: 6)
                                     .fill(isSelected ? palette.accentColor : Color.clear)
@@ -1299,14 +1317,14 @@ public struct MacManagementHeaderView: View {
                     .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
             }
-            .padding(3)
+            .padding(2)
             .background(
                 RoundedRectangle(cornerRadius: 8)
                     .fill(palette.surface2Color)
             )
         }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 16)
+        .frame(height: BrowserView.headerHeight)
         .background(palette.cardColor)
     }
 }
@@ -1455,12 +1473,14 @@ public struct DownloadsHubHeaderView: View {
     public var body: some View {
         HStack(alignment: .center, spacing: 16) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("다운로드")
-                    .font(.system(size: 20, weight: .bold))
+                Text(activeTab == .torrent ? "다운로드 · 토렌트" : "다운로드")
+                    .font(.system(size: 14, weight: .bold))
                     .foregroundColor(palette.textColor)
-                Text("진행 중인 작업과 완료기록을 한곳에서 확인합니다.")
-                    .font(.system(size: 12))
-                    .foregroundColor(palette.mutedColor)
+                if activeTab != .torrent {
+                    Text("진행 중인 작업과 완료기록을 한곳에서 확인합니다.")
+                        .font(.system(size: 11))
+                        .foregroundColor(palette.mutedColor)
+                }
             }
 
             Spacer()
@@ -1488,8 +1508,8 @@ public struct DownloadsHubHeaderView: View {
                             }
                         }
                         .foregroundColor(isSelected ? palette.onAccentColor : palette.textColor)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 6)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 4)
                         .background(
                             RoundedRectangle(cornerRadius: 6)
                                 .fill(isSelected ? palette.accentColor : Color.clear)
@@ -1499,18 +1519,23 @@ public struct DownloadsHubHeaderView: View {
                     .accessibilityLabel(tab.rawValue)
                 }
             }
-            .padding(3)
+            .padding(2)
             .background(
                 RoundedRectangle(cornerRadius: 8)
                     .fill(palette.surface2Color)
             )
 
-            Button("주소 직접 입력", action: onStartWithURL)
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+            if activeTab != .torrent {
+                HStack(spacing: 8) {
+                    Button("주소 직접 입력", action: onStartWithURL)
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                }
+            }
         }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 16)
+        .padding(.vertical, activeTab == .torrent ? 10 : 0)
+        .frame(height: activeTab == .torrent ? nil : BrowserView.headerHeight)
         .background(palette.cardColor)
     }
 }

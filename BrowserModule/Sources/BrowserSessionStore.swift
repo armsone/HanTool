@@ -1,0 +1,215 @@
+import Foundation
+
+/// 한툴을 정상 종료할 때 열려 있던 일반 브라우저 탭. 다음 실행에서 브라우저 화면을 처음 열 때 한 번만 읽고 지운다.
+struct BrowserSession: Codable, Equatable {
+    struct Tab: Codable, Equatable {
+        /// nil = 기본 시작 화면 탭.
+        var url: String?
+        var title: String?
+    }
+    var version = BrowserSession.currentVersion
+    var tabs: [Tab]
+    var activeIndex: Int
+
+    static let currentVersion = 1
+}
+
+/// 저장 파일 하나(`browser-session.json`, 0600). 주소는 저장할 때와 읽을 때 모두 `safeURL`을 통과해야 한다.
+@MainActor
+struct BrowserSessionStore {
+    static let fileName = "browser-session.json"
+    private static let maxFileBytes = 512 * 1024
+    private static let maxTitleLength = 200
+
+    let fileURL: URL
+
+    init(directory: URL) {
+        fileURL = directory.appendingPathComponent(Self.fileName, isDirectory: false)
+    }
+
+    /// 되살릴 것이 없으면(빈 목록, 시작 화면 탭 하나) 이전 파일을 지운다. 그 외에는 같은 폴더의 0600 임시 파일을
+    /// 완전히 쓴 뒤 한 번에 바꿔치기한다. 인코딩·쓰기에 실패하면 이전 파일은 그대로 남는다.
+    func save(_ session: BrowserSession) {
+        guard !session.tabs.isEmpty, session.tabs.count > 1 || session.tabs[0].url != nil else {
+            clear()
+            return
+        }
+        let temporary = fileURL.deletingLastPathComponent()
+            .appendingPathComponent(".\(Self.fileName).\(UUID().uuidString).tmp", isDirectory: false)
+        // 성공하면 임시 이름은 이미 사라져 있다.
+        defer { unlink(temporary.path) }
+        do {
+            let data = try JSONEncoder().encode(session)
+            guard data.count <= Self.maxFileBytes else { throw POSIXError(.EFBIG) }
+            let descriptor = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
+            guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+            try handle.write(contentsOf: data)
+            try handle.synchronize()
+            try handle.close()
+            guard rename(temporary.path, fileURL.path) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        } catch {
+            // 주소나 제목은 진단에 남기지 않는다.
+            NSLog("HanTool browser session save failed status=%ld", (error as NSError).code)
+        }
+    }
+
+    func clear() {
+        try? FileManager.default.removeItem(at: fileURL)
+    }
+
+    /// 한 번 읽으면 파일을 지운다(오래된 목록이 다시 살아나지 않게). 읽을 수 없거나 형식이 다르면 nil.
+    func consume(maxTabs: Int) -> BrowserSession? {
+        defer { clear() }
+        guard let size = (try? FileManager.default.attributesOfItem(atPath: fileURL.path))?[.size] as? Int,
+              size <= Self.maxFileBytes,
+              let data = try? Data(contentsOf: fileURL),
+              let stored = try? JSONDecoder().decode(BrowserSession.self, from: data),
+              stored.version == BrowserSession.currentVersion,
+              !stored.tabs.isEmpty, stored.tabs.count <= maxTabs else { return nil }
+        let entries: [BrowserSession.Tab?] = stored.tabs.map { tab in
+            guard let raw = tab.url else { return BrowserSession.Tab() }
+            return Self.safeTab(raw, title: tab.title)
+        }
+        return Self.session(entries, selected: stored.activeIndex)
+    }
+
+    /// 제외된 자리(nil)를 빼고 순서를 유지한다. 선택 탭이 제외되면 그 앞의 가장 가까운 탭을 선택한다.
+    static func session(_ entries: [BrowserSession.Tab?], selected: Int) -> BrowserSession {
+        let kept = entries.compactMap { $0 }
+        let keptThroughSelected = entries.prefix(max(0, min(selected, entries.count - 1)) + 1).compactMap { $0 }.count
+        return BrowserSession(tabs: kept, activeIndex: max(0, keptThroughSelected - 1))
+    }
+
+    /// 웹 탭 하나의 저장 형태. 주소에서 무언가를 덜어냈으면 그 페이지의 제목도 남기지 않는다.
+    static func safeTab(_ raw: String, title: String?) -> BrowserSession.Tab? {
+        guard let safe = safeURL(raw) else { return nil }
+        let unchanged = safe == BrowserPreferences.validateWebURL(raw)
+        return BrowserSession.Tab(url: safe, title: unchanged ? safeTitle(title) : nil)
+    }
+
+    private static func safeTitle(_ raw: String?) -> String? {
+        guard let raw, !raw.isEmpty else { return nil }
+        return String(redactPersistedText(raw).prefix(maxTitleLength))
+    }
+
+    // MARK: - 저장해도 되는 주소
+
+    /// 비교 전에 이름·경로 조각에서 구분 기호를 없애 `access_key`, `access-key`, `accessKey`를 같게 본다.
+    private static func normalized(_ raw: String) -> String {
+        (raw.removingPercentEncoding ?? raw).lowercased().filter { $0 != "-" && $0 != "_" && $0 != "." }
+    }
+
+    /// 이 매개변수만 지운다.
+    private static let sensitiveNames: Set<String> = [
+        "code", "auth", "authorization", "pw", "pwd", "key", "state", "nonce", "sid", "jwt", "otp", "pin", "cvc", "cvv",
+        "ticket", "samlresponse", "samlrequest", "relaystate", "card", "cardnumber", "cardno"
+    ]
+    private static let sensitiveNameParts = [
+        "token", "password", "passwd", "secret", "session", "credential", "apikey", "accesskey", "privatekey", "authkey"
+    ]
+    /// 서명된 주소를 알리는 매개변수: 주소 전체를 다시 열지 않는다.
+    private static let signedNames: Set<String> = ["sig", "signature", "hmac", "keypairid", "googleaccessid", "hdnts", "hdnea"]
+    private static let signedNamePrefixes = ["xamz", "xgoog"]
+    /// 인증·재설정·결제 경로 조각(구분 기호·확장자를 없앤 뒤 정확히 일치).
+    private static let sensitivePathWords: Set<String> = Set(LoginBrowserModel.adWallAuthPathWords.map(normalized)).union([
+        "reset", "resetpassword", "passwordreset", "forgotpassword", "recover", "recovery", "verification", "verifyemail",
+        "emailverification", "confirm", "confirmation", "activate", "activation", "invite", "invitation", "magic",
+        "magiclink", "token", "session", "oauth2", "authorize", "authenticate", "authentication", "otp", "mfa", "2fa",
+        "pay", "payments", "billing", "ordersheet", "orderform"
+    ])
+    private static let sensitiveHostLabels = LoginBrowserModel.adWallAuthHostLabels.union([
+        "oauth", "nid", "pay", "payment", "payments", "checkout", "billing"
+    ])
+
+    private static func isSensitiveName(_ raw: String) -> Bool {
+        let name = normalized(raw)
+        return sensitiveNames.contains(name) || signedNames.contains(name)
+            || sensitiveNameParts.contains { name.contains($0) }
+    }
+
+    private static func isSensitivePathSegment(_ segment: Substring) -> Bool {
+        let decoded = String(segment).removingPercentEncoding ?? String(segment)
+        let pieces = decoded.split(separator: ";", omittingEmptySubsequences: false)
+        let head = String(pieces.first ?? "")
+        let stem = head.split(separator: ".").first.map(String.init) ?? head
+        return sensitivePathWords.contains(normalized(stem))
+            || (head.hasPrefix("eyJ") && looksLikeSecret(Substring(head)))
+            || looksLikeCardNumber(head)
+            || pieces.dropFirst().contains { isSensitivePair($0) }
+    }
+
+    /// 로그인·재설정·결제 화면, 서명된 주소, 경로에 비밀값이 든 주소.
+    private static func isSensitiveRoute(_ parts: URLComponents) -> Bool {
+        let labels = (parts.host ?? "").lowercased().split(separator: ".").dropLast(2)
+        if labels.contains(where: { sensitiveHostLabels.contains(String($0)) }) { return true }
+        if parts.percentEncodedPath.split(separator: "/").contains(where: isSensitivePathSegment) { return true }
+        return (parts.queryItems ?? []).contains { item in
+            let name = normalized(item.name)
+            return signedNames.contains(name) || signedNamePrefixes.contains { name.hasPrefix($0) }
+        }
+    }
+
+    /// 무작위 토큰·키로 보이는 값(긴 영숫자에 숫자와 대문자가 섞임, 또는 긴 16진수)이나 JWT.
+    private static func looksLikeSecret(_ value: Substring) -> Bool {
+        if value.hasPrefix("eyJ"), value.count >= 24, value.contains(".") { return true }
+        guard value.count >= 16, value.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }),
+              value.contains(where: \.isNumber) else { return false }
+        return (value.count >= 22 && value.contains(where: \.isUppercase)) || (value.count >= 32 && value.allSatisfy(\.isHexDigit))
+    }
+
+    /// 결제 카드 번호 형태(공백·하이픈 허용, 13~19자리, Luhn 통과).
+    private static func looksLikeCardNumber(_ value: String) -> Bool {
+        let compact = value.filter { $0 != " " && $0 != "-" && $0 != "+" }
+        guard (13...19).contains(compact.count), compact.allSatisfy({ $0.isASCII && $0.isNumber }) else { return false }
+        let sum = compact.reversed().enumerated().reduce(0) { total, item in
+            let digit = item.element.wholeNumberValue ?? 0
+            return total + (item.offset % 2 == 0 ? digit : (digit * 2 > 9 ? digit * 2 - 9 : digit * 2))
+        }
+        return sum % 10 == 0
+    }
+
+    /// `이름=값` 조각 하나를 지워야 하는지. 값 안에 다시 인코딩된 주소·매개변수(redirect=...token=...)도 본다.
+    private static func isSensitivePair(_ pair: Substring) -> Bool {
+        let parts = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+        if parts.count == 2, isSensitiveName(String(parts[0])) { return true }
+        var value = String(parts[parts.count - 1])
+        for _ in 0..<2 { value = value.removingPercentEncoding ?? value }
+        if looksLikeCardNumber(value) || (value.hasPrefix("eyJ") && looksLikeSecret(Substring(value))) { return true }
+        // 돌아갈 주소(redirect=/reset/... 등)가 민감한 경로를 가리키는 경우.
+        if value.hasPrefix("/") || value.lowercased().hasPrefix("http"),
+           let target = URLComponents(string: value), isSensitiveRoute(target) { return true }
+        guard value.contains("=") else { return false }
+        return value.split(whereSeparator: { "?&#;".contains($0) }).contains { inner in
+            guard let equals = inner.firstIndex(of: "=") else { return false }
+            return isSensitiveName(String(inner[..<equals]))
+        }
+    }
+
+    /// http/https 일반 주소만. 계정 정보가 있으면 버린다. 로그인·재설정·결제·서명 주소는 사이트 첫 화면으로 줄이고,
+    /// 그 밖의 주소에서는 민감한 매개변수와 조각(fragment)만 지운다. 일반 검색어와 안전한 조각은 그대로 둔다.
+    static func safeURL(_ raw: String) -> String? {
+        guard let valid = BrowserPreferences.validateWebURL(raw), var parts = URLComponents(string: valid) else { return nil }
+        if isSensitiveRoute(parts) {
+            parts.percentEncodedPath = "/"
+            parts.percentEncodedQuery = nil
+            parts.percentEncodedFragment = nil
+        }
+        if let query = parts.percentEncodedQuery {
+            let all = query.split(separator: "&", omittingEmptySubsequences: false)
+            let kept = all.filter { !isSensitivePair($0) }
+            if kept.count != all.count { parts.percentEncodedQuery = kept.isEmpty ? nil : kept.joined(separator: "&") }
+        }
+        if let fragment = parts.percentEncodedFragment {
+            let pieces = fragment.split(whereSeparator: { "?&;/".contains($0) })
+            // `#/reset/...`처럼 조각이 화면 경로인 사이트도 같은 경로 규칙을 적용한다.
+            if pieces.contains(where: { isSensitivePair($0) || looksLikeSecret($0) })
+                || (fragment.contains("/") && pieces.contains(where: isSensitivePathSegment)) {
+                parts.percentEncodedFragment = nil
+            }
+        }
+        return parts.string.flatMap(BrowserPreferences.validateWebURL)
+    }
+}

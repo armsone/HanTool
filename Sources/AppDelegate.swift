@@ -12,6 +12,112 @@ private final class PassthroughHostingView<Content: View>: NSHostingView<Content
     }
 }
 
+/// 메뉴 항목 우측에 순수 단축키 모양의 힌트 텍스트("⇧ + ⌘ ⌘")를 표시하는 커스텀 뷰.
+/// 기본 메뉴 행(높이 24pt)의 아이콘, 제목, 호버 강조, 클릭/키보드 실행 및 손쉬운 사용(AX)을 온전히 유지하며,
+/// 다른 기본 단축키와 동일한 위치(우측 가장자리), 시스템 메뉴 폰트 및 뮤트 색상(tertiaryLabelColor)으로 표시한다.
+private final class TrailingHintMenuItemView: NSView {
+    private weak var menuItem: NSMenuItem?
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let hintLabel = NSTextField(labelWithString: "")
+    private let iconImageView = NSImageView()
+
+    init(menuItem: NSMenuItem, hint: String) {
+        self.menuItem = menuItem
+        super.init(frame: NSRect(x: 0, y: 0, width: 220, height: 24))
+        setupViews(hint: hint)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func setupViews(hint: String) {
+        wantsLayer = true
+        autoresizingMask = [.width]
+
+        iconImageView.imageScaling = .scaleProportionallyDown
+        iconImageView.image = menuItem?.image
+        iconImageView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(iconImageView)
+
+        titleLabel.stringValue = menuItem?.title ?? ""
+        titleLabel.font = NSFont.menuFont(ofSize: 14)
+        titleLabel.textColor = .labelColor
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(titleLabel)
+
+        hintLabel.stringValue = hint
+        hintLabel.font = NSFont.menuFont(ofSize: 14)
+        hintLabel.textColor = .tertiaryLabelColor
+        hintLabel.alignment = .right
+        hintLabel.translatesAutoresizingMaskIntoConstraints = false
+        hintLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        hintLabel.setContentHuggingPriority(.required, for: .horizontal)
+        addSubview(hintLabel)
+
+        let hasImage = (menuItem?.image != nil)
+
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 24),
+
+            iconImageView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            iconImageView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            iconImageView.widthAnchor.constraint(equalToConstant: hasImage ? 16 : 0),
+            iconImageView.heightAnchor.constraint(equalToConstant: hasImage ? 16 : 0),
+
+            titleLabel.leadingAnchor.constraint(equalTo: iconImageView.trailingAnchor, constant: hasImage ? 8 : 0),
+            titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: hintLabel.leadingAnchor, constant: -12),
+
+            hintLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+            hintLabel.centerYAnchor.constraint(equalTo: centerYAnchor)
+        ])
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        if let item = menuItem, item.isHighlighted {
+            NSColor.selectedContentBackgroundColor.setFill()
+            bounds.fill()
+            titleLabel.textColor = .selectedMenuItemTextColor
+            hintLabel.textColor = .selectedMenuItemTextColor.withAlphaComponent(0.8)
+        } else {
+            titleLabel.textColor = .labelColor
+            hintLabel.textColor = .tertiaryLabelColor
+        }
+        super.draw(dirtyRect)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard let item = menuItem, item.isEnabled, let menu = item.menu else { return }
+        menu.cancelTracking()
+        if let action = item.action {
+            NSApp.sendAction(action, to: item.target, from: item)
+        }
+    }
+
+    override func accessibilityLabel() -> String? {
+        if let title = menuItem?.title {
+            return "\(title), \(hintLabel.stringValue)"
+        }
+        return hintLabel.stringValue
+    }
+
+    override func accessibilityRole() -> NSAccessibility.Role? {
+        .menuItem
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        guard let item = menuItem, item.isEnabled else { return false }
+        item.menu?.cancelTracking()
+        if let action = item.action {
+            _ = NSApp.sendAction(action, to: item.target, from: item)
+            return true
+        }
+        return false
+    }
+}
+
 private struct MenuBarNetworkRateView: View {
     @ObservedObject private var monitor = NetworkRateMonitor.shared
 
@@ -95,8 +201,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .filter { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier && !$0.isTerminated &&
                 $0.bundleURL?.standardizedFileURL.resolvingSymlinksInPath() == ownURL }
             .min { $0.processIdentifier < $1.processIdentifier }
-    }
 
+        if duplicateLaunchTarget == nil {
+            BrowserDoubleTapShortcut.shared.start()
+        }
+    }
     private func finishDuplicateLaunch() {
         duplicateLaunchExit?.cancel()
         explicitAppTerminationRequested = true
@@ -231,8 +340,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             viewModel.status = .error(browserHotKey.statusDescription)
         }
 
-        // 보조키 더블탭(Command 2회 또는 Shift 2회) 브라우저 호출 감시 시작
-        BrowserDoubleTapShortcut.shared.start()
+        // 보조키 더블탭 감시는 willFinishLaunching에서 정식 프로세스 판별 즉시 시작됨 (중복 등록 방지)
         // 클립보드 히스토리 및 단축키(Shift 유지 + Command 2회 탭) 감시 시작
         ClipboardHistoryStore.shared.start()
         ClipboardHistoryShortcut.shared.start()
@@ -252,6 +360,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updater.start()
         // 브라우저 번역 엔진 연결(허용했거나 브라우저 도우미가 실행한 경우에만 연다)
         BrowserIntegration.shared.applicationDidLaunch()
+        UnifiedBrowserManager.shared.restoreTorrentWatchFolderIfEnabled()
         writeDiagnostics()
 
         // 콜드 유저 론칭(Dock/Finder/수동 실행): 브라우저 메인 창을 열고 Dock 아이콘을 표시한다.
@@ -270,6 +379,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         explicitAppTerminationRequested = false
         if isSystemTerminationRequest() { return .terminateNow }
         guard explicit else {
+            // 업데이트 '설치 후 재실행' 요청으로 닫히는 창은 사용자가 닫은 것이 아니므로 탭을 보관한다.
+            if updater.consumeRelaunchRequest() { UnifiedBrowserManager.shared.holdBrowserSession() }
             closeBrowserWindows()
             return .terminateCancel
         }
@@ -313,21 +424,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return true
     }
 
-    /// .eml·이미지·HTML 파일 열기(Finder '다음으로 열기', Dock 아이콘으로 끌어놓기)
+    /// .eml·이미지·HTML·토렌트 파일 열기(Finder '다음으로 열기', Dock 아이콘으로 끌어놓기)
     func application(_ application: NSApplication, open urls: [URL]) {
         if duplicateLaunchTarget != nil {
             forwardDuplicateURLs(urls)
             return
         }
+        // .torrent 파일 분기: 토렌트 다운로드 전용 페이지(다운로드 > 토렌트)로 연결하고 메일 번역으로 오인식되지 않게 차단
+        let torrentURLs = urls.filter { $0.isFileURL && $0.pathExtension.lowercased() == "torrent" }
+        if !torrentURLs.isEmpty {
+            showDownloads()
+            let hostAppModel = HTDHostExport.shared.appModel
+            TorrentPeerDownloadSession.shared.bind(appModel: hostAppModel)
+            TorrentPeerDownloadSession.shared.enqueue(
+                torrentURLs: torrentURLs,
+                destinationFolder: hostAppModel.destinationFolder
+            )
+            UnifiedNavigationModel.shared.selectDownloadTab(
+                .torrent,
+                appModel: hostAppModel,
+                clearTool: HTDHostExport.shared.clearHostedTool
+            )
+        }
+
         // http/https 주소 및 .html/.htm 파일은 브라우저로 넘기고, 번역 문서(메일/이미지)는 기존 동작을 그대로 유지한다.
-        let browserURLs = EmbeddedBrowser.forwardableURLs(urls)
+        let nonTorrentURLs = urls.filter { !($0.isFileURL && $0.pathExtension.lowercased() == "torrent") }
+        let browserURLs = EmbeddedBrowser.forwardableURLs(nonTorrentURLs)
         if !browserURLs.isEmpty {
             showDockIconForBrowser()
             EmbeddedBrowser.open(urls: browserURLs)
         }
-        guard let url = urls.first(where: { $0.isFileURL && EmbeddedBrowser.forwardableHTMLFileURL($0) == nil }) else { return }
-        AppModel.shared.open(url: url)
-        AppModel.shared.showMainWindow()
+        if let url = nonTorrentURLs.first(where: { $0.isFileURL && EmbeddedBrowser.forwardableHTMLFileURL($0) == nil }) {
+            AppModel.shared.open(url: url)
+            AppModel.shared.showMainWindow()
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -335,6 +465,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             duplicateLaunchExit?.cancel()
             return
         }
+        // 어떤 탭·웹 보기도 해제하기 전에 저장한다(상태 메뉴 종료·로그아웃·재시동·업데이트 설치).
+        UnifiedBrowserManager.shared.saveBrowserSession()
         BrowserDoubleTapShortcut.shared.stop()
         ClipboardHistoryShortcut.shared.stop()
         ClipboardHistoryStore.shared.stop()
@@ -490,14 +622,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             button.image = menuBarIconImage()
             button.imagePosition = .imageOnly
             button.toolTip = "한툴 (화면 \(GlobalHotKey.displayString) · 메일 \(GlobalHotKey.mailDisplayString) · 브라우저 \(GlobalHotKey.browserDisplayString))"
+            button.target = self
+            button.action = #selector(handleStatusItemClick(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
         let menu = NSMenu()
         menu.delegate = self
         menu.autoenablesItems = false
-        item.menu = menu
         mainStatusMenu = menu
         statusItem = item
         setupTrackpadLockObservation()
+    }
+
+    private var isExplicitlyPopulatingStatusMenu = false
+
+    @objc private func handleStatusItemClick(_ sender: NSStatusBarButton) {
+        guard let menu = mainStatusMenu else { return }
+        isExplicitlyPopulatingStatusMenu = true
+        menuNeedsUpdate(menu)
+        isExplicitlyPopulatingStatusMenu = false
+        sender.isHighlighted = true
+
+        // 1. Header of popup overlaps bottom of macOS top menu bar:
+        // Anchor on clicked button window's screen, below the full menu bar bottom (screen.visibleFrame.maxY when visible;
+        // also account for status button bottom when bar auto-hidden; no main screen constant),
+        // with a small 2pt visual gap plus AppKit's measured 6pt adjustment to popup top.
+        // Convert properly via window/view coordinates, keep horizontal alignment to icon, left/right/accessibility.
+        let buttonScreen = sender.window?.screen ?? NSScreen.main ?? NSScreen.screens.first
+        let buttonFrameInScreen = sender.window?.convertToScreen(sender.convert(sender.bounds, to: nil))
+            ?? NSRect(origin: NSEvent.mouseLocation, size: sender.bounds.size)
+        let menuBarBottomY: CGFloat
+        if let screen = buttonScreen {
+            // When menu bar is visible, screen.visibleFrame.maxY marks its bottom edge.
+            // If the menu bar is auto-hidden (or in special notch states where visibleFrame.maxY == frame.maxY),
+            // fall back to the status button's bottom edge so it doesn't pop up into screen top.
+            if screen.visibleFrame.maxY < screen.frame.maxY {
+                menuBarBottomY = min(screen.visibleFrame.maxY, buttonFrameInScreen.minY)
+            } else {
+                menuBarBottomY = buttonFrameInScreen.minY
+            }
+        } else {
+            menuBarBottomY = buttonFrameInScreen.minY
+        }
+
+        // Target screen Y: 2pt gap below menu bar bottom, minus 6pt AppKit measured adjustment to popup top.
+        let targetScreenY = menuBarBottomY - 2.0 - 6.0
+        let targetWindowPoint = sender.window?.convertFromScreen(NSRect(x: buttonFrameInScreen.minX, y: targetScreenY, width: 0, height: 0)).origin
+            ?? NSPoint(x: buttonFrameInScreen.minX, y: targetScreenY)
+        let targetViewPoint = sender.convert(targetWindowPoint, from: nil)
+
+        let anchorPoint = NSPoint(
+            x: sender.bounds.minX,
+            y: targetViewPoint.y
+        )
+        menu.popUp(positioning: nil, at: anchorPoint, in: sender)
+        sender.isHighlighted = false
     }
 
     private func setupTrackpadLockObservation() {
@@ -600,19 +779,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 메뉴를 열 때마다 현재 상태(창 표시, 주 버튼, 로그인 항목, 업데이트)로 다시 만든다.
     func menuNeedsUpdate(_ menu: NSMenu) {
         guard menu === mainStatusMenu || menu === networkRateMenu else { return }
+        if menu === mainStatusMenu && isStatusMenuOpen && !isExplicitlyPopulatingStatusMenu { return }
         loginItem.refreshMenuStatus()
         menu.removeAllItems()
 
+        // 1. 헤더 (앱 이름 & 버전)
         menu.addItem(headerItem())
-        menu.addItem(item("한툴 열기", #selector(showHome), symbol: "globe"))
-        menu.addItem(item("앱 상태 개요", #selector(showOverview), symbol: "house"))
         menu.addItem(.separator())
 
-        // MARK: 번역
+        // 2. 한브라 사이드바 9개 목적지를 1단계(최상위 행)에 순서대로 직접 나열 (이동 서브메뉴 없음)
+        // 브라우저, 다운로드, 플래너, 번역, 입력 도우미, Mac 관리, USB 드라이브, 서버 현황, 클립보드
+        let browserItem = item("브라우저", #selector(showHome), symbol: "globe")
+        applyKeyEquivalent(browserItem, GlobalHotKey.browserKeyEquivalent, GlobalHotKey.browserModifierMask)
+        menu.addItem(browserItem)
+
+        menu.addItem(item("다운로드", #selector(showDownloads), symbol: "arrow.down.circle"))
+        menu.addItem(item("플래너", #selector(showPlanner), symbol: "checklist"))
+        menu.addItem(item("번역", #selector(showTranslation), symbol: "character.book.closed"))
+        menu.addItem(item("입력 도우미", #selector(showInputHelper), symbol: "keyboard"))
+        menu.addItem(item("Mac 관리", #selector(showMacManagement), symbol: "desktopcomputer"))
+        menu.addItem(item("USB 드라이브", #selector(showCleanUSB), symbol: "externaldrive"))
+        menu.addItem(item("서버 현황", #selector(showServerStatus), symbol: "chart.bar.xaxis"))
+
+        let navClipboard = item("클립보드", #selector(showClipboardHistory), symbol: "doc.on.clipboard")
+        navClipboard.view = TrailingHintMenuItemView(menuItem: navClipboard, hint: "⇧ + ⌘ ⌘")
+        menu.addItem(navClipboard)
+        menu.addItem(.separator())
+
+        // 3. 번역 및 도구 명령 (번역 명령/동적 상태/취소)
         let overlayVisible = overlay.isVisible
         let screenItem = item(overlayVisible ? "화면 번역 캡처 끝내기" : "화면 번역 캡처 시작", #selector(toggleOverlay),
                                symbol: "text.viewfinder")
-        // 전역 단축키는 항상 '보이기'만 수행하므로, 숨기기로 바뀌는 상태에서는 단축키 표기를 붙이지 않는다.
         if !overlayVisible {
             applyKeyEquivalent(screenItem, GlobalHotKey.screenKeyEquivalent, GlobalHotKey.screenModifierMask)
         }
@@ -639,37 +836,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let mailItem = item("Mail에서 선택한 메일 번역", #selector(translateSelectedMail), symbol: "envelope")
         applyKeyEquivalent(mailItem, GlobalHotKey.mailKeyEquivalent, GlobalHotKey.mailModifierMask)
         menu.addItem(mailItem)
-
-        let browserItem = item("브라우저 열기", #selector(openEmbeddedBrowser), symbol: "safari")
-        applyKeyEquivalent(browserItem, GlobalHotKey.browserKeyEquivalent, GlobalHotKey.browserModifierMask)
-        menu.addItem(browserItem)
-        menu.addItem(item("기본 브라우저로 설정…", #selector(setAsDefaultBrowser), symbol: "globe"))
-
         menu.addItem(.separator())
 
-        // MARK: 입력 도우미
-        menu.addItem(item("입력 도우미 설정", #selector(showInputSettings), symbol: "keyboard"))
-
-        menu.addItem(.separator())
-
-        // MARK: Mac 관리
-        menu.addItem(item("Mac 관리", #selector(showMacManagement), symbol: "desktopcomputer"))
-        menu.addItem(item("USB 정리·추출", #selector(showCleanUSB), symbol: "externaldrive"))
-        let clipboardItem = item("클립보드", #selector(showClipboardHistory), symbol: "doc.on.clipboard")
-        // 독립 전역 제스처이므로 keyEquivalent가 아닌 표시용 주석으로만 덧붙인다.
-        let tabStyle = NSMutableParagraphStyle()
-        tabStyle.tabStops = [NSTextTab(textAlignment: .right, location: 200)]
-        let label = NSMutableAttributedString(string: "클립보드\t", attributes: [.font: NSFont.menuFont(ofSize: 0), .paragraphStyle: tabStyle])
-        label.append(NSAttributedString(string: "⇧ + ⌘ 두 번", attributes: [.font: NSFont.menuFont(ofSize: 0), .foregroundColor: NSColor.secondaryLabelColor, .paragraphStyle: tabStyle]))
-        clipboardItem.attributedTitle = label
-        menu.addItem(clipboardItem)
-
-        menu.addItem(.separator())
-
-        // MARK: 설정 / 업데이트 / 종료
+        // 4. 상태 / 설정 / 진단 / 경고 / 업데이트
         let settingsItem = item("현재 메뉴 설정…", #selector(showSettings), symbol: "gearshape")
         applyKeyEquivalent(settingsItem, ",", .command)
         menu.addItem(settingsItem)
+
+        menu.addItem(item("기본 브라우저로 설정…", #selector(setAsDefaultBrowser), symbol: "globe"))
+
         let diagnostics = item("권한·연결 상태", nil, symbol: "info.circle")
         diagnostics.submenu = statusMenu()
         menu.addItem(diagnostics)
@@ -678,6 +853,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(warning)
         }
         menu.addItem(item("업데이트 확인…", #selector(checkForUpdates), symbol: "arrow.down.circle"))
+        menu.addItem(.separator())
+
+        // 5. 종료
         menu.addItem(item("한툴 종료", #selector(terminateHanTool(_:)), symbol: "power"))
     }
 
@@ -908,7 +1086,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
     }
 
+    @objc private func showDownloads() {
+        showDockIconForBrowser()
+        MailWindowCoordinator.shared.openBrowserMain()
+        UnifiedNavigationModel.shared.selectDestination(
+            .downloads,
+            appModel: HTDHostExport.shared.appModel,
+            selectTool: HTDHostExport.shared.selectToolFromSidebar,
+            clearTool: HTDHostExport.shared.clearHostedTool
+        )
+    }
+
+    @objc private func showPlanner() {
+        showDockIconForBrowser()
+        MailWindowCoordinator.shared.openBrowserMain()
+        UnifiedNavigationModel.shared.selectDestination(
+            .planner,
+            appModel: HTDHostExport.shared.appModel,
+            selectTool: HTDHostExport.shared.selectToolFromSidebar,
+            clearTool: HTDHostExport.shared.clearHostedTool
+        )
+    }
+
+    @objc private func showTranslation() {
+        showDockIconForBrowser()
+        MailWindowCoordinator.shared.openBrowserMain()
+        UnifiedNavigationModel.shared.selectDestination(
+            .translation,
+            appModel: HTDHostExport.shared.appModel,
+            selectTool: HTDHostExport.shared.selectToolFromSidebar,
+            clearTool: HTDHostExport.shared.clearHostedTool
+        )
+    }
+
+    @objc private func showInputHelper() {
+        showDockIconForBrowser()
+        MailWindowCoordinator.shared.openBrowserMain()
+        UnifiedNavigationModel.shared.selectDestination(
+            .inputHelper,
+            appModel: HTDHostExport.shared.appModel,
+            selectTool: HTDHostExport.shared.selectToolFromSidebar,
+            clearTool: HTDHostExport.shared.clearHostedTool
+        )
+    }
+
+    @objc private func showServerStatus() {
+        showDockIconForBrowser()
+        MailWindowCoordinator.shared.openBrowserMain()
+        UnifiedNavigationModel.shared.selectDestination(
+            .server,
+            appModel: HTDHostExport.shared.appModel,
+            selectTool: HTDHostExport.shared.selectToolFromSidebar,
+            clearTool: HTDHostExport.shared.clearHostedTool
+        )
+    }
+
     @objc private func showMacManagement() {
+        showDockIconForBrowser()
         MailWindowCoordinator.shared.openBrowserMain()
         UnifiedNavigationModel.shared.selectDestination(
             .macManagement,
@@ -930,6 +1164,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func showCleanUSB() {
+        showDockIconForBrowser()
         MailWindowCoordinator.shared.openBrowserMain()
         UnifiedNavigationModel.shared.selectDestination(
             .usbDrives,
@@ -959,11 +1194,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// ⌘W: HTT 메인 창(하나뿐인 일반 창)이 앞에 있으면 그 창을 닫고(메인 창을 닫으면 메일 내용도 지운다), 아니면 화면 번역 캡처를 끝낸다.
     @objc private func closeFrontWindow() {
-        if let key = NSApp.keyWindow, key !== overlay.panel, key.styleMask.contains(.closable) {
-            key.performClose(nil)
-        } else {
-            overlay.hide()
+        if let key = NSApp.keyWindow {
+            if key !== overlay.panel, MailWindowCoordinator.shared.isWorkbenchWindow(key) {
+                HTDHostExport.shared.showBrowser()
+                return
+            }
+            if key !== overlay.panel, key.styleMask.contains(.closable) {
+                key.performClose(nil)
+                return
+            }
         }
+        overlay.hide()
     }
 
     /// Cmd+Q is a browser-window command, even when no browser window is open.
@@ -1041,17 +1282,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func buildMainMenu() {
         let mainMenu = NSMenu()
 
+        // 1. 앱 이름 메뉴 (한툴): 앱 관련 명령(정보, 업데이트, 설정, Dock/아이콘 스타일, 종료)
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu()
-        appMenu.addItem(item("한툴 열기", #selector(showHome), symbol: "globe"))
-        appMenu.addItem(item("앱 상태 개요", #selector(showOverview), symbol: "house"))
         appMenu.addItem(item("한툴 정보", #selector(showAbout)))
         appMenu.addItem(item("업데이트 확인…", #selector(checkForUpdates)))
         appMenu.addItem(.separator())
-        appMenu.addItem(item("USB 정리·추출", #selector(showCleanUSB)))
-        appMenu.addItem(item("클립보드", #selector(showClipboardHistory)))
-        appMenu.addItem(item("Mac 상태·정리 항목", #selector(showMacManagement)))
-        let settings = NSMenuItem(title: "현재 메뉴 설정…", action: #selector(showSettings), keyEquivalent: ",")
+        let settings = NSMenuItem(title: "환경설정…", action: #selector(showSettings), keyEquivalent: ",")
         settings.target = self
         appMenu.addItem(settings)
         let dockItem = NSMenuItem(title: "Dock 아이콘 표시", action: #selector(toggleDockIcon(_:)), keyEquivalent: "")
@@ -1071,35 +1308,92 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let iconStyleItem = NSMenuItem(title: "아이콘 스타일", action: nil, keyEquivalent: "")
         iconStyleItem.submenu = iconStyleMenu
         appMenu.addItem(iconStyleItem)
-        let browserSettings = NSMenuItem(title: "브라우저 번역", action: #selector(showBrowserSetup), keyEquivalent: "")
-        browserSettings.target = self
-        appMenu.addItem(browserSettings)
-        let inputSettings = NSMenuItem(title: "입력 도우미 설정", action: #selector(showInputSettings), keyEquivalent: "")
-        inputSettings.target = self
-        appMenu.addItem(inputSettings)
-        let macSettings = NSMenuItem(title: "Mac 관리 설정", action: #selector(showMacManagementSettings), keyEquivalent: "")
-        macSettings.target = self
-        appMenu.addItem(macSettings)
-        let guide = NSMenuItem(title: "사용 방법", action: #selector(showGuide), keyEquivalent: "")
-        guide.target = self
-        appMenu.addItem(guide)
         appMenu.addItem(.separator())
-        let quitItem = NSMenuItem(title: "브라우저 창 닫기", action: #selector(handleAppQuit(_:)), keyEquivalent: "q")
-        quitItem.target = self
-        appMenu.addItem(quitItem)
+
+        // 서비스 메뉴
+        let servicesItem = NSMenuItem(title: "서비스", action: nil, keyEquivalent: "")
+        let servicesMenu = NSMenu(title: "서비스")
+        servicesItem.submenu = servicesMenu
+        appMenu.addItem(servicesItem)
+        NSApp.servicesMenu = servicesMenu
+        appMenu.addItem(.separator())
+
+        let hideAppItem = NSMenuItem(title: "한툴 가리기", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(hideAppItem)
+        let hideOthersItem = NSMenuItem(title: "기타 가리기", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+        hideOthersItem.keyEquivalentModifierMask = [.command, .option]
+        appMenu.addItem(hideOthersItem)
+        let unhideAllItem = NSMenuItem(title: "모두 보기", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+        appMenu.addItem(unhideAllItem)
+        appMenu.addItem(.separator())
+
+        // 종료와 창닫기 구분: Cmd+Q는 브라우저 창 닫기, 완전히 종료는 명시적으로 제공
+        let closeBrowser = NSMenuItem(title: "브라우저 창 닫기", action: #selector(handleAppQuit(_:)), keyEquivalent: "q")
+        closeBrowser.target = self
+        appMenu.addItem(closeBrowser)
+        let terminateItem = NSMenuItem(title: "한툴 종료", action: #selector(terminateHanTool(_:)), keyEquivalent: "")
+        terminateItem.target = self
+        appMenu.addItem(terminateItem)
         appMenuItem.submenu = appMenu
         mainMenu.addItem(appMenuItem)
 
-        // 메일 번역(원래 메일 번역기의 파일 메뉴 항목)
+        // 2. 이동 메뉴: 한브라 사이드바 순서(브라우저, 다운로드, 플래너, 번역, 입력 도우미, Mac 관리, USB 드라이브, 서버 현황, 클립보드)와 일치
+        let navMenuItem = NSMenuItem()
+        let navMenu = NSMenu(title: "이동")
+        let navBrowser = NSMenuItem(title: "브라우저", action: #selector(showHome), keyEquivalent: "b")
+        navBrowser.keyEquivalentModifierMask = [.command, .shift]
+        navBrowser.target = self
+        navMenu.addItem(navBrowser)
+
+        let navDownloads = NSMenuItem(title: "다운로드", action: #selector(showDownloads), keyEquivalent: "j")
+        navDownloads.keyEquivalentModifierMask = [.command, .shift]
+        navDownloads.target = self
+        navMenu.addItem(navDownloads)
+
+        let navPlanner = NSMenuItem(title: "플래너", action: #selector(showPlanner), keyEquivalent: "p")
+        navPlanner.keyEquivalentModifierMask = [.command, .shift]
+        navPlanner.target = self
+        navMenu.addItem(navPlanner)
+
+        let navTranslation = NSMenuItem(title: "번역", action: #selector(showTranslation), keyEquivalent: "")
+        navTranslation.target = self
+        navMenu.addItem(navTranslation)
+
+        let navInput = NSMenuItem(title: "입력 도우미", action: #selector(showInputHelper), keyEquivalent: "")
+        navInput.target = self
+        navMenu.addItem(navInput)
+
+        let navMac = NSMenuItem(title: "Mac 관리", action: #selector(showMacManagement), keyEquivalent: "")
+        navMac.target = self
+        navMenu.addItem(navMac)
+
+        let navUSB = NSMenuItem(title: "USB 드라이브", action: #selector(showCleanUSB), keyEquivalent: "")
+        navUSB.target = self
+        navMenu.addItem(navUSB)
+
+        let navServer = NSMenuItem(title: "서버 현황", action: #selector(showServerStatus), keyEquivalent: "")
+        navServer.target = self
+        navMenu.addItem(navServer)
+
+        let navClipboard = NSMenuItem(title: "클립보드", action: #selector(showClipboardHistory), keyEquivalent: "")
+        navClipboard.target = self
+        navMenu.addItem(navClipboard)
+
+        navMenu.addItem(.separator())
+        navMenu.addItem(item("앱 상태 개요", #selector(showOverview), symbol: "house"))
+        navMenuItem.submenu = navMenu
+        mainMenu.addItem(navMenuItem)
+
+        // 3. 파일 / 메일 번역: 파일 열기, 메일 번역 등 기존 파일 관련 기능 유지
         let mailMenuItem = NSMenuItem()
-        let mailMenu = NSMenu(title: "메일")
+        let mailMenu = NSMenu(title: "파일")
+        let openFile = NSMenuItem(title: "파일 열기…", action: #selector(openMailFile), keyEquivalent: "o")
+        openFile.target = self
+        mailMenu.addItem(openFile)
         let translateMail = NSMenuItem(title: "Mail에서 선택한 메일 번역", action: #selector(translateSelectedMail), keyEquivalent: "t")
         translateMail.keyEquivalentModifierMask = [.command, .shift]
         translateMail.target = self
         mailMenu.addItem(translateMail)
-        let openFile = NSMenuItem(title: "파일 열기…", action: #selector(openMailFile), keyEquivalent: "o")
-        openFile.target = self
-        mailMenu.addItem(openFile)
         mailMenu.addItem(item("메일·이미지 번역 열기", #selector(showMailWindow)))
         mailMenu.addItem(.separator())
         mailMenu.addItem(item("Mail 위 번역 버튼 켜기/끄기", #selector(toggleMailToolbarButton)))
@@ -1111,7 +1405,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         mailMenuItem.submenu = mailMenu
         mainMenu.addItem(mailMenuItem)
 
-        // 편집: 메일 결과의 텍스트 선택·복사, 외부 AI 로그인 창 입력, 수동 응답 붙여넣기에 필요하다.
+        // 4. 편집: 텍스트 선택/복사/붙여넣기/실행취소
         let editMenuItem = NSMenuItem()
         let editMenu = NSMenu(title: "편집")
         editMenu.addItem(NSMenuItem(title: "실행 취소", action: Selector(("undo:")), keyEquivalent: "z"))
@@ -1126,6 +1420,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         editMenuItem.submenu = editMenu
         mainMenu.addItem(editMenuItem)
 
+        // 5. 윈도우: 캡처 제어, 창 닫기
         let windowMenuItem = NSMenuItem()
         let windowMenu = NSMenu(title: "윈도우")
         let show = NSMenuItem(title: "화면 번역 캡처 시작", action: #selector(showOverlay), keyEquivalent: "0")
@@ -1140,6 +1435,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         windowMenuItem.submenu = windowMenu
         mainMenu.addItem(windowMenuItem)
 
+        // 6. 도움말
         let helpMenuItem = NSMenuItem()
         let helpMenu = NSMenu(title: "도움말")
         helpMenu.addItem(item("사용 방법…", #selector(showGuide)))

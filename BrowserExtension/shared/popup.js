@@ -33,13 +33,22 @@ async function call(message) {
 }
 
 /** HTD 전용: 호스트(HTD) 툴바의 한툴 버튼이 방금 눌렸는지 호스트에 묻는다. 호스트가 직접 답하며 한 번 답하면 지운다. */
-async function hostRequestedTranslate() {
+async function hostRequestedIntent() {
   try {
     const reply = await api.runtime.sendNativeMessage("com.local.screentranslator", { v: 1, type: "htdHostIntent", id: `intent-${Date.now()}` });
-    return reply?.translate === true;
+    return {
+      translate: reply?.translate === true,
+      original: reply?.original === true
+    };
   } catch {
-    return false;
+    return { translate: false, original: false };
   }
+}
+
+async function hostClosePopover() {
+  try {
+    await api.runtime.sendNativeMessage("com.local.screentranslator", { v: 1, type: "htdClosePopover", id: `close-${Date.now()}` });
+  } catch {}
 }
 
 function render(state) {
@@ -591,7 +600,7 @@ async function runTranslate(gesture, clickedAt) {
     if (response.superseded) {
       notice = "원문 보기가 먼저 처리되어 번역을 시작하지 않았습니다.";
     } else if (IS_HTD) {
-      notice = response.restricted ? "이 페이지는 번역할 수 없습니다." : "";
+      notice = response.restricted ? (response.message || "이 페이지는 번역할 수 없습니다.") : "";
     } else if (!response.automatic) {
       notice = response.restricted
         ? "모든 웹사이트 접근이 허용되지 않아 자동 번역은 꺼져 있고, 이 페이지는 브라우저 정책상 번역할 수 없습니다."
@@ -606,8 +615,10 @@ async function runTranslate(gesture, clickedAt) {
       $("translateSpinner").hidden = false;
     }
     setTimeout(refresh, 1200);
+    return !response.restricted && !response.superseded;
   } catch (error) {
     showError(error.message);
+    return false;
   } finally {
     $("translate").disabled = false;
   }
@@ -667,10 +678,35 @@ $("original").addEventListener("click", async () => {
   try {
     const opened = await call({ cmd: "popupState" });
     // 이 문서가 1회성 Google·DeepL 번역 중이면 팝업을 다시 연 것만으로 Mac 기본 번역으로 바꾸지 않는다.
-    // HTD에서는 팝업을 연 것만으로 번역하지 않는다. 호스트의 HTT 버튼·메뉴가 막 눌렸을 때만(호스트가 한 번만 알려 줌) 번역을 시작한다.
+    // HTD에서는 팝업을 연 것만으로 번역하지 않는다. 호스트의 HTT 버튼·메뉴가 막 눌렸을 때만(호스트가 한 번만 알려 줌) 번역 또는 원문 보기를 시작한다.
     if (IS_HTD) {
-      if (opened.settings.consent && !opened.page?.externalPage && await hostRequestedTranslate()) await runTranslate(true, OPENED_AT);
-    } else if (opened.settings.consent && !opened.page?.externalPage) await runTranslate(false, OPENED_AT);
+      const intent = await hostRequestedIntent();
+      if (intent.translate) {
+        if (opened.settings.consent) {
+          if (opened.page?.externalPage) {
+            try { await call({ cmd: "stopPageOnce" }); }
+            catch (error) { showError(error.message); return; }
+          }
+          await runTranslate(true, OPENED_AT);
+        }
+        // 초기 동의나 설정이 필요한 경우 팝업을 닫지 않고 유지하여 동의 절차를 진행
+      } else if (intent.original) {
+        let toggleOk = false;
+        try {
+          await call({ cmd: "toggleOriginal" });
+          toggleOk = true;
+        } catch (error) {
+          showError(error.message);
+        }
+        if (toggleOk) {
+          await hostClosePopover();
+          window.close();
+          return;
+        }
+      }
+    } else if (opened.settings.consent && !opened.page?.externalPage) {
+      await runTranslate(false, OPENED_AT);
+    }
   } catch {
     // 실패는 조용히 무시하고 아래 refresh()가 실제 상태를 그대로 보여준다.
   }

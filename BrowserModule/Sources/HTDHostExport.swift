@@ -22,6 +22,10 @@ public final class HTDHostExport: ObservableObject {
     /// 호스트의 번역 OCR(ImageTextRecognizer) 연결. 없으면 nil(OCR 불가). 이미지는 호출 전에 이미 마스킹된 것이어야 하고,
     /// 결과는 인식 순서대로 합친 텍스트다. 취소는 CancellationError로 전파된다.
     public var hostedImageTextRecognizer: ((CGImage) async throws -> String)? = nil
+    /// 호스트가 가진 호출 단축키(한브라·비서 두 번 누르기) 읽기·쓰기. 계정 동기화에서만 쓴다.
+    public var hostedShortcutSettings: (read: () -> [String: String], write: ([String: String]) -> Void)? = nil {
+        didSet { HTDHostExportAccess.shortcuts = hostedShortcutSettings }
+    }
 
     private var cachedController: NSViewController? = nil
 
@@ -29,6 +33,8 @@ public final class HTDHostExport: ObservableObject {
         ExternalURLCoordinator.shared.ingestLaunchArguments(CommandLine.arguments)
         self.appModel = AppModel()
         self.appearance = AppearanceStore()
+        TorrentPeerDownloadSession.shared.bind(appModel: self.appModel)
+        TorrentWatchFolderManager.shared.restoreIfEnabled(appModel: self.appModel)
     }
 
     /// 호스트 메인 윈도우용 브라우저 뷰 컨트롤러 생성 (단일 인스턴스 캐싱)
@@ -41,6 +47,9 @@ public final class HTDHostExport: ObservableObject {
         onToolSelected: @escaping (String) -> Void
     ) -> NSViewController {
         self.onToolSelected = onToolSelected
+
+        // Before the window attaches and delivers waiting external addresses.
+        appModel.restoreBrowserSessionIfNeeded()
 
         if let existing = cachedController {
             return existing
@@ -68,13 +77,23 @@ public final class HTDHostExport: ObservableObject {
     }
 
     /// 브라우저 뷰로 전환하고 선택적으로 주소들을 엽니다.
+    private var assistantFocusGeneration = 0
+
     public func showBrowser(urls: [URL] = []) {
+        assistantFocusGeneration += 1
+        // First, so that addresses of this request open on top of the restored tabs.
+        appModel.restoreBrowserSessionIfNeeded()
         if self.hostedToolID != nil {
             cachedController?.view.window?.makeFirstResponder(nil)
         }
         self.hostedToolID = nil
         self.appModel.selectedTab = .browser
-        UnifiedNavigationModel.shared.syncFromExternal(hostedToolID: nil, selectedTab: .browser)
+        UnifiedNavigationModel.shared.navigateTo(
+            destination: .browser,
+            appModel: self.appModel,
+            selectTool: { [weak self] id in self?.selectToolFromSidebar(id) },
+            clearTool: { [weak self] in self?.clearHostedTool() }
+        )
         if !urls.isEmpty {
             ExternalURLCoordinator.shared.receive(urls)
         } else {
@@ -88,20 +107,56 @@ public final class HTDHostExport: ObservableObject {
     }
 
     /// 호스트 코드에서 프로그래밍 방식으로 도구를 선택 표시합니다.
-    /// A visible browser toggles its assistant; each state restores its own input focus.
-    /// Retained closed windows take the ordinary browser-open path instead.
-    public func showAssistantIfBrowserVisible() -> Bool {
-        guard let window = cachedController?.view.window, window.isVisible,
-              !window.isMiniaturized, hostedToolID == nil,
-              appModel.selectedTab == .browser,
-              UnifiedNavigationModel.shared.destination == .browser else { return false }
-        if appModel.isAIPanelOpen {
-            appModel.setAIPanelOpen(false)
-            appModel.requestAddressFocus(for: appModel.browser, isExplicit: true)
-            window.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            return true
+    /// 실제 보이는 비서 패널을 닫고 주소줄 포커스로 복귀합니다.
+    @discardableResult
+    public func closeAssistantIfVisible(requireActiveWindow: Bool = true) -> Bool {
+        if requireActiveWindow {
+            guard let controller = cachedController,
+                  let window = controller.view.window,
+                  window.isVisible,
+                  !window.isMiniaturized,
+                  window.isKeyWindow,
+                  NSApp.isActive,
+                  !NSApp.isHidden,
+                  self.hostedToolID == nil else {
+                return false
+            }
+        } else {
+            guard self.hostedToolID == nil else {
+                return false
+            }
         }
+
+        guard appModel.selectedTab == .browser,
+              UnifiedNavigationModel.shared.destination == .browser,
+              appModel.isAIPanelOpen else {
+            return false
+        }
+
+        self.assistantFocusGeneration += 1
+        appModel.setAIPanelOpen(false)
+        appModel.requestAddressFocus(for: appModel.browser, isExplicit: true)
+        return true
+    }
+    /// 브라우저가 이미 앞에 보일 때만 라운지와 번갈아 보입니다. 숨김·다른 앱·다른 도구·다른 창이면 아무것도 하지 않고 false.
+    public func toggleLoungeIfBrowserFrontmost() -> Bool {
+        guard let window = cachedController?.view.window, window.isVisible, !window.isMiniaturized,
+              window.isKeyWindow, window.attachedSheet == nil, NSApp.isActive, !NSApp.isHidden,
+              hostedToolID == nil, appModel.selectedTab == .browser,
+              UnifiedNavigationModel.shared.destination == .browser, appModel.lounge != nil else {
+            return false
+        }
+        assistantFocusGeneration += 1
+        appModel.toggleLounge()
+        return true
+    }
+
+    /// 브라우저 창에서 비서(Hana/AI 패널)를 열고 포커스합니다.
+    @discardableResult
+    public func showAssistantInBrowser() -> Bool {
+        assistantFocusGeneration += 1
+        let currentGeneration = assistantFocusGeneration
+
         appModel.clearAddressFocusRequest()
         if !appModel.isAIPanelOpen {
             if appModel.aiServices.enabledServices.isEmpty {
@@ -109,33 +164,193 @@ public final class HTDHostExport: ObservableObject {
             }
             appModel.setAIPanelOpen(true)
         }
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-        DispatchQueue.main.async { [weak self, weak window] in
-            guard let self, let window, window.isVisible, window.isKeyWindow,
-                  window.attachedSheet == nil, self.appModel.isAIPanelOpen else { return }
-            if self.appModel.activeAIPanelIsHana {
-                let host = HanaPanelHost.shared
-                guard host.webView.window === window,
-                      HanaPanelHost.isTrustedAlfredURL(host.webView.url) else { return }
-                window.makeFirstResponder(host.webView)
-                // Focus only; preserve the draft and never read or submit it.
-                host.webView.evaluateJavaScript("""
-                (() => { const input = document.getElementById('afInput');
-                  if (input instanceof HTMLTextAreaElement && !input.disabled && !input.readOnly) {
-                    input.focus(); return true;
-                  } return false; })()
-                """, completionHandler: nil)
-            } else {
-                let webView = self.appModel.thirdPartyAIHost.webView
-                if webView.window === window { window.makeFirstResponder(webView) }
+
+        // 최초 1회만 창을 표시 및 활성화 시도
+        if let window = cachedController?.view.window, window.isVisible, !window.isMiniaturized {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+
+        let launchUptime = ProcessInfo.processInfo.systemUptime
+        let deadline = launchUptime + 10.0
+        let initialTabID = appModel.browser.tabID
+        let initialServiceID = appModel.aiServices.selectedServiceID
+
+        var didBecomeKey = false
+
+        func scheduleFocusAttempt(delay: TimeInterval) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self else { return }
+
+                let now = ProcessInfo.processInfo.systemUptime
+
+                // 취소 조건: 다른 비서 포커스 세대, 패널 닫힘, 주소줄 포커스 요청 발생, deadline 초과
+                guard self.assistantFocusGeneration == currentGeneration,
+                      self.appModel.isAIPanelOpen,
+                      self.appModel.addressFocusRequest == nil,
+                      now < deadline else { return }
+
+                // 탭 ID 및 AI 서비스 선택 변경 감지 시 취소
+                guard self.appModel.browser.tabID == initialTabID,
+                      self.appModel.aiServices.selectedServiceID == initialServiceID else { return }
+
+                // 브라우저/도구 이동 감지 시 취소
+                guard self.hostedToolID == nil,
+                      self.appModel.selectedTab == .browser,
+                      UnifiedNavigationModel.shared.destination == .browser else { return }
+
+                // 창 상태 확인: 최초 attach 전(window nil)이면 준비 대기, 보이지 않거나 최소화되었거나 sheet가 떠 있으면 취소
+                guard let window = self.cachedController?.view.window else {
+                    if now + 0.1 < deadline { scheduleFocusAttempt(delay: 0.1) }
+                    return
+                }
+                guard window.isVisible, !window.isMiniaturized,
+                      window.attachedSheet == nil else { return }
+
+                // 키 창 상태 확인: 준비 중(nil)이면 재예약, 다른 non-nil keyWindow이면 취소
+                if window.isKeyWindow || NSApp.keyWindow === window {
+                    didBecomeKey = true
+                } else if didBecomeKey {
+                    return
+                } else if let otherKey = NSApp.keyWindow, otherKey !== window {
+                    return
+                } else {
+                    if now + 0.1 < deadline { scheduleFocusAttempt(delay: 0.1) }
+                    return
+                }
+
+                let lastClickAge = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseDown)
+                if lastClickAge >= 0 {
+                    let elapsedTime = now - launchUptime
+                    if lastClickAge < elapsedTime {
+                        return
+                    }
+                }
+
+                if self.appModel.activeAIPanelIsHana {
+                    let host = HanaPanelHost.shared
+                    guard host.webView.window === window,
+                          HanaPanelHost.isTrustedAlfredURL(host.webView.url) else {
+                        if now + 0.1 < deadline { scheduleFocusAttempt(delay: 0.1) }
+                        return
+                    }
+                    window.makeFirstResponder(host.webView)
+                    // Focus only; preserve the draft and never read or submit it.
+                    host.webView.evaluateJavaScript("""
+                    (() => { const input = document.getElementById('afInput');
+                      if (input instanceof HTMLTextAreaElement && !input.disabled && !input.readOnly) {
+                        input.focus();
+                        return document.activeElement === input;
+                      } return false; })()
+                    """) { res, _ in
+                        if (res as? Bool) != true && ProcessInfo.processInfo.systemUptime + 0.1 < deadline {
+                            scheduleFocusAttempt(delay: 0.1)
+                        }
+                    }
+                } else {
+                    guard let service = self.appModel.thirdPartyAIHost.currentService else {
+                        if now + 0.15 < deadline { scheduleFocusAttempt(delay: 0.15) }
+                        return
+                    }
+                    let webView = self.appModel.thirdPartyAIHost.webView
+                    guard webView.window === window,
+                          let currentURL = webView.url,
+                          let currentHost = currentURL.host?.lowercased() else {
+                        if now + 0.15 < deadline { scheduleFocusAttempt(delay: 0.15) }
+                        return
+                    }
+
+                    let expectedHost = URL(string: service.homeURL)?.host?.lowercased()
+                    let isAllowedHost: Bool
+                    if service.id == "copilot" {
+                        let copilotAllowed = ["m365.cloud.microsoft", "copilot.microsoft.com"]
+                        isAllowedHost = copilotAllowed.contains { currentHost == $0 || currentHost.hasSuffix("." + $0) }
+                            || (expectedHost != nil && (currentHost == expectedHost! || currentHost.hasSuffix("." + expectedHost!)))
+                    } else if let expectedHost {
+                        isAllowedHost = currentHost == expectedHost || currentHost.hasSuffix("." + expectedHost)
+                    } else {
+                        isAllowedHost = false
+                    }
+
+                    guard isAllowedHost else {
+                        if now + 0.15 < deadline { scheduleFocusAttempt(delay: 0.15) }
+                        return
+                    }
+                    window.makeFirstResponder(webView)
+
+                    let selectorScript: String
+                    switch service.id {
+                    case "chatgpt":
+                        selectorScript = "#prompt-textarea, [data-composer-body] [data-composer-markdown][contenteditable='true'][role='textbox']"
+                    case "claude":
+                        selectorScript = "div[contenteditable='true'][role='textbox'], div.ProseMirror[contenteditable='true']"
+                    case "gemini":
+                        selectorScript = "rich-textarea .ql-editor[contenteditable='true'], rich-textarea [contenteditable='true'], rich-textarea textarea[aria-label*='prompt' i]"
+                    case "perplexity":
+                        selectorScript = ".composer-editable[data-lexical-editor='true'][role='textbox'][contenteditable='true']"
+                    case "grok":
+                        selectorScript = "[data-testid='chat-input'] div[contenteditable='true'][role='combobox'].ProseMirror"
+                    case "copilot":
+                        selectorScript = "span[id='m365-chat-editor-target-element'][role='textbox'][contenteditable='true']"
+                    case "meta":
+                        selectorScript = "div[data-lexical-editor='true'][role='textbox'][contenteditable='true']"
+                    default:
+                        selectorScript = "textarea:not([type='password']), [role='textbox'][contenteditable='true']"
+                    }
+
+                    guard !selectorScript.isEmpty else { return }
+
+                    let js = """
+                    (() => {
+                      const isVisible = (el) => {
+                        if (!el) return false;
+                        const s = window.getComputedStyle(el);
+                        if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false;
+                        const r = el.getBoundingClientRect();
+                        return r.width > 0 && r.height > 0;
+                      };
+                      const isUsable = (el) => {
+                        if (!isVisible(el)) return false;
+                        if (el.getAttribute('type') === 'password') return false;
+                        if (el.getAttribute('contenteditable') === 'false' || el.getAttribute('aria-readonly') === 'true') return false;
+                        if (el.disabled || el.readOnly) return false;
+                        if (el.closest('[aria-hidden="true"], [inert], [readonly], [disabled], [aria-readonly="true"]')) return false;
+                        return true;
+                      };
+                      const nodes = Array.from(document.querySelectorAll(\(selectorScript.debugDescription)));
+                      const valid = nodes.filter(isUsable);
+                      let target = null;
+                      if (valid.length === 1) {
+                        target = valid[0];
+                      } else if (valid.length > 1) {
+                        const innermost = valid.filter(el => !valid.some(other => other !== el && el.contains(other)));
+                        if (innermost.length === 1) {
+                          target = innermost[0];
+                        }
+                      }
+                      if (target) {
+                        target.focus();
+                        return document.activeElement === target || target.contains(document.activeElement);
+                      }
+                      return false;
+                    })()
+                    """
+
+                    webView.evaluateJavaScript(js) { res, _ in
+                        if (res as? Bool) != true && ProcessInfo.processInfo.systemUptime + 0.15 < deadline {
+                            scheduleFocusAttempt(delay: 0.15)
+                        }
+                    }
+                }
             }
         }
+
+        scheduleFocusAttempt(delay: 0.0)
         return true
     }
-
     /// (호스트 재귀 호출 방지를 위해 onToolSelected 콜백은 트리거하지 않습니다)
     public func showTool(_ id: String) {
+        appModel.restoreBrowserSessionIfNeeded()
         if self.hostedToolID != id {
             cachedController?.view.window?.makeFirstResponder(nil)
         }
@@ -169,8 +384,20 @@ public final class HTDHostExport: ObservableObject {
         self.hostedToolID = nil
     }
 
+    /// 정상 종료 직전(탭 해제 전): 열려 있는 일반 탭을 다음 실행용으로 저장한다.
+    public func saveBrowserSession() {
+        appModel.saveBrowserSession()
+    }
+
+    /// 사용자가 닫은 것이 아닌 창 닫기(업데이트 재실행 요청) 직전: 지금 탭을 보관한다.
+    public func holdBrowserSession() {
+        appModel.holdBrowserSession()
+    }
+
     /// 호스트 종료 시 자식 프로세스(엔진, ffmpeg, deno 등)를 안전하게 정리합니다.
     public func shutdown() {
+        TorrentWatchFolderManager.shared.stop()
+        TorrentPeerDownloadSession.shared.shutdownAll()
         appModel.shutdown()
     }
 
@@ -185,7 +412,7 @@ public final class HTDHostExport: ObservableObject {
         let activeJobs = appModel.jobs.contains { job in
             !job.state.isTerminal && job.state != .paused
         }
-        return activeJobs || appModel.hasActiveRun
+        return activeJobs || appModel.hasActiveRun || TorrentPeerDownloadSession.shared.hasActiveDownloads
     }
 }
 

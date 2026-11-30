@@ -180,7 +180,12 @@ enum ManualTextConversion {
             return .synchronous(romanizedName)
         }
 
-        // 5. 그 외 완전한 한글 어휘: 시스템 온디바이스 번역 요청
+        // 5. 분리된 한글 자모가 포함된 경우(자모 단독 또는 음절+자모 혼합): 영문 자판 오타 복원 (ㅜㅑㅔㅔㅐㅜ -> nippon)
+        if hasDetachedHangulJamo(word), let qwerty = DubeolsikComposer.qwerty(fromHangul: word) {
+            return .synchronous(qwerty)
+        }
+
+        // 6. 그 외 완전한 한글 어휘: 시스템 온디바이스 번역 요청
         if isAllHangulSyllables(word) {
             #if canImport(Translation)
             if #available(macOS 26.0, *) {
@@ -190,6 +195,13 @@ enum ManualTextConversion {
         }
 
         return nil
+    }
+
+    /// 분리된 한글 자모(초성/중성/종성 자모 0x1100...0x11FF, 호환용 자모 0x3130...0x318F)가 하나라도 포함되어 있는지 검사한다.
+    private static func hasDetachedHangulJamo(_ text: String) -> Bool {
+        text.unicodeScalars.contains { scalar in
+            (0x1100...0x11FF).contains(scalar.value) || (0x3130...0x318F).contains(scalar.value)
+        }
     }
 
     // MARK: - 현재 줄 문장 번역(역슬래시 두 개)

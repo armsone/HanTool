@@ -7,11 +7,14 @@ struct HierarchicalSidebarView: View {
     var onRequestDownloadInput: () -> Void
     var isCompact: Bool
     var isHoverPreviewing: Bool
+    var contentWidth: CGFloat?
     var onToggleSidebar: (() -> Void)?
     @ObservedObject private var workspace: SAWWorkspace
     @Environment(\.bkPalette) private var palette
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @ObservedObject private var audioController = PageAudioController.shared
     @ObservedObject private var bookmarkAppearance = BookmarkAppearanceManager.shared
+    @ObservedObject private var torrentSession = TorrentPeerDownloadSession.shared
 
     #if HTT_HOST
     @ObservedObject private var hostExport = HTDHostExport.shared
@@ -24,7 +27,68 @@ struct HierarchicalSidebarView: View {
     private func clearHostedTool() {}
     #endif
 
-    @State private var expandedDestinations: Set<MainNavDestination> = [.browser]
+    private static let persistedExpandedKey = "HierarchicalSidebarView.expandedDestinations"
+    private static let defaultExpandedDestinations: Set<MainNavDestination> = [
+        .browser,
+        .downloads,
+        .planner,
+        .translation,
+        .inputHelper
+    ]
+
+    private static func destinationToID(_ dest: MainNavDestination) -> String {
+        switch dest {
+        case .browser: return "browser"
+        case .downloads: return "downloads"
+        case .planner: return "planner"
+        case .translation: return "translation"
+        case .inputHelper: return "inputHelper"
+        case .macManagement: return "macManagement"
+        case .usbDrives: return "usbDrives"
+        case .server: return "server"
+        case .clipboardHistory: return "clipboardHistory"
+        case .settings: return "settings"
+        case .help: return "help"
+        }
+    }
+
+    private static func destinationFromID(_ id: String) -> MainNavDestination? {
+        switch id {
+        case "browser": return .browser
+        case "downloads": return .downloads
+        case "planner": return .planner
+        case "translation": return .translation
+        case "inputHelper": return .inputHelper
+        case "macManagement": return .macManagement
+        case "usbDrives": return .usbDrives
+        case "server": return .server
+        case "clipboardHistory": return .clipboardHistory
+        case "settings": return .settings
+        case "help": return .help
+        default: return nil
+        }
+    }
+
+    private static func decodeExpandedDestinations(from raw: String?) -> Set<MainNavDestination> {
+        guard let raw = raw else {
+            return defaultExpandedDestinations
+        }
+        let items = raw.split(separator: ",").map(String.init)
+        var result = Set<MainNavDestination>()
+        for item in items {
+            if let dest = destinationFromID(item) {
+                result.insert(dest)
+            }
+        }
+        return result
+    }
+
+    private static func encodeExpandedDestinations(_ set: Set<MainNavDestination>) -> String {
+        return set.map(destinationToID).sorted().joined(separator: ",")
+    }
+
+    @AppStorage(persistedExpandedKey) private var persistedExpandedRaw: String?
+    @State private var expandedDestinations: Set<MainNavDestination> = []
 
     private static let topDestinations: [MainNavDestination] = [
         .browser,
@@ -42,10 +106,46 @@ struct HierarchicalSidebarView: View {
         .help
     ]
 
-    private var headerButtonSize: CGFloat { isCompact ? 24 : 28 }
+    private var headerButtonSize: CGFloat { 24 }
 
     private var activeQueueCount: Int {
         appModel.jobs.filter { !$0.state.isTerminal || $0.state == .interrupted || $0.state == .selectionChanged }.count
+    }
+
+    private var isNativeDownloadLive: Bool {
+        appModel.jobs.contains { $0.state.isActive }
+    }
+
+    private var isTorrentLive: Bool {
+        torrentSession.tasks.contains { $0.state == .running }
+    }
+
+    private var nativeDownloadProgress: SidebarProgressState {
+        SidebarProgressCalculator.calculateNative(jobs: appModel.jobs)
+    }
+
+    private var torrentProgress: SidebarProgressState {
+        SidebarProgressCalculator.calculateTorrent(tasks: torrentSession.tasks)
+    }
+
+    private var downloadsAggregateProgress: SidebarProgressState {
+        SidebarProgressCalculator.calculateAggregate(jobs: appModel.jobs, torrentTasks: torrentSession.tasks)
+    }
+
+    private var plannerProgress: SidebarProgressState {
+        isPlannerLive ? .indeterminate : .idle
+    }
+
+    private var isPlannerLive: Bool {
+        workspace.store.projects.contains { proj in
+            guard !proj.archived else { return false }
+            guard let sess = workspace.existingSession(for: proj.id) else { return false }
+            return sess.runStatus == "running" || sess.runStatus == "userControl"
+        }
+    }
+
+    private var isDownloadsAggregateLive: Bool {
+        isNativeDownloadLive || isTorrentLive
     }
 
     init(
@@ -54,6 +154,7 @@ struct HierarchicalSidebarView: View {
         onRequestDownloadInput: @escaping () -> Void,
         isCompact: Bool = false,
         isHoverPreviewing: Bool = false,
+        contentWidth: CGFloat? = nil,
         onToggleSidebar: (() -> Void)? = nil
     ) {
         self.appModel = appModel
@@ -61,6 +162,7 @@ struct HierarchicalSidebarView: View {
         self.onRequestDownloadInput = onRequestDownloadInput
         self.isCompact = isCompact
         self.isHoverPreviewing = isHoverPreviewing
+        self.contentWidth = contentWidth
         self.onToggleSidebar = onToggleSidebar
         self._workspace = ObservedObject(wrappedValue: appModel.sawWorkspace)
     }
@@ -76,40 +178,51 @@ struct HierarchicalSidebarView: View {
         VStack(spacing: 0) {
             if let onToggleSidebar {
                 HStack(spacing: 0) {
+                    // 전체 펼침/접힘: 펼친 상태·접힌 레일 모두 같은 expansion state만 토글(사이드바 폭은 변경하지 않음)
+                    Button(action: toggleAllExpanded) {
+                        Image(systemName: allExpanded ? "minus" : "plus")
+                            .frame(width: headerButtonSize, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(allExpanded ? "모두 접기" : "모두 펼치기")
+                    .help(allExpanded ? "모두 접기" : "모두 펼치기")
                     Button(action: onToggleSidebar) {
                         Image(systemName: "sidebar.left")
                             .frame(width: headerButtonSize, height: 28)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(sidebarToggleActionTitle)
                     .help(sidebarToggleActionTitle)
                     Spacer(minLength: 0)
-                    // 전체 펼침/접힘: 펼친 상태·접힌 레일 모두 같은 expansion state만 토글(사이드바 폭은 변경하지 않음)
-                    Button(action: toggleAllExpanded) {
-                        Image(systemName: allExpanded ? "minus" : "plus")
-                            .frame(width: headerButtonSize, height: 28)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(allExpanded ? "모두 접기" : "모두 펼치기")
-                    .help(allExpanded ? "모두 접기" : "모두 펼치기")
                 }
-                .padding(.horizontal, isCompact ? 3 : 8)
+                // 두 번째 버튼(사이드바 토글)의 중심을 메뉴 아이콘 열에 맞춘다.
+                .padding(.leading, SidebarMetrics.menuIconColumnCenter - headerButtonSize * 1.5)
+                .padding(.trailing, 8)
                 .frame(height: BrowserView.headerHeight)
                 Divider()
             }
-            if isCompact {
-                compactRailBody
+            fullTreeBody
+        }
+        .frame(width: contentWidth, alignment: .leading)
+        .frame(maxHeight: .infinity)
+        .background {
+            if onToggleSidebar != nil && !isCompact && !reduceTransparency {
+                Rectangle()
+                    .fill(.thinMaterial)
+                    .overlay(palette.cardColor.opacity(0.24))
             } else {
-                fullTreeBody
+                palette.cardColor
             }
         }
-        .frame(maxHeight: .infinity)
-        .background(palette.cardColor)
         .contentShape(Rectangle())
         .urlDropTarget(appModel: appModel)
         .onAppear {
-            revealParentIfNeeded(navModel.destination)
-            revealSettingsOwnerParentIfNeeded()
+            restoreExpandedDestinationsIfNeeded()
+        }
+        .onChange(of: persistedExpandedRaw) { _ in
+            restoreExpandedDestinationsIfNeeded()
         }
         .onChange(of: navModel.destination) { newDest in
             revealParentIfNeeded(newDest)
@@ -152,9 +265,10 @@ struct HierarchicalSidebarView: View {
 
     private var fullTreeBody: some View {
         VStack(spacing: 0) {
-            ScrollView(.vertical, showsIndicators: true) {
+            ScrollView(.vertical, showsIndicators: !isCompact) {
                 VStack(spacing: 3) {
                     ForEach(Self.topDestinations) { dest in
+                        if dest == .browser { loungeNode }
                         destinationNode(dest)
                     }
                 }
@@ -162,28 +276,10 @@ struct HierarchicalSidebarView: View {
                 .padding(.horizontal, 8)
             }
 
-            SidebarUsageSection()
+            SidebarUsageSection(isCompact: isCompact)
             helpFooter
         }
-        .frame(minWidth: 200, maxWidth: 260)
-    }
-
-    private var compactRailBody: some View {
-        VStack(spacing: 0) {
-            ScrollView(.vertical, showsIndicators: false) {
-                VStack(spacing: 6) {
-                    ForEach(Self.topDestinations) { dest in
-                        compactDestinationItem(dest)
-                    }
-                }
-                .padding(.top, 10)
-                .padding(.horizontal, 4)
-            }
-
-            SidebarUsageCompact()
-            helpFooter
-        }
-        .frame(minWidth: 55, maxWidth: 68)
+        .frame(minWidth: contentWidth ?? 200, maxWidth: contentWidth ?? 260, alignment: .leading)
     }
 
     private var helpFooter: some View {
@@ -195,8 +291,10 @@ struct HierarchicalSidebarView: View {
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: MainNavDestination.help.iconName)
-                    if !isCompact { Text(MainNavDestination.help.rawValue) }
-                    if !isCompact { Spacer(minLength: 0) }
+                        .frame(width: 14, height: 14, alignment: .center)
+                    Text(MainNavDestination.help.rawValue)
+                        .opacity(isCompact ? 0 : 1)
+                    Spacer(minLength: 0)
                 }
                 .font(.caption)
                 .foregroundColor(palette.textColor)
@@ -209,202 +307,6 @@ struct HierarchicalSidebarView: View {
             .sidebarRowHover(isSelected: navModel.destination == .help, cornerRadius: 6)
             .accessibilityLabel(MainNavDestination.help.rawValue)
         }
-    }
-
-    @ViewBuilder
-    private func compactDestinationItem(_ dest: MainNavDestination) -> some View {
-        let isDestDirectSelected = (navModel.destination == dest)
-        let isSettingsOwnerSelected = (navModel.destination == .settings && navModel.settingsOwner?.correspondingDestination == dest)
-        let isDestSelected = isDestDirectSelected || isSettingsOwnerSelected
-
-        let hasChildren = isExpandable(dest)
-        let isExpanded = hasChildren && expandedDestinations.contains(dest)
-
-        VStack(spacing: 3) {
-          HStack(spacing: 0) {
-            if hasChildren {
-                Button {
-                    toggleExpanded(dest)
-                } label: {
-                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 8, weight: .bold))
-                        .foregroundColor(palette.mutedColor)
-                        .frame(width: 10, height: 40)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help(isExpanded ? "접기" : "펼치기")
-                .accessibilityLabel("\(dest.rawValue) \(isExpanded ? "접기" : "펼치기")")
-                .accessibilityAddTraits(.isButton)
-            } else {
-                Spacer().frame(width: 10)
-            }
-            Button {
-                navModel.navigateTo(
-                    destination: dest,
-                    appModel: appModel,
-                    selectTool: selectTool,
-                    clearTool: clearHostedTool
-                )
-                if isExpandable(dest) {
-                    expandedDestinations.insert(dest)
-                }
-            } label: {
-                ZStack(alignment: .topTrailing) {
-                    RoundedRectangle(cornerRadius: 8)
-                        .fill(isDestSelected ? palette.accentSoftColor : Color.clear)
-                        .frame(width: 34, height: 40)
-
-                    Image(systemName: dest.iconName)
-                        .font(.system(size: 15))
-                        .foregroundColor(isDestSelected ? palette.accentColor : palette.textColor)
-                        .frame(width: 34, height: 40)
-
-                    if dest == .downloads && activeQueueCount > 0 {
-                        Text("\(activeQueueCount)")
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
-                            .background(Capsule().fill(palette.accentColor))
-                            .offset(x: -2, y: 2)
-                    }
-                }
-                .frame(width: 34, height: 40)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .sidebarRowHover(isSelected: isDestSelected, cornerRadius: 8)
-            .help(dest == .downloads && activeQueueCount > 0 ? "\(dest.rawValue) (\(activeQueueCount)개 진행 중)" : dest.rawValue)
-            .accessibilityLabel(dest == .downloads && activeQueueCount > 0 ? "\(dest.rawValue), 진행 중 \(activeQueueCount)개" : dest.rawValue)
-            .accessibilityAddTraits(isDestSelected ? [.isButton, .isSelected] : [.isButton])
-          }
-
-            if isExpanded {
-                compactDestinationChildren(dest)
-            }
-        }
-    }
-
-    /// 접힌 레일의 하위 항목: 펼친 레이아웃과 같은 expansion state/같은 navModel 동작을 아이콘+툴팁으로 표시한다.
-    @ViewBuilder
-    private func compactLeaf(icon: String, label: String, selected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: icon)
-                .font(.system(size: 12))
-                .foregroundColor(selected ? palette.accentColor : palette.mutedColor)
-                .frame(width: 32, height: 26)
-                .background(
-                    RoundedRectangle(cornerRadius: 5)
-                        .fill(selected ? palette.accentSoftColor : Color.clear)
-                )
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .sidebarRowHover(isSelected: selected, cornerRadius: 5)
-        .help(label)
-        .accessibilityLabel(label)
-        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : [.isButton])
-    }
-
-    @ViewBuilder
-    private func compactSettingsLeaf(for owner: SettingsOwner, label: String) -> some View {
-        compactLeaf(icon: "gearshape", label: label,
-                    selected: navModel.destination == .settings && navModel.settingsOwner == owner) {
-            navModel.openFeatureSettings(
-                for: owner,
-                appModel: appModel,
-                currentToolID: hostedToolID,
-                selectTool: selectTool,
-                clearTool: clearHostedTool
-            )
-        }
-    }
-
-    @ViewBuilder
-    private func compactDestinationChildren(_ dest: MainNavDestination) -> some View {
-        VStack(spacing: 2) {
-            switch dest {
-            case .browser:
-                compactLeaf(icon: "link", label: "주소창 명령", selected: isBrowserPaneSelected(.address)) {
-                    openBrowserPane(.address)
-                }
-                compactLeaf(icon: "gearshape", label: "브라우저 설정", selected: isBrowserPaneSelected(.general)) {
-                    openBrowserPane(.general)
-                }
-            case .downloads:
-                compactLeaf(icon: "arrow.down.circle",
-                            label: activeQueueCount > 0 ? "진행 중, \(activeQueueCount)개" : "진행 중",
-                            selected: navModel.destination == .downloads && navModel.downloadTab == .queue) {
-                    navModel.selectDownloadTab(.queue, appModel: appModel, clearTool: clearHostedTool)
-                }
-                compactLeaf(icon: "clock", label: "완료 기록",
-                            selected: navModel.destination == .downloads && navModel.downloadTab == .history) {
-                    navModel.selectDownloadTab(.history, appModel: appModel, clearTool: clearHostedTool)
-                }
-                compactLeaf(icon: "doc.on.clipboard", label: "링크 붙여넣고 받기", selected: false) {
-                    navModel.selectDownloadTab(.queue, appModel: appModel, clearTool: clearHostedTool)
-                    appModel.pasteLinksFromClipboard()
-                }
-                compactLeaf(icon: "link.badge.plus", label: "주소 직접 입력", selected: false) {
-                    navModel.selectDownloadTab(.queue, appModel: appModel, clearTool: clearHostedTool)
-                    onRequestDownloadInput()
-                }
-                compactSettingsLeaf(for: .downloads, label: "다운로드 설정")
-            case .planner:
-                ForEach(workspace.store.projects.filter { !$0.archived }) { proj in
-                    compactLeaf(icon: "folder", label: "프로젝트: \(proj.title)",
-                                selected: navModel.destination == .planner && proj.id == workspace.selectedProjectID) {
-                        workspace.selectProject(proj.id)
-                        let targetSess = workspace.session(for: proj.id)
-                        if targetSess.tabs.isEmpty {
-                            targetSess.newTab()
-                        }
-                        navModel.navigateTo(
-                            destination: .planner,
-                            appModel: appModel,
-                            selectTool: selectTool,
-                            clearTool: clearHostedTool
-                        )
-                    }
-                }
-                compactSettingsLeaf(for: .planner, label: "플래너 설정")
-            case .translation:
-                ForEach(["mail", "screen", "browser"], id: \.self) { id in
-                    let item = ["mail": ("메일 번역", "envelope"), "screen": ("화면 번역", "viewfinder"), "browser": ("번역 확장", "puzzlepiece.extension")][id]!
-                    compactLeaf(icon: item.1, label: item.0,
-                                selected: navModel.destination == .translation && navModel.activeTranslationChild == id) {
-                        navModel.selectTranslationChild(id, selectTool: selectTool)
-                    }
-                }
-                compactSettingsLeaf(for: .translation, label: "번역 설정")
-            case .inputHelper:
-                ForEach(["input.appLanguage", "input.koreanTypo", "input.personalDictionary", "input.trackpad"], id: \.self) { id in
-                    let item = ["input.appLanguage": ("앱별 언어 전환", "character.bubble"), "input.koreanTypo": ("한글 오타 교정", "pencil.and.outline"),
-                                "input.personalDictionary": ("개인 사전", "book"), "input.trackpad": ("트랙패드 잠금", "hand.raised")][id]!
-                    compactLeaf(icon: item.1, label: item.0,
-                                selected: navModel.destination == .inputHelper && navModel.activeInputChild == id) {
-                        navModel.selectInputChild(id, selectTool: selectTool)
-                    }
-                }
-                compactSettingsLeaf(for: .inputHelper, label: "입력 도우미 설정")
-            case .macManagement:
-                ForEach(["macManagement", "cleanUSB"], id: \.self) { id in
-                    let item = ["macManagement": ("Mac 관리", "desktopcomputer"), "cleanUSB": ("USB 드라이브 정리", "externaldrive")][id]!
-                    compactLeaf(icon: item.1, label: item.0,
-                                selected: navModel.destination == .macManagement && navModel.activeMacManagementChild == id) {
-                        navModel.selectMacManagementChild(id, selectTool: selectTool)
-                    }
-                }
-                compactSettingsLeaf(for: .macManagement, label: "Mac 관리 설정")
-            case .server:
-                compactSettingsLeaf(for: .server, label: "서버 현황 설정")
-            default:
-                EmptyView()
-            }
-        }
-        .padding(.leading, 10)
-        .padding(.bottom, 2)
     }
 
     @ViewBuilder
@@ -441,7 +343,7 @@ struct HierarchicalSidebarView: View {
 
     private func isExpandable(_ dest: MainNavDestination) -> Bool {
         switch dest {
-        case .browser, .downloads, .planner, .translation, .inputHelper, .macManagement, .server:
+        case .browser, .downloads, .planner, .translation, .inputHelper:
             return true
         default:
             return false
@@ -462,6 +364,7 @@ struct HierarchicalSidebarView: View {
         } else {
             expandedDestinations.formUnion(expandableDestinations)
         }
+        persistExplicitUserPreference()
     }
 
     private func toggleExpanded(_ dest: MainNavDestination) {
@@ -470,6 +373,15 @@ struct HierarchicalSidebarView: View {
         } else {
             expandedDestinations.insert(dest)
         }
+        persistExplicitUserPreference()
+    }
+
+    private func persistExplicitUserPreference() {
+        persistedExpandedRaw = Self.encodeExpandedDestinations(expandedDestinations)
+    }
+
+    private func restoreExpandedDestinationsIfNeeded() {
+        expandedDestinations = Self.decodeExpandedDestinations(from: persistedExpandedRaw)
     }
 
     private func revealParentIfNeeded(_ dest: MainNavDestination) {
@@ -487,13 +399,61 @@ struct HierarchicalSidebarView: View {
         }
     }
 
+    private var isLoungeShown: Bool {
+        appModel.isLoungePresented && navModel.destination == .browser && hostedToolID == nil
+    }
+
+    /// '브라우저' 바로 위의 '라운지': 같은 한브라 화면에서 모아보기와 나눔을 연다. 보던 탭은 그대로 남는다.
+    @ViewBuilder
+    private var loungeNode: some View {
+        if appModel.lounge != nil {
+            let isSelected = isLoungeShown
+            HStack(spacing: 4) {
+                Spacer()
+                    .frame(width: 16)
+                Button {
+                    navModel.navigateTo(destination: .browser, appModel: appModel,
+                                        selectTool: selectTool, clearTool: clearHostedTool)
+                    appModel.setLoungePresented(true)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "sofa")
+                            .font(.system(size: 14))
+                            .frame(width: 18, height: 18, alignment: .center)
+                            .foregroundColor(isSelected ? palette.accentColor : palette.textColor)
+                        Text("라운지")
+                            .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
+                            .foregroundColor(isSelected ? palette.accentColor : palette.textColor)
+                            .lineLimit(1)
+                            .opacity(isCompact ? 0 : 1)
+                        Spacer()
+                    }
+                    .padding(.vertical, 5)
+                    .padding(.trailing, 8)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("라운지: 모아보기와 회원들이 나눈 즐겨찾기·메모")
+                .accessibilityLabel("라운지")
+                .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
+            }
+            .padding(.leading, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 7)
+                    .fill(isSelected ? palette.accentSoftColor : Color.clear)
+            )
+            .sidebarRowHover(isSelected: isSelected, cornerRadius: 7)
+        }
+    }
+
     @ViewBuilder
     private func destinationNode(_ dest: MainNavDestination) -> some View {
         let hasChildren = isExpandable(dest)
         let isExpanded = hasChildren && expandedDestinations.contains(dest)
         let isDestDirectSelected = (navModel.destination == dest)
         let isSettingsOwnerSelected = (navModel.destination == .settings && navModel.settingsOwner?.correspondingDestination == dest)
-        let isDestSelected = isDestDirectSelected || isSettingsOwnerSelected
+        // 라운지가 보이는 동안에는 '브라우저' 대신 '라운지' 줄이 선택된다.
+        let isDestSelected = (isDestDirectSelected || isSettingsOwnerSelected) && !(dest == .browser && isLoungeShown)
 
         VStack(spacing: 1) {
             HStack(spacing: 4) {
@@ -523,23 +483,29 @@ struct HierarchicalSidebarView: View {
                         selectTool: selectTool,
                         clearTool: clearHostedTool
                     )
+                    // 라운지에서 '브라우저'를 고르면 보던 페이지로 돌아간다.
+                    if dest == .browser && appModel.isLoungePresented { appModel.setLoungePresented(false) }
                     if hasChildren && !isExpanded {
                         expandedDestinations.insert(dest)
+                        persistExplicitUserPreference()
                     }
                     if dest == .planner {
                         revealParentIfNeeded(.planner)
                     }
                 } label: {
+                    let iconColor: Color = isDestSelected ? palette.accentColor : palette.textColor
+
                     HStack(spacing: 8) {
                         Image(systemName: dest.iconName)
                             .font(.system(size: 14))
-                            .frame(width: 18, height: 18)
-                            .foregroundColor(isDestSelected ? palette.accentColor : palette.textColor)
+                            .frame(width: 18, height: 18, alignment: .center)
+                            .foregroundColor(iconColor)
 
                         Text(dest.rawValue)
                             .font(.system(size: 13, weight: isDestSelected ? .semibold : .regular))
                             .foregroundColor(isDestSelected ? palette.accentColor : palette.textColor)
                             .lineLimit(1)
+                            .opacity(isCompact ? 0 : 1)
 
                         Spacer()
 
@@ -550,6 +516,7 @@ struct HierarchicalSidebarView: View {
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
                                 .background(Capsule().fill(palette.accentSoftColor))
+                                .opacity(isCompact ? 0 : 1)
                         }
                     }
                     .padding(.vertical, 5)
@@ -559,6 +526,7 @@ struct HierarchicalSidebarView: View {
                 .buttonStyle(.plain)
                 .help(dest == .downloads && activeQueueCount > 0 ? "\(dest.rawValue) (\(activeQueueCount)개 진행 중)" : dest.rawValue)
                 .accessibilityLabel(dest == .downloads && activeQueueCount > 0 ? "\(dest.rawValue), 진행 중 \(activeQueueCount)개" : dest.rawValue)
+                .accessibilityValue(dest == .downloads ? downloadsAggregateProgress.accessibilityDescription : (dest == .planner ? plannerProgress.accessibilityDescription : ""))
                 .accessibilityAddTraits(isDestSelected ? [.isButton, .isSelected] : [.isButton])
             }
             .padding(.leading, 4)
@@ -567,6 +535,11 @@ struct HierarchicalSidebarView: View {
                     .fill(isDestSelected ? palette.accentSoftColor : Color.clear)
             )
             .sidebarRowHover(isSelected: isDestSelected, cornerRadius: 7)
+            .sidebarRowProgress(
+                dest == .downloads ? downloadsAggregateProgress : (dest == .planner ? plannerProgress : .idle),
+                horizontalInset: 4,
+                compact: isCompact
+            )
 
             if isExpanded {
                 destinationChildren(dest)
@@ -600,8 +573,8 @@ struct HierarchicalSidebarView: View {
     @ViewBuilder
     private var browserChildren: some View {
         VStack(spacing: 2) {
-            browserPaneLeaf(.address, label: "주소창 명령", icon: "link")
-            browserPaneLeaf(.general, label: "브라우저 설정", icon: "gearshape")
+            browserPaneLeaf(.history, label: "히스토리", icon: "clock")
+            browserPaneLeaf(.general, label: "브라우저 및 주소창 설정", icon: "gearshape")
         }
     }
 
@@ -628,11 +601,13 @@ struct HierarchicalSidebarView: View {
             HStack(spacing: 6) {
                 Image(systemName: icon)
                     .font(.system(size: 11))
+                    .frame(width: 14, height: 14, alignment: .center)
                     .foregroundColor(isSelected ? palette.accentColor : palette.mutedColor)
                 Text(label)
                     .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
                     .foregroundColor(isSelected ? palette.accentColor : palette.textColor)
                     .lineLimit(1)
+                    .opacity(isCompact ? 0 : 1)
                 Spacer()
             }
             .padding(.leading, 26)
@@ -655,16 +630,19 @@ struct HierarchicalSidebarView: View {
     private var downloadsChildren: some View {
         VStack(spacing: 2) {
             let isQueueSelected = (navModel.destination == .downloads && navModel.downloadTab == .queue)
+            let queueIconColor: Color = isQueueSelected ? palette.accentColor : palette.mutedColor
             Button {
                 navModel.selectDownloadTab(.queue, appModel: appModel, clearTool: clearHostedTool)
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "arrow.down.circle")
                         .font(.system(size: 11))
-                        .foregroundColor(isQueueSelected ? palette.accentColor : palette.mutedColor)
+                        .frame(width: 14, height: 14, alignment: .center)
+                        .foregroundColor(queueIconColor)
                     Text("진행 중")
                         .font(.system(size: 12, weight: isQueueSelected ? .semibold : .regular))
                         .foregroundColor(isQueueSelected ? palette.accentColor : palette.textColor)
+                        .opacity(isCompact ? 0 : 1)
                     Spacer()
                     if activeQueueCount > 0 {
                         Text("\(activeQueueCount)")
@@ -673,6 +651,7 @@ struct HierarchicalSidebarView: View {
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)
                             .background(Capsule().fill(palette.accentSoftColor))
+                            .opacity(isCompact ? 0 : 1)
                     }
                 }
                 .padding(.leading, 26)
@@ -686,8 +665,44 @@ struct HierarchicalSidebarView: View {
                     .fill(isQueueSelected ? palette.accentSoftColor : Color.clear)
             )
             .sidebarRowHover(isSelected: isQueueSelected, cornerRadius: 6)
+            .sidebarRowProgress(nativeDownloadProgress, horizontalInset: 26, compact: isCompact)
             .accessibilityLabel(activeQueueCount > 0 ? "진행 중, \(activeQueueCount)개" : "진행 중")
+            .accessibilityValue(nativeDownloadProgress.accessibilityDescription)
             .accessibilityAddTraits(isQueueSelected ? [.isButton, .isSelected] : [.isButton])
+
+            let isTorrentSelected = (navModel.destination == .downloads && navModel.downloadTab == .torrent)
+            let torrentIconColor: Color = isTorrentSelected ? palette.accentColor : palette.mutedColor
+            Button {
+                navModel.selectDownloadTab(.torrent, appModel: appModel, clearTool: clearHostedTool)
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "dot.radiowaves.left.and.right")
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 11, height: 11, alignment: .center)
+                        .frame(width: 14, height: 14, alignment: .center)
+                        .foregroundColor(torrentIconColor)
+                    Text("토렌트")
+                        .font(.system(size: 12, weight: isTorrentSelected ? .semibold : .regular))
+                        .foregroundColor(isTorrentSelected ? palette.accentColor : palette.textColor)
+                        .opacity(isCompact ? 0 : 1)
+                    Spacer()
+                }
+                .padding(.leading, 26)
+                .padding(.trailing, 8)
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(isTorrentSelected ? palette.accentSoftColor : Color.clear)
+            )
+            .sidebarRowHover(isSelected: isTorrentSelected, cornerRadius: 6)
+            .sidebarRowProgress(torrentProgress, horizontalInset: 26, compact: isCompact)
+            .accessibilityLabel("토렌트")
+            .accessibilityValue(torrentProgress.accessibilityDescription)
+            .accessibilityAddTraits(isTorrentSelected ? [.isButton, .isSelected] : [.isButton])
 
             let isHistorySelected = (navModel.destination == .downloads && navModel.downloadTab == .history)
             Button {
@@ -696,10 +711,12 @@ struct HierarchicalSidebarView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "clock")
                         .font(.system(size: 11))
+                        .frame(width: 14, height: 14, alignment: .center)
                         .foregroundColor(isHistorySelected ? palette.accentColor : palette.mutedColor)
                     Text("완료 기록")
                         .font(.system(size: 12, weight: isHistorySelected ? .semibold : .regular))
                         .foregroundColor(isHistorySelected ? palette.accentColor : palette.textColor)
+                        .opacity(isCompact ? 0 : 1)
                     Spacer()
                 }
                 .padding(.leading, 26)
@@ -715,50 +732,6 @@ struct HierarchicalSidebarView: View {
             .sidebarRowHover(isSelected: isHistorySelected, cornerRadius: 6)
             .accessibilityLabel("완료 기록")
             .accessibilityAddTraits(isHistorySelected ? [.isButton, .isSelected] : [.isButton])
-
-            Button {
-                navModel.selectDownloadTab(.queue, appModel: appModel, clearTool: clearHostedTool)
-                appModel.pasteLinksFromClipboard()
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "doc.on.clipboard")
-                        .font(.system(size: 10))
-                    Text("링크 붙여넣고 받기")
-                        .font(.system(size: 11))
-                    Spacer()
-                }
-                .foregroundColor(palette.mutedColor)
-                .padding(.leading, 26)
-                .padding(.trailing, 8)
-                .padding(.vertical, 4)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help("클립보드의 주소로 다운로드를 시작합니다")
-            .accessibilityLabel("링크 붙여넣고 받기")
-            .accessibilityAddTraits(.isButton)
-
-            Button {
-                navModel.selectDownloadTab(.queue, appModel: appModel, clearTool: clearHostedTool)
-                onRequestDownloadInput()
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "link.badge.plus")
-                        .font(.system(size: 10))
-                    Text("주소 직접 입력")
-                        .font(.system(size: 11))
-                    Spacer()
-                }
-                .foregroundColor(palette.mutedColor)
-                .padding(.leading, 26)
-                .padding(.trailing, 8)
-                .padding(.vertical, 4)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help("주소를 직접 입력하여 다운로드합니다")
-            .accessibilityLabel("주소 직접 입력")
-            .accessibilityAddTraits(.isButton)
 
             featureSettingsLeaf(for: .downloads, label: "다운로드 설정")
         }
@@ -776,9 +749,17 @@ struct HierarchicalSidebarView: View {
                     .padding(.trailing, 8)
                     .padding(.vertical, 4)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .opacity(isCompact ? 0 : 1)
             } else {
                 ForEach(activeProjects) { proj in
                     let isProjectSelected = (navModel.destination == .planner && proj.id == workspace.selectedProjectID)
+                    let isProjectLive: Bool = {
+                        guard let sess = workspace.existingSession(for: proj.id) else { return false }
+                        return sess.runStatus == "running" || sess.runStatus == "userControl"
+                    }()
+                    let projectIconColor: Color = isProjectSelected ? palette.accentColor : palette.mutedColor
+                    let projectProgress: SidebarProgressState = isProjectLive ? .indeterminate : .idle
+
                     Button {
                         workspace.selectProject(proj.id)
                         let targetSess = workspace.session(for: proj.id)
@@ -795,11 +776,13 @@ struct HierarchicalSidebarView: View {
                         HStack(spacing: 6) {
                             Image(systemName: "folder")
                                 .font(.system(size: 11))
-                                .foregroundColor(isProjectSelected ? palette.accentColor : palette.mutedColor)
+                                .frame(width: 14, height: 14, alignment: .center)
+                                .foregroundColor(projectIconColor)
                             Text(proj.title)
                                 .font(.system(size: 12, weight: isProjectSelected ? .semibold : .regular))
                                 .foregroundColor(isProjectSelected ? palette.accentColor : palette.textColor)
                                 .lineLimit(1)
+                                .opacity(isCompact ? 0 : 1)
                             Spacer()
                         }
                         .padding(.leading, 26)
@@ -813,8 +796,10 @@ struct HierarchicalSidebarView: View {
                             .fill(isProjectSelected ? palette.accentSoftColor : Color.clear)
                     )
                     .sidebarRowHover(isSelected: isProjectSelected, cornerRadius: 6)
+                    .sidebarRowProgress(projectProgress, horizontalInset: 26, compact: isCompact)
                     .help(proj.title)
                     .accessibilityLabel("프로젝트: \(proj.title)")
+                    .accessibilityValue(projectProgress.accessibilityDescription)
                     .accessibilityAddTraits(isProjectSelected ? [.isButton, .isSelected] : [.isButton])
                 }
             }
@@ -839,11 +824,13 @@ struct HierarchicalSidebarView: View {
                     HStack(spacing: 6) {
                         Image(systemName: item.icon)
                             .font(.system(size: 11))
+                            .frame(width: 14, height: 14, alignment: .center)
                             .foregroundColor(isSelected ? palette.accentColor : palette.mutedColor)
                         Text(item.label)
                             .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
                             .foregroundColor(isSelected ? palette.accentColor : palette.textColor)
                             .lineLimit(1)
+                            .opacity(isCompact ? 0 : 1)
                         Spacer()
                     }
                     .padding(.leading, 26)
@@ -883,11 +870,13 @@ struct HierarchicalSidebarView: View {
                     HStack(spacing: 6) {
                         Image(systemName: item.icon)
                             .font(.system(size: 11))
+                            .frame(width: 14, height: 14, alignment: .center)
                             .foregroundColor(isSelected ? palette.accentColor : palette.mutedColor)
                         Text(item.label)
                             .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
                             .foregroundColor(isSelected ? palette.accentColor : palette.textColor)
                             .lineLimit(1)
+                            .opacity(isCompact ? 0 : 1)
                         Spacer()
                     }
                     .padding(.leading, 26)
@@ -912,50 +901,12 @@ struct HierarchicalSidebarView: View {
 
     @ViewBuilder
     private var macManagementChildren: some View {
-        let items: [(id: String, label: String, icon: String)] = [
-            ("macManagement", "Mac 관리", "desktopcomputer"),
-            ("cleanUSB", "USB 드라이브 정리", "externaldrive")
-        ]
-        VStack(spacing: 2) {
-            ForEach(items, id: \.id) { item in
-                let isSelected = (navModel.destination == .macManagement && navModel.activeMacManagementChild == item.id)
-                Button {
-                    navModel.selectMacManagementChild(item.id, selectTool: selectTool)
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: item.icon)
-                            .font(.system(size: 11))
-                            .foregroundColor(isSelected ? palette.accentColor : palette.mutedColor)
-                        Text(item.label)
-                            .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
-                            .foregroundColor(isSelected ? palette.accentColor : palette.textColor)
-                            .lineLimit(1)
-                        Spacer()
-                    }
-                    .padding(.leading, 26)
-                    .padding(.trailing, 8)
-                    .padding(.vertical, 4)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .background(
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(isSelected ? palette.accentSoftColor : Color.clear)
-                )
-                .help(item.label)
-                .accessibilityLabel(item.label)
-                .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
-            }
-
-            featureSettingsLeaf(for: .macManagement, label: "Mac 관리 설정")
-        }
+        EmptyView()
     }
 
     @ViewBuilder
     private var serverChildren: some View {
-        VStack(spacing: 2) {
-            featureSettingsLeaf(for: .server, label: "서버 현황 설정")
-        }
+        EmptyView()
     }
 
     @ViewBuilder
@@ -973,11 +924,13 @@ struct HierarchicalSidebarView: View {
             HStack(spacing: 6) {
                 Image(systemName: "gearshape")
                     .font(.system(size: 11))
+                    .frame(width: 14, height: 14, alignment: .center)
                     .foregroundColor(isSettingsSelected ? palette.accentColor : palette.mutedColor)
                 Text(label)
                     .font(.system(size: 12, weight: isSettingsSelected ? .semibold : .regular))
                     .foregroundColor(isSettingsSelected ? palette.accentColor : palette.textColor)
                     .lineLimit(1)
+                    .opacity(isCompact ? 0 : 1)
                 Spacer()
             }
             .padding(.leading, 26)
@@ -1013,7 +966,7 @@ private struct SidebarRowHoverModifier: ViewModifier {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius)
-                    .strokeBorder(isHovered && isSelected ? palette.accentColor.opacity(0.45) : Color.clear, lineWidth: 1)
+                    .strokeBorder(isHovered ? palette.accentColor.opacity(0.45) : Color.clear, lineWidth: 1)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
             )
@@ -1028,5 +981,165 @@ private struct SidebarRowHoverModifier: ViewModifier {
 private extension View {
     func sidebarRowHover(isSelected: Bool, cornerRadius: CGFloat) -> some View {
         modifier(SidebarRowHoverModifier(isSelected: isSelected, cornerRadius: cornerRadius))
+    }
+}
+
+extension View {
+    /// `compact`는 전체 목록을 좁은 레일로 잘라 보여줄 때 쓴다. 진행바를 아이콘 아래의 보이는 폭 안에 둔다.
+    func sidebarRowProgress(
+        _ progress: SidebarProgressState,
+        horizontalInset: CGFloat = 0,
+        compact: Bool = false
+    ) -> some View {
+        modifier(SidebarRowProgressModifier(
+            progress: progress,
+            horizontalInset: horizontalInset,
+            compact: compact
+        ))
+    }
+}
+
+private enum SidebarMetrics {
+    static let listInset: CGFloat = 8
+    /// 상위 메뉴 아이콘 중심 x: 목록 여백 + 행 여백 4 + 펼침 버튼 16 + 간격 4 + 아이콘 칸 18의 절반
+    static let menuIconColumnCenter: CGFloat = listInset + 4 + 16 + 4 + 9
+    static let compactProgressWidth: CGFloat = 22
+}
+
+// MARK: - Sidebar Row Progress Indicator
+
+enum SidebarProgressState: Equatable {
+    case idle
+    case indeterminate
+    case determinate(fraction: Double)
+
+    var isActive: Bool {
+        switch self {
+        case .idle: return false
+        case .indeterminate, .determinate: return true
+        }
+    }
+
+    var accessibilityDescription: String {
+        switch self {
+        case .idle:
+            return ""
+        case .indeterminate:
+            return "진행 중"
+        case .determinate(let fraction):
+            let percent = Int(round(fraction * 100))
+            return "\(percent)% 진행 중"
+        }
+    }
+}
+
+@MainActor
+enum SidebarProgressCalculator {
+    private typealias Item = (downloaded: Int64, total: Int64, fraction: Double)
+
+    static func calculateNative(jobs: [JobRecord]) -> SidebarProgressState {
+        combine(nativeItems(jobs))
+    }
+
+    static func calculateTorrent(tasks: [TorrentDownloadTask]) -> SidebarProgressState {
+        combine(torrentItems(tasks))
+    }
+
+    static func calculateAggregate(jobs: [JobRecord], torrentTasks: [TorrentDownloadTask]) -> SidebarProgressState {
+        combine(nativeItems(jobs) + torrentItems(torrentTasks))
+    }
+
+    private static func nativeItems(_ jobs: [JobRecord]) -> [Item] {
+        jobs.filter { $0.state.isActive }
+            .map { ($0.downloadedBytes, $0.totalBytes, $0.progressPercent / 100.0) }
+    }
+
+    private static func torrentItems(_ tasks: [TorrentDownloadTask]) -> [Item] {
+        tasks.filter { $0.state == .running }
+            .map { ($0.downloadedBytes, $0.totalBytes, $0.progress) }
+    }
+
+    /// 모든 작업의 크기를 알면 바이트 가중 비율, 작업이 하나뿐이면 그 작업의 실제 비율을 쓴다.
+    /// 그 밖에 크기를 모르는 작업이 하나라도 있으면 비율을 만들지 않는다.
+    private static func combine(_ items: [Item]) -> SidebarProgressState {
+        guard !items.isEmpty else { return .idle }
+        if items.allSatisfy({ $0.total > 0 }) {
+            let total = items.reduce(0.0) { $0 + Double($1.total) }
+            let done = items.reduce(0.0) { $0 + Double(min(max($1.downloaded, 0), $1.total)) }
+            return .determinate(fraction: done / total)
+        }
+        if items.count == 1, items[0].fraction > 0 {
+            return .determinate(fraction: min(items[0].fraction, 1.0))
+        }
+        return .indeterminate
+    }
+}
+
+private struct SidebarRowProgressModifier: ViewModifier {
+    var progress: SidebarProgressState
+    var horizontalInset: CGFloat
+    var compact: Bool
+
+    @Environment(\.bkPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        content.overlay(alignment: .bottom) {
+            if progress.isActive {
+                GeometryReader { geo in
+                    let width = compact ? SidebarMetrics.compactProgressWidth : max(geo.size.width - (horizontalInset * 2), 0)
+                    let leading = compact
+                        ? SidebarMetrics.menuIconColumnCenter - SidebarMetrics.listInset - width / 2
+                        : horizontalInset
+                    if width > 0 {
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(palette.accentColor.opacity(0.18))
+
+                            switch progress {
+                            case .determinate(let fraction):
+                                Capsule()
+                                    .fill(palette.accentColor)
+                                    .frame(width: max(width * CGFloat(min(max(fraction, 0.0), 1.0)), 2))
+                            case .indeterminate:
+                                if reduceMotion {
+                                    Capsule()
+                                        .fill(palette.accentColor.opacity(0.6))
+                                } else {
+                                    SidebarIndeterminateSegment(trackWidth: width, color: palette.accentColor)
+                                        .id(width)
+                                }
+                            case .idle:
+                                EmptyView()
+                            }
+                        }
+                        .frame(width: width, height: 2)
+                        .clipShape(Capsule())
+                        .offset(x: leading, y: geo.size.height - 2)
+                    }
+                }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
+        }
+    }
+}
+
+private struct SidebarIndeterminateSegment: View {
+    let trackWidth: CGFloat
+    let color: Color
+    @State private var moved = false
+
+    var body: some View {
+        let segment = max(trackWidth * 0.35, 8)
+        Capsule()
+            .fill(color)
+            .frame(width: segment)
+            .offset(x: moved ? trackWidth : -segment)
+            .onAppear {
+                withAnimation(.linear(duration: 1.1).repeatForever(autoreverses: false)) {
+                    moved = true
+                }
+            }
     }
 }

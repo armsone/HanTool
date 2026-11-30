@@ -78,10 +78,6 @@ public struct ClipboardHistorySettingsView: View {
     // MARK: - Header
     private var headerSection: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("클립보드")
-                .font(.title2.weight(.bold))
-                .foregroundColor(palette.text)
-
             Text("복사한 텍스트와 이미지를 로컬에 안전하게 보관하고, 언제든 다시 찾아 붙여넣을 수 있습니다.")
                 .font(.subheadline)
                 .foregroundColor(palette.muted)

@@ -1789,16 +1789,17 @@ async function handlePopup(message) {
       dropDeadline(tabId);
       let epoch = (IS_HTD && tabId !== null) ? getTabEpoch(tabId) : control.epoch;
       if (IS_HTD) {
-        await setTabTranslated(tabId, true);
-        await setTabEngine(tabId, null);
         if (!origin) {
-          return { ok: true, page: null, automatic: true, restricted: true };
+          return { ok: true, page: null, automatic: false, restricted: true, message: "번역할 탭의 웹 주소를 확인할 수 없습니다." };
         }
         try {
           await injectContent(tabId, origin);
         } catch (error) {
-          return { ok: true, page: null, automatic: true, restricted: true, message: error.message };
+          return { ok: true, page: null, automatic: false, restricted: true, message: error.message };
         }
+        if (epoch !== getTabEpoch(tabId)) return { ok: true, page: null, automatic: false, superseded: true };
+        await setTabTranslated(tabId, true);
+        await setTabEngine(tabId, null);
         if (!(await isTabTranslated(tabId))) {
           return { ok: true, page: null, automatic: false, superseded: true };
         }

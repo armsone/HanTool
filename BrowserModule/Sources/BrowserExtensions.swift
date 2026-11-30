@@ -118,7 +118,11 @@ final class BrowserExtensionManager: ObservableObject {
     @Published private(set) var extensionVersion: String?
     /// Problems WebKit reported for the extension (load or runtime), shown instead of any success claim.
     @Published private(set) var issues: [String] = []
-    @Published private(set) var notice: String?
+    @Published private(set) var notice: String? {
+        didSet { noticeRevision += 1 }
+    }
+    /// Monotonically increasing revision to distinguish identical re-issued notices.
+    @Published private(set) var noticeRevision = 0
     @Published private(set) var registeredAppPath: String?
     @Published private(set) var isEnabled = true
     /// Bumped when the extension's toolbar action (icon, badge, enabled) changed.
@@ -230,9 +234,9 @@ final class BrowserExtensionManager: ObservableObject {
 
     /// Called for EVERY web view configuration (normal tabs and pop-ups) before its WKWebView is created. The
     /// controller is bound to the same app-owned persistent store as the pages.
-    func attach(to config: WKWebViewConfiguration, store: WKWebsiteDataStore) {
+    func attach(to config: WKWebViewConfiguration) {
         guard #available(macOS 15.4, *) else { return }
-        guard let rt = (runtimeObject as? ExtensionRuntime) ?? runtime(for: store) else { return }
+        guard let app = appModel, let rt = (runtimeObject as? ExtensionRuntime) ?? runtime(for: app.session.extensionDefaultStore) else { return }
         config.webExtensionController = rt.controller
     }
 
@@ -342,8 +346,50 @@ final class BrowserExtensionManager: ObservableObject {
             notice = "브라우저 화면에서 실행해 주세요."
             return
         }
-        notice = "번역 메뉴를 여는 중입니다…"
+        notice = nil
         if let problem = rt.performAction() { notice = problem }
+    }
+
+    /// Toolbar right-click: runs the original view immediately on the active tab without popup.
+    func performOriginalAction() {
+        guard #available(macOS 15.4, *) else {
+            notice = "이 기능은 macOS 15.4 이상에서만 쓸 수 있습니다."
+            return
+        }
+        guard isConnected, let rt = currentRuntime else {
+            notice = "확장이 아직 연결되지 않았습니다."
+            return
+        }
+        guard isBrowserVisiblyActive else {
+            notice = "브라우저 화면에서 실행해 주세요."
+            return
+        }
+        notice = nil
+        if let problem = rt.performOriginalAction() { notice = problem }
+    }
+
+    func openSettingsMenu() {
+        guard #available(macOS 15.4, *) else {
+            notice = "이 기능은 macOS 15.4 이상에서만 쓸 수 있습니다."
+            return
+        }
+        guard isConnected, let rt = currentRuntime else {
+            if installedAppAvailable {
+                notice = "설치된 한툴 번역 확장을 연결하는 중입니다…"
+                connectInstalledApp()
+            } else if !isInsideHTT {
+                chooseAppAndConnect()
+            } else {
+                notice = "확장이 아직 연결되지 않았습니다."
+            }
+            return
+        }
+        guard isBrowserVisiblyActive else {
+            notice = "브라우저 화면에서 실행해 주세요."
+            return
+        }
+        notice = nil
+        if let problem = rt.openPopup() { notice = problem }
     }
 
     func closeActionPopover() {
@@ -608,6 +654,7 @@ final class ExtensionRuntime: NSObject, WKWebExtensionControllerDelegate {
     private var helper: HelperChannel?
     /// When the user last pressed the HTT button/menu item; the popup asks once ("htdHostIntent") whether to start translating.
     private var translateIntentAt: Date?
+    private var originalIntentAt: Date?
     private var pendingReplies: [String: PendingReply] = [:]
     private var partialTranslations: [String: [[String: Any]]] = [:]
     private weak var activePopover: NSPopover?
@@ -624,7 +671,7 @@ final class ExtensionRuntime: NSObject, WKWebExtensionControllerDelegate {
         if let targetTabID = popupTargetTabID, app.browser.tabID != targetTabID {
             return false
         }
-        if let targetURL = popupTargetURL, app.browser.currentURL != targetURL {
+        if let targetURL = popupTargetURL, app.browser.webView?.url != targetURL {
             return false
         }
         return true
@@ -854,8 +901,57 @@ final class ExtensionRuntime: NSObject, WKWebExtensionControllerDelegate {
         }
         ctx.userGesturePerformed(in: tab)
         translateIntentAt = Date()
+        originalIntentAt = nil
         popupTargetTabID = app.browser.tabID
-        popupTargetURL = app.browser.currentURL
+        popupTargetURL = app.browser.webView?.url
+        ctx.performAction(for: tab)
+        return nil
+    }
+
+    /// Direct right-click action: triggers original view immediately.
+    func performOriginalAction() -> String? {
+        guard let ctx = context, ctx.isLoaded else { return "확장이 불러와져 있지 않습니다." }
+        guard let manager = manager, manager.isBrowserVisiblyActive, let tab = activeAdapter() else {
+            return "브라우저 화면에서 실행해 주세요."
+        }
+        guard let app = appModel else {
+            return "브라우저 화면에서 실행해 주세요."
+        }
+        guard app.browser.webView != nil, !app.browser.isShowingHome else {
+            return "먼저 웹 페이지를 열어 주세요."
+        }
+        guard let action = ctx.action(for: tab), action.presentsPopup else {
+            return "확장에서 번역 기능을 준비하지 못했습니다. 브라우저 추가 기능에서 확장을 다시 불러와 주세요."
+        }
+        ctx.userGesturePerformed(in: tab)
+        originalIntentAt = Date()
+        translateIntentAt = nil
+        popupTargetTabID = app.browser.tabID
+        popupTargetURL = app.browser.webView?.url
+        ctx.performAction(for: tab)
+        return nil
+    }
+
+    /// Opens the full popup/menu deliberately via menu or settings entry point.
+    func openPopup() -> String? {
+        guard let ctx = context, ctx.isLoaded else { return "확장이 불러와져 있지 않습니다." }
+        guard let manager = manager, manager.isBrowserVisiblyActive, let tab = activeAdapter() else {
+            return "브라우저 화면에서 실행해 주세요."
+        }
+        guard let app = appModel else {
+            return "브라우저 화면에서 실행해 주세요."
+        }
+        guard app.browser.webView != nil, !app.browser.isShowingHome else {
+            return "먼저 웹 페이지를 열어 주세요."
+        }
+        guard let action = ctx.action(for: tab), action.presentsPopup else {
+            return "확장에서 번역 메뉴를 준비하지 못했습니다. 브라우저 추가 기능에서 확장을 다시 불러와 주세요."
+        }
+        ctx.userGesturePerformed(in: tab)
+        translateIntentAt = nil
+        originalIntentAt = nil
+        popupTargetTabID = app.browser.tabID
+        popupTargetURL = app.browser.webView?.url
         ctx.performAction(for: tab)
         return nil
     }
@@ -1035,12 +1131,19 @@ final class ExtensionRuntime: NSObject, WKWebExtensionControllerDelegate {
         if dict["type"] as? String == "htdHostIntent" {
             // Answered here, never forwarded to HTT's helper. Valid for a few seconds after the user's click, once only.
             let fresh = translateIntentAt.map { Date().timeIntervalSince($0) < 10 } ?? false
+            let freshOriginal = originalIntentAt.map { Date().timeIntervalSince($0) < 10 } ?? false
             translateIntentAt = nil
-            replyHandler(["id": id, "ok": true, "translate": fresh], nil)
+            originalIntentAt = nil
+            replyHandler(["id": id, "ok": true, "translate": fresh, "original": freshOriginal], nil)
             return
         }
         if dict["type"] as? String == "htdBookmarkTranslation" {
             replyHandler(["id": id, "ok": true, "enabled": false], nil)
+            return
+        }
+        if dict["type"] as? String == "htdClosePopover" {
+            closeActionPopover()
+            replyHandler(["id": id, "ok": true], nil)
             return
         }
         if dict["type"] as? String == "htdTabParentIndex" {
@@ -1079,9 +1182,13 @@ final class ExtensionRuntime: NSObject, WKWebExtensionControllerDelegate {
             completionHandler(error)
             return
         }
-        guard let app = appModel,
-              let targetTabID = popupTargetTabID, app.browser.tabID == targetTabID,
-              let targetURL = popupTargetURL, app.browser.currentURL == targetURL else {
+        // WebKit may deliver its presentation callback after the original-view action has closed its popup.
+        guard let targetTabID = popupTargetTabID else {
+            completionHandler(nil)
+            return
+        }
+        guard let app = appModel, app.browser.tabID == targetTabID,
+              let targetURL = popupTargetURL, app.browser.webView?.url == targetURL else {
             let error = ExtensionUIError(message: "팝업 대상 탭이나 페이지가 변경되어 팝업을 열지 못했습니다.")
             manager.setIssues([error.message])
             completionHandler(error)
@@ -1208,12 +1315,8 @@ final class ExtensionTabAdapter: NSObject, WKWebExtensionTab {
 
     func webView(for context: WKWebExtensionContext) -> WKWebView? {
         guard let wv = model.webView else { return nil }
-        // 데이터스토어 경계 보존: 확장의 런타임 컨트롤러가 부착된 웹 뷰만 반환하거나
-        // 기본 영구 데이터스토어(primaryStore) 탭만 허용하여 스토어 간 세션/쿠키 격리를 엄격히 유지
-        if #available(macOS 15.4, *), wv.configuration.webExtensionController === context.webExtensionController {
-            return wv
-        }
-        return model.usesPrimaryStore ? wv : nil
+        guard wv.configuration.webExtensionController === context.webExtensionController else { return nil }
+        return wv
     }
 
     func title(for context: WKWebExtensionContext) -> String? {
@@ -1221,7 +1324,7 @@ final class ExtensionTabAdapter: NSObject, WKWebExtensionTab {
     }
 
     func url(for context: WKWebExtensionContext) -> URL? {
-        guard !model.isShowingHome, let url = model.currentURL,
+        guard !model.isShowingHome, let url = webView(for: context)?.url,
               ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return nil }
         return url
     }
@@ -1296,7 +1399,7 @@ final class ExtensionTabAdapter: NSObject, WKWebExtensionTab {
         guard let app = app,
               app.selectedTab == .browser,
               let webView = model.webView,
-              (model.usesPrimaryStore || webView.configuration.webExtensionController === context.webExtensionController),
+              webView.configuration.webExtensionController === context.webExtensionController,
               app.selectedTabID == model.tabID,
               !model.isShowingHome,
               let currentURL = model.currentURL,
@@ -1443,6 +1546,24 @@ final class ExtensionWindowAdapter: NSObject, WKWebExtensionWindow {
 
 // MARK: - Toolbar UI
 
+final class ExtensionToolbarButton: NSButton {
+    weak var actionTarget: AnyObject?
+    var leftAction: Selector?
+    var rightAction: Selector?
+
+    override func rightMouseDown(with event: NSEvent) {
+        guard isEnabled else {
+            super.rightMouseDown(with: event)
+            return
+        }
+        if let rightAction = rightAction, let actionTarget = actionTarget {
+            _ = NSApp.sendAction(rightAction, to: actionTarget, from: self)
+        } else {
+            super.rightMouseDown(with: event)
+        }
+    }
+}
+
 /// Native button for the extension's action. The extension's own popup popover (WKWebExtension.Action.popupPopover)
 /// is shown relative to this button, so the popup is always attached to the toolbar and never a detached web view.
 struct ExtensionActionButton: NSViewRepresentable {
@@ -1455,18 +1576,24 @@ struct ExtensionActionButton: NSViewRepresentable {
         @MainActor @objc func clicked(_ sender: NSButton) {
             manager.performAction()
         }
+        @MainActor @objc func rightClicked(_ sender: NSButton) {
+            manager.performOriginalAction()
+        }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator(manager: manager) }
 
     func makeNSView(context: Context) -> NSButton {
-        let button = NSButton()
+        let button = ExtensionToolbarButton()
         button.bezelStyle = .rounded
         button.imagePosition = .imageOnly
         button.imageHugsTitle = false
         button.title = ""
         button.target = context.coordinator
         button.action = #selector(Coordinator.clicked(_:))
+        button.actionTarget = context.coordinator
+        button.leftAction = #selector(Coordinator.clicked(_:))
+        button.rightAction = #selector(Coordinator.rightClicked(_:))
         manager.setAnchor(button)
         return button
     }
@@ -1474,6 +1601,11 @@ struct ExtensionActionButton: NSViewRepresentable {
     func updateNSView(_ button: NSButton, context: Context) {
         _ = manager.actionRevision
         context.coordinator.manager = manager
+        if let extButton = button as? ExtensionToolbarButton {
+            extButton.actionTarget = context.coordinator
+            extButton.leftAction = #selector(Coordinator.clicked(_:))
+            extButton.rightAction = #selector(Coordinator.rightClicked(_:))
+        }
         manager.setAnchor(button)
         let isConn = manager.isConnected
         button.attributedTitle = NSAttributedString(string: "", attributes: [.foregroundColor: NSColor(palette.textColor)])
@@ -1484,7 +1616,7 @@ struct ExtensionActionButton: NSViewRepresentable {
         button.imageHugsTitle = false
         if isConn {
             let label = manager.toolbarLabel
-            let tip = label.isEmpty ? "한툴 번역" : label
+            let tip = label.isEmpty ? "한툴 번역 (클릭: 번역 시작 및 번역 창 열기, 우클릭: 원문 보기)" : "\(label) (클릭: 번역 시작 및 번역 창 열기, 우클릭: 원문 보기)"
             button.toolTip = tip
             button.setAccessibilityLabel(tip)
             button.isEnabled = manager.canPerformAction
@@ -1506,7 +1638,11 @@ struct ExtensionMenu: View {
             Text(manager.statusText)
             if manager.isSupported {
                 if manager.isConnected {
-                    Button("한툴 번역") { manager.performAction() }
+                    Button("한툴 번역 (바로 번역)") { manager.performAction() }
+                        .disabled(!manager.canPerformAction)
+                    Button("원문 보기") { manager.performOriginalAction() }
+                        .disabled(!manager.canPerformAction)
+                    Button("번역 상세 설정 및 메뉴…") { manager.openSettingsMenu() }
                         .disabled(!manager.canPerformAction)
                     Button("업데이트 다시 불러오기") { manager.reload() }
                 } else if manager.registeredAppPath != nil {

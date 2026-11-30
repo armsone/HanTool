@@ -179,16 +179,23 @@ private struct BrowserTabItem: View {
             .contentShape(tabShape)
         }
         .buttonStyle(.plain)
-        .background(
-            tabShape
-                .fill(isSelected ? palette.cardColor : (isHovering ? palette.surfaceColor.opacity(0.5) : Color.clear))
-        )
-        .overlay(
-            // 활성 탭: 위쪽 모서리만 둥글고 아래는 열려 아래 주소 툴바(cardColor)와 이어짐
-            tabShape
-                .stroke(isSelected ? palette.borderColor.opacity(0.35) : Color.clear, lineWidth: 0.5)
-                .mask(Rectangle().padding(.bottom, 1))
-        )
+        .background {
+            if isSelected {
+                tabShape.fill(palette.cardColor)
+                tabShape.fill(palette.accentColor.opacity(0.23))
+            } else if isHovering {
+                tabShape.fill(palette.surfaceColor.opacity(0.5))
+            }
+        }
+        .overlay(alignment: .top) {
+            if isSelected {
+                Capsule()
+                    .fill(palette.accentColor)
+                    .frame(height: 2)
+                    .padding(.horizontal, 8)
+                    .allowsHitTesting(false)
+            }
+        }
         .overlay(alignment: .bottom) {
             if tab.isLoading {
                 GeometryReader { geo in

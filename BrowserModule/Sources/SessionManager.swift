@@ -602,6 +602,9 @@ public final class SessionManager: ObservableObject {
         }
     }
 
+    /// The extension's default store remains the primary profile even when the first tab uses another route.
+    var extensionDefaultStore: WKWebsiteDataStore { dataStore ?? makeStore() }
+
     private func makeStore() -> WKWebsiteDataStore {
         persistent ? WKWebsiteDataStore(forIdentifier: Self.storeIdentifier) : WKWebsiteDataStore.nonPersistent()
     }

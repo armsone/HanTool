@@ -115,9 +115,9 @@ struct AISettingsView: View {
 
         Section {
             HStack {
-                Text("두 번 누를 키")
+                Text("한브라 호출")
                 Spacer()
-                Picker("", selection: $doubleTapShortcut.selectedModifier) {
+                Picker("", selection: $doubleTapShortcut.browserModifier) {
                     ForEach(BrowserDoubleTapModifier.allCases) { modifier in
                         Text(modifier.displayName).tag(modifier)
                     }
@@ -126,7 +126,19 @@ struct AISettingsView: View {
                 .frame(width: 170)
             }
 
-            if doubleTapShortcut.selectedModifier != .off && !doubleTapShortcut.isAccessibilityTrusted {
+            HStack {
+                Text("비서 호출")
+                Spacer()
+                Picker("", selection: $doubleTapShortcut.assistantModifier) {
+                    ForEach(BrowserDoubleTapModifier.allCases) { modifier in
+                        Text(modifier.displayName).tag(modifier)
+                    }
+                }
+                .pickerStyle(.menu)
+                .frame(width: 170)
+            }
+
+            if (doubleTapShortcut.browserModifier != .off || doubleTapShortcut.assistantModifier != .off) && !doubleTapShortcut.isAccessibilityTrusted {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(alignment: .top, spacing: 6) {
                         Image(systemName: "exclamationmark.triangle")
@@ -144,9 +156,9 @@ struct AISettingsView: View {
                 .padding(.vertical, 2)
             }
         } header: {
-            Text("브라우저 호출 단축키")
+            Text("한브라·비서 호출 단축키")
         } footer: {
-            Text("기존 조합 단축키(⇧⌃⌥⌘B)는 그대로 유지되며, Command 키 또는 Shift 키를 짧게 두 번 눌러 HTD 브라우저를 빠르게 앞으로 가져올 수 있습니다. 원하는 경우 기본 설정을 변경할 수 있습니다.")
+            Text("기존 조합 단축키(⇧⌃⌥⌘B)는 그대로 유지됩니다. 한브라와 비서에 각각 Shift 두 번 또는 Command 두 번을 지정할 수 있으며, 같은 키로 지정하면 주소줄(열려 있으면 닫힘)과 비서가 번갈아 열립니다. 비서 키를 다시 누르면 열린 비서 패널이 닫힙니다.")
         }
     }
 

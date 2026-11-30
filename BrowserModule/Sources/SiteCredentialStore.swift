@@ -1,6 +1,8 @@
 import SwiftUI
 import WebKit
 import Security
+import Darwin
+import AppKit
 
 /// Site-specific credential storage reusing GoogleAutofill patterns.
 ///
@@ -378,11 +380,22 @@ public final class SiteAutofill {
             await nextFrame();
             await nextFrame();
         }
+        function setNativeValue(el, v) {
+            var desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+            if (desc && desc.set) {
+                desc.set.call(el, v);
+            } else {
+                el.value = v;
+            }
+        }
+
         var filledInputs = null;
-        var code = (function() {
+        var code = await (async function() {
             try {
                 if (window !== window.top) return 0;
                 if (location.origin !== expectedOrigin) return 0;
+                var startDoc = document;
+                var startHref = window.location.href;
 
                 function isCandidateInput(el) {
                     if (!el || el.disabled || el.readOnly) return false;
@@ -396,9 +409,19 @@ public final class SiteAutofill {
                 function checkEligibleForm(form) {
                     if (!form || !(form instanceof HTMLFormElement)) return null;
 
-                    // Validate form method: must be POST (effective method defaults to GET if empty, reject non-POST)
-                    var formMethod = (form.getAttribute('method') || form.method || 'get').trim().toLowerCase();
-                    if (formMethod !== 'post') return null;
+                    var rawMethodAttr = form.getAttribute('method');
+                    var rawActionAttr = form.getAttribute('action');
+
+                    // Generalized fallback for single eligible HTTPS same-origin same-document login form that omitted method and action
+                    var isHttps = (location.protocol === 'https:');
+                    var isImplicitFallback = false;
+                    if (isHttps && rawMethodAttr === null && (rawActionAttr === null || rawActionAttr.trim() === '')) {
+                        isImplicitFallback = true;
+                    }
+
+                    // Validate form method: must be POST (effective method defaults to GET if empty, reject non-POST unless approved fallback)
+                    var formMethod = (rawMethodAttr || form.method || 'get').trim().toLowerCase();
+                    if (formMethod !== 'post' && !isImplicitFallback) return null;
 
                     // Validate form target: must not target non-self (e.g. _blank, _parent, _top, external frame)
                     // Also check document <base target="..."> if form does not specify target
@@ -431,6 +454,11 @@ public final class SiteAutofill {
                     if ((resolvedActionUrl.protocol !== 'https:' && resolvedActionUrl.protocol !== 'http:') || allowedActionOrigins.indexOf(resolvedActionUrl.origin) === -1) {
                         return null;
                     }
+                    if (isImplicitFallback) {
+                        if (resolvedActionUrl.origin !== location.origin || resolvedActionUrl.protocol !== 'https:') {
+                            return null;
+                        }
+                    }
 
                     // Refuse forms with unsafe submit button formAction/formTarget/formMethod overrides
                     var submitButtons = document.querySelectorAll('button, input[type=submit], input[type=image]');
@@ -450,6 +478,9 @@ public final class SiteAutofill {
                             try {
                                 var resolvedBtnAction = new URL(bAction !== null ? bAction : '', baseForAction);
                                 if ((resolvedBtnAction.protocol !== 'https:' && resolvedBtnAction.protocol !== 'http:') || allowedActionOrigins.indexOf(resolvedBtnAction.origin) === -1) {
+                                    return null;
+                                }
+                                if (isImplicitFallback && (resolvedBtnAction.origin !== location.origin || resolvedBtnAction.protocol !== 'https:')) {
                                     return null;
                                 }
                             } catch(e) {
@@ -521,7 +552,8 @@ public final class SiteAutofill {
                     return {
                         form: form,
                         pwInput: pwInput,
-                        candidateUsername: candidateUsername
+                        candidateUsername: candidateUsername,
+                        isImplicitFallback: isImplicitFallback
                     };
                 }
 
@@ -607,21 +639,86 @@ public final class SiteAutofill {
                     return 4;
                 }
 
-                function setNativeValue(el, v) {
-                    var desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
-                    if (desc && desc.set) {
-                        desc.set.call(el, v);
-                    } else {
-                        el.value = v;
+                // If fallback active for implicit method/action login form, turn native fallback into same-origin POST and verify method immediately before assigning credentials
+                if (targetFormInfo.isImplicitFallback) {
+                    var targetForm = targetFormInfo.form;
+                    targetForm.setAttribute('method', 'post');
+                    targetForm.method = 'post';
+                    var effectiveMethod = (targetForm.getAttribute('method') || targetForm.method || '').trim().toLowerCase();
+                    if (effectiveMethod !== 'post') return 4;
+                    // Native default-submit guard: reject unsafe effective method, action, and target including actual submitter overrides at event time while not stopping site handlers
+                    if (!targetForm.__hantoolSubmitGuardAttached) {
+                        targetForm.__hantoolSubmitGuardAttached = true;
+                        targetForm.addEventListener('submit', function(ev) {
+                            var submitter = ev.submitter || null;
+                            var sOverride = function(attr, fb) {
+                                return (submitter && submitter.hasAttribute(attr)) ? submitter.getAttribute(attr) : fb;
+                            };
+                            var curMethod = (sOverride('formmethod', targetForm.getAttribute('method')) || targetForm.method || 'get').trim().toLowerCase();
+                            if (curMethod !== 'post') {
+                                ev.preventDefault();
+                                return;
+                            }
+                            var curTarget = (sOverride('formtarget', targetForm.getAttribute('target')) || '').trim().toLowerCase();
+                            if (curTarget !== '' && curTarget !== '_self') {
+                                ev.preventDefault();
+                                return;
+                            }
+                            var curAction = sOverride('formaction', targetForm.getAttribute('action'));
+                            try {
+                                var resUrl = new URL(curAction !== null ? curAction : (targetForm.action || ''), document.baseURI || window.location.href);
+                                if (resUrl.origin !== location.origin || resUrl.protocol !== 'https:') {
+                                    ev.preventDefault();
+                                    return;
+                                }
+                            } catch (_) {
+                                ev.preventDefault();
+                                return;
+                            }
+                        }, false);
                     }
                 }
 
-                // Set both native values before dispatching any input/change events to avoid page mutation between assignments
+                // Sequential fill for controlled forms: set username, dispatch input/change, await a frame
+                // then revalidate target context and form connection before setting password and dispatching its events.
                 setNativeValue(candidateUsername, userVal);
-                setNativeValue(pwInput, passVal);
-
                 candidateUsername.dispatchEvent(new Event('input', { bubbles: true }));
                 candidateUsername.dispatchEvent(new Event('change', { bubbles: true }));
+
+                await nextFrame();
+
+                // Revalidate unchanged document/location/account target, connectivity to the same form, origin/URL, and no user overwrite
+                if (document !== startDoc || window.location.href !== startHref || location.origin !== expectedOrigin) {
+                    return 4;
+                }
+                var targetForm = targetFormInfo.form;
+                if (!candidateUsername.isConnected || !pwInput.isConnected ||
+                    candidateUsername.form !== targetForm || pwInput.form !== targetForm) {
+                    return 4;
+                }
+
+                // Rerun checkEligibleForm(targetForm); require its pwInput and candidateUsername to be identical
+                // and that the effective method is still POST (for new implicit original forms require their preassigned POST didn't disappear)
+                var recheckedFormInfo = checkEligibleForm(targetForm);
+                if (!recheckedFormInfo ||
+                    recheckedFormInfo.pwInput !== pwInput ||
+                    recheckedFormInfo.candidateUsername !== candidateUsername) {
+                    return 4;
+                }
+                var effectiveMethodAfterYield = (targetForm.getAttribute('method') || targetForm.method || '').trim().toLowerCase();
+                if (effectiveMethodAfterYield !== 'post') {
+                    return 4;
+                }
+
+                if (candidateUsername.value !== userVal) {
+                    return 4;
+                }
+                var currentPwVal = pwInput.value || '';
+                if (currentPwVal !== '' && currentPwVal !== passVal) {
+                    return 4;
+                }
+
+                setNativeValue(pwInput, passVal);
                 pwInput.dispatchEvent(new Event('input', { bubbles: true }));
                 pwInput.dispatchEvent(new Event('change', { bubbles: true }));
 
@@ -711,6 +808,11 @@ struct SiteCredentialManagementSheet: View {
     @State private var editingOrigin: String? = nil
     @State private var editingOriginalUser: String = ""
 
+    // Password reveal state (per-item transient reveal with auto-hide and cancellation guards)
+    @State private var revealedAccountKey: String? = nil
+    @State private var revealedPasswordText: String? = nil
+    @State private var autoHideWorkItem: DispatchWorkItem? = nil
+
     init(model: LoginBrowserModel) {
         self.model = model
     }
@@ -726,6 +828,7 @@ struct SiteCredentialManagementSheet: View {
     }
 
     private func loadSelectedCredential() {
+        clearRevealedPassword()
         guard !currentOrigin.isEmpty, !selectedUsername.isEmpty else {
             usernameInput = ""
             passwordInput = ""
@@ -745,7 +848,7 @@ struct SiteCredentialManagementSheet: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("• HTTP·HTTPS 사이트 주소(포트 포함)별로 계정을 macOS 키체인에 안전하게 저장합니다.")
                 Text("• 지원되는 양식에서 사용자가 로그인/제출한 후 저장을 제안할 수 있으며, 사용자 동의 없이 임의로 저장하지 않습니다.")
-                Text("• 저장된 비밀번호는 암호화되어 보호되며 화면이나 로그에 노출되지 않습니다.")
+                Text("• 현재 Mac 관리자는 선택한 계정의 비밀번호를 바로 확인하고 복사할 수 있으며, 10초 후 또는 화면 전환 시 자동 숨김 처리됩니다. 복사된 비밀번호는 60초 후 클립보드에서 자동으로 지워집니다.")
             }
             .font(.caption)
             .foregroundStyle(.secondary)
@@ -886,27 +989,86 @@ struct SiteCredentialManagementSheet: View {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(origin).font(.caption.bold())
                                 ForEach(accts, id: \.self) { acct in
-                                    HStack {
-                                        Text("• \(acct)")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                        Spacer()
-                                        Button("수정") {
-                                            startEditing(origin: origin, account: acct)
-                                        }
-                                        .buttonStyle(.bordered)
-                                        .controlSize(.small)
+                                    let rowKey = "\(origin)\0\(acct)"
+                                    let isRevealed = (revealedAccountKey == rowKey && revealedPasswordText != nil)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack {
+                                            Text("• \(acct)")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                            Spacer()
 
-                                        Button(role: .destructive) {
-                                            targetOriginToDelete = origin
-                                            targetUserToDelete = acct
-                                            showDeleteAlert = true
-                                        } label: {
-                                            Image(systemName: "trash").font(.caption2)
+                                            Button {
+                                                if isRevealed {
+                                                    clearRevealedPassword()
+                                                } else {
+                                                    requestRevealPassword(origin: origin, account: acct)
+                                                }
+                                            } label: {
+                                                HStack(spacing: 3) {
+                                                    Image(systemName: isRevealed ? "eye.slash" : "eye")
+                                                        .font(.caption2)
+                                                    Text(isRevealed ? "숨기기" : "보기")
+                                                        .font(.caption2)
+                                                }
+                                            }
+                                            .buttonStyle(.bordered)
+                                            .controlSize(.small)
+                                            .accessibilityLabel(isRevealed ? "\(origin)의 \(acct) 비밀번호 숨기기" : "\(origin)의 \(acct) 비밀번호 보기")
+
+                                            Button("수정") {
+                                                clearRevealedPassword()
+                                                startEditing(origin: origin, account: acct)
+                                            }
+                                            .buttonStyle(.bordered)
+                                            .controlSize(.small)
+
+                                            Button(role: .destructive) {
+                                                clearRevealedPassword()
+                                                targetOriginToDelete = origin
+                                                targetUserToDelete = acct
+                                                showDeleteAlert = true
+                                            } label: {
+                                                Image(systemName: "trash").font(.caption2)
+                                            }
+                                            .buttonStyle(.bordered)
+                                            .controlSize(.small)
+                                            .accessibilityLabel("\(origin)의 \(acct) 삭제")
                                         }
-                                        .buttonStyle(.bordered)
-                                        .controlSize(.small)
-                                        .accessibilityLabel("\(origin)의 \(acct) 삭제")
+
+                                        if isRevealed, let revealed = revealedPasswordText {
+                                            HStack(spacing: 6) {
+                                                Image(systemName: "key.fill")
+                                                    .font(.caption2)
+                                                    .foregroundColor(palette.accentColor)
+                                                Text(revealed)
+                                                    .font(.system(.caption2, design: .monospaced))
+                                                    .foregroundColor(palette.textColor)
+                                                    .textSelection(.disabled)
+                                                Spacer()
+                                                Button {
+                                                    copyPasswordToPasteboard(revealed)
+                                                } label: {
+                                                    HStack(spacing: 3) {
+                                                        Image(systemName: "doc.on.doc")
+                                                            .font(.caption2)
+                                                        Text("복사")
+                                                            .font(.caption2)
+                                                    }
+                                                }
+                                                .buttonStyle(.bordered)
+                                                .controlSize(.mini)
+                                                .accessibilityLabel("\(origin)의 \(acct) 비밀번호 복사")
+
+                                                Text("10초 후 자동 숨김")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.tertiary)
+                                            }
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 3)
+                                            .background(palette.surfaceColor)
+                                            .cornerRadius(4)
+                                        }
                                     }
                                 }
                             }
@@ -922,6 +1084,7 @@ struct SiteCredentialManagementSheet: View {
             HStack {
                 Spacer()
                 Button("닫기") {
+                    clearRevealedPassword()
                     passwordInput = ""
                     cancelEditing()
                     dismiss()
@@ -941,8 +1104,18 @@ struct SiteCredentialManagementSheet: View {
             refreshData()
         }
         .onDisappear {
+            clearRevealedPassword()
             passwordInput = ""
             cancelEditing()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willResignActiveNotification)) { _ in
+            dismissRevealedSecret()
+        }
+        .onChange(of: usernameInput) { _ in
+            clearRevealedPassword()
+        }
+        .onChange(of: passwordInput) { _ in
+            clearRevealedPassword()
         }
         .alert("계정 덮어쓰기 확인", isPresented: $showOverwriteAlert) {
             Button("덮어쓰기", role: .destructive) {
@@ -986,6 +1159,7 @@ struct SiteCredentialManagementSheet: View {
     }
 
     private func performEditSave() {
+        clearRevealedPassword()
         guard let origin = editingOrigin else { return }
         let cleanOld = editingOriginalUser.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanNew = usernameInput.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1040,6 +1214,7 @@ struct SiteCredentialManagementSheet: View {
     }
 
     private func performRename() {
+        clearRevealedPassword()
         let cleanOld = selectedUsername.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanNew = usernameInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanOld.isEmpty, !cleanNew.isEmpty, cleanOld != cleanNew else {
@@ -1072,6 +1247,7 @@ struct SiteCredentialManagementSheet: View {
     }
 
     private func performSave(replacing: Bool) {
+        clearRevealedPassword()
         let cleanUser = usernameInput.trimmingCharacters(in: .whitespacesAndNewlines)
         var passToSave = passwordInput
         if passToSave.isEmpty {
@@ -1096,6 +1272,7 @@ struct SiteCredentialManagementSheet: View {
     }
 
     private func performDelete(origin: String, username: String) {
+        clearRevealedPassword()
         let status = SiteCredentialStore.delete(origin: origin, username: username)
         if status == errSecSuccess {
             if origin == currentOrigin && username == selectedUsername {
@@ -1137,5 +1314,97 @@ struct SiteCredentialManagementSheet: View {
             model.notice = msg
         }
         dismiss()
+    }
+
+    private func dismissRevealedSecret() {
+        autoHideWorkItem?.cancel()
+        autoHideWorkItem = nil
+        revealedAccountKey = nil
+        revealedPasswordText = nil
+    }
+
+    private func clearRevealedPassword() {
+        dismissRevealedSecret()
+    }
+
+    private func checkCurrentConsoleUserIsAdmin() -> Bool {
+        guard let adminGr = getgrnam("admin") else { return false }
+        let adminGid = adminGr.pointee.gr_gid
+
+        if getgid() == adminGid {
+            return true
+        }
+
+        let groupCount = getgroups(0, nil)
+        if groupCount > 0 {
+            var groups = [gid_t](repeating: 0, count: Int(groupCount))
+            let actualCount = getgroups(groupCount, &groups)
+            if actualCount > 0 {
+                for i in 0..<Int(actualCount) {
+                    if groups[i] == adminGid {
+                        return true
+                    }
+                }
+            }
+        }
+
+        return false
+    }
+
+    private func requestRevealPassword(origin: String, account: String) {
+        clearRevealedPassword()
+
+        guard checkCurrentConsoleUserIsAdmin() else {
+            noticeMessage = "관리자 권한이 있는 사용자만 비밀번호를 확인할 수 있습니다."
+            return
+        }
+
+        guard let record = SiteCredentialStore.read(origin: origin, username: account) else {
+            noticeMessage = "키체인에서 비밀번호를 읽지 못했습니다."
+            return
+        }
+
+        let expectedKey = "\(origin)\0\(account)"
+        revealedAccountKey = expectedKey
+        revealedPasswordText = record.password
+        noticeMessage = ""
+
+        let workItem = DispatchWorkItem { [weak model] in
+            _ = model
+            if self.revealedAccountKey == expectedKey {
+                self.clearRevealedPassword()
+            }
+        }
+        autoHideWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10.0, execute: workItem)
+    }
+
+    private func copyPasswordToPasteboard(_ secret: String) {
+        let item = NSPasteboardItem()
+        let concealedType = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
+
+        guard item.setString(secret, forType: .string),
+              item.setString("", forType: concealedType) else {
+            noticeMessage = "클립보드 복사에 실패했습니다."
+            return
+        }
+
+        let pasteboard = NSPasteboard.general
+        pasteboard.prepareForNewContents(with: .currentHostOnly)
+
+        guard pasteboard.writeObjects([item]) else {
+            noticeMessage = "클립보드 복사에 실패했습니다."
+            return
+        }
+
+        let capturedCount = pasteboard.changeCount
+        noticeMessage = "비밀번호를 클립보드에 복사했습니다. (60초 후 자동 비움)"
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 60.0) {
+            let currentPb = NSPasteboard.general
+            if currentPb.changeCount == capturedCount {
+                currentPb.clearContents()
+            }
+        }
     }
 }

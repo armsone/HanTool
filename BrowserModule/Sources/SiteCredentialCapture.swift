@@ -63,18 +63,33 @@ final class SiteCredentialCapture: NSObject, WKScriptMessageHandler {
 
                 const override = (attribute, fallback) =>
                     submitter && submitter.hasAttribute(attribute) ? submitter.getAttribute(attribute) : fallback;
-                const method = override('formmethod', form.method).toLowerCase();
-                if (method !== 'post') return null;
+                const base = document.querySelector('base[target]');
+                const target = (override('formtarget', form.getAttribute('target')) || base?.target || '_self').trim();
+                if (target.toLowerCase() !== '_self') return null;
+
+                const rawMethodAttr = form.getAttribute('method');
+                const rawActionAttr = form.getAttribute('action');
+                const methodVal = override('formmethod', form.method);
+                const method = (methodVal || 'get').toLowerCase().trim();
+
+                // Check for single eligible HTTPS same-origin same-document implicit login form fallback
+                const isHttps = location.protocol === 'https:';
+                const hasNoMethodAttr = rawMethodAttr === null;
+                const hasEmptyActionAttr = rawActionAttr === null || rawActionAttr.trim() === '';
+                const fallbackCandidate = isHttps && hasNoMethodAttr && hasEmptyActionAttr && (!submitter || (!submitter.hasAttribute('formmethod') && !submitter.hasAttribute('formaction')));
+
+                if (method !== 'post' && !fallbackCandidate) return null;
+
                 const action = override('formaction', form.action);
                 let destinationOrigin;
                 try {
                     const destination = new URL(action || location.href, document.baseURI);
                     if (!isAllowedActionOrigin(destination.origin) || (destination.protocol !== 'https:' && destination.protocol !== 'http:')) return null;
+                    if (fallbackCandidate) {
+                        if (destination.origin !== location.origin || destination.protocol !== 'https:') return null;
+                    }
                     destinationOrigin = destination.origin;
                 } catch (_) { return null; }
-                const base = document.querySelector('base[target]');
-                const target = (override('formtarget', form.getAttribute('target')) || base?.target || '_self').trim();
-                if (target.toLowerCase() !== '_self') return null;
 
                 return destinationOrigin;
             }
