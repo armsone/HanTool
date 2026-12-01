@@ -83,6 +83,42 @@ function originOf(url) {
   }
 }
 
+function hostOf(url) {
+  try {
+    const parsed = new URL(url);
+    return (parsed.protocol === "http:" || parsed.protocol === "https:") && parsed.hostname
+      ? parsed.hostname.toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
+
+function hostAutoDisabledKey(host) {
+  return `htdAutoDisabled:${host}`;
+}
+
+async function isHostAutoDisabled(host) {
+  if (!IS_HTD || !host) return false;
+  try {
+    const key = hostAutoDisabledKey(host);
+    const stored = await api.storage.local.get({ [key]: false });
+    return stored[key] === true;
+  } catch {
+    return false;
+  }
+}
+
+async function setHostAutoDisabled(host, disabled) {
+  if (!IS_HTD || !host) return false;
+  const key = hostAutoDisabledKey(host);
+  if (disabled) {
+    await api.storage.local.set({ [key]: true });
+  } else {
+    await api.storage.local.remove(key);
+  }
+  return disabled;
+}
+
 // HTD: 번역은 각 탭/페이지별로 ON/OFF를 관리하며(translatedTabs), 부모가 번역 ON 상태에서 연 자식 탭은 그 속성을 상속받는다.
 const translatedTabs = new Set();
 const tabParents = new Map(); // tabId -> parentId (-1 if evaluated without parent)
@@ -1524,10 +1560,19 @@ async function sendToTab(tabId, message) {
   }
 }
 
-/** 세대가 그대로일 때만 보낸다. 확인과 보내기 사이에 await가 없어서, 그 뒤에 들어온 끄기는 이 메시지보다 늦게 도착한다. */
-function sendIfCurrent(tabId, epoch, message) {
+/** 세대가 그대로일 때만 보낸다. expected({ url, host })가 있으면 전송 직전 탭 주소/호스트도 함께 확인한다. */
+async function sendIfCurrent(tabId, epoch, message, expected = null) {
   const currentEpoch = (IS_HTD && tabId !== null) ? getTabEpoch(tabId) : control.epoch;
-  if (epoch !== currentEpoch) return Promise.resolve(null);
+  if (epoch !== currentEpoch) return null;
+  if (expected && tabId !== null) {
+    let tab = null;
+    try { tab = await api.tabs.get(tabId); } catch { return null; }
+    if (!tab) return null;
+    if (expected.url && tab.url !== expected.url) return null;
+    if (expected.host && hostOf(tab.url) !== expected.host) return null;
+    const latestEpoch = (IS_HTD && tabId !== null) ? getTabEpoch(tabId) : control.epoch;
+    if (epoch !== latestEpoch) return null;
+  }
   return sendToTab(tabId, message);
 }
 
@@ -1555,8 +1600,32 @@ async function queryAllTabs() {
 /** 전역 또는 탭별 자동 번역이 켜진 상태에서 이 탭에 번역을 적용한다(필요하면 주입). 주입 전후로 세대·동의·자동·권한을 다시 확인한다. */
 async function applyAutoToTab(tabId, epoch) {
   let origin = null;
-  try { origin = originOf((await api.tabs.get(tabId)).url); } catch { return null; }
-  if (!origin || !(await autoStillAllowed(epoch, origin, tabId))) return null;
+  let url = null;
+  try {
+    url = (await api.tabs.get(tabId)).url;
+    origin = originOf(url);
+  } catch {
+    return null;
+  }
+  if (!origin) return null;
+  if (!(await autoStillAllowed(epoch, origin, tabId))) {
+    if (!IS_HTD) return null;
+    const settings = await loadSettings(tabId);
+    const host = hostOf(url);
+    if (!settings.consent || !host || (await isHostAutoDisabled(host))) return null;
+    const present = await sendToTab(tabId, { cmd: "state" });
+    if (!present) {
+      try {
+        await injectContent(tabId, origin);
+      } catch {
+        return null;
+      }
+    }
+    if (epoch !== getTabEpoch(tabId)) return null;
+    const latest = await loadSettings(tabId);
+    if (!latest.consent || (await isHostAutoDisabled(host))) return null;
+    return sendIfCurrent(tabId, epoch, { cmd: "autoDetectKo", epoch, fontStyle: latest.fontStyle, images: false }, { url, host });
+  }
   const present = await sendToTab(tabId, { cmd: "state" });
   if (!present) {
     try {
@@ -1577,7 +1646,7 @@ async function applyAutoToTab(tabId, epoch) {
     if (entry && entry.engine === engine && entry.url === url) return sendToTab(tabId, { cmd: "state" });
     return startExternalOnTab(tabId, engine, settings.target, Date.now(), epoch, url);
   }
-  return sendIfCurrent(tabId, epoch, configureMessage(settings, epoch));
+  return sendIfCurrent(tabId, epoch, configureMessage(settings, epoch), { url });
 }
 
 /** 이 탭의 지금 문서에만 고른 외부 엔진의 허용(토큰)을 새로 만들고 내용 스크립트에 시작을 보낸다. 실패하면 허용을 거둔다. */
@@ -1593,7 +1662,7 @@ async function startExternalOnTab(tabId, engine, target, clickedAt, epoch, url) 
   dropDeadline(tabId);
   startDeadline(tabId, engine, token, action, startedAt);
   const page = await sendIfCurrent(tabId, epoch, { cmd: "startExternalPage", epoch, engine, target, token,
-                                                  action, clickedAt: startedAt });
+                                                  action, clickedAt: startedAt }, { url });
   if (!page) {
     if (externalPages.get(tabId)?.token === token) externalPages.delete(tabId);
     if (deadlines.get(tabId)?.token === token) dropDeadline(tabId);
@@ -1717,7 +1786,16 @@ async function handlePopup(message) {
         }
       }
       const page = tabId !== null && origin ? await sendToTab(tabId, { cmd: "state" }) : null;
+      let host = null;
+      let hostAutoDisabled = false;
+      if (IS_HTD && tabId !== null && origin) {
+        try {
+          host = hostOf((await api.tabs.get(tabId)).url);
+          hostAutoDisabled = await isHostAutoDisabled(host);
+        } catch {}
+      }
       return { ok: true, settings, origin, engine, page, grant, safari: IS_SAFARI, externalEngines: EXTERNAL_ENGINES,
+               ...(IS_HTD ? { host, hostAutoDisabled } : {}),
                native: tabId !== null ? nativeProgressFor(tabId) : [],
                timeline: tabId !== null ? timelineSnapshot(tabId) : null, deadline: tabId !== null ? deadlineSnapshot(tabId) : null };
     }
@@ -1911,6 +1989,25 @@ async function handlePopup(message) {
       native.cancelTab(tabId);
       const page = await sendToTab(tabId, { cmd: "stopExternalPage" });
       return { ok: true, page };
+    }
+    case "setHostAutoDisabled": {
+      if (!IS_HTD) throw codedError("bad_request", "지원하지 않는 환경입니다.");
+      let url = null;
+      if (tabId !== null) {
+        try { url = (await api.tabs.get(tabId)).url; } catch {}
+      }
+      const host = hostOf(url);
+      if (!host) throw codedError("restricted_page", "이 페이지에서는 설정할 수 없습니다.");
+      const disabled = message.disabled === true;
+      await setHostAutoDisabled(host, disabled);
+      const tabs = await queryAllTabs();
+      const matchingTabs = tabs.filter((t) => hostOf(t.url) === host);
+      if (disabled) {
+        await Promise.all(matchingTabs.map((t) => sendToTab(t.id, { cmd: "disarmAutoDetectKo" })));
+      } else {
+        await Promise.all(matchingTabs.map((t) => applyAutoToTab(t.id, getTabEpoch(t.id)).catch(() => null)));
+      }
+      return { ok: true, host, hostAutoDisabled: disabled };
     }
     default:
       throw codedError("bad_request", "알 수 없는 요청입니다.");

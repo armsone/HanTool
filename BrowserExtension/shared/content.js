@@ -96,7 +96,14 @@
     pendingAction: null,
     passAction: null,
     // 외부 번역 시간 한도를 넘겨 중단한 문서 주소: 사용자가 다시 누르거나 이동할 때까지 자동 재실행(다른 엔진 대체 포함)을 하지 않는다.
-    holdUrl: null
+    holdUrl: null,
+    // HTD: 비한국어 본문 자동 번역 감지 상태(수동 전역/탭 자동 번역과 별개).
+    autoDetectActive: false,
+    autoDetectSuppressedUrl: null,
+    autoDetectTriggeredUrl: null,
+    autoDetectKoreanUrl: null,
+    autoDetectTimer: 0,
+    autoDetectObserver: null
   };
 
   // MARK: 번역 동작 시간(경과·단계별 구간, 숫자만 — 원문·주소·이미지는 담지 않는다)
@@ -430,10 +437,14 @@
     return state.pageEngineOverride !== null || state.engine !== LOCAL_ENGINE;
   }
 
+  function isAutoDetectActiveForCurrentUrl() {
+    return state.autoDetectActive && state.autoDetectTriggeredUrl === location.href;
+  }
+
   /** 자동 번역(전역)처럼 스크롤·DOM 변화에 계속 반응해도 되는지. 전역 자동 번역이 켜져 있거나, 'Google로
    *  보기' 1회성 덮어쓰기가 지금 진행 중일 때(그래야 스크롤해 새로 보이는 문단도 이어서 보낸다)만 true다. */
   function isAutoLike() {
-    return (state.auto || state.pageEngineOverride !== null) && state.view === "translated";
+    return (state.auto || state.pageEngineOverride !== null || isAutoDetectActiveForCurrentUrl()) && state.view === "translated";
   }
 
   /** 한 문단(텍스트 노드) 원문을 모두 이어 붙이면 원문과 똑같아지는 조각들로 나눈다. 문장 경계(. ! ? 줄바꿈)를
@@ -3115,9 +3126,15 @@
   /** 주소가 바뀌었으면(해시·pushState 포함) 이전 결과를 모두 무효화하고 true를 돌려준다. */
   function checkNavigation() {
     if (location.href === state.url) return false;
+    const wasAutoDetectTriggered = state.autoDetectTriggeredUrl !== null;
     state.url = location.href;
     state.needsTextPass = true;
     state.pageGen += 1;
+    state.autoDetectSuppressedUrl = null;
+    state.autoDetectTriggeredUrl = null;
+    state.autoDetectKoreanUrl = null;
+    clearTimeout(state.autoDetectTimer);
+    state.autoDetectTimer = 0;
     // 이전 주소의 경과·단계 기록은 새 주소에 보이지 않게 한다(진행 중이던 패스는 세대가 바뀌어 중단으로 끝난다).
     state.action = null;
     // 1회성 Google·DeepL 덮어쓰기는 그 요청을 보낸 문서(주소)에만 유효하다 — 이동하면 바로 끈다.
@@ -3125,8 +3142,18 @@
       endPageOverride();
       revertForeignRecords();
     }
+    if (wasAutoDetectTriggered && !state.auto && !state.pageEngineOverride) {
+      setObserving(false);
+      clearTimeout(state.timer);
+      state.timer = 0;
+      setView("original");
+    }
     clearImageOverlays();
     send({ cmd: "cancel" }).catch(() => {});
+    if (state.autoDetectActive && !state.auto && !state.pageEngineOverride) {
+      ensureAutoDetectObserver();
+      scheduleAutoDetect(150);
+    }
     return true;
   }
 
@@ -3943,6 +3970,121 @@
     } catch { /* 확장 컨텍스트 무효화 등 — 조용히 무시 */ }
   }
 
+  const AUTO_DETECT_EXCLUDE_SELECTOR = [
+    SKIP_SELECTOR,
+    "nav", "header", "footer", "aside", "form", "button",
+    "[role='navigation']", "[role='banner']", "[role='contentinfo']",
+    "[role='complementary']", "[role='menu']", "[role='menubar']", "[role='toolbar']"
+  ].join(",");
+  const AUTO_DETECT_MIN_LETTERS = 80;
+  const HANGUL_LETTER = /\p{Script=Hangul}/u;
+  const UNICODE_LETTER = /\p{L}/gu;
+
+  function isAutoDetectElementVisible(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.hidden || el.getAttribute("aria-hidden") === "true" || el.isContentEditable) return false;
+    const style = getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
+    return el.getClientRects().length > 0;
+  }
+
+  function countProseLetters(root) {
+    if (!root) return { letters: 0, hangul: 0 };
+    if (!isAutoDetectElementVisible(root) || root.matches(AUTO_DETECT_EXCLUDE_SELECTOR)) return { letters: 0, hangul: 0 };
+    let letters = 0;
+    let hangul = 0;
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        if (node.nodeType === Node.ELEMENT_NODE) {
+          if (node.matches(AUTO_DETECT_EXCLUDE_SELECTOR) || !isAutoDetectElementVisible(node)) {
+            return NodeFilter.FILTER_REJECT;
+          }
+          return NodeFilter.FILTER_SKIP;
+        }
+        return node.nodeValue && node.nodeValue.trim() ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+      }
+    });
+    let node;
+    let visited = 0;
+    while ((node = walker.nextNode()) && visited < MAX_WALK) {
+      visited += 1;
+      const text = node.nodeValue;
+      const l = text.match(UNICODE_LETTER);
+      if (!l) continue;
+      letters += l.length;
+      for (const ch of l) {
+        if (HANGUL_LETTER.test(ch)) hangul += 1;
+      }
+    }
+    return { letters, hangul };
+  }
+
+  function shouldAutoTranslateToKo() {
+    if (!document.body) return false;
+    const preferredRoots = Array.from(document.querySelectorAll("main, article, [role='main']"));
+    const topPreferredRoots = preferredRoots.filter((el) =>
+      !preferredRoots.some((other) => other !== el && other.contains(el))
+    );
+    let letters = 0;
+    let hangul = 0;
+    if (topPreferredRoots.length > 0) {
+      for (const root of topPreferredRoots) {
+        if (!isAutoDetectElementVisible(root)) continue;
+        const c = countProseLetters(root);
+        letters += c.letters;
+        hangul += c.hangul;
+      }
+    }
+    if (letters < AUTO_DETECT_MIN_LETTERS) {
+      const c = countProseLetters(document.body);
+      letters = c.letters;
+      hangul = c.hangul;
+    }
+    if (letters < AUTO_DETECT_MIN_LETTERS) return false;
+    if ((hangul / letters) >= 0.01) {
+      state.autoDetectKoreanUrl = location.href;
+      return false;
+    }
+    return true;
+  }
+
+  function tryAutoDetectKo() {
+    if (!state.autoDetectActive) return;
+    const href = location.href;
+    if (state.auto || state.pageEngineOverride || state.running || state.view === "translated") return;
+    if (state.autoDetectSuppressedUrl === href || state.autoDetectTriggeredUrl === href || state.autoDetectKoreanUrl === href) return;
+    if (!shouldAutoTranslateToKo()) return;
+    state.autoDetectTriggeredUrl = href;
+    state.target = "ko";
+    state.engine = LOCAL_ENGINE;
+    state.images = false;
+    setObserving(true);
+    setView("translated");
+    state.pendingAction = newAction(Date.now(), "auto");
+    runPass(true);
+  }
+
+  function scheduleAutoDetect(delayMs = 200) {
+    if (!state.autoDetectActive) return;
+    clearTimeout(state.autoDetectTimer);
+    state.autoDetectTimer = setTimeout(() => {
+      state.autoDetectTimer = 0;
+      tryAutoDetectKo();
+    }, delayMs);
+  }
+
+  function ensureAutoDetectObserver() {
+    if (state.autoDetectObserver || !document.body) return;
+    state.autoDetectObserver = new MutationObserver(() => {
+      if (!state.autoDetectActive) return;
+      if (state.view === "translated" || state.running || state.auto || state.pageEngineOverride) return;
+      const href = location.href;
+      if (state.autoDetectSuppressedUrl === href || state.autoDetectTriggeredUrl === href || state.autoDetectKoreanUrl === href) return;
+      scheduleAutoDetect(300);
+    });
+    state.autoDetectObserver.observe(document.body, { childList: true, subtree: true, characterData: true });
+  }
+
   api.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (contextDead || sender.id !== api.runtime.id || !message || typeof message.cmd !== "string") return false;
     switch (message.cmd) {
@@ -4012,12 +4154,57 @@
         sendResponse(snapshot());
         return false;
       }
+      case "autoDetectKo": {
+        if (!Number.isFinite(message.epoch) || message.epoch < state.stopEpoch) {
+          sendResponse(snapshot());
+          return false;
+        }
+        if (typeof message.fontStyle === "string" && FONT_STYLES.includes(message.fontStyle)) {
+          state.fontStyle = message.fontStyle;
+        }
+        state.images = message.images === true;
+        state.autoDetectActive = true;
+        ensureAutoDetectObserver();
+        scheduleAutoDetect(150);
+        sendResponse(snapshot());
+        return false;
+      }
+      case "disarmAutoDetectKo": {
+        state.autoDetectActive = false;
+        clearTimeout(state.autoDetectTimer);
+        state.autoDetectTimer = 0;
+        if (state.autoDetectObserver) {
+          state.autoDetectObserver.disconnect();
+          state.autoDetectObserver = null;
+        }
+        const wasDetectorStarted = state.autoDetectTriggeredUrl !== null;
+        state.autoDetectTriggeredUrl = null;
+        state.autoDetectKoreanUrl = null;
+        if (wasDetectorStarted && !state.auto && !state.pageEngineOverride) {
+          state.rerun = false;
+          state.rerunManual = false;
+          state.pendingAction = null;
+          setObserving(false);
+          clearTimeout(state.timer);
+          state.timer = 0;
+          state.pageGen += 1;
+          state.scrollGen += 1;
+          clearImageOverlays();
+          setView("original");
+          send({ cmd: "cancel" }).catch(() => {});
+        }
+        sendResponse(snapshot());
+        return false;
+      }
       case "toggleOriginal":
         // 원문 보기는 항상 원문으로 되돌리고 이 페이지의 자동 번역을 끈다(다시 켜려면 번역 버튼).
         // 세대를 올려 이미 보낸 요청의 늦은 응답이 돌아와도 다시 칠하지 않게 한다.
         // 진행 중인 패스 뒤에 이어 하기로 한 재실행(수동 포함)도 취소한다. 1회성 Google·DeepL 번역도 함께 끈다.
         if (Number.isFinite(message.epoch)) state.stopEpoch = Math.max(state.stopEpoch, message.epoch);
         state.auto = false;
+        state.autoDetectSuppressedUrl = location.href;
+        clearTimeout(state.autoDetectTimer);
+        state.autoDetectTimer = 0;
         endPageOverride();
         revertForeignRecords();
         state.rerun = false;

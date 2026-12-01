@@ -78,10 +78,21 @@ function render(state) {
   $("original").classList.toggle("active", !isTranslated);
   if (state.settings.automaticEnabled) {
     $("autoStatus").textContent = "자동 번역 켜짐";
+  } else if (IS_HTD && state.host && state.hostAutoDisabled) {
+    $("autoStatus").textContent = "이 사이트 자동 번역 꺼짐";
+  } else if (IS_HTD && state.settings.consent) {
+    $("autoStatus").textContent = "비한국어 자동 번역 대기";
   } else if (!IS_SAFARI && !IS_HTD && !state.grant) {
     $("autoStatus").textContent = "자동 번역 꺼짐 · 접근 허용 필요";
   } else {
     $("autoStatus").textContent = "자동 번역 꺼짐";
+  }
+  const autoKoRow = $("autoKoHostRow");
+  const autoKoInput = $("autoKoHost");
+  if (autoKoRow && autoKoInput) {
+    const showHostToggle = IS_HTD && state.settings.consent && !!state.host;
+    autoKoRow.hidden = !showHostToggle;
+    if (showHostToggle) autoKoInput.checked = !state.hostAutoDisabled;
   }
 
   if (state.settings.consent && state.engine.ok && !state.engine.enabled) {
@@ -571,6 +582,17 @@ $("autoShorts")?.addEventListener("change", (event) => {
   try {
     api?.storage?.local?.set({ autoShortsEnabled: event.target.checked });
   } catch {}
+});
+
+$("autoKoHost")?.addEventListener("change", async (event) => {
+  const input = event.target;
+  try {
+    await call({ cmd: "setHostAutoDisabled", disabled: !input.checked });
+    refresh();
+  } catch (e) {
+    input.checked = !input.checked;
+    showError(e.message);
+  }
 });
 
 // 번역 보기 동작(버튼 클릭·툴바 아이콘 클릭으로 팝업이 열릴 때 둘 다 이 함수 하나만 쓴다).
