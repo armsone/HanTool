@@ -5,7 +5,7 @@ import WebKit
 /// 라운지 왼쪽의 모아보기. 하나 앱의 모아보기 문서(`Hana/Shared/Reader/index.html`, 앱에 `HanaReader.html` 로 그대로 담음)를
 /// 놀이터 `/reader` 주소의 문서로 열어, 분류·정렬·읽음·브리핑·페이지는 원본 문서와 놀이터의 `reader.js`·`reader.css` 가 담당한다.
 /// 네이티브는 원본이 정해 둔 연결(`HANA_BULK_*`: 제목은 글 하나, 순번은 안 읽은 글 10개)을 받아 지금 한브라 창의 일반 탭으로 열고,
-/// 화면에는 원래 있는 사진을 크게 보여 주기, 브리핑 전문 늘 보이기만 더한다.
+/// 화면에는 원래 있는 사진을 크게 보여 주기, 브리핑 전문 늘 보이기, 원본 데스크톱 배치만 더한다.
 @MainActor
 final class LoungeReaderHost: NSObject, ObservableObject {
     static let maxBulk = 30
@@ -224,19 +224,94 @@ final class LoungeReaderHost: NSObject, ObservableObject {
     /// 1) 원본이 앱의 테마 버튼 자리로 비워 둔 첫 줄 오른쪽 여백을 없앤다(테마는 한브라를 따른다).
     /// 2) 오른쪽 칸과 같은 카드 바깥 여백을 두고, 문서 스크롤 막대는 보이지 않게 한다(휠·트랙패드·키보드 스크롤은 그대로).
     /// 3) 브리핑은 늘 전문을 보인다. 원본의 줄 수 제한을 풀고 '전문 보기·접기' 단추는 화면·키보드·접근성에서 뺀다.
-    ///    브리핑 제목·새로 고침·복사는 원본 그대로다.
+    ///    브리핑 칸은 분류·정렬 줄 위로 옮기고, 다시 생성·복사 단추는 작은 아이콘으로 보인다(누르기 동작은 원본 그대로).
+    /// 4) 목록·단추는 창이 좁아도 공개 모아보기의 데스크톱 배치(한 줄 36pt, 작성자·댓글 수 표시)를 쓴다.
     static let loungeScript = """
         (() => {
+            // 아이콘 그림. 따옴표를 부호화해 아래 CSS 문자열과 섞이지 않게 한다.
+            const glyph = (shape) => 'url("data:image/svg+xml,' + encodeURIComponent(
+                '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.5" '
+                + 'stroke-linecap="round" stroke-linejoin="round">' + shape + '</svg>') + '")';
             const style = document.createElement('style');
             style.textContent = 'body.hana-ios-app .reader-toolbar-bar .reader-toolbar-row{padding-right:0 !important}'
                 + '#digestSummaryParagraph.is-collapsed{display:block !important;-webkit-line-clamp:none !important;'
                 + 'max-height:none !important;overflow:visible !important}'
                 + '#digestSummaryParagraph{cursor:auto !important}'
                 + '#digestToggleBtn{display:none !important}'
+                + '#readerDigestPanel .digest-header-actions{gap:4px}'
+                + '#readerDigestPanel .digest-header-actions button{position:relative;width:26px;height:26px;'
+                + 'min-width:0;min-height:0;padding:0;font-size:0}'
+                + '#readerDigestPanel .digest-header-actions button::before{content:"";width:14px;height:14px;'
+                + 'background:currentColor;-webkit-mask:var(--hanbra-glyph) center/contain no-repeat}'
+                + '#btnRegenerateDigest{--hanbra-glyph:'
+                + glyph('<path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7"/><path d="M13.5 2.5v2.8h-2.8"/>') + '}'
+                + '#btnRegenerateDigest:disabled::before{animation:hanbraSpin 1s linear infinite}'
+                + '@keyframes hanbraSpin{to{transform:rotate(360deg)}}'
+                + '#btnCopyDigest{--hanbra-glyph:'
+                + glyph('<rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/>'
+                    + '<path d="M3.5 10.5H3A1.5 1.5 0 0 1 1.5 9V3A1.5 1.5 0 0 1 3 1.5h6A1.5 1.5 0 0 1 10.5 3v.5"/>') + '}'
+                // 복사 결과는 원본이 바꾸는 접근성 이름(…완료·…실패)을 따라 그림과 말풍선으로 보인다.
+                + '#btnCopyDigest[aria-label$="완료"]{--hanbra-glyph:' + glyph('<path d="M3 8.5l3.2 3.2L13 4.5"/>') + '}'
+                + '#btnCopyDigest[aria-label$="실패"]{--hanbra-glyph:' + glyph('<path d="M4 4l8 8M12 4l-8 8"/>') + '}'
+                + '#btnCopyDigest:is([aria-label$="완료"],[aria-label$="실패"])::after{content:attr(aria-label);'
+                + 'position:absolute;right:0;top:calc(100% + 2px);z-index:1;padding:3px 6px;border:1px solid var(--line-2);'
+                + 'border-radius:4px;white-space:nowrap;font-size:12px;line-height:1.25;background:var(--surface);color:var(--ink)}'
                 + '#readerContainer{box-sizing:border-box;padding:\(paneTopInset)px \(paneInset)px 32px !important}'
                 + 'html,body{scrollbar-width:none !important}'
-                + 'html::-webkit-scrollbar,body::-webkit-scrollbar{display:none !important;width:0 !important;height:0 !important}';
+                + 'html::-webkit-scrollbar,body::-webkit-scrollbar{display:none !important;width:0 !important;height:0 !important}'
+                // 원본 문서가 바꿔 둔 글꼴을 공개 모아보기의 글꼴로.
+                + 'body{font-family:var(--sans)}';
             document.head.appendChild(style);
+            // 원본 문서·`reader.css` 의 앱 전용(휴대폰) 분기와 좁은 폭 분기만 걷어 공개 모아보기의 데스크톱 규칙을 그대로 쓴다.
+            // 값은 여기에 옮겨 적지 않으며, 앱 연결에 필요한 DOM·스크립트는 건드리지 않는다.
+            const desktop = () => {
+                for (const sheet of document.styleSheets) {
+                    let rules;
+                    try { rules = sheet.cssRules; } catch (e) { continue; }
+                    const reader = String(sheet.href).includes('/reader.css');
+                    for (let i = rules.length - 1; i >= 0; i--) {
+                        const rule = rules[i];
+                        const selector = rule.selectorText || '';
+                        if ((reader && rule.media && rule.media.mediaText.includes('max-width'))
+                            || selector.includes('#adapterAssetFallback') || selector.includes('.app-adapted')) {
+                            sheet.deleteRule(i);
+                        } else if (selector.includes('.app-compact-toolbar') && rule.style.minHeight) {
+                            // 앱의 손가락 크기 단추 대신 원본 단추 크기. 공용 `.btn` 의 최소 높이가 올라오지 않게 0 으로 둔다.
+                            rule.style.setProperty('min-height', '0');
+                            rule.style.removeProperty('font-size');
+                        }
+                    }
+                }
+            };
+            desktop();
+            // 늦게 도착하거나 다시 받은 스타일에도 같게 적용한다.
+            document.addEventListener('load', desktop, true);
+
+            // 브리핑 칸을 분류·정렬·열기 줄 위로 옮긴다(화면과 키보드 순서가 같다).
+            const mainView = document.getElementById('readerMainView');
+            const digestPanel = document.getElementById('readerDigestPanel');
+            const toolbar = mainView ? mainView.querySelector('.reader-toolbar-bar') : null;
+            if (digestPanel && toolbar) mainView.insertBefore(digestPanel, toolbar);
+
+            // 아이콘만 보이므로 이름과 툴팁을 채운다. 복사 단추는 `reader.js` 가 나중에 만들고
+            // 이름(완료·실패 포함)도 직접 바꾸므로, 그 이름은 덮어쓰지 않고 툴팁만 맞춘다.
+            const actions = digestPanel ? digestPanel.querySelector('.digest-header-actions') : null;
+            if (!actions) return;
+            const set = (button, name, value) => { if (button.getAttribute(name) !== value) button.setAttribute(name, value); };
+            const describe = () => {
+                const regen = actions.querySelector('#btnRegenerateDigest');
+                if (regen) {
+                    const label = regen.disabled ? '브리핑 다시 생성 중' : '브리핑 다시 생성';
+                    set(regen, 'aria-label', label);
+                    set(regen, 'title', label);
+                }
+                const copy = actions.querySelector('#btnCopyDigest');
+                if (copy) set(copy, 'title', copy.getAttribute('aria-label') || '브리핑 복사');
+            };
+            new MutationObserver(describe).observe(actions, {
+                childList: true, subtree: true, attributes: true, attributeFilter: ['aria-label', 'disabled']
+            });
+            describe();
         })();
         """
 

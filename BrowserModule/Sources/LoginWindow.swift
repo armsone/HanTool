@@ -2965,7 +2965,50 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             prompt.addButton(withTitle: "이번만 허용")
             prompt.addButton(withTitle: "차단").keyEquivalent = "\u{1b}"
             if trustedFrame { prompt.addButton(withTitle: "이 사이트 항상 허용") }
-            let decision = prompt.runModal()
+            let alertWindow = prompt.window
+            var dismissedOutside = false
+            let dismissOutside = {
+                dismissedOutside = true
+                // 대기 중인 아래 모달 루프를 깨웁니다.
+                if let wake = NSEvent.otherEvent(with: .applicationDefined, location: .zero, modifierFlags: [], timestamp: 0,
+                                                 windowNumber: 0, context: nil, subtype: 0, data1: 0, data2: 0) {
+                    NSApp.postEvent(wake, atStart: false)
+                }
+            }
+            let mouseDown: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+            // 다른 앱·바탕화면 클릭(앱이 뒤에 있을 때 포함). 마우스 감시는 추가 권한이 필요 없습니다.
+            let globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: mouseDown) { _ in dismissOutside() }
+            let resignObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didResignActiveNotification,
+                object: NSApp,
+                queue: .main
+            ) { _ in
+                dismissOutside()
+            }
+            defer {
+                if let globalMonitor { NSEvent.removeMonitor(globalMonitor) }
+                NotificationCenter.default.removeObserver(resignObserver)
+            }
+            // runModal()은 같은 앱의 다른 창 클릭을 감시기에 전달하지 않고 버리므로, 모달 세션을 직접 돌리며 먼저 확인합니다.
+            prompt.layout()
+            let session = NSApp.beginModalSession(for: alertWindow)
+            var decision = NSApplication.ModalResponse.continue
+            while !dismissedOutside && decision == .continue {
+                if let event = NSApp.nextEvent(matching: mouseDown, until: nil, inMode: .modalPanel, dequeue: false),
+                   event.window !== alertWindow {
+                    // 바깥 클릭은 꺼내 버려 뒤의 브라우저 조작으로 이어지지 않게 합니다.
+                    _ = NSApp.nextEvent(matching: mouseDown, until: nil, inMode: .modalPanel, dequeue: true)
+                    dismissedOutside = true
+                } else {
+                    decision = NSApp.runModalSession(session)
+                    if decision == .continue && !dismissedOutside {
+                        _ = NSApp.nextEvent(matching: .any, until: .distantFuture, inMode: .modalPanel, dequeue: false)
+                    }
+                }
+            }
+            NSApp.endModalSession(session)
+            alertWindow.orderOut(nil)
+            guard !dismissedOutside else { return nil }
             guard webView === self.webView, app.browser === self, app.selectedTab == .browser,
                   generation == document, popupCommittedURL == committed else { return nil }
             if decision == .alertThirdButtonReturn && trustedFrame {

@@ -566,10 +566,19 @@ public final class AppModel: ObservableObject {
         }
     }
 
+    /// 라운지에서 한 번에 연 글 묶음(메모리에만 둔다). 마지막 글을 닫으면 열기 전에 보던 곳으로 돌아간다.
+    private struct LoungeReturnContext {
+        var remainingTabIDs: Set<UUID>
+        let priorTabID: UUID
+        let earlierTabIDs: Set<UUID>   // 열기 전부터 있던 탭
+        let returnToLounge: Bool
+    }
+    private var loungeReturnContext: LoungeReturnContext?
+
     var loungeTabRoom: Int { max(0, Self.maxSessionTabs - tabs.count) }
 
     /// 라운지(모아보기·함께 나누기)에서 고른 글: 이 창의 일반 탭으로 고른 순서대로 지금 탭 뒤에 열고 첫 글을 보인다.
-    /// 보던 탭은 그대로 두며, 뒤의 탭은 되살린 탭처럼 고를 때, 또는 탭 전체보기에 카드가 보일 때 불러온다.
+    /// 보던 탭은 그대로 두며, 뒤의 탭도 보이지 않는 상태에서 미리 불러와 선택 시 중복 로드하지 않는다.
     func openLoungeLinks(_ links: [LoungeLink]) {
         restoreBrowserSessionIfNeeded()
         var seen = Set<String>()
@@ -590,10 +599,19 @@ public final class AppModel: ObservableObject {
             if !targets.isEmpty { browser.notice = full }
             return
         }
+        let priorTab = browser
+        let returnToLounge = priorTab.isShowingHome && !tabs.contains(where: { !$0.isShowingHome })
+        loungeReturnContext = LoungeReturnContext(
+            remainingTabIDs: Set(added.map(\.tabID)),
+            priorTabID: priorTab.tabID,
+            earlierTabIDs: Set(tabs.map(\.tabID)),
+            returnToLounge: returnToLounge
+        )
         let index = tabs.firstIndex { $0.tabID == selectedTabID }.map { $0 + 1 } ?? tabs.count
         tabs.insert(contentsOf: added, at: index)
         for tab in added { extensions.tabOpened(tab) }
         selectTab(first.tabID)
+        for tab in added.dropFirst() { tab.loadForOverviewPreview() }
         if added.count < targets.count { first.notice = full }
     }
 
@@ -677,6 +695,7 @@ public final class AppModel: ObservableObject {
         isTabOverviewPresented = false
         clearAllTabThumbnails()
         tabOpeners.removeAll()
+        loungeReturnContext = nil
         for tab in tabs {
             tab.webView?.stopLoading()
             tab.teardown()
@@ -734,6 +753,7 @@ public final class AppModel: ObservableObject {
         cancelPendingPopupBurstFocus()
         clearAllTabThumbnails()
         tabOpeners.removeAll()
+        loungeReturnContext = nil
         for tab in tabs {
             tab.teardown()
             extensions.tabClosed(tab)
@@ -1719,6 +1739,11 @@ public final class AppModel: ObservableObject {
         }
         removeTabThumbnail(for: id)
         tabOpeners.removeValue(forKey: id)
+        var finishedBatch: LoungeReturnContext?
+        if var batch = loungeReturnContext, batch.remainingTabIDs.remove(id) != nil {
+            if batch.remainingTabIDs.isEmpty { finishedBatch = batch }
+            loungeReturnContext = finishedBatch == nil ? batch : nil
+        }
         guard let index = tabs.firstIndex(where: { $0.tabID == id }) else { return }
         let closing = tabs[index]
         if tabs.count == 1 && closing.isShowingHome {
@@ -1733,18 +1758,35 @@ public final class AppModel: ObservableObject {
             selectedTab = .browser
             closing.showBuiltInHome()
             closing.activate()
-            requestAddressFocus(for: closing, isNewTab: true)
+            if finishedBatch?.returnToLounge == true {
+                setLoungePresented(true)
+            } else {
+                requestAddressFocus(for: closing, isNewTab: true)
+            }
             return
         }
         let wasSelected = id == selectedTabID
         tabs.remove(at: index)
         pruneOrphanedTabThumbnails()
         extensions.tabClosed(closing)
+        // 라운지로 돌아가는 묶음은 그 뒤에 새로 연 탭이나 실제 페이지가 남아 있으면 평소처럼 닫는다(새 탭을 가리지 않는다).
+        if let batch = finishedBatch, batch.returnToLounge,
+           !tabs.allSatisfy({ $0.isShowingHome && batch.earlierTabIDs.contains($0.tabID) }) {
+            finishedBatch = nil
+        }
         if wasSelected {
-            let next = tabs[min(index, tabs.count - 1)]
+            var next = tabs[min(index, tabs.count - 1)]
+            if let batch = finishedBatch, let prior = tabs.first(where: { $0.tabID == batch.priorTabID }) {
+                next = prior
+                if !batch.returnToLounge { setLoungePresented(false) }
+            }
             selectedTabID = next.tabID
             next.activate()
             extensions.tabActivated(next, previous: nil)
+        }
+        if let batch = finishedBatch, batch.returnToLounge, selectedTab == .browser,
+           wasSelected || selectedTabID == batch.priorTabID {
+            setLoungePresented(true)
         }
     }
 

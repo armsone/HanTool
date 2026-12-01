@@ -75,11 +75,11 @@ struct LoungeWorkspaceView: View {
         VStack(spacing: 6) {
             HStack(alignment: .lastTextBaseline, spacing: 12) {
                 Text("한브라 라운지")
-                    .font(LoungeType.serif(28).weight(.bold))
+                    .font(LoungeType.serif(22).weight(.bold))
                     .accessibilityAddTraits(.isHeader)
                 TimelineView(.periodic(from: .now, by: 60)) { context in
                     Text(LoungeType.longDate(context.date))
-                        .font(LoungeType.serif(13))
+                        .font(LoungeType.serif(12))
                         .foregroundColor(palette.mutedColor)
                 }
                 Spacer()
@@ -265,10 +265,10 @@ private struct LoungeSectionTitle: View {
     @Environment(\.bkPalette) private var palette
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 4) {
             Rectangle().fill(palette.textColor.opacity(0.55)).frame(height: 1)
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(title).font(LoungeType.serif(17).weight(.bold)).accessibilityAddTraits(.isHeader)
+                Text(title).font(LoungeType.serif(15).weight(.bold)).accessibilityAddTraits(.isHeader)
                 Text(caption).font(.caption).foregroundColor(palette.mutedColor)
                 Spacer(minLength: 0)
             }
@@ -286,10 +286,10 @@ private struct LoungeWeatherCard: View {
 
     var body: some View {
         TimelineView(.everyMinute) { context in
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .firstTextBaseline) {
                     Text(LoungeType.time(context.date))
-                        .font(LoungeType.serif(26))
+                        .font(LoungeType.serif(22))
                         .monospacedDigit()
                     Spacer(minLength: 4)
                     Button(store.isLocating ? "위치 확인 중…" : "현재 위치로 날씨 확인") { Task { await store.useCurrentLocation() } }
@@ -318,8 +318,8 @@ private struct LoungeWeatherCard: View {
             }
         }
         // 왼쪽 첫 카드(모아보기 조작 줄)와 같은 안쪽 여백·바탕·테두리·모서리.
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardColor))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 1))
@@ -346,14 +346,14 @@ private struct LoungeWeatherCard: View {
                     .font(.caption2).foregroundColor(palette.mutedColor).lineLimit(1).fixedSize()
                     .accessibilityLabel(fresh ? "" : "갱신 지연")
             }
-            HStack(alignment: .center, spacing: 10) {
-                Text(LoungeWeather.emoji(weather.code, isDay: weather.isDay)).font(.system(size: 28)).accessibilityHidden(true)
-                Text(LoungeWeather.degrees(weather.temperature)).font(.system(size: 30, weight: .semibold)).monospacedDigit()
+            HStack(alignment: .center, spacing: 8) {
+                Text(LoungeWeather.emoji(weather.code, isDay: weather.isDay)).font(.system(size: 24)).accessibilityHidden(true)
+                Text(LoungeWeather.degrees(weather.temperature)).font(.system(size: 24, weight: .semibold)).monospacedDigit()
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(weather.label).font(.system(size: 13, weight: .medium)).foregroundColor(palette.text2Color)
+                    Text(weather.label).font(.system(size: 12, weight: .medium)).foregroundColor(palette.text2Color)
                     if let today = weather.days.first, weather.isToday(today, now: now) {
                         Text("최고 \(LoungeWeather.degrees(today.high)) · 최저 \(LoungeWeather.degrees(today.low))")
-                            .font(.system(size: 12)).foregroundColor(palette.mutedColor)
+                            .font(.system(size: 11)).foregroundColor(palette.mutedColor)
                     }
                 }
                 Spacer(minLength: 0)
@@ -461,7 +461,7 @@ private struct LoungeCommunityColumn: View {
     private enum Field: Hashable { case reason }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 24) {
+        VStack(alignment: .leading, spacing: 18) {
             LoungeWeatherCard(store: store)
             switch store.community {
             case .ready:
@@ -526,7 +526,7 @@ private struct LoungeCommunityColumn: View {
     }
 
     private var favorites: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             LoungeSectionTitle(title: "함께 보는 즐겨찾기")
             recommendControls
             if store.recommendation != nil { recommendationComposer }
@@ -657,8 +657,8 @@ private struct LoungeCommunityColumn: View {
         return DisclosureGroup(isExpanded: open) {
             VStack(alignment: .leading, spacing: 8) {
                 // 올린 사람이 정한 순서가 읽는 순서다.
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 190, maximum: 260), spacing: 12, alignment: .top)],
-                          alignment: .leading, spacing: 12) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 190, maximum: 260), spacing: 10, alignment: .top)],
+                          alignment: .leading, spacing: 10) {
                     ForEach(Array(links.enumerated()), id: \.offset) { _, link in
                         siteCard(link)
                     }
@@ -685,7 +685,7 @@ private struct LoungeCommunityColumn: View {
         return HStack(alignment: .firstTextBaseline, spacing: 8) {
             Button { open.wrappedValue.toggle() } label: {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(thread.title).font(LoungeType.serif(15).weight(.bold)).multilineTextAlignment(.leading)
+                    Text(thread.title).font(LoungeType.serif(13.5).weight(.bold)).multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
                     Text("\(links.count)곳").font(.caption2.bold()).foregroundColor(palette.mutedColor)
                         .padding(.horizontal, 6).padding(.vertical, 1)
