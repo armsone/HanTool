@@ -799,18 +799,18 @@ private struct LoungeCommunityColumn: View {
 
     private var memos: some View {
         let threads = store.threads.filter { $0.kind != .collection }
-        return VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: 10) {
             LoungeSectionTitle(title: "지금 한마디")
             if !store.canAddPost && store.postEdit == nil { memoLimit(threads.filter(\.mine)) }
             if store.postEdit != nil || store.canAddPost || !store.draft.isEmpty { memoComposer }
             if threads.isEmpty {
                 Text("아직 메모가 없습니다. 제목이나 링크 없이 한 줄이면 됩니다.")
                     .font(.callout).foregroundColor(palette.mutedColor)
+                    .padding(.vertical, 4)
             }
-            VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 10) {
                 ForEach(threads) { thread in
                     memo(thread)
-                    Divider()
                 }
             }
         }
@@ -831,6 +831,10 @@ private struct LoungeCommunityColumn: View {
             .controlSize(.small)
             .fixedSize()
         }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 10).fill(palette.surfaceColor))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 1))
         .id(Self.memoAnchor + ".limit")
     }
 
@@ -847,15 +851,29 @@ private struct LoungeCommunityColumn: View {
         let blocked = empty || store.sending.contains("draft") || (!editing && !store.canAddPost)
         let submit = { _ = Task { if await store.submitMemo() { showsLinkField = false } } }
         return VStack(alignment: .leading, spacing: 8) {
-            if editing { Text("내 한마디 고치기").font(.caption.weight(.semibold)) }
-            LoungeComposeField(text: draft.text, placeholder: "지금의 생각, 겪은 일, 궁금한 것", minHeight: 44,
+            if editing {
+                HStack(spacing: 6) {
+                    Label("내 한마디 고치기", systemImage: "pencil")
+                        .labelStyle(LoungeInlineLabelStyle())
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(palette.accentColor)
+                    Spacer(minLength: 0)
+                    Button("취소") { store.cancelEdit(); showsLinkField = false }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                }
+            }
+            LoungeComposeField(text: draft.text, placeholder: "지금의 생각, 겪은 일, 궁금한 것", minHeight: 42,
                                focusRequest: memoFocus, canSubmit: !blocked, onSubmit: submit)
                 // 새 글과 고치기는 서로 다른 입력 칸이라 조합 중인 글자가 섞이지 않는다.
                 .id(store.postEdit?.id ?? "new")
             if keptLinks > 0 {
-                Text("붙어 있는 링크 \(keptLinks)개는 그대로 둡니다.").font(.caption).foregroundColor(palette.mutedColor)
+                Label("붙어 있는 링크 \(keptLinks)개는 그대로 둡니다.", systemImage: "link")
+                    .labelStyle(LoungeInlineLabelStyle())
+                    .font(.caption).foregroundColor(palette.mutedColor)
             } else if showsLinkField || !draft.wrappedValue.link.isEmpty {
-                HStack {
+                HStack(spacing: 6) {
+                    Image(systemName: "link").font(.caption).foregroundColor(palette.mutedColor)
                     TextField("출처 주소 (선택)", text: Binding(get: { draft.wrappedValue.link }, set: {
                         var next = draft.wrappedValue
                         guard next.link != $0 else { return }
@@ -870,7 +888,7 @@ private struct LoungeCommunityColumn: View {
                         next.linkTitle = ""
                         draft.wrappedValue = next
                         showsLinkField = false
-                    } label: { Image(systemName: "xmark.circle.fill") }
+                    } label: { Image(systemName: "xmark.circle.fill").foregroundColor(palette.mutedColor) }
                     .buttonStyle(.plain)
                     .accessibilityLabel("출처 주소 빼기")
                 }
@@ -878,62 +896,168 @@ private struct LoungeCommunityColumn: View {
                     Text(draft.wrappedValue.linkTitle).font(.caption).foregroundColor(palette.mutedColor).lineLimit(1)
                 }
             }
-            HStack(spacing: 10) {
-                Toggle("질문", isOn: Binding(get: { draft.wrappedValue.kind == .question },
-                                            set: { draft.wrappedValue.kind = $0 ? .question : .thought }))
-                    .toggleStyle(.checkbox)
-                if let page = currentPage, keptLinks == 0 {
-                    Button("보던 페이지 붙이기") {
-                        store.compose(link: page.title, url: page.url)
-                        showsLinkField = true
-                    }
-                    .buttonStyle(.link)
-                }
-                if keptLinks == 0 && !showsLinkField && draft.wrappedValue.link.isEmpty {
-                    Button("주소 붙이기") { showsLinkField = true }.buttonStyle(.link)
-                }
-                Spacer(minLength: 0)
-                if editing {
-                    Button("취소") { store.cancelEdit(); showsLinkField = false }.controlSize(.small)
-                }
-                Button(editing ? "고치기 저장" : "남기기", action: submit)
-                    .buttonStyle(.bkProminent)
-                    .controlSize(.small)
-                    .disabled(blocked)
+            // 칸이 좁으면 붙이기 단추를 아이콘만 보인다(이름은 도움말·접근성에 남는다).
+            ViewThatFits(in: .horizontal) {
+                composerActions(draft: draft, keptLinks: keptLinks, editing: editing, blocked: blocked, compact: false, submit: submit)
+                composerActions(draft: draft, keptLinks: keptLinks, editing: editing, blocked: blocked, compact: true, submit: submit)
             }
-            .font(.caption)
         }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 10).fill(palette.surfaceColor))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(editing ? palette.accentColor.opacity(0.45) : palette.borderColor, lineWidth: 1))
         .id(Self.memoAnchor)
     }
 
-    /// 두 줄: 올린이·시각·답글·(내 글)고치기, 그리고 본문. 링크와 답글이 있을 때만 줄이 더해진다.
-    private func memo(_ thread: LoungeThread) -> some View {
-        let draft = replyBinding(thread.ref)
-        return VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 6) {
-                Text(thread.authorName).font(.system(size: 12, weight: .semibold)).lineLimit(1)
-                if thread.kind == .question {
-                    Text("질문").font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 6).padding(.vertical, 1)
-                        .background(Capsule().fill(palette.accentSoftColor))
-                        .fixedSize()
-                }
-                Text(LoungeType.stamp(milliseconds: thread.createdAt)).font(.caption2).foregroundColor(palette.mutedColor).fixedSize()
-                Button(thread.replies.isEmpty ? "답글" : "답글 \(thread.replies.count)") { draft.wrappedValue.isOpen.toggle() }
-                    .buttonStyle(.link).font(.caption).fixedSize()
-                Spacer(minLength: 0)
-                if thread.mine {
-                    Button { store.beginEdit(thread) } label: { Image(systemName: "pencil").font(.caption2) }
-                        .buttonStyle(.plain)
-                        .help("내 한마디 고치기")
-                        .accessibilityLabel("내 한마디 고치기")
+    private func composerActions(draft: Binding<LoungeStore.Draft>, keptLinks: Int, editing: Bool, blocked: Bool,
+                                 compact: Bool, submit: @escaping () -> Void) -> some View {
+        let isQuestion = draft.wrappedValue.kind == .question
+        return HStack(spacing: 8) {
+            Button {
+                draft.wrappedValue.kind = isQuestion ? .thought : .question
+            } label: {
+                Label("질문", systemImage: isQuestion ? "questionmark.circle.fill" : "questionmark.circle")
+                    .font(.caption.weight(isQuestion ? .semibold : .regular))
+                    .foregroundColor(isQuestion ? palette.accentColor : palette.mutedColor)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(isQuestion ? palette.accentSoftColor : palette.surface2Color))
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .help(isQuestion ? "질문 표시 끄기" : "질문으로 표시")
+            .accessibilityLabel("질문으로 표시")
+            .accessibilityValue(isQuestion ? "켜짐" : "꺼짐")
+            if let page = currentPage, keptLinks == 0 {
+                attachButton("보던 페이지", name: "보던 페이지 붙이기", icon: "doc.text", compact: compact,
+                             help: "보던 페이지 붙이기: \(page.title)") {
+                    store.compose(link: page.title, url: page.url)
+                    showsLinkField = true
                 }
             }
-            Text(thread.text).font(LoungeType.serif(14)).lineSpacing(3).textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-            ForEach(thread.links, id: \.url) { linkButton($0) }
-            if !thread.replies.isEmpty || draft.wrappedValue.isOpen { replies(thread).padding(.top, 4) }
+            if keptLinks == 0 && !showsLinkField && draft.wrappedValue.link.isEmpty {
+                attachButton("주소 붙이기", name: "주소 붙이기", icon: "link.badge.plus", compact: compact,
+                             help: "출처 주소 붙이기") { showsLinkField = true }
+            }
+            Spacer(minLength: 0)
+            Button(action: submit) {
+                Label(editing ? "고치기 저장" : "남기기", systemImage: editing ? "checkmark" : "paperplane.fill")
+            }
+            .buttonStyle(.bkProminent)
+            .controlSize(.small)
+            .disabled(blocked)
         }
+        .font(.caption)
+        .labelStyle(LoungeInlineLabelStyle())
+        .lineLimit(1)
+    }
+
+    private func attachButton(_ title: String, name: String, icon: String, compact: Bool, help: String,
+                              action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Group {
+                if compact {
+                    Image(systemName: icon).frame(width: 24, height: 22)
+                } else {
+                    Label(title, systemImage: icon).padding(.vertical, 4)
+                }
+            }
+            .foregroundColor(palette.accentColor)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .help(help)
+        .accessibilityLabel(name)
+    }
+
+    /// 대화 카드: 올린이·질문 표시·시각·(내 글)고치기·답글, 그리고 본문·링크·답글 계층.
+    private func memo(_ thread: LoungeThread) -> some View {
+        let draft = replyBinding(thread.ref)
+        let cardFill = thread.mine ? palette.accentSoftColor.opacity(0.32) : palette.cardColor
+        let cardBorder = thread.mine ? palette.accentColor.opacity(0.28) : palette.borderColor
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 6) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 6) {
+                        memoAuthor(thread)
+                        memoTime(thread)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) { memoAuthor(thread) }
+                        memoTime(thread)
+                    }
+                }
+                Spacer(minLength: 0)
+                if thread.mine {
+                    Button { store.beginEdit(thread) } label: {
+                        Image(systemName: "pencil")
+                            .font(.caption)
+                            .foregroundColor(palette.mutedColor)
+                            .frame(width: 24, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("내 한마디 고치기")
+                    .accessibilityLabel("내 한마디 고치기")
+                }
+                Button { draft.wrappedValue.isOpen.toggle() } label: {
+                    Label(thread.replies.isEmpty ? "답글" : "답글 \(thread.replies.count)", systemImage: "bubble.left")
+                        .labelStyle(LoungeInlineLabelStyle())
+                        .font(.caption)
+                        .foregroundColor(draft.wrappedValue.isOpen ? palette.accentColor : palette.mutedColor)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
+                .help(thread.replies.isEmpty ? "답글 달기" : "답글 \(thread.replies.count)개")
+                .accessibilityLabel(thread.replies.isEmpty ? "답글" : "답글 \(thread.replies.count)개")
+            }
+            Text(thread.text)
+                .font(LoungeType.serif(14))
+                .lineSpacing(3.5)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            if !thread.links.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(thread.links, id: \.url) { linkButton($0) }
+                }
+                .padding(.top, 2)
+            }
+            if !thread.replies.isEmpty || draft.wrappedValue.isOpen {
+                replies(thread).padding(.top, 4)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 10).fill(cardFill))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(cardBorder, lineWidth: 1))
+    }
+
+    @ViewBuilder
+    private func memoAuthor(_ thread: LoungeThread) -> some View {
+        Text(thread.authorName)
+            .font(.system(size: 12.5, weight: .semibold))
+            .foregroundColor(thread.mine ? palette.accentColor : palette.textColor)
+            .lineLimit(1)
+        if thread.kind == .question {
+            Label("질문", systemImage: "questionmark.circle.fill")
+                .labelStyle(LoungeInlineLabelStyle())
+                .font(.caption2.weight(.semibold))
+                .foregroundColor(palette.accentColor)
+                .padding(.horizontal, 6).padding(.vertical, 2)
+                .background(Capsule().fill(palette.accentSoftColor))
+                .fixedSize()
+        }
+    }
+
+    private func memoTime(_ thread: LoungeThread) -> some View {
+        Text(LoungeType.stamp(milliseconds: thread.createdAt))
+            .font(.caption2)
+            .foregroundColor(palette.mutedColor)
+            .fixedSize()
     }
 
     // MARK: 답글
@@ -949,35 +1073,71 @@ private struct LoungeCommunityColumn: View {
         let submit = { _ = Task { await store.submitReply(to: thread) } }
         return VStack(alignment: .leading, spacing: 6) {
             ForEach(thread.replies) { reply in
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
-                        Text(reply.authorName).font(.caption.weight(.semibold))
-                        Text(LoungeType.stamp(milliseconds: reply.createdAt)).font(.caption2).foregroundColor(palette.mutedColor)
+                        Text(reply.authorName)
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(reply.mine ? palette.accentColor : palette.textColor)
+                        Text(LoungeType.stamp(milliseconds: reply.createdAt))
+                            .font(.caption2)
+                            .foregroundColor(palette.mutedColor)
+                        Spacer(minLength: 0)
                         if reply.mine {
                             Button("삭제") { Task { await store.remove(reply, from: thread) } }
-                                .buttonStyle(.link).font(.caption2)
+                                .buttonStyle(.link)
+                                .font(.caption2)
                         }
                     }
-                    Text(reply.text).font(.system(size: 12)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    Text(reply.text)
+                        .font(.system(size: 12.5))
+                        .lineSpacing(2)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
                     ForEach(reply.links, id: \.url) { linkButton($0) }
                 }
-                .padding(.leading, 12)
-                .overlay(alignment: .leading) { Rectangle().fill(palette.borderColor).frame(width: 2) }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 8).fill(palette.surfaceColor))
             }
             if draft.wrappedValue.isOpen {
                 VStack(alignment: .leading, spacing: 6) {
                     LoungeComposeField(text: draft.text, placeholder: "답글: 경험을 나누거나 물어보세요",
                                        canSubmit: !blocked, onSubmit: submit)
-                    TextField("참고 주소 (선택)", text: draft.link).textFieldStyle(.roundedBorder)
+                    HStack(spacing: 6) {
+                        Image(systemName: "link").font(.caption2).foregroundColor(palette.mutedColor)
+                        TextField("참고 주소 (선택)", text: draft.link).textFieldStyle(.roundedBorder)
+                    }
                     HStack {
-                        Button("답글 올리기", action: submit)
-                            .controlSize(.small)
-                            .disabled(blocked)
+                        Spacer(minLength: 0)
                         Button("닫기") { draft.wrappedValue.isOpen = false }.controlSize(.small)
+                        Button(action: submit) {
+                            Label("답글 올리기", systemImage: "paperplane.fill")
+                                .labelStyle(LoungeInlineLabelStyle())
+                        }
+                        .buttonStyle(.bkProminent)
+                        .controlSize(.small)
+                        .disabled(blocked)
                     }
                 }
-                .padding(.leading, 12)
+                .padding(8)
+                .background(RoundedRectangle(cornerRadius: 8).fill(palette.surfaceColor))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.borderColor, lineWidth: 1))
             }
+        }
+        .padding(.leading, 10)
+        .overlay(alignment: .leading) {
+            Rectangle().fill(palette.borderColor).frame(width: 2)
+        }
+    }
+}
+
+/// 대화 칸의 아이콘+글자: 기본보다 붙여 좁은 폭을 아낀다.
+private struct LoungeInlineLabelStyle: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 4) {
+            configuration.icon
+            configuration.title
         }
     }
 }
