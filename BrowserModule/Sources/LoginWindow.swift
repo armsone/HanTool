@@ -3677,7 +3677,7 @@ final class LinkMenuWebView: WKWebView {
         }
         resolvedLink = nil
         resolvedPage = nil
-        if app.addJobs(from: [valid]) > 0 {
+        if app.addJobs(from: [valid], bypassBrowserRouting: true) > 0 {
             owner?.notice = "링크를 다운로드 대기열에 보냈습니다."
         } else {
             owner?.notice = "이 링크는 다운로드 대기열에 추가할 수 없습니다."

@@ -320,6 +320,7 @@ public final class AppModel: ObservableObject {
         let kind: RunKind
         let startedAt = Date()
         var handle: EngineTaskHandle?
+        var onCancel: (() -> Void)?
         var publishControl: PublishControl?
         /// Pause/cancel/delete/quit: the outcome may never be promoted to success.
         var userStopped = false
@@ -1967,8 +1968,8 @@ public final class AppModel: ObservableObject {
     /// Ingests dropped or batch URLs immediately: validates scheme/host/credentials,
     /// enqueues as analysis-only jobs, keeps the current tab, and starts queue processing.
     @discardableResult
-    public func addJobs(from urlStrings: [String]) -> Int {
-        if urlStrings.count == 1, let single = urlStrings.first {
+    public func addJobs(from urlStrings: [String], bypassBrowserRouting: Bool = false) -> Int {
+        if !bypassBrowserRouting, urlStrings.count == 1, let single = urlStrings.first {
             let route = routeBeegURLToBrowser(single)
             if route.matched {
                 return route.handled ? 1 : 0
@@ -1980,7 +1981,7 @@ public final class AppModel: ObservableObject {
         var seenBeegURLs = Set<URL>()
 
         for raw in urlStrings {
-            if let parsed = validateBeegWebURL(raw) {
+            if !bypassBrowserRouting, let parsed = validateBeegWebURL(raw) {
                 if !seenBeegURLs.contains(parsed.url) {
                     seenBeegURLs.insert(parsed.url)
                     beegURLs.append(parsed)
@@ -2264,6 +2265,131 @@ public final class AppModel: ObservableObject {
         let run = ActiveRun(jobId: job.id, generation: job.generation, kind: .extract)
         activeRuns[job.id] = run
         persistJobs()
+
+        let beegPageURL: URL? = validateBeegWebURL(job.sourceURL)?.url
+            ?? (!job.fromBrowser ? (job.browserPageReference.flatMap { validateBeegWebURL($0)?.url }
+                ?? job.retryPageURL.flatMap { validateBeegWebURL($0)?.url }) : nil)
+
+        if let pageURL = beegPageURL {
+            let route = jobTransportRoutes[job.id]
+                ?? (job.sourceRoute.flatMap(BrowsingRoute.init(rawValue:))
+                    ?? self.route(forHost: pageURL.host))
+
+            let startResolver: () -> Void = { [weak self] in
+                guard let self = self, self.activeRuns[job.id] === run else { return }
+                if run.userStopped {
+                    self.activeRuns.removeValue(forKey: job.id)
+                    self.persistJobs()
+                    self.processQueue()
+                    return
+                }
+                let helper = self.connectionManager(for: route)
+                if route == .assist {
+                    guard let helper = helper, helper.isReady, helper.webProxyConfiguration() != nil else {
+                        self.abortRun(run, message: "연결 도움이 준비되지 않아 시작할 수 없습니다.")
+                        return
+                    }
+                }
+                let proxy = helper?.webProxyConfiguration()
+                let expectedGeneration: Int? = proxy == nil ? nil : helper?.generation
+                let store: WKWebsiteDataStore
+                if self.isPrimaryRoute(route) {
+                    if self.session.dataStore != nil && self.session.proxyGeneration != expectedGeneration {
+                        self.abortRun(run, message: "브라우저 세션 저장소 상태가 현재 연결 경로와 맞지 않아 시작할 수 없습니다.")
+                        return
+                    }
+                    store = self.session.ensureStore(proxy: proxy, generation: expectedGeneration)
+                } else {
+                    if self.session.alternateStore != nil && self.session.alternateProxyGeneration != expectedGeneration {
+                        self.abortRun(run, message: "브라우저 세션 저장소 상태가 현재 연결 경로와 맞지 않아 시작할 수 없습니다.")
+                        return
+                    }
+                    store = self.session.ensureAlternateStore(proxy: proxy, generation: expectedGeneration)
+                }
+                let resolver = LinkMediaResolver(pageURL: pageURL)
+                run.onCancel = { resolver.cancel() }
+                resolver.start(dataStore: store) { [weak self] result in
+                    guard let self = self, self.activeRuns[job.id] === run else { return }
+                    run.onCancel = nil
+                    if run.userStopped {
+                        self.activeRuns.removeValue(forKey: job.id)
+                        self.persistJobs()
+                        self.processQueue()
+                        return
+                    }
+                    switch result {
+                    case .failure(let error):
+                        self.abortRun(run, message: error.localizedDescription)
+                    case .success(let resolved):
+                        guard let index = self.jobs.firstIndex(where: { $0.id == job.id && $0.generation == run.generation }) else {
+                            self.activeRuns.removeValue(forKey: job.id)
+                            self.persistJobs()
+                            self.processQueue()
+                            return
+                        }
+                        self.jobs[index].sourceURL = resolved.mediaURL.absoluteString
+                        self.jobs[index].fromBrowser = true
+                        self.jobs[index].sourceRoute = route.rawValue
+                        self.jobs[index].originStoreIsAlternate = !self.isPrimaryRoute(route)
+                        self.jobStoreIsAlternate[job.id] = !self.isPrimaryRoute(route)
+                        self.jobTransportRoutes[job.id] = route
+                        self.jobs[index].pageReferer = MediaDiscovery.referer(page: resolved.refererURL ?? resolved.pageURL, media: resolved.mediaURL)
+                        self.jobs[index].pageHost = DiagSanitize.host(resolved.pageURL.host)
+                        self.jobs[index].frameHost = DiagSanitize.host(resolved.refererURL?.host)
+                        if self.jobs[index].browserPageReference == nil,
+                           let safe = validateSafeRetryPageURL(resolved.pageURL.absoluteString, fromBrowser: false, hasPageProvenance: true) {
+                            self.jobs[index].browserPageReference = safe
+                        }
+                        if !resolved.title.isEmpty {
+                            self.jobs[index].title = resolved.title
+                        }
+                        let updatedJob = self.jobs[index]
+                        self.persistJobs()
+                        self.prepareContext(for: updatedJob, run: run) { [weak self] context in
+                            guard let self = self, self.activeRuns[job.id] === run else { return }
+                            run.handle = EngineBridge.shared.extractInfo(
+                                jobId: job.id, generation: job.generation, url: updatedJob.sourceURL, context: context,
+                                onEvent: { [weak self] event, payload in
+                                    MainActor.assumeIsolated { self?.handleEngineEvent(run: run, event: event, payload: payload) }
+                                },
+                                onExit: { [weak self] result in
+                                    MainActor.assumeIsolated { self?.handleExit(run: run, result: result) }
+                                })
+                        }
+                    }
+                }
+            }
+
+            if route == .assist {
+                let helper = prepareAssistRoute()
+                if !helper.isReady {
+                    if helper.isFailed {
+                        abortRun(run, message: "HTTPS 연결 도움을 시작하지 못했습니다. 위의 연결 도움 상태를 확인해 주세요.")
+                        return
+                    }
+                    Task { @MainActor [weak self] in
+                        guard let self = self, self.activeRuns[job.id] === run else { return }
+                        var waited = 0
+                        while !helper.isReady && !helper.isFailed && waited < 160 {
+                            if run.userStopped || self.activeRuns[job.id] !== run { break }
+                            try? await Task.sleep(nanoseconds: 50_000_000)
+                            waited += 1
+                        }
+                        guard self.activeRuns[job.id] === run else { return }
+                        guard helper.isReady else {
+                            self.abortRun(run, message: "HTTPS 연결 도움이 준비되지 않아 시작하지 않았습니다. 위의 연결 도움 상태를 확인해 주세요.")
+                            return
+                        }
+                        startResolver()
+                    }
+                    return
+                }
+            }
+
+            startResolver()
+            return
+        }
+
         prepareContext(for: job, run: run) { [weak self] context in
             guard let self = self, self.activeRuns[job.id] === run else { return }
             run.handle = EngineBridge.shared.extractInfo(
@@ -3533,6 +3659,7 @@ public final class AppModel: ObservableObject {
         if jobs[index].isLive && jobs[index].pendingDownload { return }
         if let run = activeRuns[jobId], run.generation == jobs[index].generation, run.kind != .publish {
             run.userStopped = true
+            run.onCancel?()
             run.handle?.cancel()
         }
         autoRecoveryWaiting[jobId] = nil
@@ -3590,6 +3717,7 @@ public final class AppModel: ObservableObject {
 
         if let run = activeRuns[jobId], run.generation == jobs[index].generation {
             run.userStopped = true
+            run.onCancel?()
             run.handle?.cancel()
         }
         // Cancel beats a late helper acknowledgement: the waiting automatic retry is dropped here.
@@ -3633,17 +3761,11 @@ public final class AppModel: ObservableObject {
             return
         }
 
-        if jobs[index].state == .failed,
-           jobs[index].runMode == .full,
-           !jobs[index].fromBrowser,
-           !jobs[index].pendingPublish {
-            let route = routeBeegURLToBrowser(jobs[index].sourceURL)
-            if route.matched {
-                return
-            }
-        }
-
+        let isBeeg = validateBeegWebURL(jobs[index].sourceURL) != nil
         requeueForRetry(index)
+        if isBeeg {
+            jobs[index].autoConfirm = true
+        }
         persistJobs()
         processQueue()
     }
@@ -3808,6 +3930,7 @@ public final class AppModel: ObservableObject {
                 return
             }
             run.userStopped = true
+            run.onCancel?()
             run.handle?.cancel()
         }
 
