@@ -51,6 +51,26 @@ async function hostClosePopover() {
   } catch {}
 }
 
+async function applyNativeTheme() {
+  if (!IS_HTD) return;
+  try {
+    const reply = await api.runtime.sendNativeMessage("com.local.screentranslator", { v: 1, type: "htdPopupTheme", id: `theme-${Date.now()}` });
+    const t = reply?.theme;
+    if (!reply?.ok || !t) return;
+    const root = document.documentElement.style;
+    root.colorScheme = t.isDark ? "dark" : "light";
+    if (t.bg) root.setProperty("--htd-bg", t.bg);
+    if (t.card) root.setProperty("--htd-card", t.card);
+    if (t.surface) root.setProperty("--htd-surface", t.surface);
+    if (t.surface2) root.setProperty("--htd-surface2", t.surface2);
+    if (t.text) root.setProperty("--htd-text", t.text);
+    if (t.muted) root.setProperty("--htd-muted", t.muted);
+    if (t.border) root.setProperty("--htd-border", t.border);
+    if (t.accent) root.setProperty("--htd-accent", t.accent);
+    if (t.onAccent) root.setProperty("--htd-on-accent", t.onAccent);
+  } catch {}
+}
+
 function render(state) {
   current = state;
   const engine = $("engine");
@@ -69,30 +89,44 @@ function render(state) {
   $("target").value = state.settings.target;
   $("fontStyle").value = ["auto", "gothic", "myeongjo", "gungseo", "hand"].includes(state.settings.fontStyle) ? state.settings.fontStyle : "auto";
   $("translate").disabled = tabId === null;
+  const autoBtn = $("autoTranslate");
+  const autoOn = IS_HTD ? state.settings.userAutoMode === true : state.settings.automaticEnabled === true;
+  if (autoBtn) {
+    autoBtn.hidden = !IS_HTD;
+    autoBtn.disabled = !IS_HTD || tabId === null;
+    autoBtn.classList.toggle("active", autoOn);
+    autoBtn.setAttribute("aria-pressed", autoOn ? "true" : "false");
+  }
   // 이 탭이 아직 번역되지 않았어도 전역 자동 번역이 켜져 있으면 전역으로 끌 수 있어야 한다.
-  $("original").disabled = !state.page && !state.settings.automaticEnabled;
+  $("original").disabled = !state.page && !autoOn;
   const isTranslated = state.page?.view === "translated";
   // 보기 선택(파랑)은 번역 보기면 항상 '번역'이다. 1회성 구글·DeepL 번역 중이어도 그 버튼이 보기 선택을 대신하지 않고,
   // 어느 서비스로 번역했는지는 그 버튼의 얇은 테두리(engineOn)와 상태 줄로만 보인다.
-  $("translate").classList.toggle("active", isTranslated);
-  $("original").classList.toggle("active", !isTranslated);
-  if (state.settings.automaticEnabled) {
-    $("autoStatus").textContent = "자동 번역 켜짐";
-  } else if (IS_HTD && state.host && state.hostAutoDisabled) {
+  $("translate").classList.toggle("active", isTranslated && !(IS_HTD && autoOn));
+  $("original").classList.toggle("active", !isTranslated && !autoOn);
+  if (IS_HTD && state.host && state.hostAutoDisabled) {
     $("autoStatus").textContent = "이 사이트 자동 번역 꺼짐";
-  } else if (IS_HTD && state.settings.consent) {
-    $("autoStatus").textContent = "비한국어 자동 번역 대기";
+  } else if (autoOn) {
+    $("autoStatus").textContent = "자동 번역 켜짐";
   } else if (!IS_SAFARI && !IS_HTD && !state.grant) {
     $("autoStatus").textContent = "자동 번역 꺼짐 · 접근 허용 필요";
   } else {
     $("autoStatus").textContent = "자동 번역 꺼짐";
   }
+  const autoOptionsRow = $("autoOptionsRow");
   const autoKoRow = $("autoKoHostRow");
   const autoKoInput = $("autoKoHost");
+  const showHostToggle = IS_HTD && state.settings.consent && !!state.host && (autoOn || state.hostAutoDisabled === true);
+  if (autoOptionsRow) autoOptionsRow.hidden = !showHostToggle;
   if (autoKoRow && autoKoInput) {
-    const showHostToggle = IS_HTD && state.settings.consent && !!state.host;
     autoKoRow.hidden = !showHostToggle;
-    if (showHostToggle) autoKoInput.checked = !state.hostAutoDisabled;
+    if (showHostToggle) {
+      const hostLabel = autoOn ? "이 사이트에서 허용" : "이 사이트 자동 번역";
+      const labelSpan = autoKoRow.querySelector("span");
+      if (labelSpan) labelSpan.textContent = hostLabel;
+      autoKoInput.setAttribute("aria-label", hostLabel);
+      autoKoInput.checked = !state.hostAutoDisabled;
+    }
   }
 
   if (state.settings.consent && state.engine.ok && !state.engine.enabled) {
@@ -618,7 +652,7 @@ async function runTranslate(gesture, clickedAt) {
   showError("");
   try {
     const granted = (await permission.catch(() => false)) === true;
-    const response = await call({ cmd: "translateNow", automatic: granted, clickedAt, trigger: gesture ? "button" : "open" });
+    const response = await call({ cmd: "translateNow", automatic: false, clickedAt, trigger: gesture ? "button" : "open" });
     if (response.superseded) {
       notice = "원문 보기가 먼저 처리되어 번역을 시작하지 않았습니다.";
     } else if (IS_HTD) {
@@ -675,6 +709,19 @@ PAGE_ENGINES.forEach(({ engine, button, spinner }) => {
   });
 });
 
+$("autoTranslate")?.addEventListener("click", async () => {
+  if (!IS_HTD) return;
+  const next = !(current?.settings?.userAutoMode === true);
+  notice = "";
+  showError("");
+  try {
+    await call({ cmd: "setAutomatic", enabled: next });
+    refresh();
+  } catch (error) {
+    showError(error.message);
+  }
+});
+
 $("original").addEventListener("click", async () => {
   notice = "";
   try {
@@ -686,7 +733,15 @@ $("original").addEventListener("click", async () => {
 });
 
 (async () => {
-  const [tab] = await api.tabs.query({ active: true, currentWindow: true });
+  applyNativeTheme();
+  if (IS_HTD) {
+    new ResizeObserver(() => {
+      api.runtime.sendNativeMessage("com.local.screentranslator", {
+        v: 1, type: "htdToolbarHeight", id: "toolbar-height", height: document.body.offsetHeight
+      }).catch(() => {});
+    }).observe(document.body);
+  }
+  const [tab] = await api.tabs.query(IS_HTD ? { active: true } : { active: true, currentWindow: true });
   tabId = Number.isInteger(tab?.id) ? tab.id : null;
   try {
     const url = new URL(tab?.url || "");
@@ -694,43 +749,26 @@ $("original").addEventListener("click", async () => {
   } catch {
     origin = null;
   }
-  // 툴바 아이콘을 눌러 팝업이 열릴 때마다 '번역 보기'를 누른 것과 같은 동작을 한 번만 한다(원문으로
-  // 되돌리지 않음 — '원문 보기'는 팝업에서 사용자가 직접 눌러야만 한다). 이 탭에 이전 상태가 없어도
-  // (opened.page가 없는 첫 방문 페이지여도) translateNow가 필요하면 내용 스크립트를 넣어 처리한다.
   try {
-    const opened = await call({ cmd: "popupState" });
-    // 이 문서가 1회성 Google·DeepL 번역 중이면 팝업을 다시 연 것만으로 Mac 기본 번역으로 바꾸지 않는다.
-    // HTD에서는 팝업을 연 것만으로 번역하지 않는다. 호스트의 HTT 버튼·메뉴가 막 눌렸을 때만(호스트가 한 번만 알려 줌) 번역 또는 원문 보기를 시작한다.
-    if (IS_HTD) {
-      const intent = await hostRequestedIntent();
-      if (intent.translate) {
-        if (opened.settings.consent) {
-          if (opened.page?.externalPage) {
-            try { await call({ cmd: "stopPageOnce" }); }
-            catch (error) { showError(error.message); return; }
-          }
-          await runTranslate(true, OPENED_AT);
-        }
-        // 초기 동의나 설정이 필요한 경우 팝업을 닫지 않고 유지하여 동의 절차를 진행
-      } else if (intent.original) {
-        let toggleOk = false;
-        try {
-          await call({ cmd: "toggleOriginal" });
-          toggleOk = true;
-        } catch (error) {
-          showError(error.message);
-        }
-        if (toggleOk) {
-          await hostClosePopover();
-          window.close();
-          return;
+    const intent = IS_HTD ? await hostRequestedIntent() : null;
+    if (intent?.original) {
+      await call({ cmd: "toggleOriginal" });
+      await hostClosePopover();
+      return;
+    }
+    if (intent?.translate || !IS_HTD) {
+      const opened = await call({ cmd: "popupState" });
+      if (opened.settings.consent) {
+        if (intent?.translate) {
+          if (opened.page?.externalPage) await call({ cmd: "stopPageOnce" });
+          await call({ cmd: "setAutomatic", enabled: true });
+        } else if (!opened.page?.externalPage) {
+          await runTranslate(false, OPENED_AT);
         }
       }
-    } else if (opened.settings.consent && !opened.page?.externalPage) {
-      await runTranslate(false, OPENED_AT);
     }
-  } catch {
-    // 실패는 조용히 무시하고 아래 refresh()가 실제 상태를 그대로 보여준다.
+  } catch (error) {
+    showError(error.message);
   }
   refresh();
 })();

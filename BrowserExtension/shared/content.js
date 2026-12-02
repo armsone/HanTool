@@ -99,10 +99,13 @@
     holdUrl: null,
     // HTD: 비한국어 본문 자동 번역 감지 상태(수동 전역/탭 자동 번역과 별개).
     autoDetectActive: false,
+    autoDetectArmedUrl: null,
+    autoDetectUrl: location.href,
     autoDetectSuppressedUrl: null,
     autoDetectTriggeredUrl: null,
     autoDetectKoreanUrl: null,
     autoDetectTimer: 0,
+    autoDetectRecheckTimer: 0,
     autoDetectObserver: null
   };
 
@@ -4049,8 +4052,8 @@
   }
 
   function tryAutoDetectKo() {
-    if (!state.autoDetectActive) return;
     const href = location.href;
+    if (!state.autoDetectActive || state.autoDetectArmedUrl !== href) return;
     if (state.auto || state.pageEngineOverride || state.running || state.view === "translated") return;
     if (state.autoDetectSuppressedUrl === href || state.autoDetectTriggeredUrl === href || state.autoDetectKoreanUrl === href) return;
     if (!shouldAutoTranslateToKo()) return;
@@ -4064,8 +4067,35 @@
     runPass(true);
   }
 
+  function disarmLocalAutoDetect() {
+    state.autoDetectActive = false;
+    state.autoDetectArmedUrl = null;
+    state.autoDetectTriggeredUrl = null;
+    state.autoDetectKoreanUrl = null;
+    clearTimeout(state.autoDetectTimer);
+    state.autoDetectTimer = 0;
+  }
+
+  function requestPageAutoRecheck(delayMs = 150) {
+    if (contextDead) return;
+    clearTimeout(state.autoDetectRecheckTimer);
+    state.autoDetectRecheckTimer = setTimeout(() => {
+      state.autoDetectRecheckTimer = 0;
+      if (!contextDead) send({ cmd: "recheckPageAuto" }).catch(() => {});
+    }, delayMs);
+  }
+
+  function handleSpaUrlChange() {
+    const href = location.href;
+    if (href === state.autoDetectUrl) return false;
+    state.autoDetectUrl = href;
+    disarmLocalAutoDetect();
+    requestPageAutoRecheck(150);
+    return true;
+  }
+
   function scheduleAutoDetect(delayMs = 200) {
-    if (!state.autoDetectActive) return;
+    if (!state.autoDetectActive || state.autoDetectArmedUrl !== location.href) return;
     clearTimeout(state.autoDetectTimer);
     state.autoDetectTimer = setTimeout(() => {
       state.autoDetectTimer = 0;
@@ -4076,13 +4106,16 @@
   function ensureAutoDetectObserver() {
     if (state.autoDetectObserver || !document.body) return;
     state.autoDetectObserver = new MutationObserver(() => {
-      if (!state.autoDetectActive) return;
-      if (state.view === "translated" || state.running || state.auto || state.pageEngineOverride) return;
+      if (handleSpaUrlChange()) return;
       const href = location.href;
+      if (!state.autoDetectActive || state.autoDetectArmedUrl !== href) return;
+      if (state.view === "translated" || state.running || state.auto || state.pageEngineOverride) return;
       if (state.autoDetectSuppressedUrl === href || state.autoDetectTriggeredUrl === href || state.autoDetectKoreanUrl === href) return;
       scheduleAutoDetect(300);
     });
     state.autoDetectObserver.observe(document.body, { childList: true, subtree: true, characterData: true });
+    window.addEventListener("popstate", handleSpaUrlChange);
+    window.addEventListener("hashchange", handleSpaUrlChange);
   }
 
   api.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -4155,7 +4188,8 @@
         return false;
       }
       case "autoDetectKo": {
-        if (!Number.isFinite(message.epoch) || message.epoch < state.stopEpoch) {
+        if (!Number.isFinite(message.epoch) || message.epoch < state.stopEpoch ||
+            typeof message.url !== "string" || message.url !== location.href) {
           sendResponse(snapshot());
           return false;
         }
@@ -4163,23 +4197,29 @@
           state.fontStyle = message.fontStyle;
         }
         state.images = message.images === true;
+        state.autoDetectUrl = message.url;
+        state.autoDetectArmedUrl = message.url;
         state.autoDetectActive = true;
-        ensureAutoDetectObserver();
-        scheduleAutoDetect(150);
+        if (message.rearm === true) {
+          state.autoDetectSuppressedUrl = null;
+          state.autoDetectTriggeredUrl = null;
+          state.autoDetectKoreanUrl = null;
+          clearTimeout(state.autoDetectTimer);
+          state.autoDetectTimer = 0;
+          ensureAutoDetectObserver();
+          tryAutoDetectKo();
+        } else {
+          ensureAutoDetectObserver();
+          scheduleAutoDetect(150);
+        }
         sendResponse(snapshot());
         return false;
       }
       case "disarmAutoDetectKo": {
-        state.autoDetectActive = false;
-        clearTimeout(state.autoDetectTimer);
-        state.autoDetectTimer = 0;
-        if (state.autoDetectObserver) {
-          state.autoDetectObserver.disconnect();
-          state.autoDetectObserver = null;
-        }
+        if (Number.isFinite(message.epoch)) state.stopEpoch = Math.max(state.stopEpoch, message.epoch);
         const wasDetectorStarted = state.autoDetectTriggeredUrl !== null;
-        state.autoDetectTriggeredUrl = null;
-        state.autoDetectKoreanUrl = null;
+        disarmLocalAutoDetect();
+        ensureAutoDetectObserver();
         if (wasDetectorStarted && !state.auto && !state.pageEngineOverride) {
           state.rerun = false;
           state.rerunManual = false;
@@ -4294,5 +4334,10 @@
       default:
         return false;
     }
+  });
+
+  document.addEventListener("htd-page-auto-changed", () => {
+    if (contextDead) return;
+    send({ cmd: "recheckPageAuto" }).catch(() => {});
   });
 })();

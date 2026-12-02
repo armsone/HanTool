@@ -44,13 +44,15 @@ const CAPTURE_TTL = 15000;
 const CAPTURE_CALL_TIMEOUT = 10000; // 캡처 호출 하나를 기다리는 최대 시간(줄이 멈추지 않게)
 const FONT_STYLES = ["auto", "gothic", "myeongjo", "gungseo", "hand"];
 const ICON_SIZES = [16, 32];
+const AUTO_ICON_PATHS = { 16: "icons/auto16.png", 32: "icons/auto32.png" };
+const DEFAULT_ICON_PATHS = { 16: "icons/icon16.png", 32: "icons/icon32.png" };
 // 빨강(원문 보기)·파랑(번역, 번들 원본 그대로)은 같은 그림을 색만 바꾼 것이다(새 디자인이 아니라 기존
 // 아이콘의 색조만 회전). hue는 0~1 비율.
 const RED_HUE = 0;
 // 처리 중 회전 원형 화살표 오버레이의 프레임 수·간격(ms). 적은 프레임으로 가볍게 회전하는 느낌만 준다.
 const SPINNER_FRAMES = 8;
 const SPINNER_INTERVAL_MS = 150;
-const DEFAULTS = { consent: false, target: "ko", images: true, automaticEnabled: false, engine: LOCAL_ENGINE, engineConsents: [],
+const DEFAULTS = { consent: false, target: "ko", images: true, automaticEnabled: false, htdUserAutoMode: false, engine: LOCAL_ENGINE, engineConsents: [],
                    fontStyle: "auto" };
 
 // MARK: - 원화 환산 환율(번역 내용과 별도). 익명 고정 공개 주소 GET만 하며 페이지 글자·이미지·주소는 보내지 않는다.
@@ -93,30 +95,64 @@ function hostOf(url) {
   }
 }
 
-function hostAutoDisabledKey(host) {
-  return `htdAutoDisabled:${host}`;
-}
+const LEGACY_HOST_AUTO_DISABLED_PREFIX = "htdAutoDisabled:";
 
-async function isHostAutoDisabled(host) {
-  if (!IS_HTD || !host) return false;
+async function isSiteAutoOptedOut(url) {
+  if (!IS_HTD) return false;
+  if (!url) return true;
   try {
-    const key = hostAutoDisabledKey(host);
-    const stored = await api.storage.local.get({ [key]: false });
-    return stored[key] === true;
+    const reply = await api.runtime.sendNativeMessage(SAFARI_APP_ID, {
+      v: 1,
+      type: "htdSiteAutoOptOut",
+      id: `site-optout-${Date.now()}`,
+      url
+    });
+    if (reply?.ok !== true || reply?.stale === true) return true;
+    return reply?.optedOut === true;
   } catch {
-    return false;
+    return true;
   }
 }
 
-async function setHostAutoDisabled(host, disabled) {
-  if (!IS_HTD || !host) return false;
-  const key = hostAutoDisabledKey(host);
-  if (disabled) {
-    await api.storage.local.set({ [key]: true });
-  } else {
-    await api.storage.local.remove(key);
-  }
-  return disabled;
+async function setSiteAutoOptedOut(url, disabled) {
+  if (!IS_HTD || !url) return false;
+  const reply = await api.runtime.sendNativeMessage(SAFARI_APP_ID, {
+    v: 1,
+    type: "htdSetSiteAutoOptOut",
+    id: `set-site-optout-${Date.now()}`,
+    url,
+    disabled: disabled === true
+  });
+  if (reply?.ok !== true) throw codedError("bad_response", "사이트 자동 번역 설정을 저장하지 못했습니다.");
+  return reply?.optedOut === true;
+}
+
+let legacyHostMigrationPromise = null;
+async function migrateLegacyHostAutoDisabled() {
+  if (!IS_HTD) return;
+  if (legacyHostMigrationPromise) return legacyHostMigrationPromise;
+  legacyHostMigrationPromise = (async () => {
+    try {
+      const all = await api.storage.local.get(null);
+      const legacyKeys = Object.keys(all || {}).filter((k) => k.startsWith(LEGACY_HOST_AUTO_DISABLED_PREFIX));
+      if (!legacyKeys.length) return;
+      const hosts = legacyKeys
+        .filter((k) => all[k] === true)
+        .map((k) => k.slice(LEGACY_HOST_AUTO_DISABLED_PREFIX.length).trim().toLowerCase())
+        .filter(Boolean);
+      if (hosts.length) {
+        const reply = await api.runtime.sendNativeMessage(SAFARI_APP_ID, {
+          v: 1,
+          type: "htdImportSiteAutoOptOuts",
+          id: `import-site-optouts-${Date.now()}`,
+          hosts
+        });
+        if (reply?.ok !== true) return;
+      }
+      await api.storage.local.remove(legacyKeys);
+    } catch {}
+  })();
+  return legacyHostMigrationPromise;
 }
 
 // HTD: 번역은 각 탭/페이지별로 ON/OFF를 관리하며(translatedTabs), 부모가 번역 ON 상태에서 연 자식 탭은 그 속성을 상속받는다.
@@ -127,17 +163,24 @@ const tabEpochs = new Map(); // tabId -> epoch
 // 같은 엔진을 다시 시작하고, 부모에서 연 자식 탭은 이 엔진을 함께 물려받는다. 원문 보기·일반 번역·중지·탭 닫기 때 지운다.
 const tabEngines = new Map(); // tabId -> engine
 
-async function getStoredTranslatedTabs() {
-  if (!api.storage?.session) return translatedTabs;
+async function isPageAutoOptedOut(url) {
+  if (!IS_HTD) return false;
+  if (!url) return true;
   try {
-    const stored = await api.storage.session.get("htdTranslatedTabs");
-    const list = stored?.htdTranslatedTabs;
-    if (Array.isArray(list)) {
-      for (const id of list) {
-        if (Number.isInteger(id)) translatedTabs.add(id);
-      }
-    }
-  } catch {}
+    const reply = await api.runtime.sendNativeMessage(SAFARI_APP_ID, {
+      v: 1,
+      type: "htdPageAutoOptOut",
+      id: `page-optout-${Date.now()}`,
+      url
+    });
+    if (reply?.ok !== true || reply?.stale === true) return true;
+    return reply?.optedOut === true;
+  } catch {
+    return true;
+  }
+}
+
+async function getStoredTranslatedTabs() {
   return translatedTabs;
 }
 
@@ -295,6 +338,7 @@ async function loadSettings(tabId = null) {
     target: TARGETS.includes(stored.target) ? stored.target : "ko",
     images: stored.images !== false,
     automaticEnabled,
+    userAutoMode: IS_HTD ? stored.htdUserAutoMode === true : false,
     engine,
     engineConsents,
     fontStyle: FONT_STYLES.includes(stored.fontStyle) ? stored.fontStyle : "auto"
@@ -693,6 +737,39 @@ function stopSpinner(info) {
   }
 }
 
+async function isHtdAutoSelected() {
+  if (!IS_HTD) return false;
+  try {
+    const stored = await api.storage.local.get({ htdUserAutoMode: false });
+    return stored?.htdUserAutoMode === true;
+  } catch {
+    return false;
+  }
+}
+
+async function syncAutoToolbarState() {
+  const autoSelected = await isHtdAutoSelected();
+  if (typeof api.action?.setIcon === "function") {
+    if (autoSelected) {
+      await callActionApi(api.action.setIcon.bind(api.action), { path: AUTO_ICON_PATHS });
+    } else {
+      const icons = await iconReady;
+      if (icons) {
+        await callActionApi(api.action.setIcon.bind(api.action), { imageData: icons.red });
+      } else {
+        await callActionApi(api.action.setIcon.bind(api.action), { path: DEFAULT_ICON_PATHS });
+      }
+    }
+  }
+  if (typeof api.action?.setTitle === "function") {
+    const title = autoSelected ? "한툴 웹 번역 — 자동" : "한툴 웹 번역";
+    await callActionApi(api.action.setTitle.bind(api.action), { title });
+  }
+  let tabs = [];
+  try { tabs = await api.tabs.query({}); } catch { tabs = []; }
+  await Promise.all(tabs.filter((tab) => Number.isInteger(tab?.id)).map((tab) => updateTabIcon(tab.id).catch(() => {})));
+}
+
 /** 탭 하나의 툴바 아이콘·배지·툴팁을 실제 상태에 맞춘다. 탭이 이미 닫혀 사라졌으면 조용히 무시한다.
  *  처리 중(running)이 최우선: 회전 원형 화살표 오버레이를 setInterval로 몇 프레임만 반복 그린다.
  *  처리 중이 끝나면(완료·취소·오류 모두 content.js가 running:false로 알려줌) 타이머를 바로 멈추고
@@ -700,13 +777,21 @@ function stopSpinner(info) {
 async function updateTabIcon(tabId) {
   const info = tabProgress.get(tabId) || { view: "original", running: false, timer: 0, frame: 0 };
   tabProgress.set(tabId, info);
+  const autoSelected = await isHtdAutoSelected();
   const icons = await iconReady;
   if (tabProgress.get(tabId) !== info) return;
-  if (!info.running) {
+  if (autoSelected) {
+    stopSpinner(info);
+    if (typeof api.action?.setIcon === "function") {
+      await callActionApi(api.action.setIcon.bind(api.action), { tabId, path: AUTO_ICON_PATHS });
+    }
+  } else if (!info.running) {
     stopSpinner(info);
     if (icons) {
       const variant = info.view === "original" ? icons.red : icons.blue;
       await callActionApi(api.action.setIcon.bind(api.action), { tabId, imageData: variant });
+    } else if (typeof api.action?.setIcon === "function") {
+      await callActionApi(api.action.setIcon.bind(api.action), { tabId, path: DEFAULT_ICON_PATHS });
     }
   } else if (icons && !info.timer) {
     const paintFrame = async () => {
@@ -732,7 +817,9 @@ async function updateTabIcon(tabId) {
     await callActionApi(api.action.setBadgeText.bind(api.action), { tabId, text: "" });
   }
   if (typeof api.action?.setTitle === "function") {
-    const title = info.running ? "한툴 웹 번역 — 번역 중…" : "한툴 웹 번역";
+    const title = autoSelected
+      ? (info.running ? "한툴 웹 번역 — 자동 · 번역 중…" : "한툴 웹 번역 — 자동")
+      : (info.running ? "한툴 웹 번역 — 번역 중…" : "한툴 웹 번역");
     await callActionApi(api.action.setTitle.bind(api.action), { tabId, title });
   }
 }
@@ -1524,6 +1611,13 @@ async function handleContent(message, sender) {
       native.cancelTab(tab.id, message.kind === "ocr" || message.kind === "text" || message.kind === "refine" ? message.kind : null);
       return { ok: true };
     }
+    case "recheckPageAuto": {
+      if (!IS_HTD) return { ok: true };
+      const currentUrl = tab.url || sender.url;
+      if (!originOf(currentUrl)) return { ok: true };
+      await applyAutoToTab(tab.id, nextTabEpoch(tab.id)).catch(() => null);
+      return { ok: true };
+    }
     default:
       throw codedError("bad_request", "알 수 없는 요청입니다.");
   }
@@ -1598,7 +1692,7 @@ async function queryAllTabs() {
 }
 
 /** 전역 또는 탭별 자동 번역이 켜진 상태에서 이 탭에 번역을 적용한다(필요하면 주입). 주입 전후로 세대·동의·자동·권한을 다시 확인한다. */
-async function applyAutoToTab(tabId, epoch) {
+async function applyAutoToTab(tabId, epoch, options = {}) {
   let origin = null;
   let url = null;
   try {
@@ -1608,11 +1702,10 @@ async function applyAutoToTab(tabId, epoch) {
     return null;
   }
   if (!origin) return null;
-  if (!(await autoStillAllowed(epoch, origin, tabId))) {
-    if (!IS_HTD) return null;
+  if (IS_HTD) {
     const settings = await loadSettings(tabId);
     const host = hostOf(url);
-    if (!settings.consent || !host || (await isHostAutoDisabled(host))) return null;
+    if (!settings.consent || !settings.userAutoMode || !host) return null;
     const present = await sendToTab(tabId, { cmd: "state" });
     if (!present) {
       try {
@@ -1623,9 +1716,14 @@ async function applyAutoToTab(tabId, epoch) {
     }
     if (epoch !== getTabEpoch(tabId)) return null;
     const latest = await loadSettings(tabId);
-    if (!latest.consent || (await isHostAutoDisabled(host))) return null;
-    return sendIfCurrent(tabId, epoch, { cmd: "autoDetectKo", epoch, fontStyle: latest.fontStyle, images: false }, { url, host });
+    if (!latest.consent || !latest.userAutoMode) return null;
+    if (await isSiteAutoOptedOut(url)) {
+      await sendIfCurrent(tabId, epoch, { cmd: "disarmAutoDetectKo" }, { url, host });
+      return null;
+    }
+    return sendIfCurrent(tabId, epoch, { cmd: "autoDetectKo", epoch, fontStyle: latest.fontStyle, images: false, url, ...(options.rearm ? { rearm: true } : {}) }, { url, host });
   }
+  if (!(await autoStillAllowed(epoch, origin, tabId))) return null;
   const present = await sendToTab(tabId, { cmd: "state" });
   if (!present) {
     try {
@@ -1715,6 +1813,7 @@ function globalStop() {
  * 없으면 false를 저장하고 전역으로 끈다. 반환: 지금 전역 자동 번역을 이어 가도 되는지. */
 async function reconcile() {
   if (IS_HTD) {
+    await migrateLegacyHostAutoDisabled().catch(() => {});
     const legacy = await api.storage.local.get({ automaticEnabled: false }).catch(() => ({}));
     if (legacy.automaticEnabled === true) await api.storage.local.set({ automaticEnabled: false }).catch(() => {});
     await getStoredTranslatedTabs();
@@ -1790,8 +1889,9 @@ async function handlePopup(message) {
       let hostAutoDisabled = false;
       if (IS_HTD && tabId !== null && origin) {
         try {
-          host = hostOf((await api.tabs.get(tabId)).url);
-          hostAutoDisabled = await isHostAutoDisabled(host);
+          const tabUrl = (await api.tabs.get(tabId)).url;
+          host = hostOf(tabUrl);
+          hostAutoDisabled = tabUrl ? await isSiteAutoOptedOut(tabUrl) : false;
         } catch {}
       }
       return { ok: true, settings, origin, engine, page, grant, safari: IS_SAFARI, externalEngines: EXTERNAL_ENGINES,
@@ -1876,20 +1976,15 @@ async function handlePopup(message) {
           return { ok: true, page: null, automatic: false, restricted: true, message: error.message };
         }
         if (epoch !== getTabEpoch(tabId)) return { ok: true, page: null, automatic: false, superseded: true };
-        await setTabTranslated(tabId, true);
-        await setTabEngine(tabId, null);
-        if (!(await isTabTranslated(tabId))) {
-          return { ok: true, page: null, automatic: false, superseded: true };
-        }
         const latest = await loadSettings(tabId);
-        if (epoch !== getTabEpoch(tabId) || !latest.consent || !latest.automaticEnabled) {
+        if (epoch !== getTabEpoch(tabId) || !latest.consent) {
           return { ok: true, page: null, automatic: false, superseded: true };
         }
-        const next = { ...latest, automaticEnabled: true };
+        const next = { ...latest, automaticEnabled: false };
         const page = await sendIfCurrent(tabId, epoch, configureMessage(next, epoch, {
           translateNow: true, trigger: message.trigger === "button" ? "button" : "open",
           ...(Number.isFinite(message.clickedAt) ? { clickedAt: message.clickedAt } : {}) }));
-        return { ok: true, page, automatic: true };
+        return { ok: true, page, automatic: false };
       }
       const wantAuto = message.automatic === true;
       const outcome = await serially(async () => {
@@ -1937,6 +2032,7 @@ async function handlePopup(message) {
     }
     case "toggleOriginal": {
       if (IS_HTD && tabId !== null) {
+        await api.storage.local.set({ htdUserAutoMode: false });
         await setTabTranslated(tabId, false);
         await setTabEngine(tabId, null);
         captures.delete(tabId);
@@ -1944,6 +2040,8 @@ async function handlePopup(message) {
         dropDeadline(tabId);
         native.cancelTab(tabId);
         const epoch = nextTabEpoch(tabId);
+        const tabs = await queryAllTabs();
+        await Promise.all(tabs.map((t) => sendToTab(t.id, { cmd: "disarmAutoDetectKo", epoch: t.id === tabId ? epoch : nextTabEpoch(t.id) }).catch(() => null)));
         const page = await sendToTab(tabId, { cmd: "toggleOriginal", epoch });
         const info = tabProgress.get(tabId) || { timer: 0, frame: 0 };
         info.view = "original";
@@ -1999,15 +2097,28 @@ async function handlePopup(message) {
       const host = hostOf(url);
       if (!host) throw codedError("restricted_page", "이 페이지에서는 설정할 수 없습니다.");
       const disabled = message.disabled === true;
-      await setHostAutoDisabled(host, disabled);
+      await setSiteAutoOptedOut(url, disabled);
       const tabs = await queryAllTabs();
       const matchingTabs = tabs.filter((t) => hostOf(t.url) === host);
       if (disabled) {
-        await Promise.all(matchingTabs.map((t) => sendToTab(t.id, { cmd: "disarmAutoDetectKo" })));
+        await Promise.all(matchingTabs.map((t) => sendToTab(t.id, { cmd: "disarmAutoDetectKo", epoch: nextTabEpoch(t.id) })));
       } else {
-        await Promise.all(matchingTabs.map((t) => applyAutoToTab(t.id, getTabEpoch(t.id)).catch(() => null)));
+        await Promise.all(matchingTabs.map((t) => applyAutoToTab(t.id, nextTabEpoch(t.id)).catch(() => null)));
       }
       return { ok: true, host, hostAutoDisabled: disabled };
+    }
+    case "setAutomatic": {
+      if (!IS_HTD) throw codedError("bad_request", "지원하지 않는 환경입니다.");
+      const enabled = message.enabled === true;
+      await api.storage.local.set({ htdUserAutoMode: enabled });
+      let page = null;
+      if (enabled) {
+        if (tabId !== null && origin) page = await applyAutoToTab(tabId, nextTabEpoch(tabId), { rearm: true });
+      } else {
+        const tabs = await queryAllTabs();
+        await Promise.all(tabs.map((tab) => sendToTab(tab.id, { cmd: "disarmAutoDetectKo", epoch: nextTabEpoch(tab.id) }).catch(() => null)));
+      }
+      return { ok: true, userAutoMode: enabled, page };
     }
     default:
       throw codedError("bad_request", "알 수 없는 요청입니다.");
@@ -2136,6 +2247,7 @@ api.tabs.onRemoved.addListener(async (tabId) => {
 // 탭을 바꿔 들어갈 때, 전역 자동 번역이 유효한데 아직 주입·설정되지 않았으면(예: 켜기 전부터 열려 있던 탭) 이어받는다.
 api.tabs.onActivated.addListener(({ tabId }) => {
   fx?.refresh("foreground", false).catch(() => {});
+  if (Number.isInteger(tabId)) updateTabIcon(tabId).catch(() => {});
   const epoch = (IS_HTD && tabId !== null) ? getTabEpoch(tabId) : control.epoch;
   applyAutoToTab(tabId, epoch).catch(() => {});
 });
@@ -2150,6 +2262,9 @@ if (api.permissions?.onRemoved) {
 // 동의 해제나 (이 워커 밖에서의) 자동 번역 해제도 모든 탭을 멈춘다. 자기 끄기는 armed가 이미 false라 다시 처리하지 않는다.
 api.storage.onChanged.addListener((changes, area) => {
   if (area !== "local") return;
+  if (IS_HTD && changes.htdUserAutoMode) {
+    syncAutoToolbarState().catch(() => {});
+  }
   const consentOff = changes.consent && changes.consent.oldValue === true && changes.consent.newValue !== true;
   const autoOff = !IS_HTD && changes.automaticEnabled && changes.automaticEnabled.newValue !== true;
   if (consentOff || (autoOff && control.armed)) globalStop().catch(() => {});
@@ -2169,13 +2284,8 @@ api.runtime.onStartup?.addListener(async () => {
 // 워커가 깨어날 때마다(설치·업데이트 포함) 저장 상태를 실제 권한에 맞춘다. 이전 버전의 http/https 권한만 있던 켜짐은 여기서 꺼진다.
 reconcile().catch(() => {});
 
-// 새 탭의 기본 툴바 아이콘(아직 특정 탭에 맞춰지기 전)을 빨강(원문 보기)으로 둔다 — 그래야 막 연 탭이
-// 내용 스크립트가 붙기 전까지 잠깐이라도 기존 파랑으로 보이지 않는다. tabId 없이 설정하면 전역 기본값이 된다.
-iconReady.then((icons) => {
-  if (icons && typeof api.action?.setIcon === "function") {
-    api.action.setIcon({ imageData: icons.red }).catch(() => {});
-  }
-}).catch(() => {});
+// 새 탭의 기본 툴바 아이콘(아직 특정 탭에 맞춰지기 전)을 저장된 자동 모드/원문 보기 상태에 맞춘다.
+syncAutoToolbarState().catch(() => {});
 
 // 워커가 막 시작했을 때(설치·업데이트·재시작 포함) 이미 열려 있는 탭들의 실제 상태(번역 보기·처리 중 여부)를
 // 내용 스크립트에 물어 tabProgress를 채운다. 응답이 없으면(아직 안 붙음·보호된 페이지 등) 기본값(원문·빨강)을

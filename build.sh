@@ -316,6 +316,7 @@ for path in sys.argv[1:]:
     open(path, "w", encoding="utf-8", newline="").write("".join(out))
 PY
   cp "$ICON_DIR"/icon*.png "$dest/icons/"
+  cp "$BROWSER_DIR/shared/icons/auto16.png" "$BROWSER_DIR/shared/icons/auto32.png" "$dest/icons/"
   # 팝업의 구글·DeepL 버튼 공식 로고(번들 안 로컬 파일, 네트워크로 받지 않음).
   cp "$BROWSER_DIR/shared/provider-logos/google-translate.png" "$BROWSER_DIR/shared/provider-logos/deepl-blue.svg" \
      "$BROWSER_DIR/shared/provider-logos/deepl-white.svg" "$BROWSER_DIR/shared/provider-logos/deepl-symbol-"*.svg "$dest/provider-logos/"

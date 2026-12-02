@@ -3,6 +3,8 @@ import AppKit
 import WebKit
 import Security
 import Combine
+import CryptoKit
+import HTTThemeCore
 
 /// Separately installed browser extension support ("확장 기능").
 ///
@@ -112,6 +114,9 @@ final class BrowserExtensionManager: ObservableObject {
     private static let pathKey = "htd.httExtension.appPath"
     private static let enabledKey = "htd.httExtension.enabled"
     private static let approvedKey = "htd.httExtension.approvedAccess"
+    private static let pageAutoOptOutKey = "htd.httExtension.pageAutoOptOutHashes"
+    private static let siteAutoOptOutKey = "htd.httExtension.siteAutoOptOutHosts"
+    private static let siteAutoExplicitKey = "htd.httExtension.siteAutoExplicitHosts"
 
     @Published private(set) var status: Status
     @Published private(set) var extensionName: String?
@@ -127,6 +132,10 @@ final class BrowserExtensionManager: ObservableObject {
     @Published private(set) var isEnabled = true
     /// Bumped when the extension's toolbar action (icon, badge, enabled) changed.
     @Published private(set) var actionRevision = 0
+    @Published private(set) var siteAutoOptOutRevision = 0
+    private var pageAutoOptOutHashes: Set<String> = []
+    private var siteAutoOptOutHosts: Set<String> = []
+    private var explicitSiteAutoHosts: Set<String> = []
 
     private weak var appModel: AppModel?
     let persists: Bool
@@ -146,6 +155,15 @@ final class BrowserExtensionManager: ObservableObject {
             let d = HTDBrowserDefaults.standard
             registeredAppPath = d.string(forKey: Self.pathKey)
             isEnabled = d.object(forKey: Self.enabledKey) as? Bool ?? true
+            if let savedHashes = d.stringArray(forKey: Self.pageAutoOptOutKey) {
+                pageAutoOptOutHashes = Set(savedHashes)
+            }
+            if let savedHosts = d.stringArray(forKey: Self.siteAutoOptOutKey) {
+                siteAutoOptOutHosts = Set(savedHosts.compactMap { Self.normalizedSiteHost(forHostString: $0) })
+            }
+            if let savedExplicit = d.stringArray(forKey: Self.siteAutoExplicitKey) {
+                explicitSiteAutoHosts = Set(savedExplicit.compactMap { Self.normalizedSiteHost(forHostString: $0) })
+            }
         }
         // HTT 안에서 실행 중이면 그 HTT를 쓴다(저장된 경로는 건드리지 않고, 별도 설치한 HTD 설정과 섞이지 않게 저장하지 않는다).
         if let embedded = Self.embeddingHTTApp { registeredAppPath = embedded.path }
@@ -175,6 +193,95 @@ final class BrowserExtensionManager: ObservableObject {
     }
 
     var isInsideHTT: Bool { Self.embeddingHTTApp != nil }
+
+    static func normalizedSiteHost(for url: URL?) -> String? {
+        guard let url, let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = url.host else { return nil }
+        return normalizedSiteHost(forHostString: host)
+    }
+
+    static func normalizedSiteHost(forHostString raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty, !trimmed.contains("/"), !trimmed.contains(":") else { return nil }
+        return trimmed
+    }
+
+    private static func canonicalPageKey(for url: URL?) -> String? {
+        guard let url, let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return nil }
+        var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        comps?.fragment = nil
+        guard let canonical = comps?.string ?? Optional(url.absoluteString), !canonical.isEmpty else { return nil }
+        let digest = SHA256.hash(data: Data(canonical.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func persistSiteAutoOptOuts() {
+        guard persists else { return }
+        let d = HTDBrowserDefaults.standard
+        d.set(Array(siteAutoOptOutHosts).sorted(), forKey: Self.siteAutoOptOutKey)
+        d.set(Array(explicitSiteAutoHosts).sorted(), forKey: Self.siteAutoExplicitKey)
+        d.set(Array(pageAutoOptOutHashes).sorted(), forKey: Self.pageAutoOptOutKey)
+    }
+
+    func isSiteAutoTranslateOptedOut(for url: URL?) -> Bool {
+        guard let host = Self.normalizedSiteHost(for: url) else { return false }
+        if siteAutoOptOutHosts.contains(host) { return true }
+        if !pageAutoOptOutHashes.isEmpty, let key = Self.canonicalPageKey(for: url), pageAutoOptOutHashes.remove(key) != nil {
+            if !explicitSiteAutoHosts.contains(host) {
+                siteAutoOptOutHosts.insert(host)
+                persistSiteAutoOptOuts()
+                siteAutoOptOutRevision += 1
+                return true
+            }
+            persistSiteAutoOptOuts()
+        }
+        return false
+    }
+
+    func setSiteAutoTranslateOptedOut(_ optedOut: Bool, for url: URL, tabModel: LoginBrowserModel?) {
+        guard let host = Self.normalizedSiteHost(for: url) else { return }
+        explicitSiteAutoHosts.insert(host)
+        if optedOut {
+            siteAutoOptOutHosts.insert(host)
+        } else {
+            siteAutoOptOutHosts.remove(host)
+            if !pageAutoOptOutHashes.isEmpty, let key = Self.canonicalPageKey(for: url) {
+                pageAutoOptOutHashes.remove(key)
+            }
+        }
+        persistSiteAutoOptOuts()
+        siteAutoOptOutRevision += 1
+
+        var notifiedTabIDs = Set<UUID>()
+        for tab in appModel?.tabs ?? [] {
+            guard let webView = tab.webView, Self.normalizedSiteHost(for: webView.url) == host else { continue }
+            notifiedTabIDs.insert(tab.tabID)
+            webView.evaluateJavaScript("document.dispatchEvent(new CustomEvent('htd-page-auto-changed'));", completionHandler: nil)
+        }
+        if let tabModel, !notifiedTabIDs.contains(tabModel.tabID),
+           let webView = tabModel.webView, Self.normalizedSiteHost(for: webView.url) == host {
+            webView.evaluateJavaScript("document.dispatchEvent(new CustomEvent('htd-page-auto-changed'));", completionHandler: nil)
+        }
+    }
+
+    func toggleSiteAutoTranslateOptOut(for url: URL, tabModel: LoginBrowserModel?) {
+        let next = !isSiteAutoTranslateOptedOut(for: url)
+        setSiteAutoTranslateOptedOut(next, for: url, tabModel: tabModel)
+    }
+
+    func importLegacySiteAutoOptOuts(_ rawHosts: [String]) {
+        var changed = false
+        for raw in rawHosts {
+            guard let host = Self.normalizedSiteHost(forHostString: raw),
+                  !explicitSiteAutoHosts.contains(host),
+                  siteAutoOptOutHosts.insert(host).inserted else { continue }
+            changed = true
+        }
+        if changed {
+            persistSiteAutoOptOuts()
+            siteAutoOptOutRevision += 1
+        }
+    }
 
     // MARK: State for the UI
 
@@ -220,7 +327,7 @@ final class BrowserExtensionManager: ObservableObject {
         #if HTT_HOST
         guard HTDHostExport.shared.hostedToolID == nil else { return false }
         #endif
-        return app.browser.webView != nil && !app.browser.isShowingHome
+        return true
     }
 
     var canPerformAction: Bool {
@@ -326,7 +433,7 @@ final class BrowserExtensionManager: ObservableObject {
     }
 
     /// 'HTT 번역' (menu) and the toolbar button: the user's click is the gesture for the active tab.
-    func performAction() {
+    func performAction(anchor: NSView? = nil) {
         guard #available(macOS 15.4, *) else {
             notice = "이 기능은 macOS 15.4 이상에서만 쓸 수 있습니다."
             return
@@ -347,7 +454,7 @@ final class BrowserExtensionManager: ObservableObject {
             return
         }
         notice = nil
-        if let problem = rt.performAction() { notice = problem }
+        if let problem = rt.performAction(anchor: anchor) { notice = problem }
     }
 
     /// Toolbar right-click: runs the original view immediately on the active tab without popup.
@@ -368,7 +475,7 @@ final class BrowserExtensionManager: ObservableObject {
         if let problem = rt.performOriginalAction() { notice = problem }
     }
 
-    func openSettingsMenu() {
+    func openSettingsMenu(anchor: NSView? = nil) {
         guard #available(macOS 15.4, *) else {
             notice = "이 기능은 macOS 15.4 이상에서만 쓸 수 있습니다."
             return
@@ -389,7 +496,7 @@ final class BrowserExtensionManager: ObservableObject {
             return
         }
         notice = nil
-        if let problem = rt.openPopup() { notice = problem }
+        if let problem = rt.openPopup(anchor: anchor) { notice = problem }
     }
 
     func closeActionPopover() {
@@ -637,7 +744,7 @@ final class BrowserExtensionManager: ObservableObject {
 
 @available(macOS 15.4, *)
 @MainActor
-final class ExtensionRuntime: NSObject, WKWebExtensionControllerDelegate {
+final class ExtensionRuntime: NSObject, WKWebExtensionControllerDelegate, NSPopoverDelegate {
     let controller: WKWebExtensionController
     let store: WKWebsiteDataStore
     weak var manager: BrowserExtensionManager?
@@ -658,6 +765,9 @@ final class ExtensionRuntime: NSObject, WKWebExtensionControllerDelegate {
     private var pendingReplies: [String: PendingReply] = [:]
     private var partialTranslations: [String: [[String: Any]]] = [:]
     private weak var activePopover: NSPopover?
+    private var toolbarPopover: NSPopover?
+    private var toolbarPage: WKWebView?
+
     private var popupTargetTabID: UUID?
     private var popupTargetURL: URL?
 
@@ -847,6 +957,9 @@ final class ExtensionRuntime: NSObject, WKWebExtensionControllerDelegate {
     }
 
     func closeActionPopover() {
+        toolbarPopover?.close()
+        toolbarPopover = nil
+        toolbarPage = nil
         activePopover?.close()
         activePopover = nil
         popupTargetTabID = nil
@@ -885,7 +998,7 @@ final class ExtensionRuntime: NSObject, WKWebExtensionControllerDelegate {
     }
 
     /// Returns a message when nothing was started.
-    func performAction() -> String? {
+    func performAction(anchor: NSView? = nil) -> String? {
         guard let ctx = context, ctx.isLoaded else { return "확장이 불러와져 있지 않습니다." }
         guard let manager = manager, manager.isBrowserVisiblyActive, let tab = activeAdapter() else {
             return "브라우저 화면에서 실행해 주세요."
@@ -893,47 +1006,72 @@ final class ExtensionRuntime: NSObject, WKWebExtensionControllerDelegate {
         guard let app = appModel else {
             return "브라우저 화면에서 실행해 주세요."
         }
-        guard app.browser.webView != nil, !app.browser.isShowingHome else {
-            return "먼저 번역할 웹 페이지를 열어 주세요."
-        }
         guard let action = ctx.action(for: tab), action.presentsPopup else {
             return "확장에서 번역 메뉴를 준비하지 못했습니다. 브라우저 추가 기능에서 확장을 다시 불러와 주세요."
         }
+        if let anchor = anchor {
+            self.anchor = anchor
+        }
+        closeActionPopover()
         ctx.userGesturePerformed(in: tab)
         translateIntentAt = Date()
         originalIntentAt = nil
         popupTargetTabID = app.browser.tabID
         popupTargetURL = app.browser.webView?.url
-        ctx.performAction(for: tab)
+        if let anchor {
+            return loadToolbarPage(context: ctx, anchor: anchor)
+        } else {
+            ctx.performAction(for: tab)
+        }
         return nil
     }
 
-    /// Direct right-click action: triggers original view immediately.
+    /// Direct right-click action: triggers original view immediately without opening a popup.
     func performOriginalAction() -> String? {
         guard let ctx = context, ctx.isLoaded else { return "확장이 불러와져 있지 않습니다." }
         guard let manager = manager, manager.isBrowserVisiblyActive, let tab = activeAdapter() else {
             return "브라우저 화면에서 실행해 주세요."
         }
-        guard let app = appModel else {
-            return "브라우저 화면에서 실행해 주세요."
-        }
-        guard app.browser.webView != nil, !app.browser.isShowingHome else {
-            return "먼저 웹 페이지를 열어 주세요."
-        }
-        guard let action = ctx.action(for: tab), action.presentsPopup else {
-            return "확장에서 번역 기능을 준비하지 못했습니다. 브라우저 추가 기능에서 확장을 다시 불러와 주세요."
-        }
+        closeActionPopover()
         ctx.userGesturePerformed(in: tab)
         originalIntentAt = Date()
         translateIntentAt = nil
+        guard let app = appModel else { return "원문 보기 대상을 찾지 못했습니다." }
         popupTargetTabID = app.browser.tabID
         popupTargetURL = app.browser.webView?.url
-        ctx.performAction(for: tab)
+        return loadToolbarPage(context: ctx, anchor: nil)
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        guard let closed = notification.object as? NSPopover, closed === toolbarPopover else { return }
+        toolbarPopover = nil
+        toolbarPage = nil
+        activePopover = nil
+    }
+
+    private func loadToolbarPage(context: WKWebExtensionContext, anchor: NSView?) -> String? {
+        guard let config = context.webViewConfiguration else { return "번역 창을 준비하지 못했습니다." }
+        let page = WKWebView(frame: NSRect(x: 0, y: 0, width: 340, height: 225), configuration: config)
+        toolbarPage = page
+        if let anchor {
+            guard anchor.window != nil else { return "번역 버튼이 있는 창을 찾지 못했습니다." }
+            let popover = NSPopover()
+            let controller = NSViewController()
+            controller.view = page
+            popover.contentViewController = controller
+            popover.delegate = self
+            popover.behavior = .transient
+            popover.contentSize = page.frame.size
+            toolbarPopover = popover
+            activePopover = popover
+            popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
+        }
+        page.load(URLRequest(url: context.baseURL.appendingPathComponent("popup.html")))
         return nil
     }
 
     /// Opens the full popup/menu deliberately via menu or settings entry point.
-    func openPopup() -> String? {
+    func openPopup(anchor: NSView? = nil) -> String? {
         guard let ctx = context, ctx.isLoaded else { return "확장이 불러와져 있지 않습니다." }
         guard let manager = manager, manager.isBrowserVisiblyActive, let tab = activeAdapter() else {
             return "브라우저 화면에서 실행해 주세요."
@@ -941,12 +1079,13 @@ final class ExtensionRuntime: NSObject, WKWebExtensionControllerDelegate {
         guard let app = appModel else {
             return "브라우저 화면에서 실행해 주세요."
         }
-        guard app.browser.webView != nil, !app.browser.isShowingHome else {
-            return "먼저 웹 페이지를 열어 주세요."
-        }
         guard let action = ctx.action(for: tab), action.presentsPopup else {
             return "확장에서 번역 메뉴를 준비하지 못했습니다. 브라우저 추가 기능에서 확장을 다시 불러와 주세요."
         }
+        if let anchor = anchor {
+            self.anchor = anchor
+        }
+        closeActionPopover()
         ctx.userGesturePerformed(in: tab)
         translateIntentAt = nil
         originalIntentAt = nil
@@ -1128,10 +1267,18 @@ final class ExtensionRuntime: NSObject, WKWebExtensionControllerDelegate {
             replyHandler(nil, ExtensionUIError(message: "한툴로 보낼 메시지 형식이 올바르지 않습니다."))
             return
         }
+        if dict["type"] as? String == "htdToolbarHeight" {
+            if let height = dict["height"] as? Double, height.isFinite, let popup = toolbarPopover, popup.isShown {
+                popup.contentSize = NSSize(width: 340, height: min(600, max(75, ceil(height))))
+            }
+            replyHandler(["id": id, "ok": true], nil)
+            return
+        }
         if dict["type"] as? String == "htdHostIntent" {
             // Answered here, never forwarded to HTT's helper. Valid for a few seconds after the user's click, once only.
-            let fresh = translateIntentAt.map { Date().timeIntervalSince($0) < 10 } ?? false
-            let freshOriginal = originalIntentAt.map { Date().timeIntervalSince($0) < 10 } ?? false
+            let matches = appModel?.browser.tabID == popupTargetTabID && appModel?.browser.webView?.url == popupTargetURL
+            let fresh = matches && (translateIntentAt.map { Date().timeIntervalSince($0) < 10 } ?? false)
+            let freshOriginal = matches && (originalIntentAt.map { Date().timeIntervalSince($0) < 10 } ?? false)
             translateIntentAt = nil
             originalIntentAt = nil
             replyHandler(["id": id, "ok": true, "translate": fresh, "original": freshOriginal], nil)
@@ -1164,6 +1311,65 @@ final class ExtensionRuntime: NSObject, WKWebExtensionControllerDelegate {
             replyHandler(["id": id, "ok": true, "items": partialTranslations.removeValue(forKey: id) ?? []], nil)
             return
         }
+        if dict["type"] as? String == "htdPageAutoOptOut" || dict["type"] as? String == "htdSiteAutoOptOut" {
+            guard let manager = manager,
+                  let reqURLString = dict["url"] as? String, !reqURLString.isEmpty,
+                  let reqURL = URL(string: reqURLString) else {
+                replyHandler(["id": id, "ok": false], nil)
+                return
+            }
+            let effective = manager.isSiteAutoTranslateOptedOut(for: reqURL)
+            replyHandler(["id": id, "ok": true, "optedOut": effective], nil)
+            return
+        }
+        if dict["type"] as? String == "htdSetSiteAutoOptOut" {
+            guard let manager = manager,
+                  let reqURLString = dict["url"] as? String, !reqURLString.isEmpty,
+                  let reqURL = URL(string: reqURLString),
+                  BrowserExtensionManager.normalizedSiteHost(for: reqURL) != nil,
+                  let disabled = dict["disabled"] as? Bool else {
+                replyHandler(["id": id, "ok": false], nil)
+                return
+            }
+            manager.setSiteAutoTranslateOptedOut(disabled, for: reqURL, tabModel: nil)
+            replyHandler(["id": id, "ok": true, "optedOut": disabled], nil)
+            return
+        }
+        if dict["type"] as? String == "htdImportSiteAutoOptOuts" {
+            guard let manager = manager, let hosts = dict["hosts"] as? [String] else {
+                replyHandler(["id": id, "ok": false], nil)
+                return
+            }
+            manager.importLegacySiteAutoOptOuts(hosts)
+            replyHandler(["id": id, "ok": true], nil)
+            return
+        }
+        if dict["type"] as? String == "htdPopupTheme" {
+            let p = Palette(HTTThemeCenter.shared.paletteID.tokens)
+            func hex(_ value: UInt32) -> String { String(format: "#%06x", value & 0xffffff) }
+            replyHandler([
+                "id": id,
+                "ok": true,
+                "theme": [
+                    "id": p.id,
+                    "isDark": p.isDark,
+                    "bg": hex(p.bg),
+                    "card": hex(p.card),
+                    "surface": hex(p.surface),
+                    "surface2": hex(p.surface2),
+                    "text": hex(p.text),
+                    "text2": hex(p.text2),
+                    "muted": hex(p.muted),
+                    "border": hex(p.border),
+                    "border2": hex(p.border2),
+                    "accent": hex(p.accent),
+                    "accentStrong": hex(p.accentStrong),
+                    "accentSoft": hex(p.accentSoft),
+                    "onAccent": hex(p.onAccent)
+                ]
+            ], nil)
+            return
+        }
         send(dict, id: id, reply: replyHandler)
     }
 
@@ -1188,7 +1394,7 @@ final class ExtensionRuntime: NSObject, WKWebExtensionControllerDelegate {
             return
         }
         guard let app = appModel, app.browser.tabID == targetTabID,
-              let targetURL = popupTargetURL, app.browser.webView?.url == targetURL else {
+              app.browser.webView?.url == popupTargetURL else {
             let error = ExtensionUIError(message: "팝업 대상 탭이나 페이지가 변경되어 팝업을 열지 못했습니다.")
             manager.setIssues([error.message])
             completionHandler(error)
@@ -1203,6 +1409,9 @@ final class ExtensionRuntime: NSObject, WKWebExtensionControllerDelegate {
             manager.setIssues([error.message])
             completionHandler(error)
             return
+        }
+        if let existing = activePopover, existing !== popover {
+            existing.close()
         }
         activePopover = popover
         popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
@@ -1574,7 +1783,7 @@ struct ExtensionActionButton: NSViewRepresentable {
         var manager: BrowserExtensionManager
         init(manager: BrowserExtensionManager) { self.manager = manager }
         @MainActor @objc func clicked(_ sender: NSButton) {
-            manager.performAction()
+            manager.performAction(anchor: sender)
         }
         @MainActor @objc func rightClicked(_ sender: NSButton) {
             manager.performOriginalAction()
@@ -1616,7 +1825,7 @@ struct ExtensionActionButton: NSViewRepresentable {
         button.imageHugsTitle = false
         if isConn {
             let label = manager.toolbarLabel
-            let tip = label.isEmpty ? "한툴 번역 (클릭: 번역 시작 및 번역 창 열기, 우클릭: 원문 보기)" : "\(label) (클릭: 번역 시작 및 번역 창 열기, 우클릭: 원문 보기)"
+            let tip = label.isEmpty ? "한툴 번역 (클릭: 자동 번역 및 팝업 열기, 우클릭: 원문 보기)" : "\(label) (클릭: 자동 번역 및 팝업 열기, 우클릭: 원문 보기)"
             button.toolTip = tip
             button.setAccessibilityLabel(tip)
             button.isEnabled = manager.canPerformAction

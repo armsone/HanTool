@@ -1300,6 +1300,12 @@ struct BrowserPane: View {
         let effective = choice?.route ?? pageRoute
         let waiting = choice != nil && choice?.route != pageRoute
         let inherited = choice == nil && pageRoute != appModel.defaultRoute
+        let currentHTTPURL: URL? = {
+            guard let currentURL = model.currentURL, !model.isShowingHome,
+                  let scheme = currentURL.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https" else { return nil }
+            return currentURL
+        }()
         return Menu {
             if let host {
                 Text("사이트: \(host)")
@@ -1309,23 +1315,33 @@ struct BrowserPane: View {
                 Divider()
             }
             Button(choice == .on ? "✓ 이 사이트는 연결 도움 켜기" : "이 사이트는 연결 도움 켜기") { model.setSiteRoute(.on) }
+                .disabled(!routable)
             Button(choice == .off ? "✓ 이 사이트는 연결 도움 끄기" : "이 사이트는 연결 도움 끄기") { model.setSiteRoute(.off) }
+                .disabled(!routable)
             Button("설정 지우기 (기본값 따르기)") { model.setSiteRoute(nil) }
-                .disabled(choice == nil)
+                .disabled(!routable || choice == nil)
             if pageRoute == .assist, !connection.enabled, browsingConnection.isFailed {
                 Divider()
                 Button("이 사이트용 연결 도움 다시 시작") { appModel.restartBrowsingAssist() }
+            }
+            if let currentURL = currentHTTPURL {
+                Divider()
+                let siteOptedOut = extensions.isSiteAutoTranslateOptedOut(for: currentURL)
+                Button(siteOptedOut ? "이 사이트 자동 번역 켜기" : "이 사이트 자동 번역 끄기") {
+                    extensions.toggleSiteAutoTranslateOptOut(for: currentURL, tabModel: model)
+                }
             }
         } label: {
             Image(systemName: effective == .assist ? "network.badge.shield.half.filled" : "network")
                 .foregroundColor(waiting ? palette.warnColor : (effective == .assist ? palette.successColor : palette.textColor))
                 .frame(width: 22, height: 22)
         } primaryAction: {
+            guard routable else { return }
             model.setSiteRoute(effective == .assist ? .off : .on)
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
-        .disabled(host == nil || !routable)
+        .disabled((host == nil || !routable) && currentHTTPURL == nil)
         .help(host == nil ? "열린 페이지가 없습니다."
               : !routable ? "IP 주소, localhost, 내부망 주소에는 사이트별 연결 설정을 쓸 수 없습니다."
               : "이 사이트(\(host ?? ""))만 HTTPS 연결 도움을 \(effective == .assist ? "끄려면" : "켜려면") 누르세요. 현재: \(effective == .assist ? "켜짐" : "꺼짐")")
@@ -1333,7 +1349,7 @@ struct BrowserPane: View {
         // The menu rows are native NSMenu items that keep the text they were first built with while the label and the
         // tooltip (same `host` above) are redrawn, so a page on a new site still listed the previous site. Tie the
         // control's identity to everything the rows show so a change rebuilds the menu.
-        .id("\(host ?? "-")|\(choice?.rawValue ?? "-")|\(pageRoute.rawValue)|\(appModel.defaultRoute.rawValue)|\(connection.enabled)|\(browsingConnection.isFailed)")
+        .id("\(host ?? "-")|\(choice?.rawValue ?? "-")|\(pageRoute.rawValue)|\(appModel.defaultRoute.rawValue)|\(connection.enabled)|\(browsingConnection.isFailed)|\(extensions.siteAutoOptOutRevision)|\(currentHTTPURL?.absoluteString ?? "-")")
     }
 
     /// 지금 보던 공개 웹페이지(라운지에서 사용자가 추천·붙이기를 누를 때만 쓴다).
