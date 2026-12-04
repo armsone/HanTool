@@ -12,15 +12,51 @@ struct LoungeFXPoint: Codable, Equatable, Sendable {
     let usdKRW: Double
     /// 100 JPY 의 원화 값.
     let jpy100KRW: Double
+    /// 선택형 통화. 이전 캐시에도 필드가 없으므로 nil 로 읽힌다.
+    let php100KRW: Double?
+    let eurKRW: Double?
+    let cnyKRW: Double?
 }
 
-enum LoungeFXCurrency {
-    case usd, jpy
+enum LoungeFXCurrency: String, CaseIterable, Identifiable {
+    case usd, jpy, php, eur, cny
 
-    var title: String { self == .usd ? "미국 달러" : "일본 엔" }
-    var unit: String { self == .usd ? "USD 1" : "JPY 100" }
-    var symbol: String { self == .usd ? "dollarsign.circle" : "yensign.circle" }
-    func value(_ point: LoungeFXPoint) -> Double { self == .usd ? point.usdKRW : point.jpy100KRW }
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .usd: "미국 달러"
+        case .jpy: "일본 엔"
+        case .php: "필리핀 페소"
+        case .eur: "유로"
+        case .cny: "중국 위안"
+        }
+    }
+    var unit: String {
+        switch self {
+        case .usd, .eur, .cny: "\(rawValue.uppercased()) 1"
+        case .jpy: "JPY 100"
+        case .php: "PHP 100"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .usd: "dollarsign.circle"
+        case .jpy: "yensign.circle"
+        case .php: "pesosign.circle"
+        case .eur: "eurosign.circle"
+        case .cny: "yensign.circle"
+        }
+    }
+    func value(_ point: LoungeFXPoint) -> Double? {
+        switch self {
+        case .usd: point.usdKRW
+        case .jpy: point.jpy100KRW
+        case .php: point.php100KRW
+        case .eur: point.eurKRW
+        case .cny: point.cnyKRW
+        }
+    }
 }
 
 enum LoungeFXPeriod: String, CaseIterable, Identifiable {
@@ -121,7 +157,7 @@ private enum LoungeFXClient {
         components.host = host
         components.path = "/v1/\(LoungeFXDates.wire.string(from: start))..\(LoungeFXDates.wire.string(from: now))"
         components.queryItems = [URLQueryItem(name: "base", value: "USD"),
-                                 URLQueryItem(name: "symbols", value: "JPY,KRW")]
+                                 URLQueryItem(name: "symbols", value: "JPY,PHP,EUR,CNY,KRW")]
         guard let url = components.url else { throw URLError(.badURL) }
 
         let (bytes, response) = try await session.bytes(for: URLRequest(url: url), delegate: NoRedirect())
@@ -138,12 +174,18 @@ private enum LoungeFXClient {
 
         let decoded = try JSONDecoder().decode(Response.self, from: data)
         guard decoded.base == "USD" else { throw URLError(.cannotParseResponse) }
-        // 두 통화가 모두 있는 날만 쓴다. 빠진 값은 만들지 않는다.
+        // 달러·엔은 기존 그래프와 호환해 필수로 두고, 추가 통화는 빠진 값만 비워 둔다.
         let points = decoded.rates.compactMap { day, rates -> LoungeFXPoint? in
             guard let date = LoungeFXDates.wire.date(from: day),
                   let krw = rates["KRW"], let jpy = rates["JPY"],
                   krw.isFinite, jpy.isFinite, krw > 0, jpy > 0 else { return nil }
-            return LoungeFXPoint(date: date, usdKRW: krw, jpy100KRW: krw / jpy * 100)
+            func cross(_ code: String, factor: Double = 1) -> Double? {
+                guard let rate = rates[code], rate.isFinite, rate > 0 else { return nil }
+                return krw / rate * factor
+            }
+            return LoungeFXPoint(date: date, usdKRW: krw, jpy100KRW: krw / jpy * 100,
+                                 php100KRW: cross("PHP", factor: 100),
+                                 eurKRW: cross("EUR"), cnyKRW: cross("CNY"))
         }.sorted { $0.date < $1.date }
         guard !points.isEmpty else { throw URLError(.cannotParseResponse) }
         return points
@@ -215,29 +257,71 @@ final class LoungeFXStore: ObservableObject {
 
 // MARK: - 패널
 
-/// 모아보기 바로 위의 시세 네 칸: 달러 · 엔 · KOSPI · 금. 기간 선택은 두 환율 그래프가 함께 쓴다.
+/// 모아보기 바로 위의 시세. 선택한 통화와 지수를 로컬 설정에 저장한다.
 struct LoungeMarketPanel: View {
     @ObservedObject private var fx = LoungeFXStore.shared
     @AppStorage("lounge.market.period", store: HTDBrowserDefaults.standard)
     private var period = LoungeFXPeriod.month
+    @AppStorage("lounge.market.selected", store: HTDBrowserDefaults.standard)
+    private var selectedRaw = "usd,jpy,gold,kospi"
+    @State private var showingSettings = false
+
+    private var selected: Set<String> { Set(selectedRaw.split(separator: ",").map(String.init)) }
+    private let marketOrder = ["usd", "jpy", "gold", "kospi", "php", "eur", "cny", "kosdaq"]
+    private let choices: [(String, String)] = [
+        ("usd", "미국 달러"), ("jpy", "일본 엔"), ("gold", "금 (원/돈)"), ("kospi", "코스피"),
+        ("php", "필리핀 페소"), ("eur", "유로"), ("cny", "중국 위안"), ("kosdaq", "코스닥")
+    ]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            LoungeSectionTitle(title: "시장 시세", symbol: "chart.line.uptrend.xyaxis")
-                .overlay(alignment: .bottomTrailing) {
+            HStack(alignment: .bottom) {
+                LoungeSectionTitle(title: "시장 시세", symbol: "chart.line.uptrend.xyaxis")
+                Spacer(minLength: 4)
+                Button { showingSettings.toggle() } label: {
+                    Image(systemName: "gearshape").frame(width: 22, height: 22)
+                }
+                .buttonStyle(.plain)
+                .help("표시할 시장 시세 선택")
+                .accessibilityLabel("시장 시세 선택")
+                .popover(isPresented: $showingSettings, arrowEdge: .bottom) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("표시할 시세").font(.headline)
+                        ForEach(choices, id: \.0) { id, title in
+                            Toggle(title, isOn: Binding(
+                                get: { selected.contains(id) },
+                                set: { enabled in
+                                    var updated = selected
+                                    if enabled { updated.insert(id) } else { updated.remove(id) }
+                                    selectedRaw = marketOrder.filter(updated.contains).joined(separator: ",")
+                                }))
+                            .toggleStyle(.checkbox)
+                            .font(.system(size: 12))
+                        }
+                    }
+                    .padding(12)
+                    .frame(width: 190)
+                }
                     Picker("기간", selection: $period) {
                         ForEach(LoungeFXPeriod.allCases) { Text($0.title).tag($0) }
                     }
                     .pickerStyle(.segmented)
                     .controlSize(.small)
                     .fixedSize()
-                    .help("두 환율 그래프의 기간")
-                }
+                    .help("시세 그래프 기간")
+            }
             LoungeMarketRowLayout {
-                LoungeFXCard(currency: .usd, period: period, store: fx)
-                LoungeFXCard(currency: .jpy, period: period, store: fx)
-                LoungeMarketBenchmarkCard(kind: .kospi)
-                LoungeMarketBenchmarkCard(kind: .gold)
+                ForEach(marketOrder, id: \.self) { id in
+                    if selected.contains(id), let currency = LoungeFXCurrency(rawValue: id) {
+                        LoungeFXCard(currency: currency, period: period, store: fx)
+                    } else if selected.contains(id), id == "gold" {
+                        LoungeMarketBenchmarkCard(kind: .gold)
+                    } else if selected.contains(id), id == "kospi" {
+                        LoungeMarketBenchmarkCard(kind: .kospi, period: period)
+                    } else if selected.contains(id), id == "kosdaq" {
+                        LoungeMarketBenchmarkCard(kind: .kosdaq, period: period)
+                    }
+                }
             }
         }
         .task {
@@ -252,7 +336,7 @@ struct LoungeMarketPanel: View {
     }
 }
 
-/// 네 칸이 모두 들어가면 한 줄, 아니면 한 열. 2×2 는 만들지 않는다.
+/// 한 줄에 들어갈 만큼 넓으면 가로, 좁아지면 한 열로 내린다.
 /// 스크롤 안에서 높이를 바르게 잴 수 있도록 제안받은 폭만으로 배치를 정한다.
 private struct LoungeMarketRowLayout: Layout {
     private static let minCardWidth: CGFloat = 150
@@ -300,7 +384,7 @@ private struct LoungeFXCard: View {
     @ObservedObject var store: LoungeFXStore
     @Environment(\.bkPalette) private var palette
 
-    private static let chartHeight: CGFloat = 96
+    private static let chartHeight: CGFloat = 40
     /// 이 간격을 넘게 비면 선을 잇지 않는다.
     private static let gapLimit: TimeInterval = 10 * 86_400
 
@@ -312,7 +396,7 @@ private struct LoungeFXCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 5) {
                 Image(systemName: currency.symbol).accessibilityHidden(true)
                 Text(currency.title).font(.system(size: 12, weight: .semibold))
@@ -330,8 +414,8 @@ private struct LoungeFXCard: View {
             }
         }
         // 날씨 카드와 같은 바탕·테두리·모서리.
-        .padding(.horizontal, 10)
-        .padding(.vertical, 9)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardColor))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 1))
@@ -354,18 +438,25 @@ private struct LoungeFXCard: View {
                 }
             }
             .frame(maxWidth: .infinity)
-            .frame(height: Self.chartHeight + 40)
+            .frame(height: Self.chartHeight + 12)
         }
     }
 
     @ViewBuilder
     private func content(_ latest: LoungeFXPoint) -> some View {
-        let value = currency.value(latest)
+        if let value = currency.value(latest) {
+            content(latest, value: value)
+        } else {
+            note("\(currency.title) 환율 자료가 없습니다")
+        }
+    }
+
+    @ViewBuilder private func content(_ latest: LoungeFXPoint, value: Double) -> some View {
         let start = period.start(endingAt: latest.date)
         let visible = samples(from: start)
 
         HStack(alignment: .firstTextBaseline, spacing: 2) {
-            Text(number(value)).font(.system(size: 20, weight: .semibold)).monospacedDigit()
+            Text(number(value)).font(.system(size: 18, weight: .semibold)).monospacedDigit()
             Text("원").font(.system(size: 12)).foregroundColor(palette.text2Color)
         }
         .lineLimit(1)
@@ -373,22 +464,18 @@ private struct LoungeFXCard: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(currency.unit)당 \(number(value))원, \(LoungeFXDates.speech(latest.date)) 관측")
 
-        status(latest)
+        note("\(LoungeFXDates.label(latest.date)) 일별 참고환율")
 
         if visible.count >= 2, let first = visible.first, let last = visible.last {
-            change(from: first, to: last)
             chart(visible)
-            let values = visible.map(\.value)
-            note("최저 \(number(values.min() ?? last.value)) · 최고 \(number(values.max() ?? last.value))")
-                .monospacedDigit()
             // 휴일을 넘는 여유보다 늦게 시작하면 기간 일부만 있다고 알린다.
             if first.date.timeIntervalSince(start) > 7 * 86_400 {
-                note("일부 기간: \(LoungeFXDates.label(first.date))부터")
+                note("일부 기간 · \(LoungeFXDates.label(first.date))부터")
             }
         } else {
             note("\(period.title) 그래프에 필요한 관측값이 부족합니다")
                 .frame(maxWidth: .infinity)
-                .frame(height: Self.chartHeight + 32)
+                .frame(height: Self.chartHeight)
         }
     }
 
@@ -458,38 +545,19 @@ private struct LoungeFXCard: View {
         }
         .chartXScale(domain: first...last)
         .chartYScale(domain: (low - padding)...(high + padding))
-        .chartXAxis {
-            AxisMarks(values: [first, last]) { mark in
-                if let date = mark.as(Date.self) {
-                    AxisValueLabel(anchor: date == first ? .topLeading : .topTrailing, collisionResolution: .disabled) {
-                        Text(period == .year ? LoungeFXDates.label(date) : LoungeFXDates.short(date))
-                            .font(.system(size: 9)).monospacedDigit().foregroundColor(palette.mutedColor)
-                    }
-                }
-            }
-        }
-        .chartYAxis {
-            AxisMarks(position: .trailing, values: .automatic(desiredCount: 3)) { mark in
-                AxisGridLine().foregroundStyle(palette.borderColor)
-                AxisValueLabel {
-                    if let value = mark.as(Double.self) {
-                        Text(value.formatted(.number.precision(.fractionLength(digits))))
-                            .font(.system(size: 9)).monospacedDigit().foregroundColor(palette.mutedColor)
-                    }
-                }
-            }
-        }
-        .frame(height: Self.chartHeight)
+        .chartXAxis(.hidden).chartYAxis(.hidden)
+        .frame(height: Self.chartHeight).clipped()
         .accessibilityLabel("\(currency.unit)당 원화 \(period.title) 그래프, \(LoungeFXDates.speech(first))부터 \(LoungeFXDates.speech(last))까지, 최저 \(number(low))원, 최고 \(number(high))원")
     }
 
     private func samples(from start: Date) -> [Sample] {
         var segment = 0
         var previous: Date?
-        return store.points.filter { $0.date >= start }.map { point in
+        return store.points.filter { $0.date >= start }.compactMap { point in
             if let previous, point.date.timeIntervalSince(previous) > Self.gapLimit { segment += 1 }
             previous = point.date
-            return Sample(date: point.date, value: currency.value(point), segment: segment)
+            guard let value = currency.value(point) else { return nil }
+            return Sample(date: point.date, value: value, segment: segment)
         }
     }
 

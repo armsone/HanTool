@@ -42,50 +42,47 @@ struct LoungeWorkspaceView: View {
     /// ‘배치 편집’ 중인지.
     @State private var isEditingWidgets = false
     @Environment(\.bkPalette) private var palette
-    /// 좁은 창에서 보는 쪽.
-    @State private var narrowSide: Side = .reader
-    /// 사용자가 마지막으로 정한 모아보기 폭의 비율: 경계를 뺀 폭 기준(이 Mac 에만 저장).
-    @AppStorage("lounge.readerShare", store: HTDBrowserDefaults.standard) private var readerShare = 0.58
     @ObservedObject private var playerController = LoungePpabangPlayerController.shared
-    @State private var dragStartWidth: CGFloat?
-    @State private var draggedWidth: CGFloat?
 
-    private enum Side: Hashable { case reader, community }
-    private static let twoColumnWidth: CGFloat = 740
-    private static let minReaderWidth: CGFloat = 400
-    private static let minSideWidth: CGFloat = 300
-    private static let handleWidth: CGFloat = 10
     /// 모아보기 문서 안의 카드 여백과 같은 값: 첫 카드의 위치와 창 가장자리·경계 양쪽 간격을 맞춘다.
     private static let sidePadding = CGFloat(LoungeReaderHost.paneInset)
     private static let sideTopPadding = CGFloat(LoungeReaderHost.paneTopInset)
     private static let bottomPadding: CGFloat = 18
 
     var body: some View {
-        VStack(spacing: 0) {
-            masthead
-            if let notice = store.notice { noticeBar(notice) }
-            if showsWidgets, let problem = liveWidgets.storageProblem {
-                widgetBar(problem, color: palette.dangerColor, fill: palette.dangerSoftColor)
-            }
-            if isEditing {
-                widgetBar("배치 편집 중: 카드의 ‘끌어서 이동’을 점선 자리에 놓고, ‘크기 조절’을 끌어 크기를 바꿉니다. 카드를 오른쪽 클릭해 ‘위치’에서도 옮길 수 있습니다. (Esc: 완료)",
-                          color: palette.textColor, fill: palette.accentSoftColor)
-            }
-            GeometryReader { geometry in
-                content(docking(canvasWidth: geometry.size.width))
-                    .frame(width: geometry.size.width, height: geometry.size.height)
+        GeometryReader { geometry in
+            let canvasWidth = geometry.size.width
+            let widgetDocking = docking(canvasWidth: canvasWidth)
+            ScrollViewReader { proxy in
+                ScrollView(.vertical) {
+                    VStack(spacing: 0) {
+                        masthead
+                        if let notice = store.notice { noticeBar(notice) }
+                        if showsWidgets, let problem = liveWidgets.storageProblem {
+                            widgetBar(problem, color: palette.dangerColor, fill: palette.dangerSoftColor)
+                        }
+                        if isEditing {
+                            widgetBar("배치 편집 중: 카드를 끌어 자리와 순서를 바꿉니다. 크기 조절 손잡이도 끌 수 있습니다. (Esc: 완료)",
+                                      color: palette.textColor, fill: palette.accentSoftColor)
+                        }
+                        content(widgetDocking, width: canvasWidth)
+                    }
+                    .frame(width: canvasWidth)
+                    .frame(minHeight: geometry.size.height, alignment: .top)
+                    .background(palette.bgColor)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .onChange(of: store.composeRequest) { _, _ in
+                    let target = store.recommendation != nil ? LoungeCommunityColumn.recommendAnchor : LoungeCommunityColumn.memoAnchor
+                    withAnimation { proxy.scrollTo(target, anchor: .center) }
+                }
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(palette.bgColor)
         .contentShape(Rectangle())
         .foregroundColor(palette.textColor)
-        .onExitCommand {
-            if isEditing { isEditingWidgets = false } else { store.onUserClose?() }
-        }
-        .onChange(of: canEditWidgets) { _, can in
-            if !can { isEditingWidgets = false }
-        }
+        .onExitCommand { if isEditing { isEditingWidgets = false } else { store.onUserClose?() } }
+        .onChange(of: canEditWidgets) { _, can in if !can { isEditingWidgets = false } }
         .onAppear {
             reader.openArticles = openLinks
             reader.onSessionExpired = { [weak store] in
@@ -194,15 +191,15 @@ struct LoungeWorkspaceView: View {
     }
 
     @ViewBuilder
-    private func content(_ docking: LiveWidgetDocking) -> some View {
+    private func content(_ docking: LiveWidgetDocking, width: CGFloat) -> some View {
         switch store.session {
         case .checking:
-            withLocalWidgets(docking) {
+            statusContent(docking, width: width) {
                 ProgressView().controlSize(.small)
                 Text("하나 로그인 계정을 확인하는 중입니다…").foregroundColor(palette.mutedColor)
             }
         case .signedOut:
-            withLocalWidgets(docking) {
+            statusContent(docking, width: width) {
                 Text("하나에 로그인하면 라운지를 볼 수 있습니다.").font(LoungeType.serif(17))
                 Text("로그인은 하나 화면에서 직접 합니다.").font(.caption).foregroundColor(palette.mutedColor)
                 HStack {
@@ -211,7 +208,7 @@ struct LoungeWorkspaceView: View {
                 }
             }
         case .unreachable:
-            withLocalWidgets(docking) {
+            statusContent(docking, width: width) {
                 Text("하나 서버에 연결하지 못했습니다.").font(LoungeType.serif(17))
                 Text("네트워크와 하나 화면이 열리는지 확인해 주세요.").font(.caption).foregroundColor(palette.mutedColor)
                 HStack {
@@ -220,80 +217,26 @@ struct LoungeWorkspaceView: View {
                 }
             }
         case .signedIn:
-            GeometryReader { geometry in
-                if geometry.size.width >= Self.twoColumnWidth {
-                    let total = geometry.size.width
-                    let width = Self.readerWidth(draggedWidth ?? (total - Self.handleWidth) * readerShare, total: total)
-                    let communityWidth = max(0, total - width - Self.handleWidth - Self.sidePadding * 2)
-                    HStack(spacing: 0) {
-                        readerColumn(width: width, docking: docking).frame(width: width)
-                        splitHandle(width: width, total: total)
-                        followingCompose {
-                            community(availableWidth: communityWidth, docking: docking)
-                                .padding(.horizontal, Self.sidePadding)
-                                .padding(.top, Self.sideTopPadding)
-                                .padding(.bottom, Self.bottomPadding)
-                        }
-                    }
-                    .background(palette.bgColor)
-                } else {
-                    let communityWidth = max(0, geometry.size.width - Self.sidePadding * 2)
-                    // 좁은 창: 모아보기와 나눔을 번갈아 본다.
-                    VStack(spacing: 0) {
-                        Picker("라운지 화면", selection: $narrowSide) {
-                            Text("모아보기").tag(Side.reader)
-                            Text("함께 나누기").tag(Side.community)
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                        .fixedSize()
-                        .padding(.vertical, 8)
-                        if narrowSide == .reader {
-                            readerColumn(width: geometry.size.width, docking: docking)
-                        } else {
-                            followingCompose {
-                                community(availableWidth: communityWidth, docking: docking)
-                                    .padding(.horizontal, Self.sidePadding)
-                                    .padding(.top, Self.sideTopPadding)
-                                    .padding(.bottom, Self.bottomPadding)
-                            }
-                        }
-                    }
-                    .background(palette.bgColor)
-                    .onAppear { if store.recommendation != nil || store.postEdit != nil || !store.draft.isEmpty { narrowSide = .community } }
-                    .onChange(of: store.composeRequest) { _, _ in narrowSide = .community }
-                }
+            let contentWidth = max(0, width - Self.sidePadding * 2)
+            VStack(alignment: .leading, spacing: 14) {
+                LiveWidgetDockView(slot: .readerTop, columnWidth: contentWidth, docking: docking)
+                    .padding(.horizontal, Self.sidePadding)
+                LoungeMarketPanel()
+                    .padding(.horizontal, Self.sidePadding)
+                LoungePrivateSalesCard()
+                    .padding(.horizontal, Self.sidePadding)
+                readerPane
+                    .padding(.horizontal, Self.sidePadding)
+                    .padding(.top, 4)
+                LiveWidgetDockView(slot: .readerBottom, columnWidth: contentWidth, docking: docking)
+                    .padding(.horizontal, Self.sidePadding)
+                community(availableWidth: contentWidth, docking: docking)
+                    .padding(.horizontal, Self.sidePadding)
+                    .padding(.bottom, Self.bottomPadding)
             }
             .padding(.top, 8)
             .onAppear { playerController.loadIfNeeded() }
         }
-    }
-
-    private static func readerWidth(_ wanted: CGFloat, total: CGFloat) -> CGFloat {
-        (max(minReaderWidth, min(total - minSideWidth - handleWidth, wanted)) * 2).rounded() / 2
-    }
-
-    private func splitHandle(width: CGFloat, total: CGFloat) -> some View {
-        PlannerNativeResizeDivider(
-            onBegan: { dragStartWidth = width },
-            onChanged: { delta in
-                if let start = dragStartWidth { draggedWidth = Self.readerWidth(start + delta, total: total) }
-            },
-            onEnded: { delta in
-                if let start = dragStartWidth, delta != 0 {
-                    readerShare = Double(Self.readerWidth(start + delta, total: total) / (total - Self.handleWidth))
-                }
-                dragStartWidth = nil
-                draggedWidth = nil
-            },
-            accessibilityName: "라운지 모아보기 너비 조절",
-            onDoubleClick: {
-                dragStartWidth = nil
-                draggedWidth = nil
-                readerShare = 0.5
-            })
-            .frame(width: Self.handleWidth)
-            .help("끌어서 모아보기와 나눔의 폭을 바꿉니다. 두 번 누르면 반반이 됩니다")
     }
 
     private var readerPane: some View {
@@ -304,123 +247,30 @@ struct LoungeWorkspaceView: View {
         }
     }
 
-    /// 모아보기와 그 위·아래 자리. 카드가 많으면 자리 안에서 스크롤하고 모아보기의 높이는 남겨 둔다.
-    private func readerColumn(width: CGFloat, docking: LiveWidgetDocking) -> some View {
-        LoungeReaderColumnLayout {
-            readerDock(.readerTop, width: width, docking: docking)
-            readerPane
-            readerDock(.readerBottom, width: width, docking: docking)
-        }
-    }
-
-    /// 위 자리에는 위젯을 숨겨도 시장 시세가 남고, 모아보기 바로 위에 온다.
-    @ViewBuilder
-    private func readerDock(_ slot: LiveWidgetSlot, width: CGFloat, docking: LiveWidgetDocking) -> some View {
-        let showsMarkets = slot == .readerTop
-        let hasWidgets = showsWidgets && (isEditing || !liveWidgets.widgets(in: slot).isEmpty)
-        if showsMarkets || hasWidgets {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    if hasWidgets {
-                        LiveWidgetDockView(slot: slot, columnWidth: max(0, width - Self.sidePadding * 2), docking: docking)
-                            .padding(.horizontal, Self.sidePadding)
-                            .padding(.vertical, Self.sideTopPadding)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    if showsMarkets {
-                        LoungeMarketPanel()
-                            .padding(.horizontal, Self.sidePadding)
-                            .padding(.top, hasWidgets ? 0 : Self.sideTopPadding)
-                            .padding(.bottom, 4)
-                    }
-                }
-            }
-            .scrollBounceBehavior(.basedOnSize)
-        } else {
-            Color.clear.frame(height: 0)
-        }
-    }
-
     private func community(availableWidth: CGFloat, docking: LiveWidgetDocking) -> some View {
         LoungeCommunityColumn(store: store, preferences: preferences, playerController: playerController,
                               availableWidth: availableWidth, currentPage: currentPage, openLinks: openLinks,
                               docking: docking)
     }
 
-    /// 하나에 연결하지 못해도 이 Mac 의 라이브위젯은 자리 순서대로 보인다.
-    @ViewBuilder
-    private func withLocalWidgets<Content: View>(_ docking: LiveWidgetDocking,
-                                                 @ViewBuilder _ message: () -> Content) -> some View {
-        if !canEditWidgets {
-            centered(message)
-        } else {
-            let prompt = VStack(spacing: 12) { message() }
-            GeometryReader { geometry in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        prompt.frame(maxWidth: .infinity)
-                        ForEach(LiveWidgetSlot.allCases) { slot in
-                            LiveWidgetDockView(slot: slot,
-                                               columnWidth: max(0, geometry.size.width - Self.sidePadding * 2),
-                                               docking: docking)
-                        }
-                    }
-                    .padding(Self.sidePadding)
+    private func statusContent<Content: View>(_ docking: LiveWidgetDocking, width: CGFloat,
+                                             @ViewBuilder _ message: () -> Content) -> some View {
+        VStack(spacing: 14) {
+            VStack(spacing: 12) { message() }
+                .frame(maxWidth: .infinity)
+                .padding(24)
+            if showsWidgets {
+                ForEach(LiveWidgetSlot.allCases) { slot in
+                    LiveWidgetDockView(slot: slot,
+                                       columnWidth: max(0, width - Self.sidePadding * 2),
+                                       docking: docking)
+                        .padding(.horizontal, Self.sidePadding)
                 }
             }
         }
     }
-
-    /// 추천·메모 쓰기를 시작하면 그 입력 칸이 보이게 옮긴다.
-    private func followingCompose<Content: View>(@ViewBuilder _ body: () -> Content) -> some View {
-        let page = body()
-        return ScrollViewReader { proxy in
-            ScrollView { page }
-            .onChange(of: store.composeRequest) { _, _ in
-                let target = store.recommendation != nil ? LoungeCommunityColumn.recommendAnchor : LoungeCommunityColumn.memoAnchor
-                withAnimation { proxy.scrollTo(target, anchor: .center) }
-            }
-        }
-    }
-
-    private func centered<Content: View>(@ViewBuilder _ body: () -> Content) -> some View {
-        VStack(spacing: 12) { body() }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .padding(24)
-    }
 }
 
-/// 왼쪽 칸: 위 자리 · 모아보기 · 아래 자리를 차례로 쌓는다(겹치지 않는다).
-/// 자리는 제 높이만큼 차지하되, 모아보기에 칸 높이의 절반(적어도 220pt)을 남긴다.
-private struct LoungeReaderColumnLayout: Layout {
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        proposal.replacingUnspecifiedDimensions()
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        guard subviews.count == 3 else { return }
-        let ideal = ProposedViewSize(width: bounds.width, height: nil)
-        var top = subviews[0].sizeThatFits(ideal).height
-        var bottom = subviews[2].sizeThatFits(ideal).height
-        let room = max(0, bounds.height - min(bounds.height, max(220, bounds.height / 2)))
-        if top + bottom > room {
-            if top <= room / 2 {
-                bottom = room - top
-            } else if bottom <= room / 2 {
-                top = room - bottom
-            } else {
-                top = room / 2
-                bottom = room / 2
-            }
-        }
-        var y = bounds.minY
-        for (subview, height) in zip(subviews, [top, max(0, bounds.height - top - bottom), bottom]) {
-            subview.place(at: CGPoint(x: bounds.minX, y: y), anchor: .topLeading,
-                          proposal: ProposedViewSize(width: bounds.width, height: height))
-            y += height
-        }
-    }
-}
 
 /// 구획 제목: 신문 지면처럼 가는 선 위에 명조 제목.
 struct LoungeSectionTitle: View {
@@ -748,12 +598,8 @@ private struct LoungeCommunityColumn: View {
                     .font(.callout).foregroundColor(palette.mutedColor).fixedSize(horizontal: false, vertical: true)
             }
             ForEach(list) { thread in
-                // 끌기 손잡이는 DisclosureGroup 의 펼침 화살표보다 왼쪽에 둔다.
-                HStack(alignment: .top, spacing: 4) {
-                    dragGrip(thread, visible: refs)
-                    collection(thread, visible: refs)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
+                collection(thread, visible: refs)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 .background(RoundedRectangle(cornerRadius: 6)
                     .fill(store.collectionDrag?.ref == thread.ref ? palette.accentSoftColor : Color.clear))
                 .background(LoungeCollectionRowProbe(controller: reorder, ref: thread.ref))
@@ -762,20 +608,15 @@ private struct LoungeCommunityColumn: View {
         .onDisappear { reorder.cancel() }
     }
 
-    /// 점 여섯 개의 손잡이. 마우스로 끌고, 전체 키보드 접근에서는 위·아래 화살표 키, VoiceOver 에서는 동작으로 옮긴다.
+    /// 가로 세 줄 손잡이. 마우스로 끌고, 전체 키보드 접근에서는 위·아래 화살표 키, VoiceOver 에서는 동작으로 옮긴다.
     private func dragGrip(_ thread: LoungeThread, visible: [String]) -> some View {
         let enabled = store.savesCollectionLayout
-        return HStack(spacing: 2) {
-            ForEach(0..<2, id: \.self) { _ in
-                VStack(spacing: 2) {
-                    ForEach(0..<3, id: \.self) { _ in Circle().frame(width: 2.5, height: 2.5) }
-                }
-            }
-        }
+        return Image(systemName: "line.3.horizontal")
+        .font(.system(size: 12, weight: .medium))
         .foregroundColor(palette.mutedColor)
         .opacity(enabled ? 1 : 0.35)
         .accessibilityHidden(true)
-        .frame(width: 16, height: 18)
+        .frame(width: 15, height: 18)
         .overlay(LoungeCollectionGrip(
             label: "\(thread.authorName)님의 \(thread.title) 모음 순서 손잡이",
             help: enabled ? "끌어서 순서 바꾸기" : "서버에서 순서를 저장할 수 있을 때 옮길 수 있습니다",
@@ -906,7 +747,7 @@ private struct LoungeCommunityColumn: View {
         }
     }
 
-    /// 모음 하나: 머리줄의 분류 제목을 눌러 접고 펴며, 사이트마다 즐겨찾기와 같은 카드를 둔다.
+    /// 모음 하나: DisclosureGroup 화살표 다음에 손잡이와 제목을 두고, 사이트마다 즐겨찾기와 같은 카드를 둔다.
     private func collection(_ thread: LoungeThread, visible: [String]) -> some View {
         let links = LoungeLinkPolicy.openable(thread.links)
         let open = Binding(get: { !store.collapsedCollections.contains(thread.ref) },
@@ -927,7 +768,7 @@ private struct LoungeCommunityColumn: View {
         } label: {
             // 넓으면 한 줄, 좁거나 칸이 모자라면 오른쪽 올린이·시각·동작을 같은 순서로 세로로 쌓는다.
             ViewThatFits(in: .horizontal) {
-                collectionHeader(thread, links: links, author: author, open: open, visible: visible, compact: false)
+            collectionHeader(thread, links: links, author: author, open: open, visible: visible, compact: false)
                 collectionHeader(thread, links: links, author: author, open: open, visible: visible, compact: true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -941,6 +782,7 @@ private struct LoungeCommunityColumn: View {
         let trailing = compact ? AnyLayout(VStackLayout(alignment: .trailing, spacing: 4))
             : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 10))
         return HStack(alignment: .firstTextBaseline, spacing: 8) {
+            dragGrip(thread, visible: visible)
             Button { open.wrappedValue.toggle() } label: {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(thread.title).font(LoungeType.serif(13.5).weight(.bold)).multilineTextAlignment(.leading)
@@ -1438,9 +1280,12 @@ private final class LoungeCollectionDragController: ObservableObject {
         switch event.type {
         case .leftMouseDragged:
             drag(event)
+            return session?.token != nil
         case .leftMouseUp:
             // 목록 밖에서 놓으면 원래 순서로 돌아간다.
+            let wasDragging = session?.token != nil
             finish(commit: isInsideList(event.locationInWindow))
+            return wasDragging
         case .leftMouseDown:
             // 놓기를 놓친 경우.
             cancel()

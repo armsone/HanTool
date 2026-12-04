@@ -13,6 +13,7 @@ final class LoungeReaderHost: NSObject, ObservableObject {
     private static let paths: Set<String> = ["/reader", "/reader/briefing"]
 
     @Published private(set) var errorMessage: String?
+    @Published private(set) var documentHeight: CGFloat = 480
 
     let webView: WKWebView
     var openArticles: ([LoungeLink]) -> Void = { _ in }
@@ -27,6 +28,7 @@ final class LoungeReaderHost: NSObject, ObservableObject {
     private var bulkKey = ""
     private var pending: [URL]?
     private var awaitingDocument = false
+    private let heightHandler = LoungeReaderHeightHandler()
 
     init(origin: LoungeOrigin, dataStore: WKWebsiteDataStore,
          document: @escaping () -> String? = LoungeReaderHost.bundledDocument) {
@@ -39,6 +41,8 @@ final class LoungeReaderHost: NSObject, ObservableObject {
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
         webView = WKWebView(frame: .zero, configuration: configuration)
         super.init()
+        heightHandler.host = self
+        configuration.userContentController.add(heightHandler, contentWorld: Self.world, name: "loungeReaderHeight")
         webView.navigationDelegate = self
         webView.uiDelegate = self
     }
@@ -121,11 +125,32 @@ final class LoungeReaderHost: NSObject, ObservableObject {
             \(Self.themeScript(theme))
             """
         controller.addUserScript(WKUserScript(source: marker, injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        for source in [Self.imageScript, Self.loungeScript] {
+        for source in [Self.imageScript, Self.loungeScript, Self.heightScript] {
             controller.addUserScript(WKUserScript(source: source, injectionTime: .atDocumentEnd,
                                                   forMainFrameOnly: true, in: Self.world))
         }
     }
+
+    fileprivate func updateDocumentHeight(_ value: Double) {
+        guard value.isFinite, value > 0 else { return }
+        let height = CGFloat(min(100_000, max(180, value)))
+        if abs(documentHeight - height) > 2 { documentHeight = height }
+    }
+
+    private static let heightScript = """
+        (() => {
+          const fit = () => {
+            document.documentElement.style.overflow = 'hidden';
+            if (document.body) document.body.style.overflow = 'hidden';
+            const height = Math.ceil(Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0));
+            window.webkit.messageHandlers.loungeReaderHeight.postMessage(height);
+          };
+          new ResizeObserver(fit).observe(document.documentElement);
+          if (document.body) new ResizeObserver(fit).observe(document.body);
+          window.addEventListener('load', fit);
+          fit();
+        })();
+        """
 
     /// 원래 있는 사진만 크게: 목록 썸네일과 브리핑 근거 기사의 사진에 마우스를 올리면 크게 보이고,
     /// 브리핑에는 근거 기사에 실제 사진이 있을 때만 옆에 하나 붙인다. 목록·정렬·누르기 동작은 바꾸지 않는다.
@@ -239,11 +264,11 @@ final class LoungeReaderHost: NSObject, ObservableObject {
                 + 'max-height:none !important;overflow:visible !important}'
                 + '#digestSummaryParagraph{cursor:auto !important}'
                 + '#digestToggleBtn{display:none !important}'
-                // 브리핑 제목 왼쪽의 작은 신문 그림. 빈 content 라 제목 글자와 접근성 이름은 그대로다.
+                // 브리핑 제목 왼쪽의 요약 문서 그림. 빈 content 라 제목 글자와 접근성 이름은 그대로다.
                 + '#readerDigestPanel .digest-title::before{content:"";display:inline-block;width:0.9em;height:0.9em;'
                 + 'margin-right:5px;vertical-align:-0.08em;background:currentColor;-webkit-mask:'
-                + glyph('<path d="M2 3h9v10H3.5A1.5 1.5 0 0 1 2 11.5z"/><path d="M11 6h3v5.5a1.5 1.5 0 0 1-3 0"/>'
-                    + '<path d="M4.5 5.5h4M4.5 8h4M4.5 10.5h4"/>') + ' center/contain no-repeat}'
+                + glyph('<path d="M4 1.75h5l3 3v9.5H4a1.5 1.5 0 0 1-1.5-1.5v-9.5A1.5 1.5 0 0 1 4 1.75z"/>'
+                    + '<path d="M9 1.75v3h3M5 7h5M5 9.5h5M5 12h3"/>') + ' center/contain no-repeat}'
                 + '#readerDigestPanel .digest-header-actions{gap:4px}'
                 + '#readerDigestPanel .digest-header-actions button{position:relative;width:26px;height:26px;'
                 + 'min-width:0;min-height:0;padding:0;font-size:0}'
@@ -370,6 +395,15 @@ final class LoungeReaderHost: NSObject, ObservableObject {
     }
 }
 
+private final class LoungeReaderHeightHandler: NSObject, WKScriptMessageHandler {
+    weak var host: LoungeReaderHost?
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == "loungeReaderHeight", let number = message.body as? NSNumber else { return }
+        Task { @MainActor [weak host] in host?.updateDocumentHeight(number.doubleValue) }
+    }
+}
+
 extension LoungeReaderHost: WKUIDelegate {
     func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?,
                  initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (String?) -> Void) {
@@ -481,6 +515,7 @@ struct LoungeReaderPane: View {
                 .background(palette.cardColor)
             }
         }
+        .frame(height: host.documentHeight)
         .onAppear {
             host.apply(theme: appearance.palette.id)
             host.show(account: account)
