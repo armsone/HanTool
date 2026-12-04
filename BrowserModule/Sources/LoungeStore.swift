@@ -74,6 +74,17 @@ final class LoungeStore: NSObject, ObservableObject, WKHTTPCookieStoreObserver {
     @Published var recommendation: Recommendation?
     @Published var replyDrafts: [String: ReplyDraft] = [:]
     @Published var postEdit: PostEdit?
+    /// 끌고 있는 모음의 미리보기 순서. 놓기 전에는 저장하지 않는다.
+    struct CollectionDrag: Equatable {
+        let token = UUID()
+        let ref: String
+        /// 끌기를 시작한 계정 세대. 계정이 바뀌면 저장하지 않는다.
+        let epoch: Int
+        let start: [String]
+        var order: [String]
+    }
+
+    @Published private(set) var collectionDrag: CollectionDrag?
     /// 화면에 적용한 공유 모음 접기·순서(서버 확인값에 아직 저장 중인 변경을 얹은 것).
     @Published private(set) var collectionLayout = LoungeCollectionLayout()
     /// 서버가 보기 설정을 계정에 저장하는지. 아니면 접기는 이 화면에서만 유지하고 순서는 바꾸지 않는다.
@@ -312,6 +323,7 @@ final class LoungeStore: NSObject, ObservableObject, WKHTTPCookieStoreObserver {
         weatherMessage = ""
         notice = nil
         shelfProblem = nil
+        collectionDrag = nil
         collectionLayout = LoungeCollectionLayout()
         confirmedLayout = LoungeCollectionLayout()
         savesCollectionLayout = false
@@ -397,6 +409,41 @@ final class LoungeStore: NSObject, ObservableObject, WKHTTPCookieStoreObserver {
     func moveCollection(_ ref: String, by offset: Int, visible: [String]) {
         guard session == .signedIn, account != nil, savesCollectionLayout,
               let next = collectionLayout.moving(ref, by: offset, visible: visible) else { return }
+        collectionLayout.order = next
+        pendingOrder = next
+        queueLayoutSave()
+    }
+
+    /// 끌기를 시작한다. `visible` 은 지금 화면의 모음 순서. 순서를 저장할 수 없으면 nil.
+    func beginCollectionDrag(_ ref: String, visible: [String]) -> UUID? {
+        guard session == .signedIn, account != nil, savesCollectionLayout,
+              visible.contains(ref), threads.contains(where: { $0.ref == ref }) else { return nil }
+        let drag = CollectionDrag(ref: ref, epoch: epoch, start: visible, order: visible)
+        collectionDrag = drag
+        return drag.token
+    }
+
+    /// 끄는 모음을 `target` 자리로 옮겨 보인다(화면만 바꾼다). 순서가 바뀌었으면 true.
+    @discardableResult
+    func moveCollectionDrag(_ token: UUID, to target: String) -> Bool {
+        guard var drag = collectionDrag, drag.token == token, drag.ref != target,
+              let from = drag.order.firstIndex(of: drag.ref), let to = drag.order.firstIndex(of: target) else { return false }
+        drag.order.remove(at: from)
+        drag.order.insert(drag.ref, at: to)
+        collectionDrag = drag
+        return true
+    }
+
+    /// 놓으면(`commit`) 마지막 순서를 한 번만 저장하고, 취소하면 미리보기를 버린다.
+    func endCollectionDrag(_ token: UUID, commit: Bool) {
+        guard let drag = collectionDrag, drag.token == token else { return }
+        collectionDrag = nil
+        guard commit, drag.epoch == epoch, session == .signedIn, account != nil, savesCollectionLayout,
+              drag.order != drag.start else { return }
+        // 끄는 사이에 사라진 모음은 뺀다.
+        let present = Set(threads.map(\.ref))
+        let next = collectionLayout.reordered(drag.order.filter { present.contains($0) })
+        guard next != collectionLayout.order else { return }
         collectionLayout.order = next
         pendingOrder = next
         queueLayoutSave()

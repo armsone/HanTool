@@ -80,6 +80,15 @@ struct LoungeCollectionLayout: Codable, Equatable {
         return Self.bounded(next, keeping: Set(visible))
     }
 
+    /// 보이는 모음을 `visible` 순서로 놓은 전체 순서. 지금 안 보이는 모음의 저장 위치는 그대로 둔다.
+    func reordered(_ visible: [String]) -> [String] {
+        let saved = Set(order)
+        let shown = Set(visible)
+        var queue = visible.makeIterator()
+        let next = (order + visible.filter { !saved.contains($0) }).map { shown.contains($0) ? queue.next() ?? $0 : $0 }
+        return Self.bounded(next, keeping: shown)
+    }
+
     /// 한도를 넘으면 지금 안 보이는 식별자를 앞에서부터 버린다.
     static func bounded(_ refs: [String], keeping visible: Set<String>) -> [String] {
         var excess = refs.count - maxRefs

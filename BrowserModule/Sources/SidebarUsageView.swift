@@ -22,9 +22,9 @@ private let sidebarUsageRows: [(full: String, short: String)] = [
 ]
 
 private func sidebarUsagePercentText(_ value: Double?) -> String {
-    guard let value else { return "—" }
-    let tenths = (min(max(value, 0), 100) * 10).rounded() / 10
-    return tenths == tenths.rounded() ? "\(Int(tenths))%" : "\(tenths)%"
+    guard let value, value.isFinite else { return "—" }
+    let percent = Int(min(max(value, 0), 100).rounded())
+    return "\(percent)%"
 }
 
 /// 얇은(3pt) 진행 막대: 은은한 트랙 + 현재 테마 accent 채움.
@@ -63,7 +63,7 @@ struct SidebarUsageSection: View {
                     Image(systemName: isExpanded ? "chevron.down" : "chevron.up")
                         .font(.system(size: 9, weight: .regular))
                         .foregroundColor(palette.mutedColor)
-                        .frame(width: 55, alignment: .center)
+                        .frame(width: isCompact ? SidebarMetrics.menuIconColumnCenter * 2 : 55)
                     if !isCompact {
                         Text("남은 사용량")
                             .font(.system(size: 12, weight: .regular))
@@ -83,18 +83,18 @@ struct SidebarUsageSection: View {
                     ForEach(0..<sidebarUsageRows.count, id: \.self) { index in
                         let value = store.remaining[index]
                         if isCompact {
-                            HStack(spacing: 4) {
+                            HStack(spacing: 2) {
                                 Text(sidebarUsageRows[index].short)
                                     .lineLimit(1)
                                     .fixedSize(horizontal: true, vertical: false)
-                                    .frame(width: 18, alignment: .leading)
+                                    .frame(width: 13, alignment: .leading)
                                 Text(sidebarUsagePercentText(value))
                                     .lineLimit(1)
                                     .fixedSize(horizontal: true, vertical: false)
                                     .monospacedDigit()
-                                    .frame(width: 30, alignment: .trailing)
+                                    .frame(width: 23, alignment: .trailing)
                             }
-                            .frame(width: 55, height: 17, alignment: .center)
+                            .frame(width: SidebarMetrics.menuIconColumnCenter * 2, height: 17)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .font(.system(size: 9, weight: .regular))
                             .foregroundColor(palette.textColor)

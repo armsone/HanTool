@@ -284,13 +284,15 @@ struct HierarchicalSidebarView: View {
                 HStack(spacing: 6) {
                     Image(systemName: MainNavDestination.help.iconName)
                         .frame(width: 14, height: 14, alignment: .center)
-                    Text(MainNavDestination.help.rawValue)
-                        .opacity(isCompact ? 0 : 1)
+                    if !isCompact {
+                        Text(MainNavDestination.help.rawValue)
+                    }
                     Spacer(minLength: 0)
                 }
                 .font(.caption)
                 .foregroundColor(palette.textColor)
-                .padding(.horizontal, 10)
+                .padding(.leading, isCompact ? SidebarMetrics.menuIconColumnCenter - 7 : 10)
+                .padding(.trailing, 10)
                 .frame(maxWidth: .infinity)
                 .frame(height: BrowserView.footerHeight)
                 .contentShape(Rectangle())
@@ -995,7 +997,7 @@ extension View {
     }
 }
 
-private enum SidebarMetrics {
+enum SidebarMetrics {
     static let listInset: CGFloat = 8
     /// 상위 메뉴 아이콘 중심 x: 목록 여백 + 행 여백 4 + 펼침 버튼 16 + 간격 4 + 아이콘 칸 18의 절반
     static let menuIconColumnCenter: CGFloat = listInset + 4 + 16 + 4 + 9

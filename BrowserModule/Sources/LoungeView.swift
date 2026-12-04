@@ -624,6 +624,8 @@ private struct LoungeCommunityColumn: View {
     @State private var pendingRemoval: LoungeThread?
     @State private var handledCompose = 0
     @State private var memoFocus = 0
+    @StateObject private var reorder = LoungeCollectionDragController()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private enum Field: Hashable { case reason }
 
@@ -712,7 +714,10 @@ private struct LoungeCommunityColumn: View {
         }
         let grouped = order.flatMap { key in all.filter { "\($0.mine)|\($0.authorName)" == key } }
         let byRef = Dictionary(grouped.map { ($0.ref, $0) }, uniquingKeysWith: { first, _ in first })
-        return store.collectionLayout.arranged(grouped.map(\.ref)).compactMap { byRef[$0] }
+        var refs = store.collectionLayout.arranged(grouped.map(\.ref))
+        // 끄는 동안에는 미리보기 순서를 보인다.
+        if let drag = store.collectionDrag { refs = LoungeCollectionLayout(order: drag.order).arranged(refs) }
+        return refs.compactMap { byRef[$0] }
     }
 
     private var favorites: some View {
@@ -727,8 +732,54 @@ private struct LoungeCommunityColumn: View {
                 Text("아직 나눈 즐겨찾기가 없습니다. 보던 페이지나 내 분류를 올리면 이름과 함께 보입니다.")
                     .font(.callout).foregroundColor(palette.mutedColor).fixedSize(horizontal: false, vertical: true)
             }
-            ForEach(list) { collection($0, visible: refs) }
+            ForEach(list) { thread in
+                // 끌기 손잡이는 DisclosureGroup 의 펼침 화살표보다 왼쪽에 둔다.
+                HStack(alignment: .top, spacing: 4) {
+                    dragGrip(thread, visible: refs)
+                    collection(thread, visible: refs)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .background(RoundedRectangle(cornerRadius: 6)
+                    .fill(store.collectionDrag?.ref == thread.ref ? palette.accentSoftColor : Color.clear))
+                .background(LoungeCollectionRowProbe(controller: reorder, ref: thread.ref))
+            }
         }
+        .onDisappear { reorder.cancel() }
+    }
+
+    /// 점 여섯 개의 손잡이. 마우스로 끌고, 전체 키보드 접근에서는 위·아래 화살표 키, VoiceOver 에서는 동작으로 옮긴다.
+    private func dragGrip(_ thread: LoungeThread, visible: [String]) -> some View {
+        let enabled = store.savesCollectionLayout
+        return HStack(spacing: 2) {
+            ForEach(0..<2, id: \.self) { _ in
+                VStack(spacing: 2) {
+                    ForEach(0..<3, id: \.self) { _ in Circle().frame(width: 2.5, height: 2.5) }
+                }
+            }
+        }
+        .foregroundColor(palette.mutedColor)
+        .opacity(enabled ? 1 : 0.35)
+        .accessibilityHidden(true)
+        .frame(width: 16, height: 18)
+        .overlay(LoungeCollectionGrip(
+            label: "\(thread.authorName)님의 \(thread.title) 모음 순서 손잡이",
+            help: enabled ? "끌어서 순서 바꾸기" : "서버에서 순서를 저장할 수 있을 때 옮길 수 있습니다",
+            enabled: enabled,
+            press: { event in
+                reorder.press(thread.ref, visible: visible, event: event, store: store,
+                              animation: reduceMotion ? nil : .easeInOut(duration: 0.18))
+            },
+            move: { offset in store.moveCollection(thread.ref, by: offset, visible: visible) }))
+    }
+
+    /// 마우스 없이 한 칸씩 옮기는 동작(제목의 오른쪽 클릭 메뉴·VoiceOver 동작).
+    @ViewBuilder
+    private func moveActions(_ ref: String, visible: [String]) -> some View {
+        let index = visible.firstIndex(of: ref)
+        Button("위로 이동") { store.moveCollection(ref, by: -1, visible: visible) }
+            .disabled(!store.savesCollectionLayout || index == 0)
+        Button("아래로 이동") { store.moveCollection(ref, by: 1, visible: visible) }
+            .disabled(!store.savesCollectionLayout || index == visible.count - 1)
     }
 
     @ViewBuilder
@@ -891,6 +942,8 @@ private struct LoungeCommunityColumn: View {
             .buttonStyle(.plain)
             .accessibilityLabel("\(author)님의 \(thread.title), 사이트 \(links.count)곳")
             .accessibilityValue(open.wrappedValue ? "펼침" : "접힘")
+            .accessibilityActions { moveActions(thread.ref, visible: visible) }
+            .contextMenu { moveActions(thread.ref, visible: visible) }
             trailing {
                 Text(author).font(.system(size: 12, weight: .semibold)).foregroundColor(palette.accentColor)
                 Text(LoungeType.stamp(milliseconds: thread.activityAt)).font(.caption2).foregroundColor(palette.mutedColor)
@@ -904,32 +957,11 @@ private struct LoungeCommunityColumn: View {
                 } else {
                     copyAction(thread, author: author)
                 }
-                moveControls(thread, author: author, visible: visible)
             }
             .font(.caption)
             .lineLimit(1)
             .fixedSize()
         }
-    }
-
-    /// 접힘·펼침과 관계없이 머리줄에서 모음을 한 칸씩 옮긴다.
-    private func moveControls(_ thread: LoungeThread, author: String, visible: [String]) -> some View {
-        HStack(spacing: 2) {
-            moveButton(thread, author: author, visible: visible, offset: -1, symbol: "chevron.up", direction: "위로")
-            moveButton(thread, author: author, visible: visible, offset: 1, symbol: "chevron.down", direction: "아래로")
-        }
-    }
-
-    private func moveButton(_ thread: LoungeThread, author: String, visible: [String],
-                            offset: Int, symbol: String, direction: String) -> some View {
-        let possible = visible.firstIndex(of: thread.ref).map { visible.indices.contains($0 + offset) } ?? false
-        return Button { store.moveCollection(thread.ref, by: offset, visible: visible) } label: {
-            Image(systemName: symbol).frame(width: 18, height: 16).contentShape(Rectangle())
-        }
-        .buttonStyle(.borderless)
-        .disabled(!store.savesCollectionLayout || !possible)
-        .help(store.savesCollectionLayout ? "\(direction) 이동" : "서버에서 순서를 저장할 수 있을 때 옮길 수 있습니다")
-        .accessibilityLabel("\(author)님의 \(thread.title) 모음 \(direction) 이동")
     }
 
     /// 다른 회원의 모음 전체를 내 즐겨찾기로 복사한다. 담은 분류가 남아 있으면 담았다고만 알린다.
@@ -1319,6 +1351,223 @@ private struct LoungeCommunityColumn: View {
         .overlay(alignment: .leading) {
             Rectangle().fill(palette.borderColor).frame(width: 2)
         }
+    }
+}
+
+// MARK: - 공유 모음 끌어 옮기기
+
+/// 손잡이를 누른 뒤의 마우스를 앱 안에서만 따라간다. 붙여넣기판을 쓰지 않아 바깥의 파일·글자는 순서에 끼어들 수 없다.
+/// 행이 자리를 바꾸며 손잡이 view 가 옮겨져도 끌기가 끊기지 않도록 이벤트를 여기서 받는다.
+@MainActor
+private final class LoungeCollectionDragController: ObservableObject {
+    private struct Session {
+        let ref: String
+        let visible: [String]
+        let origin: NSPoint
+        let animation: Animation?
+        weak var window: NSWindow?
+        weak var store: LoungeStore?
+        var token: UUID?
+        /// 마지막으로 자리를 바꾼 상대. 키가 큰 행 위에서 두 자리를 오가지 않게 한다.
+        var lastTarget: String?
+        var movingDown = false
+        /// 자리를 바꾼 방향으로 가장 멀리 간 높이(창 좌표는 위가 +).
+        var extremeY: CGFloat = 0
+    }
+
+    /// 행의 지금 위치를 읽는 view.
+    let rows = NSMapTable<NSString, NSView>.strongToWeakObjects()
+    private var session: Session?
+    private var monitor: Any?
+    private var observers: [NSObjectProtocol] = []
+
+    private static let threshold: CGFloat = 3
+    private static let reverseDistance: CGFloat = 12
+    private static let dropSlack: CGFloat = 24
+
+    func press(_ ref: String, visible: [String], event: NSEvent, store: LoungeStore, animation: Animation?) {
+        cancel()
+        guard let window = event.window else { return }
+        session = Session(ref: ref, visible: visible, origin: event.locationInWindow, animation: animation,
+                          window: window, store: store)
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .keyDown]) { [weak self] event in
+            let consumed = MainActor.assumeIsolated { self?.handle(event) ?? false }
+            return consumed ? nil : event
+        }
+        // 앱·창을 벗어나 놓기를 받지 못할 수 있으면 취소한다.
+        for (name, object) in [(NSApplication.didResignActiveNotification, nil as AnyObject?),
+                               (NSWindow.didResignKeyNotification, window as AnyObject?)] {
+            observers.append(NotificationCenter.default.addObserver(forName: name, object: object, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.cancel() }
+            })
+        }
+    }
+
+    func cancel() { finish(commit: false) }
+
+    private func finish(commit: Bool) {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
+        observers.forEach { NotificationCenter.default.removeObserver($0) }
+        observers = []
+        guard let ended = session else { return }
+        session = nil
+        guard let token = ended.token else { return }
+        NSCursor.arrow.set()
+        withAnimation(ended.animation) { ended.store?.endCollectionDrag(token, commit: commit) }
+    }
+
+    /// 이벤트를 여기서 끝냈으면 true.
+    private func handle(_ event: NSEvent) -> Bool {
+        guard session != nil else { return false }
+        switch event.type {
+        case .leftMouseDragged:
+            drag(event)
+        case .leftMouseUp:
+            // 목록 밖에서 놓으면 원래 순서로 돌아간다.
+            finish(commit: isInsideList(event.locationInWindow))
+        case .leftMouseDown:
+            // 놓기를 놓친 경우.
+            cancel()
+        case .keyDown:
+            // Esc: 끌기만 취소하고 라운지는 닫지 않는다.
+            guard event.keyCode == 53, session?.token != nil else { return false }
+            cancel()
+            return true
+        default:
+            break
+        }
+        return false
+    }
+
+    private func drag(_ event: NSEvent) {
+        guard var current = session, let store = current.store, event.window === current.window else { return }
+        let point = event.locationInWindow
+        if current.token == nil {
+            guard hypot(point.x - current.origin.x, point.y - current.origin.y) >= Self.threshold else { return }
+            guard let token = store.beginCollectionDrag(current.ref, visible: current.visible) else { return cancel() }
+            current.token = token
+            session = current
+        }
+        guard let token = current.token, store.collectionDrag?.token == token else { return cancel() }
+        NSCursor.closedHand.set()
+        // 화면 위·아래 끝으로 끌면 목록을 따라 넘긴다.
+        row(current.ref)?.enclosingScrollView?.contentView.autoscroll(with: event)
+
+        if current.lastTarget != nil {
+            current.extremeY = current.movingDown ? min(current.extremeY, point.y) : max(current.extremeY, point.y)
+        }
+        let order = store.collectionDrag?.order ?? []
+        if let target = order.first(where: { $0 != current.ref && contains($0, point) }) {
+            let reversed = current.movingDown ? point.y - current.extremeY > Self.reverseDistance
+                : current.extremeY - point.y > Self.reverseDistance
+            if target != current.lastTarget || reversed,
+               let from = order.firstIndex(of: current.ref), let to = order.firstIndex(of: target) {
+                current.lastTarget = target
+                current.movingDown = to > from
+                current.extremeY = point.y
+                withAnimation(current.animation) { _ = store.moveCollectionDrag(token, to: target) }
+            }
+        } else if contains(current.ref, point) {
+            current.lastTarget = nil
+        }
+        session = current
+    }
+
+    private func row(_ ref: String) -> NSView? {
+        guard let view = rows.object(forKey: ref as NSString), view.window != nil, view.window === session?.window else { return nil }
+        return view
+    }
+
+    private func contains(_ ref: String, _ point: NSPoint) -> Bool {
+        guard let view = row(ref) else { return false }
+        // 스크롤로 가려진 부분은 맞은 것으로 보지 않는다.
+        if let clip = view.enclosingScrollView?.contentView, !clip.convert(clip.bounds, to: nil).contains(point) { return false }
+        return view.convert(view.bounds, to: nil).contains(point)
+    }
+
+    private func isInsideList(_ point: NSPoint) -> Bool {
+        let order = session?.store?.collectionDrag?.order ?? []
+        let area = order.compactMap { row($0) }.reduce(NSRect.null) { $0.union($1.convert($1.bounds, to: nil)) }
+        return !area.isNull && area.insetBy(dx: -Self.dropSlack, dy: -Self.dropSlack).contains(point)
+    }
+}
+
+/// 행 뒤에 깔아 지금 위치만 알려 준다(클릭은 받지 않는다).
+private struct LoungeCollectionRowProbe: NSViewRepresentable {
+    let controller: LoungeCollectionDragController
+    let ref: String
+
+    final class ProbeView: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    func makeNSView(context: Context) -> ProbeView { ProbeView() }
+
+    func updateNSView(_ view: ProbeView, context: Context) {
+        controller.rows.setObject(view, forKey: ref as NSString)
+    }
+}
+
+/// 점 여섯 개 위에 덮어 마우스·키보드·VoiceOver 입력을 받는다.
+private struct LoungeCollectionGrip: NSViewRepresentable {
+    let label: String
+    let help: String
+    let enabled: Bool
+    let press: (NSEvent) -> Void
+    let move: (Int) -> Void
+
+    final class GripView: NSView {
+        var enabled = false
+        var press: (NSEvent) -> Void = { _ in }
+        var move: (Int) -> Void = { _ in }
+
+        override var mouseDownCanMoveWindow: Bool { false }
+        override var acceptsFirstResponder: Bool { enabled && NSApp.isFullKeyboardAccessEnabled }
+        override var canBecomeKeyView: Bool { acceptsFirstResponder }
+        override var focusRingMaskBounds: NSRect { bounds }
+        override func drawFocusRingMask() { bounds.fill() }
+        override func resetCursorRects() {
+            if enabled { addCursorRect(bounds, cursor: .openHand) }
+        }
+        override func mouseDown(with event: NSEvent) {
+            if enabled { press(event) }
+        }
+        override func keyDown(with event: NSEvent) {
+            switch event.keyCode {
+            case 126 where enabled: move(-1)
+            case 125 where enabled: move(1)
+            default: super.keyDown(with: event)
+            }
+        }
+        override func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
+            guard enabled else { return [] }
+            return [("위로 이동", -1), ("아래로 이동", 1)].map { name, offset in
+                NSAccessibilityCustomAction(name: name) { [weak self] in
+                    self?.move(offset)
+                    return true
+                }
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> GripView {
+        let view = GripView()
+        view.setAccessibilityElement(true)
+        view.setAccessibilityRole(.handle)
+        return view
+    }
+
+    func updateNSView(_ view: GripView, context: Context) {
+        let changed = view.enabled != enabled
+        view.enabled = enabled
+        view.press = press
+        view.move = move
+        view.toolTip = help
+        view.setAccessibilityLabel(label)
+        view.setAccessibilityHelp(help)
+        view.setAccessibilityEnabled(enabled)
+        if changed { view.window?.invalidateCursorRects(for: view) }
     }
 }
 
