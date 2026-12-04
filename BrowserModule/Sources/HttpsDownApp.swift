@@ -154,10 +154,14 @@ struct HttpsDownApp: App {
                 .background(AILoginProbeSurfaceView().frame(width: 800, height: 680).allowsHitTesting(false).accessibilityHidden(true))
                 .environmentObject(appearance)
                 .byungkiThemed(appearance.palette)
-                .onAppear { appearance.startObservingSystem() }
+                .onAppear {
+                    appearance.startObservingSystem()
+                    TorrentWatchFolderManager.shared.restoreIfEnabled(appModel: appModel)
+                }
                 .frame(minWidth: 860, idealWidth: 1120, minHeight: 560, idealHeight: 760)
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
                     // Quitting must not leave engine/ffmpeg/deno children behind.
+                    TorrentWatchFolderManager.shared.stop()
                     appModel.shutdown()
                 }
         }
@@ -325,6 +329,24 @@ struct MainWindowKeyMonitor: NSViewRepresentable {
                     }
                 }
 
+                // Cmd + T on the main browser screen: same action as the tab strip's "+"
+                if flags == .command, event.keyCode == 17 || event.charactersIgnoringModifiers?.lowercased() == "t" {
+                    #if HTT_HOST
+                    let hostsOtherTool = HTDHostExport.shared.hostedToolID != nil
+                    #else
+                    let hostsOtherTool = false
+                    #endif
+                    if let app = self.appModel, app.selectedTab == .browser, !hostsOtherTool,
+                       UnifiedNavigationModel.shared.destination == .browser, window.attachedSheet == nil {
+                        if !event.isARepeat {
+                            Task { @MainActor in
+                                app.openExplicitBlankTab()
+                            }
+                        }
+                        return nil
+                    }
+                }
+
                 // Cmd + L: explicit address bar focus
                 if flags == .command, event.keyCode == 37 || event.charactersIgnoringModifiers?.lowercased() == "l" {
                     if let app = self.appModel {
@@ -337,7 +359,7 @@ struct MainWindowKeyMonitor: NSViewRepresentable {
                                     }
                                 }
                             } else if app.selectedTab == .browser {
-                                app.requestAddressFocus(for: app.browser, isNewTab: false, isExplicit: true)
+                                app.requestAddressFocus(for: app.displayedBrowser, isNewTab: false, isExplicit: true)
                             }
                         }
                         return nil

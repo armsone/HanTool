@@ -1196,6 +1196,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func closeFrontWindow() {
         if let key = NSApp.keyWindow {
             if key !== overlay.panel, MailWindowCoordinator.shared.isWorkbenchWindow(key) {
+                if UnifiedBrowserManager.shared.closeLoungeIfShown(in: key) { return }
                 HTDHostExport.shared.showBrowser()
                 return
             }

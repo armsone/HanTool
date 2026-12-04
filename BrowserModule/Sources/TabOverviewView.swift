@@ -15,8 +15,8 @@ struct TabOverviewView: View {
 
     private var filteredTabs: [LoginBrowserModel] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return appModel.tabs }
-        return appModel.tabs.filter { tab in
+        guard !query.isEmpty else { return appModel.pageTabs }
+        return appModel.pageTabs.filter { tab in
             let title = tab.tabTitle.isEmpty ? "새 탭" : tab.tabTitle
             if title.localizedCaseInsensitiveContains(query) { return true }
             if tab.pageTitle.localizedCaseInsensitiveContains(query) { return true }
@@ -65,13 +65,13 @@ struct TabOverviewView: View {
                 Text("열린 탭 전체보기")
                     .font(.system(size: 13, weight: .bold))
                     .foregroundColor(palette.textColor)
-                Text("\(appModel.tabs.count)/\(AppModel.maxTabs)")
+                Text("\(appModel.pageTabs.count)/\(AppModel.maxTabs)")
                     .font(.caption.bold())
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(Capsule().fill(palette.accentSoftColor))
                     .foregroundColor(palette.accentColor)
-                    .accessibilityLabel("열린 탭 \(appModel.tabs.count)개, 최대 \(AppModel.maxTabs)개")
+                    .accessibilityLabel("열린 탭 \(appModel.pageTabs.count)개, 최대 \(AppModel.maxTabs)개")
             }
 
             HStack(spacing: 6) {
@@ -115,11 +115,7 @@ struct TabOverviewView: View {
             Spacer()
 
             Button {
-                if appModel.tabs.count < AppModel.maxTabs {
-                    if let created = appModel.newTab() {
-                        appModel.selectTab(created.tabID)
-                    }
-                }
+                appModel.openExplicitBlankTab()
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: "plus")
@@ -130,8 +126,7 @@ struct TabOverviewView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(appModel.tabs.count >= AppModel.maxTabs)
-            .help(appModel.tabs.count >= AppModel.maxTabs ? "더 이상 탭을 열 수 없습니다 (최대 \(AppModel.maxTabs)개)" : "새 탭 열기 (⌘T)")
+            .help("새 탭 열기 (⌘T)")
             .accessibilityLabel("새 탭 열기")
 
             Button {
@@ -140,7 +135,7 @@ struct TabOverviewView: View {
                 HStack(spacing: 4) {
                     Image(systemName: "xmark")
                         .font(.system(size: 10, weight: .bold))
-                    Text("현재 탭으로 돌아가기")
+                    Text(appModel.pageTabs.isEmpty ? "라운지로 돌아가기" : "현재 탭으로 돌아가기")
                         .font(.system(size: 12, weight: .medium))
                 }
             }
@@ -148,7 +143,7 @@ struct TabOverviewView: View {
             .controlSize(.small)
             .keyboardShortcut(.cancelAction)
             .help("탭 전체보기 닫기 (Esc)")
-            .accessibilityLabel("탭 전체보기 닫고 현재 탭으로 돌아가기")
+            .accessibilityLabel(appModel.pageTabs.isEmpty ? "탭 전체보기 닫고 라운지로 돌아가기" : "탭 전체보기 닫고 현재 탭으로 돌아가기")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -158,7 +153,12 @@ struct TabOverviewView: View {
     @ViewBuilder
     private var contentGrid: some View {
         let tabs = filteredTabs
-        if tabs.isEmpty {
+        if appModel.pageTabs.isEmpty {
+            Text("열린 탭이 없습니다.")
+                .font(.subheadline.bold())
+                .foregroundColor(palette.textColor)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if tabs.isEmpty {
             VStack(spacing: 10) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 28))
@@ -166,7 +166,7 @@ struct TabOverviewView: View {
                 Text("검색 조건에 맞는 열린 탭이 없습니다.")
                     .font(.subheadline.bold())
                     .foregroundColor(palette.textColor)
-                Text("다른 검색어를 입력하거나 검색어를 지워 전체 탭(\(appModel.tabs.count)개)을 확인하세요.")
+                Text("다른 검색어를 입력하거나 검색어를 지워 전체 탭(\(appModel.pageTabs.count)개)을 확인하세요.")
                     .font(.caption)
                     .foregroundColor(palette.mutedColor)
                 if !searchText.isEmpty {
@@ -278,7 +278,7 @@ private struct TabOverviewCard: View {
     }
 
     private var canCloseCard: Bool {
-        appModel.tabs.count > 1 || !tab.isShowingHome
+        appModel.tabs.count > 1 || appModel.lounge != nil || !tab.isShowingHome
     }
 
     var body: some View {

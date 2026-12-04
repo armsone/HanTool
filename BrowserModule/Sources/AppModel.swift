@@ -520,15 +520,117 @@ public final class AppModel: ObservableObject {
     /// 라운지가 지금 탭의 페이지 자리에 보이는지. 탭과 페이지는 그대로 남는다.
     @Published private(set) var isLoungePresented = false
     private var loungeObservation: AnyCancellable?
+    /// The fixed favorites home owns its address field but is not an open page.
+    @Published private(set) var favoritesHome: LoginBrowserModel?
+    var isFavoritesHomeVisible: Bool { favoritesHome != nil && !isTabOverviewPresented && !isLoungePresented && selectedTab == .browser }
+    var displayedBrowser: LoginBrowserModel {
+        if isFavoritesHomeVisible, let favoritesHome { return favoritesHome }
+        return browser
+    }
+
+    func selectFavoritesHome() {
+        guard lounge != nil else { openExplicitBlankTab(); return }
+        selectedTab = .browser
+        isTabOverviewPresented = false
+        if favoritesHome == nil {
+            let home = LoginBrowserModel()
+            home.skipStartPage = true
+            home.appModel = self
+            favoritesHome = home
+        }
+        setLoungePresented(false)
+        if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
+    }
+
+    func pressFavoritesButton() {
+        if lounge == nil || isFavoritesHomeVisible { openExplicitBlankTab() }
+        else { selectFavoritesHome() }
+    }
+
+    func openExplicitBlankTab() {
+        if lounge != nil, let blank = pageTabs.first(where: { $0.isShowingHome && $0.currentURL == nil }) {
+            selectTab(blank.tabID)
+            requestAddressFocus(for: blank, isNewTab: true, isExplicit: true)
+            return
+        }
+        guard pageTabs.count < Self.maxTabs else {
+            displayedBrowser.notice = "더 이상 탭을 열 수 없습니다. (최대 \(Self.maxTabs)개)"
+            return
+        }
+        // + and Cmd-T create a blank page for typing; other launch routes keep their start-page preference.
+        if let tab = newTab(explicitURL: lounge != nil) { requestAddressFocus(for: tab, isNewTab: true, isExplicit: true) }
+    }
+
+    /// A valid navigation promotes the draft itself to a page, preserving its address and navigation request.
+    func beginFavoritesNavigation(_ tab: LoginBrowserModel) -> Bool {
+        guard favoritesHome === tab else { return true }
+        guard pageTabs.count < Self.maxTabs else {
+            tab.notice = "더 이상 탭을 열 수 없습니다. (최대 \(Self.maxTabs)개)"
+            return false
+        }
+        let backing = isBackingOnly ? tabs[0] : nil
+        let previous = browser
+        let index = tabs.firstIndex { $0.tabID == selectedTabID } ?? tabs.count - 1
+        captureTabThumbnail(for: previous, force: true)
+        previous.didDeactivate()
+        tabs.insert(tab, at: index + 1)
+        selectedTabID = tab.tabID
+        favoritesHome = nil
+        extensions.tabOpened(tab)
+        extensions.tabActivated(tab, previous: previous)
+        if let backing { discardBackingTab(backing) }
+        clearAddressFocusRequest()
+        return true
+    }
+
+    private func leaveFavoritesHome() {
+        favoritesHome?.teardown()
+        favoritesHome = nil
+    }
+
+    /// 라운지가 있는 앱은 열린 페이지가 없어도 모델 하나를 둔다(`browser`의 불변식). 이 ID의 모델이 유일한 동안은
+    /// 탭이 아니다: 탭 줄·모아보기에 보이지 않고 라운지를 걷어 드러내지도 않는다. 홈을 벗어나면 보통 탭이 된다.
+    @Published private var backingTabID: UUID?
+    private var backingObservation: AnyCancellable?
+    private var isBackingOnly: Bool { tabs.count == 1 && tabs[0].tabID == backingTabID }
+    /// 사용자에게 보이는 탭.
+    var pageTabs: [LoginBrowserModel] { isBackingOnly ? [] : tabs }
+
+    private func markBackingTab(_ tab: LoginBrowserModel) {
+        backingTabID = tab.tabID
+        backingObservation = tab.$isShowingHome.filter { !$0 }.first().sink { [weak self] _ in
+            MainActor.assumeIsolated { self?.revealBackingTab() }
+        }
+    }
+
+    /// 사용자가 이 모델에서 바로 이동하려 할 때(주소·즐겨찾기·외부 주소·홈) 보통 탭으로 바꾼다.
+    private func revealBackingTab() {
+        guard backingTabID != nil else { return }
+        backingTabID = nil
+        backingObservation = nil
+    }
+
+    /// 새 탭이 뒤에 붙은 다음, 한 번도 탭이 아니었던 모델을 치운다.
+    private func discardBackingTab(_ tab: LoginBrowserModel) {
+        revealBackingTab()
+        removeTabThumbnail(for: tab.tabID)
+        tab.teardown()
+        tabs.removeAll { $0 === tab }
+        extensions.tabClosed(tab)
+    }
 
     func attachLounge(_ store: LoungeStore) {
         lounge = store
+        if tabs.count == 1, tabs[0].isShowingHome, tabs[0].address.isEmpty { markBackingTab(tabs[0]) }
+        store.canClose = { [weak self] in self?.isBackingOnly != true || self?.favoritesHome != nil }
+        store.onUserClose = { [weak self] in self?.closeLounge() }
         store.onNotice = { [weak self] text in self?.browser.notice = text }
         store.reader?.tabRoom = { [weak self] in self?.loungeTabRoom ?? 0 }
         loungeObservation = store.$isOpen.removeDuplicates().sink { [weak self] open in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 if open {
+                    self.leaveFavoritesHome()
                     if self.selectedTab != .browser { self.selectedTab = .browser }
                     if self.isTabOverviewPresented { self.isTabOverviewPresented = false }
                     self.clearAddressFocusRequest()
@@ -551,16 +653,32 @@ public final class AppModel: ObservableObject {
 
     func setLoungePresented(_ presented: Bool) {
         guard let lounge else { return }
+        // 열린 페이지가 없으면 라운지를 걷지 않는다(첫 화면 예약도 그대로 둔다).
+        if !presented && isBackingOnly && favoritesHome == nil { return }
         awaitsFirstBrowserScreen = false
-        if presented { lounge.open() } else if isLoungePresented { lounge.close() }
+        if presented {
+            if isTabOverviewPresented { isTabOverviewPresented = false }
+            leaveFavoritesHome()
+            lounge.open()
+        } else if isLoungePresented {
+            lounge.close()
+        }
+    }
+
+    /// 사용자가 직접 라운지를 닫을 때만 쓴다. 열린 페이지가 없으면 빈 새 탭 하나를 열어 주소줄에 포커스한다.
+    /// 이동에 따른 암묵적 걷기는 `setLoungePresented(false)` 그대로다.
+    func closeLounge() {
+        guard lounge != nil, isLoungePresented else { return }
+        if pageTabs.isEmpty { openExplicitBlankTab() } else { setLoungePresented(false) }
     }
 
     /// 두 번 누르기 단축키: 보던 페이지와 라운지를 번갈아 보인다. 탭·페이지·모아보기 위치는 그대로다.
     func toggleLounge() {
         guard lounge != nil else { return }
         if isLoungePresented {
-            setLoungePresented(false)
-            requestAddressFocus(for: browser, isExplicit: true)
+            let hadPages = !pageTabs.isEmpty
+            closeLounge()
+            if hadPages { requestAddressFocus(for: browser, isExplicit: true) }
         } else {
             setLoungePresented(true)
         }
@@ -575,7 +693,7 @@ public final class AppModel: ObservableObject {
     }
     private var loungeReturnContext: LoungeReturnContext?
 
-    var loungeTabRoom: Int { max(0, Self.maxSessionTabs - tabs.count) }
+    var loungeTabRoom: Int { max(0, Self.maxSessionTabs - pageTabs.count) }
 
     /// 라운지(모아보기·함께 나누기)에서 고른 글: 이 창의 일반 탭으로 고른 순서대로 지금 탭 뒤에 열고 첫 글을 보인다.
     /// 보던 탭은 그대로 두며, 뒤의 탭도 보이지 않는 상태에서 미리 불러와 선택 시 중복 로드하지 않는다.
@@ -599,6 +717,7 @@ public final class AppModel: ObservableObject {
             if !targets.isEmpty { browser.notice = full }
             return
         }
+        let backing = isBackingOnly ? tabs[0] : nil
         let priorTab = browser
         let returnToLounge = priorTab.isShowingHome && !tabs.contains(where: { !$0.isShowingHome })
         loungeReturnContext = LoungeReturnContext(
@@ -611,13 +730,17 @@ public final class AppModel: ObservableObject {
         tabs.insert(contentsOf: added, at: index)
         for tab in added { extensions.tabOpened(tab) }
         selectTab(first.tabID)
+        if let backing { discardBackingTab(backing) }
         for tab in added.dropFirst() { tab.loadForOverviewPreview() }
         if added.count < targets.count { first.notice = full }
     }
 
     /// 지금 페이지를 가리는 화면(탭 모아 보기·라운지)을 걷는다.
-    func dismissPageOverlays() {
+    func dismissPageOverlays(for model: LoginBrowserModel? = nil) {
+        if let model, favoritesHome === model { return }
+        leaveFavoritesHome()
         if isTabOverviewPresented { setTabOverviewPresented(false) }
+        revealBackingTab()
         setLoungePresented(false)
     }
 
@@ -691,6 +814,9 @@ public final class AppModel: ObservableObject {
     /// 쿠키·로그인·비밀번호·북마크 및 백그라운드 다운로드/플래너 작업은 온전히 보존한 채
     /// 다음 실행 시 주소창 포커스를 가진 새 탭 홈 상태로 시작할 수 있도록 초기화한다.
     public func terminateBrowserExecution() {
+        leaveFavoritesHome()
+        // 마지막 브라우저 창을 닫으면 라운지 음악은 곡을 잃지 않고 멈춘다.
+        LoungePpabangPlayerController.shared.pause()
         cancelPendingPopupBurstFocus()
         isTabOverviewPresented = false
         clearAllTabThumbnails()
@@ -711,7 +837,13 @@ public final class AppModel: ObservableObject {
         extensions.tabOpened(freshTab)
         extensions.tabActivated(freshTab, previous: nil)
         self.selectedTab = .browser
-        requestAddressFocus(for: freshTab, isNewTab: true, isExplicit: true)
+        if lounge != nil {
+            markBackingTab(freshTab)
+            clearAddressFocusRequest()
+            setLoungePresented(true)
+        } else {
+            requestAddressFocus(for: freshTab, isNewTab: true, isExplicit: true)
+        }
     }
 
     // MARK: - Browser session (normal quit → next launch)
@@ -1635,6 +1767,9 @@ public final class AppModel: ObservableObject {
     /// "+": a blank tab with the usual start behaviour (built-in home or the user's start page).
     @discardableResult
     func newTab(explicitURL: Bool = false) -> LoginBrowserModel? {
+        leaveFavoritesHome()
+        let backing = isBackingOnly ? tabs[0] : nil
+        revealBackingTab()
         setLoungePresented(false)
         if isTabOverviewPresented {
             isTabOverviewPresented = false
@@ -1651,7 +1786,8 @@ public final class AppModel: ObservableObject {
         tab.activate()
         extensions.tabOpened(tab)
         extensions.tabActivated(tab, previous: previous)
-        requestAddressFocus(for: tab, isNewTab: true)
+        if let backing { discardBackingTab(backing) }
+        requestAddressFocus(for: tab, isNewTab: true, isExplicit: !explicitURL)
         return tab
     }
 
@@ -1695,7 +1831,11 @@ public final class AppModel: ObservableObject {
         // Saved tabs come first, so these addresses open on top of them in either launch order.
         restoreBrowserSessionIfNeeded()
         selectedTab = .browser
-        if !candidates.isEmpty { setLoungePresented(false) }
+        if !candidates.isEmpty {
+            leaveFavoritesHome()
+            revealBackingTab()
+            setLoungePresented(false)
+        }
         for url in candidates {
             let current = browser
             if current.isShowingHome {   // blank/home tab: open() drops its stale home view
@@ -1715,6 +1855,7 @@ public final class AppModel: ObservableObject {
 
     /// Switching only changes which tab is shown: no page, view, candidate list or session is touched.
     func selectTab(_ id: UUID) {
+        leaveFavoritesHome()
         cancelPendingPopupBurstFocus()
         setLoungePresented(false)
         if isTabOverviewPresented {
@@ -1731,8 +1872,9 @@ public final class AppModel: ObservableObject {
     }
 
     /// Closes one tab: its own loading, callbacks and observations stop and its token is invalidated. The shared
-    /// cookie store and the other tabs are untouched. If closing the sole remaining New Tab (blank/home),
-    /// terminates the application. If closing the last tab with a loaded page, resets it to a new tab instead of quitting.
+    /// cookie store and the other tabs are untouched. With a lounge, closing the last tab (page or New Tab) leaves the
+    /// lounge and no tab (only the hidden backing model). Without a lounge (isolated runs) the last page resets to a
+    /// New Tab, and closing the sole New Tab terminates the application.
     func closeTab(_ id: UUID) {
         if id == pendingPopupBurstFirstTabID {
             cancelPendingPopupBurstFocus()
@@ -1746,6 +1888,11 @@ public final class AppModel: ObservableObject {
         }
         guard let index = tabs.firstIndex(where: { $0.tabID == id }) else { return }
         let closing = tabs[index]
+        if lounge != nil && tabs.count == 1 {
+            if !isBackingOnly { replaceLastTabWithBacking() }
+            setLoungePresented(true)
+            return
+        }
         if tabs.count == 1 && closing.isShowingHome {
             closing.teardown()
             NSApplication.shared.terminate(nil)
@@ -1758,11 +1905,7 @@ public final class AppModel: ObservableObject {
             selectedTab = .browser
             closing.showBuiltInHome()
             closing.activate()
-            if finishedBatch?.returnToLounge == true {
-                setLoungePresented(true)
-            } else {
-                requestAddressFocus(for: closing, isNewTab: true)
-            }
+            requestAddressFocus(for: closing, isNewTab: true)
             return
         }
         let wasSelected = id == selectedTabID
@@ -1788,6 +1931,27 @@ public final class AppModel: ObservableObject {
            wasSelected || selectedTabID == batch.priorTabID {
             setLoungePresented(true)
         }
+    }
+
+    private func replaceLastTabWithBacking() {
+        let closing = tabs[0]
+        let backing = LoginBrowserModel()
+        backing.appModel = self
+        backing.skipStartPage = true
+        cancelPendingPopupBurstFocus()
+        clearAllTabThumbnails()
+        tabOpeners.removeAll()
+        loungeReturnContext = nil
+        isTabOverviewPresented = false
+        selectedTab = .browser
+        closing.teardown()
+        tabs = [backing]
+        selectedTabID = backing.tabID
+        markBackingTab(backing)
+        clearAddressFocusRequest()
+        extensions.tabClosed(closing)
+        extensions.tabOpened(backing)
+        extensions.tabActivated(backing, previous: nil)
     }
 
     /// The browser's main window (registered by the window's key monitor). Only this window gets tab-close semantics.
@@ -1882,13 +2046,13 @@ public final class AppModel: ObservableObject {
         switch selectedTab {
         case .browser:
             // 라운지가 보이면 ⌘W 는 뒤의 탭이 아니라 라운지를 닫는다.
-            if isLoungePresented {
-                setLoungePresented(false)
+            if isFavoritesHomeVisible {
+                leaveFavoritesHome()
+                if isBackingOnly { setLoungePresented(true) }
                 return
             }
-            // 하나뿐인 빈 '새 탭'에서는 창을 닫지 않고, 그 탭을 둔 채 같은 창에 라운지를 보인다.
-            if lounge != nil, tabs.count == 1, browser.isShowingHome {
-                setLoungePresented(true)
+            if isLoungePresented {
+                closeLounge()
                 return
             }
             closeTab(selectedTabID)
@@ -2111,7 +2275,7 @@ public final class AppModel: ObservableObject {
             addedJobs.append(newJob)
         }
         guard !addedJobs.isEmpty else { return handledBeegCount }
-        jobs.insert(contentsOf: addedJobs, at: 0)
+        jobs.append(contentsOf: addedJobs)
         selectedJobId = addedJobs.first?.id
         for j in addedJobs {
             jobStoreIsAlternate[j.id] = false
@@ -2152,7 +2316,7 @@ public final class AppModel: ObservableObject {
             newJob.useLoginSession = true
             newJob.loginSite = site
         }
-        jobs.insert(newJob, at: 0)
+        jobs.append(newJob)
         selectedJobId = newJob.id
         jobStoreIsAlternate[newJob.id] = false
         urlInput = ""
@@ -2179,7 +2343,7 @@ public final class AppModel: ObservableObject {
             newJob.retryPageURL = safe
             newJob.browserPageReference = safe
         }
-        jobs.insert(newJob, at: 0)
+        jobs.append(newJob)
         selectedJobId = newJob.id
         jobStoreIsAlternate[newJob.id] = sourceRoute.map { !isPrimaryRoute($0) } ?? false
         if let route = sourceRoute {
@@ -2229,7 +2393,7 @@ public final class AppModel: ObservableObject {
                   let safe = validateSafeRetryPageURL(referer, fromBrowser: false, hasPageProvenance: true) {
             newJob.browserPageReference = safe
         }
-        jobs.insert(newJob, at: 0)
+        jobs.append(newJob)
         selectedJobId = newJob.id
         jobStoreIsAlternate[newJob.id] = sourceRoute.map { !isPrimaryRoute($0) } ?? false
         if let route = sourceRoute {
@@ -3347,7 +3511,8 @@ public final class AppModel: ObservableObject {
         } else {
             total = jobs.count
             let cap = DiagnosticsQueueSnapshot.maxSnapshotRows
-            slice = Array(jobs.prefix(cap))
+            // Newest records first: the list order puts new downloads at the bottom, the cap still keeps the newest.
+            slice = Array(jobs.sorted { $0.createdAt > $1.createdAt }.prefix(cap))
             included = slice.count
             truncated = max(0, total - included)
         }
@@ -4100,7 +4265,7 @@ public final class AppModel: ObservableObject {
         job.filePartFile = partFile
         job.state = .downloading
         job.stateMessage = "파일을 받는 중입니다."
-        jobs.insert(job, at: 0)
+        jobs.append(job)
         fileDownloadCancels[job.id] = cancel
         persistJobs()
         return job.id
@@ -4180,21 +4345,26 @@ public final class AppModel: ObservableObject {
 
     // MARK: - Persistence & Reconciliation
 
-    public func recordCompletedTorrentJob(_ record: JobRecord) {
-        guard !jobs.contains(where: { $0.id == record.id }) else { return }
+    /// False when the history file could not be saved.
+    @discardableResult
+    public func recordCompletedTorrentJob(_ record: JobRecord) -> Bool {
+        guard !jobs.contains(where: { $0.id == record.id }) else { return true }
         jobs.insert(record, at: 0)
-        persistJobs()
+        return persistJobs()
     }
 
-    private func persistJobs() {
+    @discardableResult
+    private func persistJobs() -> Bool {
         do {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try encoder.encode(jobs)
             try data.write(to: storeURL, options: .atomic)
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: storeURL.path)
+            return true
         } catch {
             NSLog("[HttpsDown] job store write failed")
+            return false
         }
     }
 

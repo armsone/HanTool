@@ -109,6 +109,7 @@ public struct CCMBStatusView: View {
         }
         .padding(.horizontal, 16)
         .frame(height: 44)
+        .background(.httCard)
     }
 
     private var isNASUnconfigured: Bool {

@@ -43,7 +43,7 @@ struct BrowserView: View {
     }
 
     var body: some View {
-        BrowserPane(appModel: appModel, model: appModel.browser)
+        BrowserPane(appModel: appModel, model: appModel.displayedBrowser)
             .background(palette.cardColor)
     }
 }
@@ -193,7 +193,7 @@ struct BrowserPane: View {
             return appModel.selectedTab == .saw && ps.workspace.selectedProjectID == ps.projectID && ps.selectedTabID == model.tabID
         }
         let isBrowserContext = appModel.selectedTab == .browser || appModel.selectedTab == .speed || appModel.selectedTab == .pageVideos
-        return isBrowserContext && appModel.browser === model
+        return isBrowserContext && appModel.displayedBrowser === model
     }
 
     private var sessionModeMismatch: Bool {
@@ -314,8 +314,8 @@ struct BrowserPane: View {
                                     if let ps = plannerSession {
                                         ps.newTab(url: url)
                                     } else {
-                                        if appModel.tabs.count >= AppModel.maxTabs {
-                                            appModel.browser.notice = "더 이상 탭을 열 수 없습니다. (최대 \(AppModel.maxTabs)개)"
+                                        if appModel.pageTabs.count >= AppModel.maxTabs {
+                                            model.notice = "더 이상 탭을 열 수 없습니다. (최대 \(AppModel.maxTabs)개)"
                                             return
                                         }
                                         appModel.newTab(explicitURL: true)?.open(validated)
@@ -344,7 +344,8 @@ struct BrowserPane: View {
                         openHana: {
                             appModel.temporaryShowHanaPanel = true
                             appModel.setAIPanelOpen(true)
-                        })
+                        },
+                        appModel: appModel)
                 }
             }
             Divider()
@@ -385,6 +386,7 @@ struct BrowserPane: View {
         }
         .onChange(of: appModel.isLoungePresented) { _, presented in
             guard plannerSession == nil, presented else { return }
+            BrowserScreenshotManager.shared.cancelLiveWidgetPin()
             addressFocused = false
             fieldFocused = false
             pickerHovering = false
@@ -393,6 +395,7 @@ struct BrowserPane: View {
         .onChange(of: appModel.isTabOverviewPresented) { _, presented in
             guard plannerSession == nil else { return }
             if presented {
+                BrowserScreenshotManager.shared.cancelLiveWidgetPin()
                 addressFocused = false
                 fieldFocused = false
                 pickerHovering = false
@@ -477,7 +480,7 @@ struct BrowserPane: View {
     private var navigationGroup: some View {
         HStack(spacing: 3) {
             Button {
-                if plannerSession == nil { appModel.dismissPageOverlays() }
+                if plannerSession == nil { appModel.dismissPageOverlays(for: model) }
                 model.goBack()
             } label: {
                 Image(systemName: "chevron.left")
@@ -489,7 +492,7 @@ struct BrowserPane: View {
             .accessibilityLabel("뒤로 가기")
 
             Button {
-                if plannerSession == nil { appModel.dismissPageOverlays() }
+                if plannerSession == nil { appModel.dismissPageOverlays(for: model) }
                 model.goForward()
             } label: {
                 Image(systemName: "chevron.right")
@@ -501,7 +504,7 @@ struct BrowserPane: View {
             .accessibilityLabel("앞으로 가기")
 
             Button {
-                if plannerSession == nil { appModel.dismissPageOverlays() }
+                if plannerSession == nil { appModel.dismissPageOverlays(for: model) }
                 if model.isLoading { model.stopLoading() } else { model.reload() }
             } label: {
                 Image(systemName: model.isLoading ? "xmark" : "arrow.clockwise")
@@ -513,7 +516,11 @@ struct BrowserPane: View {
             .accessibilityLabel(model.isLoading ? "불러오기 중지" : "새로 고침")
 
             Button {
-                if plannerSession == nil { appModel.dismissPageOverlays() }
+                if plannerSession == nil, appModel.lounge != nil {
+                    appModel.selectFavoritesHome()
+                    return
+                }
+                if plannerSession == nil { appModel.dismissPageOverlays(for: model) }
                 model.goHome()
                 appModel.requestAddressFocus(for: model)
             } label: {
@@ -768,10 +775,10 @@ struct BrowserPane: View {
         case .empty:
             break
         case .open(let text):
-            if plannerSession == nil { appModel.dismissPageOverlays() }
+            if plannerSession == nil { appModel.dismissPageOverlays(for: model) }
             model.open(text)
         case .openURL(let url):
-            if plannerSession == nil { appModel.dismissPageOverlays() }
+            if plannerSession == nil { appModel.dismissPageOverlays(for: model) }
             finishAddressEntry()
             model.open(url.absoluteString)
         case .openAI:
@@ -817,7 +824,7 @@ struct BrowserPane: View {
             finishAddressEntry()
             openExternalHanaWindow()
         case .route(let request):
-            if plannerSession == nil { appModel.dismissPageOverlays() }
+            if plannerSession == nil { appModel.dismissPageOverlays(for: model) }
             finishAddressEntry()
             addressFlow.start(request, owner: model, appModel: appModel)
         case .pickEngine:
@@ -837,7 +844,11 @@ struct BrowserPane: View {
         pickerHovering = false
         switch appModel.startMagnetDownload(rawInput) {
         case .enqueued, .retried, .alreadyActive:
-            if plannerSession == nil { appModel.dismissPageOverlays() }
+            // 다운로드만 시작한다: 열린 페이지가 없을 때 빈 탭을 만들지 않는다.
+            if plannerSession == nil {
+                appModel.setTabOverviewPresented(false)
+                appModel.setLoungePresented(false)
+            }
             finishAddressEntry()
             model.address = model.isShowingHome ? "" : (model.currentURL?.absoluteString ?? "")
             model.notice = nil
@@ -1199,7 +1210,7 @@ struct BrowserPane: View {
         guard let query = pickerQuery,
               let service = searchRecommendations.first(where: { $0.id == serviceID }),
               let url = AddressTemplate.url(service.searchTemplate, query: query) else { return }
-        if plannerSession == nil { appModel.dismissPageOverlays() }
+        if plannerSession == nil { appModel.dismissPageOverlays(for: model) }
         finishAddressEntry()
         model.open(url.absoluteString)
     }
@@ -1375,6 +1386,17 @@ struct BrowserPane: View {
                     Label("전체 페이지 스크롤 캡처", systemImage: "doc.viewfinder")
                 }
                 .disabled(model.isShowingHome || model.webView == nil || screenshotManager.isCapturing)
+
+                if plannerSession == nil && appModel.lounge != nil {
+                    Divider()
+                    Button {
+                        BrowserScreenshotManager.shared.pinLiveWidget(appModel: appModel, model: model)
+                    } label: {
+                        Label("라이브위젯", systemImage: "pin")
+                    }
+                    .disabled(model.isShowingHome || model.webView == nil || screenshotManager.isCapturing
+                              || appModel.isLoungePresented || appModel.isTabOverviewPresented)
+                }
             } label: {
                 Image(systemName: "camera")
                     .frame(width: 22, height: 22)
@@ -1424,7 +1446,8 @@ struct BrowserPane: View {
         Menu {
             Menu {
                 Button {
-                    model.showBuiltInHome()
+                    if plannerSession == nil, appModel.lounge != nil { appModel.selectFavoritesHome() }
+                    else { model.showBuiltInHome() }
                 } label: {
                     Label("시작 화면 열기", systemImage: "house")
                 }
@@ -1451,7 +1474,7 @@ struct BrowserPane: View {
                             Menu(cat.name) {
                                 ForEach(items) { item in
                                     Button(item.title) {
-                                        if plannerSession == nil { appModel.dismissPageOverlays() }
+                                        if plannerSession == nil { appModel.dismissPageOverlays(for: model) }
                                         model.open(item.url)
                                     }
                                 }
@@ -1463,7 +1486,7 @@ struct BrowserPane: View {
                         Menu("미분류") {
                             ForEach(uncategorized) { item in
                                 Button(item.title) {
-                                    if plannerSession == nil { appModel.dismissPageOverlays() }
+                                    if plannerSession == nil { appModel.dismissPageOverlays(for: model) }
                                     model.open(item.url)
                                 }
                             }

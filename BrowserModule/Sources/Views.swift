@@ -2604,6 +2604,11 @@ struct HistoryCardView: View {
                     .font(.caption)
                     .foregroundColor(palette.warnColor)
             }
+            if job.sourceURL.hasPrefix("torrent://") {
+                Text(TorrentUploadCoverage.confirmedText(job.uploadCoverage))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
 
             Divider()
 

@@ -74,12 +74,19 @@ final class LoungeStore: NSObject, ObservableObject, WKHTTPCookieStoreObserver {
     @Published var recommendation: Recommendation?
     @Published var replyDrafts: [String: ReplyDraft] = [:]
     @Published var postEdit: PostEdit?
-    /// 접어 둔 공유 모음(라운지를 닫았다 열어도 유지).
-    @Published var collapsedCollections: Set<String> = []
+    /// 화면에 적용한 공유 모음 접기·순서(서버 확인값에 아직 저장 중인 변경을 얹은 것).
+    @Published private(set) var collectionLayout = LoungeCollectionLayout()
+    /// 서버가 보기 설정을 계정에 저장하는지. 아니면 접기는 이 화면에서만 유지하고 순서는 바꾸지 않는다.
+    @Published private(set) var savesCollectionLayout = false
+    var collapsedCollections: Set<String> { Set(collectionLayout.collapsed) }
     /// 왼쪽 모아보기 화면(앱이 붙인다). 계정이 바뀌면 비운다.
     var reader: LoungeReaderHost?
     /// 라운지가 닫혀 있을 때도 공개·실패를 알려 준다.
     var onNotice: ((String) -> Void)?
+    /// false: 돌아갈 페이지가 없어 라운지를 닫지 않는다.
+    var canClose: () -> Bool = { true }
+    /// 사용자의 닫기 동작(머리글 버튼·Esc). 돌아갈 페이지가 없을 때의 처리는 앱이 정한다.
+    var onUserClose: (() -> Void)?
 
     let origin: LoungeOrigin
     let shelf: LoungeShelf
@@ -99,6 +106,14 @@ final class LoungeStore: NSObject, ObservableObject, WKHTTPCookieStoreObserver {
     private var expiryTask: Task<Void, Never>?
     /// 직접 올리기가 성공한 횟수. 그보다 먼저 요청한 목록으로는 공유 분류를 맞추지 않는다.
     private var shareWrites = 0
+    /// 서버가 마지막으로 확인해 준 보기 설정.
+    private var confirmedLayout = LoungeCollectionLayout()
+    /// 아직 저장하지 못한 변경.
+    private var pendingCollapsed: [String]?
+    private var pendingOrder: [String]?
+    private var isSavingLayout = false
+    /// 보기 설정을 바꾸거나 저장이 끝날 때마다 늘린다. 그 전에 요청한 목록의 설정은 적용하지 않는다.
+    private var layoutRevision = 0
     /// 점검에서만 바꾼다.
     var clock: () -> ContinuousClock.Instant = { ContinuousClock.now }
     private var observers: Set<AnyCancellable> = []
@@ -203,6 +218,7 @@ final class LoungeStore: NSObject, ObservableObject, WKHTTPCookieStoreObserver {
     }
 
     func close() {
+        guard canClose() else { return }
         isOpen = false
         isExpanded = false
     }
@@ -296,7 +312,12 @@ final class LoungeStore: NSObject, ObservableObject, WKHTTPCookieStoreObserver {
         weatherMessage = ""
         notice = nil
         shelfProblem = nil
-        collapsedCollections = []
+        collectionLayout = LoungeCollectionLayout()
+        confirmedLayout = LoungeCollectionLayout()
+        savesCollectionLayout = false
+        pendingCollapsed = nil
+        pendingOrder = nil
+        isSavingLayout = false
         pendingIDs = [:]
         sending = []
         isLocating = false
@@ -311,6 +332,7 @@ final class LoungeStore: NSObject, ObservableObject, WKHTTPCookieStoreObserver {
             // 보내기 전 시각을 기준으로 삼아, 늦은 응답 때문에 기한이 뒤로 밀리지 않게 한다.
             let asked = clock()
             let writes = shareWrites
+            let revision = layoutRevision
             let response = await transport.send(.feed, expected: account.key)
             guard mine == epoch else { return }
             switch response {
@@ -327,6 +349,7 @@ final class LoungeStore: NSObject, ObservableObject, WKHTTPCookieStoreObserver {
                     }
                 }
                 deadlines = next
+                adoptLayout(feed.collectionLayout, requestedAt: revision)
                 let merged = LoungeThread.merged(feed).filter { !isExpired($0.ref) }
                 if merged != threads { threads = merged }
                 scheduleExpiry()
@@ -346,6 +369,92 @@ final class LoungeStore: NSObject, ObservableObject, WKHTTPCookieStoreObserver {
             }
             return
         }
+    }
+
+    // MARK: - 공유 모음 보기 설정
+
+    /// 저장 중이거나 요청한 뒤에 설정이 바뀌었으면 늦은 값이므로 버린다.
+    private func adoptLayout(_ layout: LoungeCollectionLayout?, requestedAt revision: Int) {
+        guard revision == layoutRevision, !isSavingLayout, pendingCollapsed == nil, pendingOrder == nil else { return }
+        savesCollectionLayout = layout != nil
+        guard let layout else { return }
+        confirmedLayout = layout
+        if collectionLayout != layout { collectionLayout = layout }
+    }
+
+    func setCollection(_ ref: String, collapsed: Bool) {
+        guard session == .signedIn, account != nil, collapsedCollections.contains(ref) != collapsed else { return }
+        var next = collectionLayout.collapsed.filter { $0 != ref }
+        if collapsed { next.append(ref) }
+        next = LoungeCollectionLayout.bounded(next, keeping: Set(threads.map(\.ref)))
+        collectionLayout.collapsed = next
+        guard savesCollectionLayout else { return }
+        pendingCollapsed = next
+        queueLayoutSave()
+    }
+
+    /// `visible` 은 지금 화면의 모음 순서. 위는 -1, 아래는 1.
+    func moveCollection(_ ref: String, by offset: Int, visible: [String]) {
+        guard session == .signedIn, account != nil, savesCollectionLayout,
+              let next = collectionLayout.moving(ref, by: offset, visible: visible) else { return }
+        collectionLayout.order = next
+        pendingOrder = next
+        queueLayoutSave()
+    }
+
+    private func queueLayoutSave() {
+        layoutRevision += 1
+        Task { await saveLayout() }
+    }
+
+    /// 한 번에 하나만 보내 순서를 지킨다. 보내는 동안 쌓인 변경은 마지막 값만 이어 보낸다.
+    private func saveLayout() async {
+        guard !isSavingLayout, let account else { return }
+        let mine = epoch
+        isSavingLayout = true
+        while pendingCollapsed != nil || pendingOrder != nil {
+            let collapsed = pendingCollapsed
+            let order = pendingOrder
+            var payload: [String: Any] = [:]
+            if let collapsed { payload["collapsed"] = collapsed }
+            if let order { payload["order"] = order }
+            var response = LoungeResponse.unavailable
+            if let body = try? JSONSerialization.data(withJSONObject: payload) {
+                response = await transport.send(.layout(body), expected: account.key)
+            }
+            // 계정이 바뀌었으면 새 계정의 상태를 건드리지 않는다.
+            guard mine == epoch else { return }
+            layoutRevision += 1
+            guard case .ok(_, let data) = response,
+                  let reply = try? JSONDecoder().decode(LoungeLayoutReply.self, from: data) else {
+                await discardLayoutChanges(response)
+                return
+            }
+            confirmedLayout = reply.collectionLayout
+            if pendingCollapsed == collapsed { pendingCollapsed = nil }
+            if pendingOrder == order { pendingOrder = nil }
+            collectionLayout = LoungeCollectionLayout(collapsed: pendingCollapsed ?? confirmedLayout.collapsed,
+                                                      order: pendingOrder ?? confirmedLayout.order)
+        }
+        isSavingLayout = false
+    }
+
+    /// 저장에 실패하면 나중에 낡은 값을 다시 보내지 않도록 버리고, 서버 값을 다시 받는다.
+    private func discardLayoutChanges(_ response: LoungeResponse) async {
+        pendingCollapsed = nil
+        pendingOrder = nil
+        isSavingLayout = false
+        collectionLayout = confirmedLayout
+        if case .signedOut = response {
+            _ = adopt(response)
+            return
+        }
+        let mine = epoch
+        await refresh()
+        guard mine == epoch else { return }
+        let message: String
+        if case .rejected(_, let reason) = response { message = reason } else { message = "서버의 응답을 확인하지 못했습니다." }
+        warn("모음의 접기·순서를 저장하지 못했을 수 있습니다. \(message) 화면을 확인한 뒤 다시 눌러 주세요.")
     }
 
     // MARK: - 공유 기간
@@ -672,10 +781,6 @@ final class LoungeStore: NSObject, ObservableObject, WKHTTPCookieStoreObserver {
 
     // MARK: 내 한마디
 
-    var myPostCount: Int { threads.filter { $0.mine && $0.kind != .collection }.count }
-    /// 한도에 닿으면 새로 쓰지 않고 내 글을 고친다.
-    var canAddPost: Bool { myPostCount < LoungeLinkPolicy.maxPostsPerAccount }
-
     func beginEdit(_ thread: LoungeThread) {
         guard thread.mine, thread.kind != .collection, !sending.contains("draft") else { return }
         if postEdit?.id != thread.itemID {
@@ -719,7 +824,7 @@ final class LoungeStore: NSObject, ObservableObject, WKHTTPCookieStoreObserver {
 
     @discardableResult
     func submitDraft() async -> Bool {
-        guard let account, community == .ready, canAddPost, !sending.contains("draft") else { return false }
+        guard let account, community == .ready, !sending.contains("draft") else { return false }
         let current = draft
         let request: LoungeRequest
         do {

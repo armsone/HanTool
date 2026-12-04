@@ -416,10 +416,7 @@ private struct OpaqueCover: ViewModifier {
     func body(content: Content) -> some View {
         content
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .background {
-                Color(nsColor: .windowBackgroundColor)
-                    .overlay(background)
-            }
+            .background(background)
     }
 }
 
@@ -441,7 +438,8 @@ private struct MacManagementPane: View {
                 Spacer()
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 8)
+            .frame(height: 44)
+            .background(.httCard)
             Divider()
             if store.section == .macManagement {
                 DetailView(model: integration.model)

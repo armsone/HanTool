@@ -112,6 +112,12 @@ public final class UnifiedBrowserManager {
         HTDHostExport.shared.showTool(toolID)
     }
 
+    /// 메뉴의 닫기: 브라우저 창에 라운지가 보이면 라운지를 닫고 true.
+    public func closeLoungeIfShown(in window: NSWindow) -> Bool {
+        guard ensureReady() else { return false }
+        return HTDHostExport.shared.closeLoungeIfShown(in: window)
+    }
+
     /// 실제 보이는 비서 패널을 닫고 주소줄 포커스로 복귀한다.
     @discardableResult
     public func closeAssistantIfVisible(requireActiveWindow: Bool = true) -> Bool {

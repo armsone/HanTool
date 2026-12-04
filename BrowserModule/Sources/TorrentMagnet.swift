@@ -46,6 +46,7 @@ public struct TorrentMagnetError: LocalizedError, Equatable {
 }
 
 public enum TorrentMagnet {
+    public static let maxRawMagnetLength = 16 * 1024
     public static let maxMagnetLength = 8192
     public static let maxQueryParameters = 128
     public static let maxTrackers = 64
@@ -114,15 +115,15 @@ public enum TorrentMagnet {
     }
 
     /// Strictly validates and normalizes v1 (`btih`), v2 (`btmh:1220...`), and hybrid BitTorrent magnet URIs.
-    /// Rejects non-magnet schemes, fragments, control chars, encoded key/URN tricks, unsupported multihash tags/lengths,
-    /// conflicting infohashes, and ignores/strips `ws`/`as`/`xs`/`x.pe` and unknown parameters.
+    /// Rejects non-magnet schemes, fragments, control chars, encoded keys, unsupported multihash tags/lengths,
+    /// invalid `xt` percent-encoding (decoded exactly once, ASCII alphanumerics and ':' only), conflicting infohashes, and ignores/strips `ws`/`as`/`xs`/`x.pe` and unknown parameters.
     public static func parse(_ raw: String) -> Result<ValidatedMagnetURI, TorrentMagnetError> {
+        guard raw.utf8.count <= maxRawMagnetLength else {
+            return .failure(TorrentMagnetError("마그넷 주소가 너무 깁니다 (입력 최대 16KB)."))
+        }
         let trimmed = normalizeMagnetCandidate(raw)
         guard !trimmed.isEmpty else {
             return .failure(TorrentMagnetError("마그넷 주소가 비어 있습니다."))
-        }
-        guard trimmed.utf8.count <= maxMagnetLength else {
-            return .failure(TorrentMagnetError("마그넷 주소가 너무 깁니다 (최대 8KB)."))
         }
         for scalar in trimmed.unicodeScalars {
             if scalar.value < 0x20 || scalar.value == 0x7F {
@@ -173,12 +174,12 @@ public enum TorrentMagnet {
             let key = rawKey.lowercased()
 
             if isNumberedKey(key, base: "xt") {
-                if rawVal.contains("%") {
-                    return .failure(TorrentMagnetError("마그넷 정보 해시(xt)에 인코딩된 문자를 사용할 수 없습니다."))
+                guard let xtValue = decodeXTValue(rawVal) else {
+                    return .failure(TorrentMagnetError("마그넷 정보 해시(xt)의 인코딩이 올바르지 않습니다."))
                 }
-                let lowerVal = rawVal.lowercased()
+                let lowerVal = xtValue.lowercased()
                 if lowerVal.hasPrefix("urn:btih:") {
-                    let hashToken = String(rawVal.dropFirst(9))
+                    let hashToken = String(xtValue.dropFirst(9))
                     guard let hex40 = normalizeBTIH(hashToken) else {
                         return .failure(TorrentMagnetError("btih 해시는 40자리 16진수(HEX) 또는 32자리 Base32여야 합니다."))
                     }
@@ -187,7 +188,7 @@ public enum TorrentMagnet {
                     }
                     normalizedV1Hex = hex40
                 } else if lowerVal.hasPrefix("urn:btmh:") {
-                    let hashToken = String(rawVal.dropFirst(9))
+                    let hashToken = String(xtValue.dropFirst(9))
                     guard let hex64 = normalizeBTMH(hashToken) else {
                         return .failure(TorrentMagnetError("btmh 해시는 1220 접두사와 64자리 16진수 SHA-256(총 68자)이어야 합니다."))
                     }
@@ -366,6 +367,43 @@ public enum TorrentMagnet {
         guard key.hasPrefix(prefix) else { return false }
         let suffix = key.dropFirst(prefix.count)
         return !suffix.isEmpty && suffix.utf8.allSatisfy { $0 >= 48 && $0 <= 57 }
+    }
+
+    /// Percent-decodes an `xt` value exactly once. An encoded value may only yield ASCII alphanumerics and ':',
+    /// so delimiters, controls, whitespace, path separators and a second layer of encoding ('%') are all rejected.
+    /// Values without '%' are returned unchanged for the URN/hash validation that follows.
+    private static func decodeXTValue(_ raw: String) -> String? {
+        guard raw.utf8.contains(UInt8(ascii: "%")) else { return raw }
+        func hexValue(_ b: UInt8) -> UInt8? {
+            switch b {
+            case 48...57: return b - 48
+            case 65...70: return b - 55
+            case 97...102: return b - 87
+            default: return nil
+            }
+        }
+        let bytes = Array(raw.utf8)
+        var out = ""
+        var i = 0
+        while i < bytes.count {
+            var byte = bytes[i]
+            if byte == UInt8(ascii: "%") {
+                guard i + 2 < bytes.count,
+                      let high = hexValue(bytes[i + 1]),
+                      let low = hexValue(bytes[i + 2]) else { return nil }
+                byte = high << 4 | low
+                i += 3
+            } else {
+                i += 1
+            }
+            switch byte {
+            case 48...58, 65...90, 97...122: // '0'...'9' and ':', 'A'...'Z', 'a'...'z'
+                out.unicodeScalars.append(UnicodeScalar(byte))
+            default:
+                return nil
+            }
+        }
+        return out
     }
 
     private static func decodeBase32(_ bytes: [UInt8]) -> [UInt8]? {

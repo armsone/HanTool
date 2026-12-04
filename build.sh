@@ -261,10 +261,16 @@ if ! command -v "$GO_CMD" >/dev/null 2>&1; then
   echo "오류: Go 툴체인을 찾을 수 없습니다 ($GO_CMD). Go 1.26.0 이상이 필요합니다." >&2
   exit 1
 fi
-(
-  cd "$TORRENT_ENGINE_DIR"
-  CGO_ENABLED=0 "$GO_CMD" build -trimpath -ldflags="-s -w" -o "$APP_BUNDLE/Contents/Helpers/HTTTorrentHelper" .
-)
+CGO_ENABLED=0 GO_BINARY="$GO_CMD" bash "$TORRENT_ENGINE_DIR/go-with-partial-receipts.sh" build -trimpath -ldflags="-s -w" -o "$APP_BUNDLE/Contents/Helpers/HTTTorrentHelper" .
+OVERLAY_ARCHIVE="$ROOT_DIR/Vendor/VolunteerOverlay/HanToolOverlay-$(uname -m).tar.gz"
+if [ "$(uname -m)" = arm64 ] && [ ! -s "$OVERLAY_ARCHIVE" ]; then
+  echo "오류: 공개 중계 구성요소가 없습니다. BrowserModule/VolunteerOverlay/README.md에 따라 빌드하세요." >&2
+  exit 1
+fi
+if [ -f "$OVERLAY_ARCHIVE" ]; then
+  tar -xzf "$OVERLAY_ARCHIVE" -C "$APP_BUNDLE/Contents/Resources"
+  ditto "$ROOT_DIR/BrowserModule/VolunteerOverlay/Notices" "$APP_BUNDLE/Contents/Resources/Licenses/VolunteerOverlay"
+fi
 # 토렌트 라이브러리 라이선스 복사
 if [ -d "$APP_BUNDLE/Contents/Resources" ]; then
   mkdir -p "$APP_BUNDLE/Contents/Resources/Licenses"
@@ -277,6 +283,10 @@ if [ -d "$APP_BUNDLE/Contents/Resources" ]; then
     exit 1
   fi
   cp "$TORRENT_MOD_DIR/LICENSE" "$APP_BUNDLE/Contents/Resources/Licenses/torrent-LICENSE.txt"
+  for dependency in golang.zx2c4.com/wireguard gvisor.dev/gvisor; do
+    dependency_dir="$(cd "$TORRENT_ENGINE_DIR" && "$GO_CMD" list -m -f '{{.Dir}}' "$dependency")"
+    cp "$dependency_dir/LICENSE" "$APP_BUNDLE/Contents/Resources/Licenses/${dependency##*/}-LICENSE.txt"
+  done
 fi
 
 echo "==> 브라우저 확장 파일 준비 (버전 $APP_VERSION)"
@@ -365,6 +375,10 @@ stage_extension "$SAFARI_APPEX/Contents/Resources" "$BROWSER_DIR/safari/manifest
 echo "==> 리소스/Info.plist/프레임워크 복사"
 cp "$ROOT_DIR/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 cp "$ROOT_DIR/Resources/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+# Endpoint metadata is included only in operator-authorized distributions and sealed by app signing.
+if [ -f "$ROOT_DIR/Resources/HanToolRelay.json" ]; then
+  cp "$ROOT_DIR/Resources/HanToolRelay.json" "$APP_BUNDLE/Contents/Resources/HanToolRelay.json"
+fi
 # 외부 AI(AIBI 0.5.3) 공통 런타임과 제공사 레지스트리 — 메일 번역기 원본과 같은 파일
 # 원화 환산 공용 파서(메일 서식 보기의 격리된 WKWebView 스크립트가 읽는 번들 파일 — 브라우저 확장과 같은 fx.js)
 cp "$BROWSER_DIR/shared/fx.js" "$APP_BUNDLE/Contents/Resources/fx.js"
@@ -379,6 +393,11 @@ fi
 if [ -f "$ROOT_DIR/Resources/GeminiLogo.png" ]; then
   cp "$ROOT_DIR/Resources/GeminiLogo.png" "$APP_BUNDLE/Contents/Resources/GeminiLogo.png"
 fi
+# InputMate 수동 변환용 발음 사전과 고지(앱 Resources에만, 브라우저 확장에는 넣지 않는다).
+HANEUL_DIR="$ROOT_DIR/ThirdParty/HaneulKeyboard"
+cp "$HANEUL_DIR/phonetic_dictionary.json" "$APP_BUNDLE/Contents/Resources/phonetic_dictionary.json"
+mkdir -p "$APP_BUNDLE/Contents/Resources/Licenses/HaneulKeyboard"
+cp "$HANEUL_DIR/LICENSE" "$HANEUL_DIR/NOTICE" "$HANEUL_DIR/ACKNOWLEDGEMENTS.md" "$HANEUL_DIR/HaneulKeyboard-MIT-legacy.txt" "$APP_BUNDLE/Contents/Resources/Licenses/HaneulKeyboard/"
 ditto "$SPARKLE_DIR/Sparkle.framework" "$APP_BUNDLE/Contents/Frameworks/Sparkle.framework"
 
 # 브라우저 엔진 런타임 및 에셋 복사
@@ -443,6 +462,13 @@ codesign "${SIGN_ARGS[@]}" "$FW"
 echo "==> 브라우저 도우미·토렌트 도우미·Safari 확장 서명"
 # 도우미: 권한 없음(hardened runtime). 앱 엔진은 이 식별자 + 같은 팀 서명만 연결을 받는다.
 codesign "${SIGN_ARGS[@]}" --identifier "$HELPER_ID" "$APP_BUNDLE/Contents/Helpers/SMTBrowserHost"
+OVERLAY_RUNTIME="$APP_BUNDLE/Contents/Resources/HanToolOverlay"
+if [ -d "$OVERLAY_RUNTIME" ]; then
+  while IFS= read -r -d '' binary; do
+    codesign "${SIGN_ARGS[@]}" "$binary"
+  done < <(find "$OVERLAY_RUNTIME" -type f \( -name '*.so' -o -name '*.dylib' \) -print0)
+  codesign "${SIGN_ARGS[@]}" --identifier "com.local.screentranslator.volunteer-overlay" "$OVERLAY_RUNTIME/HanToolOverlay"
+fi
 TORRENT_HELPER_ID="com.local.screentranslator.torrent-helper"
 if [ -f "$APP_BUNDLE/Contents/Helpers/HTTTorrentHelper" ]; then
   codesign "${SIGN_ARGS[@]}" --identifier "$TORRENT_HELPER_ID" "$APP_BUNDLE/Contents/Helpers/HTTTorrentHelper"

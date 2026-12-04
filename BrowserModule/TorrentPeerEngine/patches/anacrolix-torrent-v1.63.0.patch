@@ -1,0 +1,212 @@
+--- a/torrent.go
++++ b/torrent.go
+@@ -16,8 +16,8 @@
+ 	"net/netip"
+ 	"net/url"
+ 	"slices"
++	"strings"
+ 	stdsync "sync"
+-	"strings"
+ 	"text/tabwriter"
+ 	"time"
+ 	"unique"
+@@ -191,7 +191,8 @@
+ 	// Last active PeerConn request for each chunk.
+ 	requestState map[RequestIndex]requestState
+ 	// Chunks we've written to since the corresponding piece was last checked.
+-	dirtyChunks typedRoaring.Bitmap[RequestIndex]
++	dirtyChunks           typedRoaring.Bitmap[RequestIndex]
++	restoredPartialPieces map[pieceIndex]struct{}
+ 
+ 	pex pexState
+ 
+@@ -2806,6 +2807,15 @@
+ 		s.check = pieceCheckIdle
+ 		t.deferPublishPieceStateChange(piece)
+ 	}()
++
++	// A restored prefix has no live peer attribution. A later hash mismatch must
++	// re-request the entire piece without assigning that prefix to this session's peer.
++	if _, ok := t.restoredPartialPieces[piece]; ok {
++		delete(t.restoredPartialPieces, piece)
++		if !passed {
++			t.clearPieceTouchers(piece)
++		}
++	}
+ 
+ 	if passed {
+ 		t.incrementPiecesDirtiedStats(p, (*ConnStats).incrementPiecesDirtiedGood)
+--- /dev/null
++++ b/partial_receipts.go
+@@ -0,0 +1,89 @@
++package torrent
++
++import (
++	"crypto/sha256"
++	"slices"
++)
++
++// PartialReceipt is a hint for a completed write, never a verified torrent piece.
++type PartialReceipt = struct {
++	Piece, Begin, Length int
++	Digest               [32]byte
++}
++
++const maxPartialReceipts = 256
++
++func (t *Torrent) partialReceiptsEnabled() bool {
++	return !t.closed.IsSet() && t.dataDownloadDisallowed.IsSet() && t.info != nil && t.info.HasV1() && !t.info.HasV2() && t.chunkSize == 16384
++}
++func (t *Torrent) partialStateOK(i int) bool {
++	p := t.piece(i)
++	return p.pendingWritesCount() == 0 && !t._completedPieces.Contains(i) && !p.queuedForHash() && p.state().check == pieceCheckIdle && !p.allChunksDirty()
++}
++
++// Called only on graceful pause. The lock excludes new receives; pieces with in-flight disk
++// writes are skipped as a unit. A failed write is re-pended under this same lock.
++func (t *Torrent) SnapshotPartialReceipts() []PartialReceipt {
++	t.cl.lock()
++	defer t.cl.unlock()
++	if !t.partialReceiptsEnabled() {
++		return nil
++	}
++	var out []PartialReceipt
++	scanned := 0
++	reads := 0
++	t.dirtyChunks.Iterate(func(r RequestIndex) bool {
++		scanned++
++		if scanned > 1024 {
++			return false
++		}
++		q := t.requestIndexToRequest(r)
++		i := int(q.Index)
++		if !t.partialStateOK(i) {
++			return true
++		}
++		if reads >= maxPartialReceipts {
++			return false
++		}
++		reads++
++		out = append(out, PartialReceipt{Piece: i, Begin: int(q.Begin), Length: int(q.Length)})
++
++		return len(out) < maxPartialReceipts
++	})
++	return out
++}
++
++// The caller first verifies existing full pieces, with downloading disallowed. Failed or
++// absent receipts leave chunks requestable. A piece is never marked complete here.
++func (t *Torrent) RestorePartialReceipts(records []PartialReceipt) int {
++	t.cl.lock()
++	defer t.cl.unlock()
++	if !t.partialReceiptsEnabled() || len(records) > maxPartialReceipts {
++		return 0
++	}
++	buf := make([]byte, 16384)
++	zeros := make([]byte, 16384)
++	count := 0
++	for _, r := range records {
++		if r.Piece < 0 || r.Piece >= len(t.pieces) || r.Begin < 0 || r.Begin%16384 != 0 || r.Length <= 0 || r.Length > len(buf) || !t.partialStateOK(r.Piece) {
++			continue
++		}
++		p := t.piece(r.Piece)
++		chunk := chunkIndexType(r.Begin / 16384)
++		if r.Begin >= int(p.length()) || int(p.chunkIndexSpec(chunk).Length) != r.Length || p.chunkIndexDirty(chunk) || p.numDirtyChunks()+1 >= p.numChunks() {
++			continue
++		}
++		dst := buf[:r.Length]
++		n, e := p.Storage().ReadAt(dst, int64(r.Begin))
++		if e != nil || n != len(dst) || slices.Equal(dst, zeros[:n]) || sha256.Sum256(dst) != r.Digest {
++			continue
++		}
++		if t.restoredPartialPieces == nil {
++			t.restoredPartialPieces = make(map[pieceIndex]struct{})
++		}
++		t.restoredPartialPieces[r.Piece] = struct{}{}
++		p.unpendChunkIndex(chunk)
++		count++
++	}
++	return count
++}
+--- a/torrent.go
++++ b/torrent.go
+@@ -138,6 +138,7 @@
+ 	// Active peer connections, running message stream loops. TODO: Make this open (not-closed)
+ 	// connections only.
+ 	conns               map[*PeerConn]struct{}
++	activeDHTLookups    int
+ 	maxEstablishedConns int
+ 	// Set of addrs to which we're attempting to connect. Connections are
+ 	// half-open until all handshakes are completed.
+@@ -2481,13 +2482,22 @@
+ 	eg, ctx := errgroup.WithContext(ctx)
+ 	for _, ih := range ihs {
+ 		var ann DhtAnnounce
++		t.cl.lock()
++		t.activeDHTLookups++
++		t.cl.unlock()
++		doneLookup := func() {
++			t.cl.lock()
++			t.activeDHTLookups--
++			t.cl.unlock()
++		}
+ 		ann, err = s.Announce(ih, t.cl.incomingPeerPort(), true)
+ 		if err != nil {
++			doneLookup()
+ 			stop()
+ 			return
+ 		}
+ 		eg.Go(func() error {
+-			return t.dhtAnnounceConsumer(ctx, ann)
++			return t.dhtAnnounceConsumer(ctx, ann, doneLookup)
+ 		})
+ 	}
+ 	_done := make(chan struct{})
+@@ -2505,6 +2515,7 @@
+ func (t *Torrent) dhtAnnounceConsumer(
+ 	ctx context.Context,
+ 	ps DhtAnnounce,
++	doneLookup func(),
+ ) (
+ 	err error,
+ ) {
+@@ -2512,6 +2523,7 @@
+ 	done := make(chan struct{})
+ 	go func() {
+ 		defer close(done)
++		defer doneLookup()
+ 		t.consumeDhtAnnouncePeers(ps.Peers())
+ 	}()
+ 	select {
+@@ -2579,7 +2591,31 @@
+ 				time.Sleep(5 * time.Minute)
+ 			}
+ 		}()
++	}
++}
++
++// RetryIdleSuppliers checks discovery, connection ownership and useful bytes under the
++// client lock. The callback may only inspect its own in-memory history.
++func (t *Torrent) RetryIdleSuppliers(choose func(map[string]bool, int) []PeerInfo) int {
++	t.cl.lock()
++	defer t.cl.unlock()
++	room := t.maxEstablishedConns - len(t.conns)
++	if room <= 0 || len(t.conns) == 0 || t.isPrivate() || t.closed.IsSet() || t.activeDHTLookups > 0 || len(t.halfOpen) != 0 || t.peers.Len() != 0 {
++		return 0
++	}
++	for hash := range t.iterShortInfohashes() {
++		if state, ok := t.cl.regularTrackerAnnounceDispatcher.infohashAnnouncing.Get(hash); ok && state.count != 0 {
++			return 0
++		}
++	}
++	connected := make(map[string]bool, len(t.conns))
++	for c := range t.conns {
++		if c._stats.BytesReadUsefulData.Int64() != 0 {
++			return 0
++		}
++		connected[c.RemoteAddr.String()] = true
+ 	}
++	return t.addPeers(choose(connected, min(3, room)))
+ }
+ 
+ func (t *Torrent) addPeers(peers []PeerInfo) (added int) {

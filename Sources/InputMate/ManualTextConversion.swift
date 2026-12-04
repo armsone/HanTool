@@ -130,6 +130,30 @@ enum ManualTextConversion {
         "고양이": "cat"
     ]
 
+    // HaneulKeyboard 발음 사전(ThirdParty/HaneulKeyboard). 수동 변환에서 처음 필요할 때 한 번만 읽는다.
+    private static let phoneticDictionary: [String: String] = {
+        guard let url = Bundle.main.url(forResource: "phonetic_dictionary", withExtension: "json"),
+              let data = try? Data(contentsOf: url) else { return [:] }
+        return parsePhoneticDictionary(data)
+    }()
+
+    /// schemaVersion 1만 받는다. 파일이 손상되면 빈 사전, 잘못된 항목은 건너뛰고, 중복 표기는 첫 항목을 쓴다.
+    static func parsePhoneticDictionary(_ data: Data) -> [String: String] {
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              root["schemaVersion"] as? Int == 1,
+              let entries = root["entries"] as? [Any] else { return [:] }
+        var result: [String: String] = [:]
+        for case let entry as [String: Any] in entries {
+            guard let hangul = entry["hangul"] as? String, !hangul.isEmpty,
+                  let english = entry["english"] as? String,
+                  !english.trimmingCharacters(in: .whitespaces).isEmpty,
+                  english.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil,
+                  result[hangul] == nil else { continue }
+            result[hangul] = english
+        }
+        return result
+    }
+
     // 한국 주요 성씨 (단성 80여 개)
     private static let singleSurnames: Set<String> = [
         "김", "이", "박", "최", "정", "강", "조", "윤", "장", "임",
@@ -175,17 +199,22 @@ enum ManualTextConversion {
             return .synchronous(translated)
         }
 
-        // 4. 인명 보수적 판별: 성씨+이름 구조이며 일반 어휘가 아닐 때 발음 기반 로마자 표기
+        // 4. 번들 발음 사전(레스토랑 -> restaurant, 색보정 -> color grading). 정확히 같은 표기만 인정한다.
+        if let english = phoneticDictionary[word] {
+            return .synchronous(english)
+        }
+
+        // 5. 인명 보수적 판별: 성씨+이름 구조이며 일반 어휘가 아닐 때 발음 기반 로마자 표기
         if let romanizedName = conservativeRomanizedName(for: word) {
             return .synchronous(romanizedName)
         }
 
-        // 5. 분리된 한글 자모가 포함된 경우(자모 단독 또는 음절+자모 혼합): 영문 자판 오타 복원 (ㅜㅑㅔㅔㅐㅜ -> nippon)
+        // 6. 분리된 한글 자모가 포함된 경우(자모 단독 또는 음절+자모 혼합): 영문 자판 오타 복원 (ㅜㅑㅔㅔㅐㅜ -> nippon)
         if hasDetachedHangulJamo(word), let qwerty = DubeolsikComposer.qwerty(fromHangul: word) {
             return .synchronous(qwerty)
         }
 
-        // 6. 그 외 완전한 한글 어휘: 시스템 온디바이스 번역 요청
+        // 7. 그 외 완전한 한글 어휘: 시스템 온디바이스 번역 요청
         if isAllHangulSyllables(word) {
             #if canImport(Translation)
             if #available(macOS 26.0, *) {

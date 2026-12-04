@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -23,6 +24,7 @@ import (
 )
 
 const (
+	maxRawMagnetBytes       = 16 * 1024
 	maxMagnetBytes          = 8192
 	maxMagnetQueryParams    = 128
 	maxMagnetTrackers       = 64
@@ -58,7 +60,7 @@ func readPrivateMagnetFile(path string) (string, error) {
 	defer f.Close()
 
 	fi, err := f.Stat()
-	if err != nil || !fi.Mode().IsRegular() || fi.Size() <= 0 || fi.Size() > maxMagnetBytes {
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() <= 0 || fi.Size() > maxRawMagnetBytes {
 		return "", fmt.Errorf("마그넷 입력 파일 크기가 올바르지 않습니다")
 	}
 	if sysSt, ok := fi.Sys().(*syscall.Stat_t); ok {
@@ -105,6 +107,28 @@ func isNumberedMagnetKey(key, base string) bool {
 		}
 	}
 	return true
+}
+
+// decodeMagnetXTValue percent-decodes an xt value exactly once. An encoded value may only yield
+// ASCII alphanumerics and ':', so delimiters, controls, whitespace, path separators and a second
+// layer of encoding ('%') are all rejected. Values without '%' are returned unchanged.
+func decodeMagnetXTValue(raw string) (string, bool) {
+	if !strings.Contains(raw, "%") {
+		return raw, true
+	}
+	// PathUnescape rejects malformed escapes and, unlike QueryUnescape, leaves '+' alone.
+	decoded, err := url.PathUnescape(raw)
+	if err != nil {
+		return "", false
+	}
+	for i := 0; i < len(decoded); i++ {
+		b := decoded[i]
+		ok := (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == ':'
+		if !ok {
+			return "", false
+		}
+	}
+	return decoded, true
 }
 
 func decodeBTIH(token string) ([20]byte, string, error) {
@@ -201,8 +225,8 @@ func parseAndNormalizeMagnet(raw string) (validatedMagnet, error) {
 	if trimmed == "" {
 		return validatedMagnet{}, fmt.Errorf("마그넷 주소가 비어 있습니다")
 	}
-	if len(trimmed) > maxMagnetBytes {
-		return validatedMagnet{}, fmt.Errorf("마그넷 주소가 허용 크기(8KB)를 초과합니다")
+	if len(raw) > maxRawMagnetBytes {
+		return validatedMagnet{}, fmt.Errorf("마그넷 주소가 허용 입력 크기(16KB)를 초과합니다")
 	}
 	for _, r := range trimmed {
 		if r < 0x20 || r == 0x7F {
@@ -251,12 +275,13 @@ func parseAndNormalizeMagnet(raw string) (validatedMagnet, error) {
 
 		switch {
 		case isNumberedMagnetKey(key, "xt"):
-			if strings.Contains(rawVal, "%") {
-				return validatedMagnet{}, fmt.Errorf("마그넷 xt 값에 인코딩된 문자를 사용할 수 없습니다")
+			xtValue, ok := decodeMagnetXTValue(rawVal)
+			if !ok {
+				return validatedMagnet{}, fmt.Errorf("마그넷 xt 값의 인코딩이 올바르지 않습니다")
 			}
-			lowerVal := strings.ToLower(rawVal)
+			lowerVal := strings.ToLower(xtValue)
 			if strings.HasPrefix(lowerVal, "urn:btih:") {
-				hashBytes, hashHex, err := decodeBTIH(rawVal[9:])
+				hashBytes, hashHex, err := decodeBTIH(xtValue[9:])
 				if err != nil {
 					return validatedMagnet{}, err
 				}
@@ -267,7 +292,7 @@ func parseAndNormalizeMagnet(raw string) (validatedMagnet, error) {
 				out.V1InfoHashHex = hashHex
 				out.HasV1 = true
 			} else if strings.HasPrefix(lowerVal, "urn:btmh:") {
-				hashBytes, hashHex, err := decodeBTMH(rawVal[9:])
+				hashBytes, hashHex, err := decodeBTMH(xtValue[9:])
 				if err != nil {
 					return validatedMagnet{}, err
 				}
@@ -382,7 +407,8 @@ func writeTorrentAtomic(outPath string, payload []byte) error {
 	return nil
 }
 
-func resolveMagnet(magnetFile, magnetURI, expectedBTIH, expectedBTMH, outTorrentPath string, localTestMode bool, taskID string) error {
+func resolveMagnet(magnetFile, magnetURI, expectedBTIH, expectedBTMH, outTorrentPath string, localTestMode bool, wireguardProfile, managedRelay, identityDir, taskID string) error {
+	publicIPVisible := overlaySession == nil && wireguardProfile == "" && managedRelay == ""
 	rawURI := magnetURI
 	if magnetFile != "" {
 		fromFile, err := readPrivateMagnetFile(magnetFile)
@@ -481,7 +507,62 @@ func resolveMagnet(magnetFile, magnetURI, expectedBTIH, expectedBTMH, outTorrent
 	stopMonitorCleanup := startStopMonitor(runCtx, requestStop)
 	defer stopMonitorCleanup()
 
-	c, err := newConfiguredClient(tmpMetaDir, metaStorage, localTestMode)
+	var pn *protectedNetwork
+	if managedRelay != "" {
+		relayHandle, relayErr := startManagedRelay(runCtx, managedRelay, identityDir)
+		if relayErr != nil {
+			emitJSON(ProgressMessage{
+				Type:             "error",
+				PublicIPVisible:  false,
+				NoUploadEnforced: true,
+				Message:          fmt.Sprintf("관리형 릴레이 보호 네트워크 시작 실패: %v", relayErr),
+			})
+			return relayErr
+		}
+		defer relayHandle.Close()
+		stopLease := relayHandle.monitorLease(runCtx, func() { requestStop(stopPause) })
+		defer stopLease()
+		pn = relayHandle.pn
+
+		wgMsg := "관리형 릴레이 터널이 구성되었습니다 (첫 피어 통신 시 핸드셰이크 대기)"
+		if pn.handshakeOK {
+			wgMsg = "관리형 릴레이 터널 핸드셰이크가 완료되었습니다"
+		}
+		emitJSON(ProgressMessage{
+			Type:             "info",
+			State:            "tunnel_ready",
+			NoUploadEnforced: true,
+			PublicIPVisible:  false,
+			Message:          wgMsg,
+		})
+	} else if wireguardProfile != "" {
+		var wgErr error
+		pn, wgErr = startProtectedNetwork(runCtx, wireguardProfile)
+		if wgErr != nil {
+			emitJSON(ProgressMessage{
+				Type:             "error",
+				PublicIPVisible:  false,
+				NoUploadEnforced: true,
+				Message:          fmt.Sprintf("WireGuard 보호 네트워크 시작 실패: %v", wgErr),
+			})
+			return wgErr
+		}
+		defer pn.Close()
+
+		wgMsg := "WireGuard 터널이 구성되었습니다 (첫 피어 통신 시 핸드셰이크 대기)"
+		if pn.handshakeOK {
+			wgMsg = "WireGuard 터널 핸드셰이크가 완료되었습니다"
+		}
+		emitJSON(ProgressMessage{
+			Type:             "info",
+			State:            "tunnel_ready",
+			NoUploadEnforced: true,
+			PublicIPVisible:  false,
+			Message:          wgMsg,
+		})
+	}
+
+	c, err := newConfiguredClient(tmpMetaDir, metaStorage, localTestMode, pn)
 	if err != nil {
 		msg := fmt.Sprintf("BitTorrent 클라이언트 초기화 실패: %v", err)
 		emitJSON(ProgressMessage{Type: "error", Message: msg})
@@ -490,11 +571,17 @@ func resolveMagnet(magnetFile, magnetURI, expectedBTIH, expectedBTMH, outTorrent
 	var closeOnce sync.Once
 	closeClient := func() {
 		closeOnce.Do(func() {
-			c.Close()
+			processUpload.closeClient(c)
+			processUpload.report()
 		})
 	}
 	defer closeClient()
 
+	if overlaySession != nil {
+		cleanOverlaySpec(spec)
+	} else if directConsent {
+		cleanDirectSpec(spec)
+	}
 	t, _, err := c.AddTorrentSpec(spec)
 	if err != nil {
 		msg := fmt.Sprintf("마그넷 등록 실패: %v", err)
@@ -512,20 +599,25 @@ func resolveMagnet(magnetFile, magnetURI, expectedBTIH, expectedBTMH, outTorrent
 		InfoHash:         parsed.V1InfoHashHex,
 		InfoHashV2:       parsed.V2InfoHashHex,
 		NoUploadEnforced: true,
-		PublicIPVisible:  true,
+		PublicIPVisible:  publicIPVisible,
 		Message:          "파일 정보 받는 중",
 	})
 
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 
-	resolveTimer := time.NewTimer(maxMagnetResolveTimeout)
+	resolveTimeout := maxMagnetResolveTimeout
+	if overlaySession != nil {
+		resolveTimeout = 100 * time.Second
+	}
+	resolveTimer := time.NewTimer(resolveTimeout)
 	defer resolveTimer.Stop()
 
 	gotInfoCh := t.GotInfo()
 	var verifiedSummary *ValidatedTorrentInfo
 	waitingLayers := false
 	upgradedToHybrid := false
+	privateClient := false
 
 	finalizeAndWrite := func(mi metainfo.MetaInfo, summary *ValidatedTorrentInfo) error {
 		stateMu.Lock()
@@ -591,7 +683,7 @@ func resolveMagnet(magnetFile, magnetURI, expectedBTIH, expectedBTMH, outTorrent
 			InfoHashV2:       summary.V2Hex,
 			Title:            summary.BestName,
 			NoUploadEnforced: true,
-			PublicIPVisible:  true,
+			PublicIPVisible:  publicIPVisible,
 			Message:          "파일 정보 확인 완료",
 		})
 		return nil
@@ -602,7 +694,9 @@ func resolveMagnet(magnetFile, magnetURI, expectedBTIH, expectedBTMH, outTorrent
 		case <-resolveTimer.C:
 			closeClient()
 			msg := "피어로부터 파일 정보(메타데이터)를 받지 못해 시간 초과되었습니다"
-			if waitingLayers {
+			if pn != nil && !pn.checkHandshakeEstablished() {
+				msg = "WireGuard 터널 핸드셰이크 또는 피어 연결에 응답이 없어 시간 초과되었습니다 (프로필 엔드포인트·키·네트워크 상태를 확인하세요)"
+			} else if waitingLayers {
 				msg = "피어로부터 BitTorrent v2 해시 계층(piece layers)을 받지 못해 시간 초과되었습니다 (BEP 52 미지원 구형 피어이거나 응답 지연)"
 			}
 			emitJSON(ProgressMessage{
@@ -611,7 +705,7 @@ func resolveMagnet(magnetFile, magnetURI, expectedBTIH, expectedBTMH, outTorrent
 				InfoHash:         parsed.V1InfoHashHex,
 				InfoHashV2:       parsed.V2InfoHashHex,
 				NoUploadEnforced: true,
-				PublicIPVisible:  true,
+				PublicIPVisible:  publicIPVisible,
 				Message:          msg,
 			})
 			return fmt.Errorf("%s", msg)
@@ -628,7 +722,7 @@ func resolveMagnet(magnetFile, magnetURI, expectedBTIH, expectedBTMH, outTorrent
 					InfoHash:         parsed.V1InfoHashHex,
 					InfoHashV2:       parsed.V2InfoHashHex,
 					NoUploadEnforced: true,
-					PublicIPVisible:  true,
+					PublicIPVisible:  publicIPVisible,
 					Message:          "사용자에 의해 취소됨",
 				})
 				return nil
@@ -639,7 +733,7 @@ func resolveMagnet(magnetFile, magnetURI, expectedBTIH, expectedBTMH, outTorrent
 				InfoHash:         parsed.V1InfoHashHex,
 				InfoHashV2:       parsed.V2InfoHashHex,
 				NoUploadEnforced: true,
-				PublicIPVisible:  true,
+				PublicIPVisible:  publicIPVisible,
 				Message:          "일시 정지됨 (파일 정보 대기 유지)",
 			})
 			return nil
@@ -662,7 +756,7 @@ func resolveMagnet(magnetFile, magnetURI, expectedBTIH, expectedBTMH, outTorrent
 				InfoHash:         parsed.V1InfoHashHex,
 				InfoHashV2:       parsed.V2InfoHashHex,
 				NoUploadEnforced: true,
-				PublicIPVisible:  true,
+				PublicIPVisible:  publicIPVisible,
 				Message:          statusText,
 			})
 
@@ -711,16 +805,41 @@ func resolveMagnet(magnetFile, magnetURI, expectedBTIH, expectedBTMH, outTorrent
 			// storage is path-free BoltDB in tmpMetaDir, DownloadAll() is never called (PiecePriorityNone),
 			// and DisallowDataUpload() remains enforced. AllowDataDownload lets PeerConn.requestMissingHashes()
 			// acquire BEP 52 piece layers for files larger than piece length.
-			if !parsed.HasV2 && !upgradedToHybrid {
+			// Once the verified info says private, further lookups must not use DHT or PEX. A re-added
+			// torrent has no info yet, so the library cannot tell it is private: replace the client.
+			// This also ends the DHT announce started before the flag was known.
+			restartPrivate := !privateClient && summary.Info.Private != nil && *summary.Info.Private
+			if restartPrivate || (!parsed.HasV2 && !upgradedToHybrid) {
 				// btih-only magnet of a hybrid torrent: connections handshaken before the v2 hash
 				// was known never send BEP 52 hash requests (PeerConn.v2 == false). Re-add with both
 				// verified infohashes (without InfoBytes, so the torrent still wants peers) and let
 				// the new handshakes carry the v2 upgrade bit.
 				upgradedToHybrid = true
 				respec := *spec
-				respec.InfoHash = metainfo.Hash(summary.V1Bytes)
+				if summary.HasV1 {
+					respec.InfoHash = metainfo.Hash(summary.V1Bytes)
+				}
 				respec.InfoHashV2.Set(summary.V2Bytes)
-				t.Drop()
+				if restartPrivate {
+					privateClient = true
+					if len(slices.Concat(respec.Trackers...)) == 0 {
+						closeClient()
+						msg := "이 비공개 토렌트에는 현재 연결 경로가 지원하는 트래커가 없어 v2 해시 계층을 받을 수 없습니다."
+						emitJSON(ProgressMessage{Type: "error", Message: msg})
+						return fmt.Errorf("%s", msg)
+					}
+					processUpload.closeClient(c)
+					nc, newErr := newConfiguredClient(tmpMetaDir, metaStorage, localTestMode, pn, disablePublicDiscovery)
+					if newErr != nil {
+						closeOnce.Do(func() {}) // the old client is already closed
+						msg := fmt.Sprintf("BitTorrent 클라이언트 초기화 실패: %v", newErr)
+						emitJSON(ProgressMessage{Type: "error", Message: msg})
+						return newErr
+					}
+					c = nc
+				} else {
+					t.Drop()
+				}
 				nt, _, addErr := c.AddTorrentSpec(&respec)
 				if addErr != nil {
 					closeClient()
@@ -744,7 +863,7 @@ func resolveMagnet(magnetFile, magnetURI, expectedBTIH, expectedBTMH, outTorrent
 				InfoHash:         parsed.V1InfoHashHex,
 				InfoHashV2:       parsed.V2InfoHashHex,
 				NoUploadEnforced: true,
-				PublicIPVisible:  true,
+				PublicIPVisible:  publicIPVisible,
 				Message:          "v2 해시 계층 확인 중",
 			})
 		}

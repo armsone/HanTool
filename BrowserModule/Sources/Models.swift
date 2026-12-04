@@ -238,6 +238,123 @@ public struct SpeedTestState: Equatable {
     public static let durationHint = "약 20~30초"
 }
 
+/// One helper run's report: piece payload bytes queued to peers, final after every engine client closed.
+/// This is an upper bound on what was sent, not proof of what a peer received.
+public struct TorrentUploadTally: Decodable, Equatable {
+    public static let messageType = "upload_tally"
+    public let type: String
+    public let bytes: Int64
+    public let clients: Int
+    public let complete: Bool
+
+    /// Nil unless every field is present and plausible, so a damaged report is never read as zero.
+    public static func parse(_ line: Data) -> TorrentUploadTally? {
+        guard let tally = try? JSONDecoder().decode(TorrentUploadTally.self, from: line),
+              tally.type == messageType, tally.bytes >= 0, tally.clients >= 0,
+              tally.clients > 0 || tally.bytes == 0 else { return nil }
+        return tally
+    }
+}
+
+/// Upload bookkeeping nested in the record that owns the task. A missing value means never measured.
+/// It holds no peer address, infohash, file name or attempt identifier.
+public struct TorrentUploadCoverage: Codable, Equatable {
+    /// Tells the helper to report; older helpers ignore it, which is then counted as a gap.
+    public static let environmentKey = "HANTOOL_UPLOAD_COVERAGE"
+
+    public private(set) var v: Int = 1
+    /// True only for a record created by a measuring app; otherwise earlier history is unknown.
+    public private(set) var fromStart: Bool
+    /// Sum over reported runs, plus what incomplete reports did confirm.
+    public private(set) var bytes: Int64 = 0
+    /// Runs whose report was complete.
+    public private(set) var closed: Int = 0
+    /// Runs that were started but whose total is unknown.
+    public private(set) var gaps: Int = 0
+    /// A run was marked on disk and its report has not been applied yet.
+    public private(set) var open: Bool = false
+
+    public init(fromStart: Bool) {
+        self.fromStart = fromStart
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case v, fromStart, bytes, closed, gaps, open
+    }
+
+    /// Never throws: a damaged value must not make the owning journal or history unreadable.
+    public init(from decoder: Decoder) {
+        if let c = try? decoder.container(keyedBy: CodingKeys.self),
+           (try? c.decode(Int.self, forKey: .v)) == 1,
+           let fromStart = try? c.decode(Bool.self, forKey: .fromStart),
+           let bytes = try? c.decode(Int64.self, forKey: .bytes), bytes >= 0,
+           let closed = try? c.decode(Int.self, forKey: .closed), (0..<Int.max).contains(closed),
+           let gaps = try? c.decode(Int.self, forKey: .gaps), (0..<Int.max).contains(gaps),
+           let open = try? c.decode(Bool.self, forKey: .open) {
+            self.fromStart = fromStart
+            self.bytes = bytes
+            self.closed = closed
+            self.gaps = gaps
+            self.open = open
+        } else {
+            self.fromStart = false
+            self.gaps = 1
+        }
+    }
+
+    public mutating func beginAttempt() {
+        finishAttempt(nil)
+        open = true
+    }
+
+    /// The helper never started, so there is nothing to account for.
+    public mutating func abortAttempt() {
+        open = false
+    }
+
+    /// Applies at most once per run: without an open run a duplicate or late report changes nothing.
+    /// A nil tally records the run as unknown.
+    public mutating func finishAttempt(_ tally: TorrentUploadTally?) {
+        guard open else { return }
+        open = false
+        let (sum, bytesOverflow) = bytes.addingReportingOverflow(tally?.bytes ?? 0)
+        let isComplete = tally?.complete == true
+        let count = isComplete ? closed : gaps
+        guard !bytesOverflow, count < Int.max - 1 else {
+            // An unrepresentable aggregate cannot support a numeric claim.
+            self = Self(fromStart: false)
+            gaps = 1
+            return
+        }
+        bytes = sum
+        if isComplete {
+            closed += 1
+        } else {
+            gaps += 1
+        }
+    }
+
+    /// What was confirmed and what is missing. A number appears only when some run confirmed it.
+    public static func confirmedText(_ coverage: TorrentUploadCoverage?) -> String {
+        guard let coverage else { return "업로드 기록 없음(미측정)" }
+        func size(_ value: Int64) -> String {
+            value == 0 ? "0 B" : ByteCountFormatter.string(fromByteCount: value, countStyle: .file)
+        }
+        var parts: [String] = []
+        if coverage.gaps > 0 && coverage.bytes > 0 {
+            parts.append("업로드 대기열 최소 \(size(coverage.bytes))")
+        } else if coverage.closed > 0 {
+            parts.append("확인된 \(coverage.closed)회 업로드 대기열 \(size(coverage.bytes))")
+        } else {
+            parts.append("확인된 업로드 값 없음")
+        }
+        if coverage.open { parts.append("진행 중인 실행 미확인") }
+        if coverage.gaps > 0 { parts.append("\(coverage.gaps)회 누락") }
+        if !coverage.fromStart { parts.append("이전 이력 미측정") }
+        return parts.joined(separator: " · ")
+    }
+}
+
 public struct JobRecord: Identifiable, Codable {
     public let id: String
     public var generation: Int
@@ -287,6 +404,8 @@ public struct JobRecord: Identifiable, Codable {
     public var publishedMediaPath: String?
     public var publishedSubtitlePaths: [String] = []
     public var manifest: OutputManifest?
+    /// Finished torrents only, copied from the resume record. Optional additive key.
+    public var uploadCoverage: TorrentUploadCoverage?
 
     /// Live broadcast (recorded, never "downloaded whole"); separate from ordinary VOD.
     public var isLive: Bool = false
@@ -347,6 +466,7 @@ public struct JobRecord: Identifiable, Codable {
         case isLive, liveStatus, recordLimitSeconds, useLoginSession, loginSite, fromBrowser, pageHost, frameHost, sourceRoute, originStoreIsAlternate
         case retryPageURL, browserPageReference
         case filePartDirectory, filePartFile, filePartFinished
+        case uploadCoverage
     }
 
     public init(from decoder: Decoder) throws {
@@ -383,6 +503,7 @@ public struct JobRecord: Identifiable, Codable {
         publishedMediaPath = try c.decodeIfPresent(String.self, forKey: .publishedMediaPath)
         publishedSubtitlePaths = try c.decodeIfPresent([String].self, forKey: .publishedSubtitlePaths) ?? []
         manifest = try c.decodeIfPresent(OutputManifest.self, forKey: .manifest)
+        uploadCoverage = try c.decodeIfPresent(TorrentUploadCoverage.self, forKey: .uploadCoverage)
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
         isLive = try c.decodeIfPresent(Bool.self, forKey: .isLive) ?? false
@@ -450,6 +571,7 @@ public struct JobRecord: Identifiable, Codable {
         try c.encodeIfPresent(publishedMediaPath, forKey: .publishedMediaPath)
         try c.encode(publishedSubtitlePaths, forKey: .publishedSubtitlePaths)
         try c.encodeIfPresent(manifest, forKey: .manifest)
+        try c.encodeIfPresent(uploadCoverage, forKey: .uploadCoverage)
         try c.encode(createdAt, forKey: .createdAt)
         try c.encode(updatedAt, forKey: .updatedAt)
         try c.encode(isLive, forKey: .isLive)

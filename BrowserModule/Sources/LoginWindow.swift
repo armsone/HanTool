@@ -148,6 +148,84 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
     private var recoveryEnabled = true
     private var stopEpoch = 0
     private var lastMainFrameURL: URL?
+
+    static let mlbparkNaverChoiceKey = "MLBPARKRememberedNaverLogin"
+    private enum MLBPARKLoginState: Equatable {
+        case idle
+        case awaitingLogin(articleURL: URL, autoAssistArmed: Bool)
+        case autoNavigatedNaver(articleURL: URL)
+        case returnedToNotice(articleURL: URL)
+    }
+    private var mlbparkLoginState: MLBPARKLoginState = .idle
+    private var isOrdinaryBrowsingTab: Bool {
+        sawWorkspace == nil && sawProjectID == nil && onOpenSAWPopup == nil && !isUnseenPreview
+    }
+
+    private static func isStandardHTTPS(_ url: URL, host expectedHost: String, path expectedPath: String? = nil) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              url.user == nil, url.password == nil,
+              url.port == nil || url.port == 443,
+              url.host?.lowercased() == expectedHost else { return false }
+        if let expectedPath {
+            return url.path == expectedPath
+        }
+        return true
+    }
+
+    private static func isMLBPARKSameSiteArticleURL(_ url: URL) -> Bool {
+        guard isStandardHTTPS(url, host: "mlbpark.donga.com", path: "/mp/b.php"),
+              let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return false }
+        let idItems = items.filter { $0.name == "id" }
+        let bItems = items.filter { $0.name == "b" }
+        guard idItems.count == 1, let idVal = idItems.first?.value, !idVal.isEmpty,
+              idVal.allSatisfy({ $0.isASCII && $0.isNumber }), idVal.contains(where: { $0 != "0" }),
+              bItems.count == 1, let bVal = bItems.first?.value, !bVal.isEmpty,
+              bVal.lowercased() != "notice" else { return false }
+        return true
+    }
+
+    private static func validatedMLBPARKGourl(from url: URL) -> URL? {
+        guard isStandardHTTPS(url, host: "secure.donga.com"),
+              let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return nil }
+        let gourlItems = items.filter { $0.name == "gourl" }
+        guard gourlItems.count == 1, let raw = gourlItems.first?.value,
+              let target = URL(string: raw),
+              isMLBPARKSameSiteArticleURL(target) else { return nil }
+        return target
+    }
+
+    private static func isMLBPARKNaverJoinURL(_ url: URL) -> Bool {
+        guard isStandardHTTPS(url, host: "secure.donga.com", path: "/membership/join_sns.php"),
+              let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return false }
+        let sidItems = items.filter { $0.name == "sid" }
+        return sidItems.count == 1 && sidItems.first?.value == "4"
+    }
+
+    private static func isMLBPARKLogoutURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              url.user == nil, url.password == nil,
+              url.port == nil || url.port == 443,
+              let host = url.host?.lowercased(),
+              host == "mlbpark.donga.com" || host == "secure.donga.com" else { return false }
+        return url.path.lowercased().contains("logout")
+    }
+
+    private static func isMLBPARKPhoneNoticeURL(_ url: URL) -> Bool {
+        guard isStandardHTTPS(url, host: "mlbpark.donga.com", path: "/mp/b.php"),
+              let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return false }
+        let bItems = items.filter { $0.name == "b" }
+        let idItems = items.filter { $0.name == "id" }
+        return bItems.count == 1 && bItems.first?.value == "notice"
+            && idItems.count == 1 && idItems.first?.value == "202509300000001959"
+    }
+
+    private static func isMLBPARKProviderChainURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              url.user == nil, url.password == nil,
+              url.port == nil || url.port == 443,
+              let host = url.host?.lowercased() else { return false }
+        return host == "secure.donga.com" || host == "nid.naver.com" || host == "mlbpark.donga.com"
+    }
     private var currentNavigation: WKNavigation?
     private var outstandingClaudeHandoffAttemptID: UUID?
     private struct ClaudeManualAuthGrant {
@@ -1380,6 +1458,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             return false
         }
         authorizedPlannerReportURL = nil
+        guard appModel?.beginFavoritesNavigation(self) != false else { return false }
         authorizedExternalHTMLURL = standardized
         startNewLogicalAttempt()
         wanted = true
@@ -1423,6 +1502,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         }
         authorizedPlannerReportURL = nil
         authorizedExternalHTMLURL = nil
+        guard appModel?.beginFavoritesNavigation(self) != false else { return }
         let route = routeForAddressEntry(url)
         if webView != nil, route != viewRoute {
             // The address needs the other route's store: this tab's view cannot change its connection path.
@@ -1611,6 +1691,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         progress = 0
         lastError = nil
         notice = nil
+        mlbparkLoginState = .idle
         pendingResponseCandidate = nil
         pendingResponseKind = nil
         committedMediaPage = nil
@@ -1736,6 +1817,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         canGoBack = false
         canGoForward = false
         notice = nil
+        mlbparkLoginState = .idle
     }
 
     // MARK: Video candidates
@@ -2528,6 +2610,10 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             return switchRouteForNavigation(navigationAction, in: webView, to: needed, url: url)
         }
         if isMain {
+            if isOrdinaryBrowsingTab && scheme == "https",
+               let policy = handleMLBPARKNavigationAction(webView, navigationAction, url: url) {
+                return policy
+            }
             if scheme == "https", let host = url.host, let session = appModel?.session {
                 let store = webView.configuration.websiteDataStore
                 await session.restoreSessionCookiesIfNeeded(forHost: host, store: store)
@@ -2712,6 +2798,9 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
 
         let committedURL = webView.url
         popupCommittedURL = committedURL
+        if let committedURL, !Self.isMLBPARKProviderChainURL(committedURL) {
+            mlbparkLoginState = .idle
+        }
         // Dynamically update javaScriptCanOpenWindowsAutomatically for committed top-level opener
         let isCommittedAllowed = PopupSitePermissions.shared.isAllowed(url: committedURL)
         webView.configuration.preferences.javaScriptCanOpenWindowsAutomatically = onOpenSAWPopup == nil || isCommittedAllowed
@@ -2748,6 +2837,148 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         if !isUnseenPreview { armGoogleFill() }
         scheduleAdWallChecks(for: webView)
         BrowserAdHideManager.shared.reapply(for: self)
+        handleMLBPARKPageFinished(webView)
+    }
+
+    private func handleMLBPARKNavigationAction(_ webView: WKWebView, _ navigationAction: WKNavigationAction, url: URL) -> WKNavigationActionPolicy? {
+        if Self.isMLBPARKLogoutURL(url) {
+            HTDBrowserDefaults.standard.removeObject(forKey: Self.mlbparkNaverChoiceKey)
+            mlbparkLoginState = .idle
+            return nil
+        }
+
+        let method = navigationAction.request.httpMethod?.uppercased() ?? "GET"
+        if navigationAction.navigationType == .linkActivated,
+           navigationAction.sourceFrame.isMainFrame,
+           method == "GET",
+           Self.isMLBPARKNaverJoinURL(url),
+           let sourceURL = navigationAction.sourceFrame.request.url,
+           Self.isStandardHTTPS(sourceURL, host: "secure.donga.com", path: "/mlbpark/login.php"),
+           let sourceGourl = Self.validatedMLBPARKGourl(from: sourceURL),
+           let clickGourl = Self.validatedMLBPARKGourl(from: url),
+           Self.withoutFragment(clickGourl) == Self.withoutFragment(sourceGourl) {
+            if appModel?.session.isLoginContinuityEnabled(forHost: "secure.donga.com") == true && appModel?.session.isLoginContinuityEnabled(forHost: "mlbpark.donga.com") == true {
+                HTDBrowserDefaults.standard.set(true, forKey: Self.mlbparkNaverChoiceKey)
+            }
+            mlbparkLoginState = .autoNavigatedNaver(articleURL: clickGourl)
+            return nil
+        }
+
+        if Self.isStandardHTTPS(url, host: "secure.donga.com", path: "/mlbpark/login.php"),
+           let articleURL = Self.validatedMLBPARKGourl(from: url) {
+            let isNormalGET = method == "GET"
+                && navigationAction.navigationType != .backForward
+                && navigationAction.navigationType != .reload
+            if case .autoNavigatedNaver = mlbparkLoginState {
+                // Prevent auto-loop if login.php is reached again in the same attempt.
+                mlbparkLoginState = .awaitingLogin(articleURL: articleURL, autoAssistArmed: false)
+            } else {
+                mlbparkLoginState = .awaitingLogin(articleURL: articleURL, autoAssistArmed: isNormalGET)
+            }
+            return nil
+        }
+
+        if navigationAction.navigationType == .linkActivated || navigationAction.navigationType == .backForward {
+            if case .returnedToNotice(let savedArticle) = mlbparkLoginState,
+               Self.withoutFragment(url) == Self.withoutFragment(savedArticle),
+               method == "GET",
+               navigationAction.request.cachePolicy != .reloadIgnoringLocalCacheData {
+                mlbparkLoginState = .idle
+                let token = sessionToken
+                let gen = generation
+                DispatchQueue.main.async { [weak self, weak webView] in
+                    guard let self, let webView, self.webView === webView,
+                          self.sessionToken == token, self.generation == gen, !self.isShowingHome else { return }
+                    webView.load(URLRequest(url: savedArticle, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30))
+                }
+                return .cancel
+            } else if !Self.isMLBPARKPhoneNoticeURL(url) {
+                mlbparkLoginState = .idle
+            }
+        }
+        if !Self.isMLBPARKProviderChainURL(url) {
+            mlbparkLoginState = .idle
+        }
+        return nil
+    }
+
+    private func handleMLBPARKPageFinished(_ webView: WKWebView) {
+        guard isOrdinaryBrowsingTab, !isShowingHome, webView === self.webView, let finishedURL = webView.url else { return }
+        if Self.isStandardHTTPS(finishedURL, host: "secure.donga.com", path: "/mlbpark/login.php") {
+            if case .awaitingLogin(let articleURL, autoAssistArmed: true) = mlbparkLoginState,
+               appModel?.session.isLoginContinuityEnabled(forHost: "secure.donga.com") == true && appModel?.session.isLoginContinuityEnabled(forHost: "mlbpark.donga.com") == true,
+               HTDBrowserDefaults.standard.bool(forKey: Self.mlbparkNaverChoiceKey) {
+                mlbparkLoginState = .autoNavigatedNaver(articleURL: articleURL)
+                notice = "저장된 네이버 로그인으로 이동합니다. 다른 계정으로 로그인하려면 뒤로 가거나 취소하세요."
+                guard let jsonData = try? JSONSerialization.data(withJSONObject: [articleURL.absoluteString, finishedURL.absoluteString]),
+                      let jsonArray = String(data: jsonData, encoding: .utf8) else { return }
+                let js = """
+                (function() {
+                  var args = (\(jsonArray));
+                  if (location.href !== args[1]) return;
+                  var a = document.querySelector('a.btn_naver');
+                  if (!a || !a.href) return;
+                  var u;
+                  try { u = new URL(a.href); } catch (e) { return; }
+                  if (u.protocol !== 'https:' || u.origin !== 'https://secure.donga.com' || u.pathname !== '/membership/join_sns.php') return;
+                  if (u.username !== '' || u.password !== '' || u.hash !== '') return;
+                  var keys = Array.from(u.searchParams.keys());
+                  for (var i = 0; i < keys.length; i++) {
+                    if (keys[i] !== 'sid' && keys[i] !== 'gourl') return;
+                  }
+                  var sids = u.searchParams.getAll('sid');
+                  var gourls = u.searchParams.getAll('gourl');
+                  if (sids.length !== 1 || sids[0] !== '4') return;
+                  if (gourls.length !== 1 || gourls[0] !== args[0]) return;
+                  a.click();
+                })();
+                """
+                webView.evaluateJavaScript(js, completionHandler: nil)
+            }
+        } else if Self.isMLBPARKPhoneNoticeURL(finishedURL) {
+            let articleURL: URL?
+            switch mlbparkLoginState {
+            case .awaitingLogin(let a, _), .autoNavigatedNaver(let a): articleURL = a
+            case .returnedToNotice, .idle: articleURL = nil
+            }
+            guard let target = articleURL, Self.isMLBPARKSameSiteArticleURL(target) else { return }
+            mlbparkLoginState = .returnedToNotice(articleURL: target)
+            guard let jsonData = try? JSONSerialization.data(withJSONObject: [target.absoluteString, finishedURL.absoluteString]),
+                  let jsonArray = String(data: jsonData, encoding: .utf8) else { return }
+            let js = """
+            (function() {
+              var args = (\(jsonArray));
+              if (location.href !== args[1]) return;
+              if (document.getElementById('htd-mlbpark-return-banner')) return;
+              var url = args[0];
+              var bar = document.createElement('div');
+              bar.id = 'htd-mlbpark-return-banner';
+              bar.style.cssText = 'position:sticky;top:0;z-index:2147483647;background:#1f2937;color:#fff;padding:10px 14px;font-size:13px;display:flex;align-items:center;justify-content:space-between;gap:12px;box-shadow:0 2px 6px rgba(0,0,0,0.2);';
+              var msg = document.createElement('span');
+              msg.textContent = '본인확인/공지 안내 페이지로 이동했습니다. 원래 보던 글로 돌아갈 수 있습니다.';
+              var actions = document.createElement('span');
+              actions.style.cssText = 'display:flex;align-items:center;gap:8px;flex-shrink:0;';
+              var link = document.createElement('a');
+              link.href = url;
+              link.textContent = '원래 글로 돌아가기';
+              link.style.cssText = 'background:#10b981;color:#fff;padding:5px 10px;border-radius:5px;text-decoration:none;font-weight:600;';
+              var close = document.createElement('button');
+              close.type = 'button';
+              close.textContent = '닫기';
+              close.style.cssText = 'background:transparent;color:#d1d5db;border:1px solid #4b5563;padding:4px 8px;border-radius:5px;cursor:pointer;';
+              close.onclick = function() { bar.remove(); };
+              actions.appendChild(link);
+              actions.appendChild(close);
+              bar.appendChild(msg);
+              bar.appendChild(actions);
+              if (document.body) { document.body.insertBefore(bar, document.body.firstChild); }
+            })();
+            """
+            webView.evaluateJavaScript(js, completionHandler: nil)
+        } else if case .autoNavigatedNaver(let articleURL) = mlbparkLoginState,
+                  Self.withoutFragment(finishedURL) == Self.withoutFragment(articleURL) {
+            mlbparkLoginState = .idle
+        }
     }
 
     /// Arms the Google password step for the current view only (page finished, or the user just saved/enabled it).
@@ -3137,8 +3368,7 @@ enum LinkMenuCapture {
             }
             return null;
           }
-          // The clicked link when it is a magnet link (a `download` attribute does not change that). Trackers make
-          // magnet links long, so only a bound well above the app's own limit applies; the app validates the text.
+          // Pass one extra unit so an oversized link always fails native validation instead of being accepted truncated.
           function findMagnetLink(e) {
             if (!sameOriginChain()) return null;
             var path = e.composedPath ? e.composedPath() : [e.target];
@@ -3146,7 +3376,7 @@ enum LinkMenuCapture {
               var n = path[i];
               if (n && n.nodeType === 1 && (n.localName === 'a' || n.localName === 'area') && n.getAttribute('href') !== null) {
                 var raw = String((typeof n.href === 'string') ? n.href : n.getAttribute('href')).trim();
-                return raw.slice(0, 7).toLowerCase() === 'magnet:' ? raw.slice(0, 16384) : null;
+                return raw.slice(0, 7).toLowerCase() === 'magnet:' ? raw.slice(0, \(TorrentMagnet.maxRawMagnetLength + 1)) : null;
               }
             }
             return null;

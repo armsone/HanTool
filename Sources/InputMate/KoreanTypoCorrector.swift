@@ -2180,8 +2180,15 @@ extension KoreanTypoCorrector {
             return nil
         }
         guard Self.qwertyLayoutIDs.contains(sourceID),
-              let pid = frontmostPID(), !liveDisabledPIDs.contains(pid), !selectsAsynchronously(pid: pid),
-              let element = focusedElement(of: pid),
+              let pid = frontmostPID(), !liveDisabledPIDs.contains(pid), !selectsAsynchronously(pid: pid) else {
+            liveMode = .legacy
+            return nil
+        }
+        if pid == ProcessInfo.processInfo.processIdentifier && isSelfFocusInWKWebView() {
+            liveMode = .legacy
+            return nil
+        }
+        guard let element = focusedElement(of: pid),
               !unverifiedElements.contains(where: { CFEqual($0, element) }),
               isMutable(element, pid: pid, sourceID: sourceID) else {
             liveMode = .legacy
@@ -2195,6 +2202,18 @@ extension KoreanTypoCorrector {
         liveWord = word
         liveMode = .tracking
         return handleLiveLetter(character)
+    }
+
+    private func isSelfFocusInWKWebView() -> Bool {
+        guard let wkWebViewClass = NSClassFromString("WKWebView") else { return false }
+        var view = NSApp.keyWindow?.firstResponder as? NSView
+        while let current = view {
+            if current.isKind(of: wkWebViewClass) {
+                return true
+            }
+            view = current.superview
+        }
+        return false
     }
 
     private func handleLiveLetter(_ character: Character) -> Bool? {

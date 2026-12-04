@@ -234,10 +234,16 @@ final class LoungeReaderHost: NSObject, ObservableObject {
                 + 'stroke-linecap="round" stroke-linejoin="round">' + shape + '</svg>') + '")';
             const style = document.createElement('style');
             style.textContent = 'body.hana-ios-app .reader-toolbar-bar .reader-toolbar-row{padding-right:0 !important}'
+                + '.app-compact-toolbar .reader-bulk-group .reader-bulk-btn:first-of-type::before{content:none}'
                 + '#digestSummaryParagraph.is-collapsed{display:block !important;-webkit-line-clamp:none !important;'
                 + 'max-height:none !important;overflow:visible !important}'
                 + '#digestSummaryParagraph{cursor:auto !important}'
                 + '#digestToggleBtn{display:none !important}'
+                // 브리핑 제목 왼쪽의 작은 신문 그림. 빈 content 라 제목 글자와 접근성 이름은 그대로다.
+                + '#readerDigestPanel .digest-title::before{content:"";display:inline-block;width:0.9em;height:0.9em;'
+                + 'margin-right:5px;vertical-align:-0.08em;background:currentColor;-webkit-mask:'
+                + glyph('<path d="M2 3h9v10H3.5A1.5 1.5 0 0 1 2 11.5z"/><path d="M11 6h3v5.5a1.5 1.5 0 0 1-3 0"/>'
+                    + '<path d="M4.5 5.5h4M4.5 8h4M4.5 10.5h4"/>') + ' center/contain no-repeat}'
                 + '#readerDigestPanel .digest-header-actions{gap:4px}'
                 + '#readerDigestPanel .digest-header-actions button{position:relative;width:26px;height:26px;'
                 + 'min-width:0;min-height:0;padding:0;font-size:0}'

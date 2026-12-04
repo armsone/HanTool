@@ -1534,8 +1534,7 @@ public struct DownloadsHubHeaderView: View {
             }
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, activeTab == .torrent ? 10 : 0)
-        .frame(height: activeTab == .torrent ? nil : BrowserView.headerHeight)
+        .frame(height: BrowserView.headerHeight)
         .background(palette.cardColor)
     }
 }
@@ -1600,7 +1599,7 @@ public struct ToolLeafBreadcrumbBar: View {
             }
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 8)
+        .frame(height: BrowserView.headerHeight)
         .background(palette.cardColor)
     }
 }

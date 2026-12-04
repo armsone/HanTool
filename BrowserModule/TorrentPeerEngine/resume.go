@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/anacrolix/torrent/metainfo"
 	"golang.org/x/sys/unix"
 )
 
@@ -58,6 +59,56 @@ func (h *StagingHandle) Unlock() {
 	_ = unix.Flock(int(h.lockFile.Fd()), unix.LOCK_UN)
 	_ = h.lockFile.Close()
 	h.lockFile = nil
+}
+
+// Retire deletes the owned staging directory at most once. While the lock is still held it moves the
+// directory to a private, uniquely created sibling; only that detached subtree is deleted after unlock,
+// so a new owner of the original name is never touched. Close the torrent client first.
+func (h *StagingHandle) Retire() error {
+	if h == nil || h.lockFile == nil {
+		return nil
+	}
+	holder, err := detachStaging(h.stagingClean, h.lockFile)
+	h.Unlock()
+	if err != nil {
+		return err
+	}
+	if err := os.RemoveAll(holder); err != nil {
+		return fmt.Errorf("분리한 임시 폴더를 삭제하지 못했습니다 (%s): %w", holder, err)
+	}
+	return nil
+}
+
+func detachStaging(stagingClean string, lockFile *os.File) (string, error) {
+	if !isSameLockFile(lockFile, stagingClean) {
+		return "", fmt.Errorf("스테이징 폴더가 교체되어 삭제하지 않았습니다")
+	}
+	holder, err := os.MkdirTemp(filepath.Dir(stagingClean), ".ht_torrent_retired_*")
+	if err != nil {
+		return "", fmt.Errorf("스테이징 분리 폴더 생성 실패: %w", err)
+	}
+	detached := filepath.Join(holder, "staging")
+	if err := unix.RenamexNp(stagingClean, detached, unix.RENAME_EXCL); err != nil {
+		_ = os.Remove(holder)
+		return "", fmt.Errorf("스테이징 폴더 분리 실패: %w", err)
+	}
+	if !isSameLockFile(lockFile, detached) {
+		_ = unix.RenamexNp(detached, stagingClean, unix.RENAME_EXCL)
+		_ = os.Remove(holder) // empty only; a failed restore keeps the data
+		return "", fmt.Errorf("스테이징 폴더가 교체되어 삭제하지 않았습니다 (%s)", holder)
+	}
+	return holder, nil
+}
+
+// isSameLockFile reports whether dir is a real directory whose lock file is the one this handle opened.
+func isSameLockFile(lockFile *os.File, dir string) bool {
+	dirInfo, err := os.Lstat(dir)
+	if err != nil || !dirInfo.IsDir() {
+		return false
+	}
+	held, herr := lockFile.Stat()
+	onDisk, derr := os.Lstat(filepath.Join(dir, stagingLockFileName))
+	return herr == nil && derr == nil && os.SameFile(held, onDisk)
 }
 
 func isReservedInternalName(name string) bool {
@@ -131,6 +182,11 @@ func acquireStagingLock(stagingClean string) (*os.File, error) {
 			return nil, fmt.Errorf("다른 도우미 프로세스가 이미 이 임시 스테이징 폴더를 사용 중입니다")
 		}
 		return nil, fmt.Errorf("스테이징 배타 잠금 실패: %w", err)
+	}
+	// A file opened before its owner retired the directory can still be locked; reject that stale handle.
+	if !isSameLockFile(f, stagingClean) {
+		_ = f.Close()
+		return nil, fmt.Errorf("스테이징 폴더가 잠금 중에 교체되었습니다")
 	}
 	return f, nil
 }
@@ -258,9 +314,10 @@ func prepareStaging(
 		}
 		lockFile, err := acquireStagingLock(stagingClean)
 		if err != nil {
-			_ = os.RemoveAll(stagingClean)
+			_ = os.Remove(stagingClean) // without the lock, remove only if still empty
 			return nil, "", err
 		}
+		handle := &StagingHandle{stagingClean: stagingClean, lockFile: lockFile, createdFresh: true}
 		marker := StagingOwnerMarker{
 			TaskID:       taskID,
 			InfoHash:     infoHash,
@@ -270,12 +327,9 @@ func prepareStaging(
 			CreatedAt:    time.Now().UTC().Format(time.RFC3339),
 		}
 		if err := writeOwnerMarkerExclusive(stagingClean, marker); err != nil {
-			_ = unix.Flock(int(lockFile.Fd()), unix.LOCK_UN)
-			_ = lockFile.Close()
-			_ = os.RemoveAll(stagingClean)
-			return nil, "", fmt.Errorf("스테이징 소유권 마커 기록 실패: %w", err)
+			return nil, "", errors.Join(fmt.Errorf("스테이징 소유권 마커 기록 실패: %w", err), handle.Retire())
 		}
-		return &StagingHandle{stagingClean: stagingClean, lockFile: lockFile, createdFresh: true}, stagingClean, nil
+		return handle, stagingClean, nil
 	}
 	if lerr != nil {
 		return nil, "", fmt.Errorf("스테이징 디렉토리 상태 확인 실패: %w", lerr)
@@ -325,6 +379,95 @@ func prepareStaging(
 	}
 
 	return &StagingHandle{stagingClean: stagingClean, lockFile: lockFile, createdFresh: false}, stagingClean, nil
+}
+
+// reusableStagingBytes returns the physically allocated bytes (at most TotalLength) in the files that
+// the file storage will reuse for this torrent. It is read-only; anything doubtful counts as zero.
+func reusableStagingBytes(stagingClean string, summary *ValidatedTorrentInfo) int64 {
+	rootFd, err := unix.Open(stagingClean, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return 0
+	}
+	defer unix.Close(rootFd)
+	var root unix.Stat_t
+	if unix.Fstat(rootFd, &root) != nil {
+		return 0
+	}
+
+	// Same base directory choice as the storage setup in run().
+	base := ""
+	if summary.HasV2 && !summary.HasV1 {
+		if info, err := os.Lstat(filepath.Join(stagingClean, v2PayloadDirName)); err == nil && info.IsDir() {
+			base = v2PayloadDirName
+		}
+	}
+	name := summary.Info.BestName()
+	if name == metainfo.NoName {
+		name = ""
+	}
+
+	type inode struct {
+		dev int32
+		ino uint64
+	}
+	seen := map[inode]bool{}
+	var total int64
+	// UpvertedFiles is what the storage maps: the v2 file tree for v2 and hybrid, the v1 list otherwise.
+	for _, f := range summary.Info.UpvertedFiles() {
+		if f.Length <= 0 || strings.ContainsRune(f.Attr, 'p') { // empty or BEP 47 padding
+			continue
+		}
+		rel := filepath.Join(append([]string{name}, f.BestPath()...)...)
+		if !filepath.IsLocal(rel) {
+			continue
+		}
+		st, ok := statStorageFile(rootFd, filepath.Join(base, rel))
+		if !ok || st.Dev != root.Dev || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Nlink != 1 ||
+			int(st.Uid) != os.Getuid() || st.Size <= 0 || st.Blocks <= 0 {
+			continue
+		}
+		key := inode{st.Dev, st.Ino}
+		if seen[key] { // e.g. names differing only in case on a case-insensitive volume
+			continue
+		}
+		seen[key] = true
+		limit := min(f.Length, st.Size)
+		allocated := limit
+		if st.Blocks <= limit/512 {
+			allocated = st.Blocks * 512
+		}
+		total += min(allocated, summary.TotalLength-total)
+	}
+	return total
+}
+
+// statStorageFile stats rel+".part", or rel only when there is no part file: the storage reads and
+// writes the part file first, so at most one of the two is ever counted. No symlink is followed.
+func statStorageFile(rootFd int, rel string) (unix.Stat_t, bool) {
+	var st unix.Stat_t
+	parts := strings.Split(rel, string(filepath.Separator))
+	dirFd := rootFd
+	defer func() {
+		if dirFd != rootFd {
+			_ = unix.Close(dirFd)
+		}
+	}()
+	for _, dir := range parts[:len(parts)-1] {
+		next, err := unix.Openat(dirFd, dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return st, false
+		}
+		if dirFd != rootFd {
+			_ = unix.Close(dirFd)
+		}
+		dirFd = next
+	}
+	leaf := parts[len(parts)-1]
+	err := unix.Fstatat(dirFd, leaf+".part", &st, unix.AT_SYMLINK_NOFOLLOW)
+	if errors.Is(err, unix.ENOENT) {
+		err = unix.Fstatat(dirFd, leaf, &st, unix.AT_SYMLINK_NOFOLLOW)
+	}
+	return st, err == nil
 }
 
 func makeWritablePayloadTreeSafe(root string) error {

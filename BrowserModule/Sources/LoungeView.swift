@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import WebKit
 
 /// 화면 글자: 제목은 앱에 담긴 명조(등록되지 않았으면 시스템 글꼴), 나머지는 시스템 글꼴.
 enum LoungeType {
@@ -33,11 +34,19 @@ struct LoungeWorkspaceView: View {
     var currentPage: LoungeLink?
     var openLinks: ([LoungeLink]) -> Void
     var openHana: () -> Void
+    /// 라이브위젯이 브라우저와 같은 연결 경로·로그인 저장소로 다시 불러올 때 쓴다.
+    var appModel: AppModel
+    @ObservedObject private var liveWidgets = LiveWidgetStore.shared
+    @AppStorage(LiveWidgetDisplay.defaultsKey, store: HTDBrowserDefaults.standard)
+    private var widgetDisplay = LiveWidgetDisplay.shown
+    /// ‘배치 편집’ 중인지.
+    @State private var isEditingWidgets = false
     @Environment(\.bkPalette) private var palette
     /// 좁은 창에서 보는 쪽.
     @State private var narrowSide: Side = .reader
     /// 사용자가 마지막으로 정한 모아보기 폭의 비율: 경계를 뺀 폭 기준(이 Mac 에만 저장).
     @AppStorage("lounge.readerShare", store: HTDBrowserDefaults.standard) private var readerShare = 0.58
+    @ObservedObject private var playerController = LoungePpabangPlayerController.shared
     @State private var dragStartWidth: CGFloat?
     @State private var draggedWidth: CGFloat?
 
@@ -55,13 +64,28 @@ struct LoungeWorkspaceView: View {
         VStack(spacing: 0) {
             masthead
             if let notice = store.notice { noticeBar(notice) }
-            content
+            if showsWidgets, let problem = liveWidgets.storageProblem {
+                widgetBar(problem, color: palette.dangerColor, fill: palette.dangerSoftColor)
+            }
+            if isEditing {
+                widgetBar("배치 편집 중: 카드의 ‘끌어서 이동’을 점선 자리에 놓고, ‘크기 조절’을 끌어 크기를 바꿉니다. 카드를 오른쪽 클릭해 ‘위치’에서도 옮길 수 있습니다. (Esc: 완료)",
+                          color: palette.textColor, fill: palette.accentSoftColor)
+            }
+            GeometryReader { geometry in
+                content(docking(canvasWidth: geometry.size.width))
+                    .frame(width: geometry.size.width, height: geometry.size.height)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(palette.cardColor)
+        .background(palette.bgColor)
         .contentShape(Rectangle())
         .foregroundColor(palette.textColor)
-        .onExitCommand { store.close() }
+        .onExitCommand {
+            if isEditing { isEditingWidgets = false } else { store.onUserClose?() }
+        }
+        .onChange(of: canEditWidgets) { _, can in
+            if !can { isEditingWidgets = false }
+        }
         .onAppear {
             reader.openArticles = openLinks
             reader.onSessionExpired = { [weak store] in
@@ -71,20 +95,58 @@ struct LoungeWorkspaceView: View {
         }
     }
 
+    private var showsWidgets: Bool { widgetDisplay == .shown }
+    private var canEditWidgets: Bool { showsWidgets && !liveWidgets.widgets.isEmpty }
+    private var isEditing: Bool { isEditingWidgets && canEditWidgets }
+
+    private func docking(canvasWidth: CGFloat) -> LiveWidgetDocking {
+        LiveWidgetDocking(appModel: appModel, openLinks: openLinks, canvasWidth: canvasWidth,
+                          isVisible: showsWidgets,
+                          isEditing: Binding(get: { isEditing }, set: { isEditingWidgets = $0 }))
+    }
+
+    private func widgetBar(_ text: String, color: Color, fill: Color) -> some View {
+        Text(text)
+            .font(.caption)
+            .foregroundColor(color)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, Self.sidePadding)
+            .padding(.vertical, 6)
+            .background(fill)
+    }
+
     private var masthead: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: 0) {
             HStack(alignment: .lastTextBaseline, spacing: 12) {
-                Text("한브라 라운지")
-                    .font(LoungeType.serif(22).weight(.bold))
-                    .accessibilityAddTraits(.isHeader)
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "sofa")
+                        .font(LoungeType.serif(18).weight(.bold))
+                        .accessibilityHidden(true)
+                    Text("한브라 라운지")
+                        .font(LoungeType.serif(22).weight(.bold))
+                        .accessibilityAddTraits(.isHeader)
+                }
                 TimelineView(.periodic(from: .now, by: 60)) { context in
                     Text(LoungeType.longDate(context.date))
                         .font(LoungeType.serif(12))
                         .foregroundColor(palette.mutedColor)
+                        .lineLimit(1)
                 }
                 Spacer()
                 if store.session == .signedIn, let account = store.account {
                     Text("\(account.name)님").font(.caption).foregroundColor(palette.mutedColor)
+                }
+                LiveWidgetControl(display: $widgetDisplay)
+                if isEditing {
+                    Button("완료") { isEditingWidgets = false }
+                        .buttonStyle(.bkProminent)
+                        .controlSize(.small)
+                        .help("배치 편집을 마칩니다 (Esc)")
+                } else if canEditWidgets {
+                    Button("배치 편집") { isEditingWidgets = true }
+                        .controlSize(.small)
+                        .help("라이브위젯의 자리·순서·크기를 바꿉니다")
                 }
                 Button {
                     reader.retryIfFailed()
@@ -99,17 +161,19 @@ struct LoungeWorkspaceView: View {
                 .buttonStyle(.plain)
                 .help("라운지 새로 고침")
                 .accessibilityLabel("라운지 새로 고침")
-                Button("페이지로 돌아가기") { store.close() }
+                Button("라운지 닫기") { store.onUserClose?() }
                     .controlSize(.small)
-                    .help("라운지를 닫고 보던 탭으로 돌아갑니다 (Esc)")
+                    .help("라운지를 닫고 보던 탭으로 돌아갑니다. 열린 탭이 없으면 새 탭을 엽니다 (Esc)")
             }
+            .padding(.horizontal, Self.sidePadding)
+            .frame(height: 44)
+            .background(palette.cardColor)
             VStack(spacing: 2) {
                 Rectangle().fill(palette.textColor.opacity(0.75)).frame(height: 2)
                 Rectangle().fill(palette.textColor.opacity(0.4)).frame(height: 0.5)
             }
+            .padding(.horizontal, Self.sidePadding)
         }
-        .padding(.horizontal, Self.sidePadding)
-        .padding(.top, 12)
     }
 
     private func noticeBar(_ notice: LoungeStore.Notice) -> some View {
@@ -129,15 +193,15 @@ struct LoungeWorkspaceView: View {
     }
 
     @ViewBuilder
-    private var content: some View {
+    private func content(_ docking: LiveWidgetDocking) -> some View {
         switch store.session {
         case .checking:
-            centered {
+            withLocalWidgets(docking) {
                 ProgressView().controlSize(.small)
                 Text("하나 로그인 계정을 확인하는 중입니다…").foregroundColor(palette.mutedColor)
             }
         case .signedOut:
-            centered {
+            withLocalWidgets(docking) {
                 Text("하나에 로그인하면 라운지를 볼 수 있습니다.").font(LoungeType.serif(17))
                 Text("로그인은 하나 화면에서 직접 합니다.").font(.caption).foregroundColor(palette.mutedColor)
                 HStack {
@@ -146,7 +210,7 @@ struct LoungeWorkspaceView: View {
                 }
             }
         case .unreachable:
-            centered {
+            withLocalWidgets(docking) {
                 Text("하나 서버에 연결하지 못했습니다.").font(LoungeType.serif(17))
                 Text("네트워크와 하나 화면이 열리는지 확인해 주세요.").font(.caption).foregroundColor(palette.mutedColor)
                 HStack {
@@ -159,11 +223,12 @@ struct LoungeWorkspaceView: View {
                 if geometry.size.width >= Self.twoColumnWidth {
                     let total = geometry.size.width
                     let width = Self.readerWidth(draggedWidth ?? (total - Self.handleWidth) * readerShare, total: total)
+                    let communityWidth = max(0, total - width - Self.handleWidth - Self.sidePadding * 2)
                     HStack(spacing: 0) {
-                        readerPane.frame(width: width)
+                        readerColumn(width: width, docking: docking).frame(width: width)
                         splitHandle(width: width, total: total)
                         followingCompose {
-                            community
+                            community(availableWidth: communityWidth, docking: docking)
                                 .padding(.horizontal, Self.sidePadding)
                                 .padding(.top, Self.sideTopPadding)
                                 .padding(.bottom, Self.bottomPadding)
@@ -171,6 +236,7 @@ struct LoungeWorkspaceView: View {
                     }
                     .background(palette.bgColor)
                 } else {
+                    let communityWidth = max(0, geometry.size.width - Self.sidePadding * 2)
                     // 좁은 창: 모아보기와 나눔을 번갈아 본다.
                     VStack(spacing: 0) {
                         Picker("라운지 화면", selection: $narrowSide) {
@@ -182,10 +248,10 @@ struct LoungeWorkspaceView: View {
                         .fixedSize()
                         .padding(.vertical, 8)
                         if narrowSide == .reader {
-                            readerPane
+                            readerColumn(width: geometry.size.width, docking: docking)
                         } else {
                             followingCompose {
-                                community
+                                community(availableWidth: communityWidth, docking: docking)
                                     .padding(.horizontal, Self.sidePadding)
                                     .padding(.top, Self.sideTopPadding)
                                     .padding(.bottom, Self.bottomPadding)
@@ -198,6 +264,7 @@ struct LoungeWorkspaceView: View {
                 }
             }
             .padding(.top, 8)
+            .onAppear { playerController.loadIfNeeded() }
         }
     }
 
@@ -228,15 +295,65 @@ struct LoungeWorkspaceView: View {
             .help("끌어서 모아보기와 나눔의 폭을 바꿉니다. 두 번 누르면 반반이 됩니다")
     }
 
-    @ViewBuilder
     private var readerPane: some View {
-        if let account = store.account {
-            LoungeReaderPane(host: reader, appearance: appearance, account: account.key)
+        ZStack {
+            if let account = store.account {
+                LoungeReaderPane(host: reader, appearance: appearance, account: account.key)
+            }
         }
     }
 
-    private var community: some View {
-        LoungeCommunityColumn(store: store, preferences: preferences, currentPage: currentPage, openLinks: openLinks)
+    /// 모아보기와 그 위·아래 자리. 카드가 많으면 자리 안에서 스크롤하고 모아보기의 높이는 남겨 둔다.
+    private func readerColumn(width: CGFloat, docking: LiveWidgetDocking) -> some View {
+        LoungeReaderColumnLayout {
+            readerDock(.readerTop, width: width, docking: docking)
+            readerPane
+            readerDock(.readerBottom, width: width, docking: docking)
+        }
+    }
+
+    @ViewBuilder
+    private func readerDock(_ slot: LiveWidgetSlot, width: CGFloat, docking: LiveWidgetDocking) -> some View {
+        if showsWidgets && (isEditing || !liveWidgets.widgets(in: slot).isEmpty) {
+            ScrollView {
+                LiveWidgetDockView(slot: slot, columnWidth: max(0, width - Self.sidePadding * 2), docking: docking)
+                    .padding(.horizontal, Self.sidePadding)
+                    .padding(.vertical, Self.sideTopPadding)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        } else {
+            Color.clear.frame(height: 0)
+        }
+    }
+
+    private func community(availableWidth: CGFloat, docking: LiveWidgetDocking) -> some View {
+        LoungeCommunityColumn(store: store, preferences: preferences, playerController: playerController,
+                              availableWidth: availableWidth, currentPage: currentPage, openLinks: openLinks,
+                              docking: docking)
+    }
+
+    /// 하나에 연결하지 못해도 이 Mac 의 라이브위젯은 자리 순서대로 보인다.
+    @ViewBuilder
+    private func withLocalWidgets<Content: View>(_ docking: LiveWidgetDocking,
+                                                 @ViewBuilder _ message: () -> Content) -> some View {
+        if !canEditWidgets {
+            centered(message)
+        } else {
+            let prompt = VStack(spacing: 12) { message() }
+            GeometryReader { geometry in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        prompt.frame(maxWidth: .infinity)
+                        ForEach(LiveWidgetSlot.allCases) { slot in
+                            LiveWidgetDockView(slot: slot,
+                                               columnWidth: max(0, geometry.size.width - Self.sidePadding * 2),
+                                               docking: docking)
+                        }
+                    }
+                    .padding(Self.sidePadding)
+                }
+            }
+        }
     }
 
     /// 추천·메모 쓰기를 시작하면 그 입력 칸이 보이게 옮긴다.
@@ -258,9 +375,42 @@ struct LoungeWorkspaceView: View {
     }
 }
 
+/// 왼쪽 칸: 위 자리 · 모아보기 · 아래 자리를 차례로 쌓는다(겹치지 않는다).
+/// 자리는 제 높이만큼 차지하되, 모아보기에 칸 높이의 절반(적어도 220pt)을 남긴다.
+private struct LoungeReaderColumnLayout: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        proposal.replacingUnspecifiedDimensions()
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard subviews.count == 3 else { return }
+        let ideal = ProposedViewSize(width: bounds.width, height: nil)
+        var top = subviews[0].sizeThatFits(ideal).height
+        var bottom = subviews[2].sizeThatFits(ideal).height
+        let room = max(0, bounds.height - min(bounds.height, max(220, bounds.height / 2)))
+        if top + bottom > room {
+            if top <= room / 2 {
+                bottom = room - top
+            } else if bottom <= room / 2 {
+                top = room - bottom
+            } else {
+                top = room / 2
+                bottom = room / 2
+            }
+        }
+        var y = bounds.minY
+        for (subview, height) in zip(subviews, [top, max(0, bounds.height - top - bottom), bottom]) {
+            subview.place(at: CGPoint(x: bounds.minX, y: y), anchor: .topLeading,
+                          proposal: ProposedViewSize(width: bounds.width, height: height))
+            y += height
+        }
+    }
+}
+
 /// 구획 제목: 신문 지면처럼 가는 선 위에 명조 제목.
-private struct LoungeSectionTitle: View {
+struct LoungeSectionTitle: View {
     let title: String
+    var symbol: String? = nil
     var caption: String = ""
     @Environment(\.bkPalette) private var palette
 
@@ -268,7 +418,12 @@ private struct LoungeSectionTitle: View {
         VStack(alignment: .leading, spacing: 4) {
             Rectangle().fill(palette.textColor.opacity(0.55)).frame(height: 1)
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(title).font(LoungeType.serif(15).weight(.bold)).accessibilityAddTraits(.isHeader)
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    if let symbol {
+                        Image(systemName: symbol).font(LoungeType.serif(13).weight(.bold)).accessibilityHidden(true)
+                    }
+                    Text(title).font(LoungeType.serif(15).weight(.bold)).accessibilityAddTraits(.isHeader)
+                }
                 Text(caption).font(.caption).foregroundColor(palette.mutedColor)
                 Spacer(minLength: 0)
             }
@@ -282,23 +437,15 @@ private struct LoungeSectionTitle: View {
 /// 7일은 주말까지 늘 모두 보인다. 없는 값은 만들지 않고 비워 둔다.
 private struct LoungeWeatherCard: View {
     @ObservedObject var store: LoungeStore
+    var isStacked: Bool
     @Environment(\.bkPalette) private var palette
+
+    private static let headerTextHorizontalInset: CGFloat = 6
 
     var body: some View {
         TimelineView(.everyMinute) { context in
             VStack(alignment: .leading, spacing: 6) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(LoungeType.time(context.date))
-                        .font(LoungeType.serif(22))
-                        .monospacedDigit()
-                    Spacer(minLength: 4)
-                    Button(store.isLocating ? "위치 확인 중…" : "현재 위치로 날씨 확인") { Task { await store.useCurrentLocation() } }
-                        .controlSize(.small)
-                        .disabled(store.isLocating)
-                        .help("대략적인 위치(약 1km 단위)로 날씨를 조회합니다")
-                }
                 if let weather = store.weather {
-                    divider
                     current(weather, now: context.date)
                     if !weather.hours.isEmpty {
                         divider
@@ -313,6 +460,11 @@ private struct LoungeWeatherCard: View {
                     }
                     Text("\(weather.origin) · \(LoungeType.time(weather.checkedAt)) 확인 · Open-Meteo\(weather.attribution.isEmpty ? "" : " · " + weather.attribution)")
                         .font(.caption2).foregroundColor(palette.mutedColor).fixedSize(horizontal: false, vertical: true)
+                } else {
+                    HStack(alignment: .firstTextBaseline) {
+                        Spacer(minLength: 4)
+                        locationButton
+                    }
                 }
                 if !store.weatherMessage.isEmpty { note(store.weatherMessage) }
             }
@@ -320,11 +472,18 @@ private struct LoungeWeatherCard: View {
         // 왼쪽 첫 카드(모아보기 조작 줄)와 같은 안쪽 여백·바탕·테두리·모서리.
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: isStacked ? nil : .infinity, alignment: .topLeading)
         .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardColor))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 1))
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("시계와 날씨")
+        .accessibilityLabel("날씨")
+    }
+
+    private var locationButton: some View {
+        Button(store.isLocating ? "위치 확인 중…" : "현재 위치로 날씨 확인") { Task { await store.useCurrentLocation() } }
+            .buttonStyle(LoungeHeaderActionButtonStyle(palette: palette, horizontalInset: Self.headerTextHorizontalInset))
+            .disabled(store.isLocating)
+            .help("대략적인 위치(약 1km 단위)로 날씨를 조회합니다")
     }
 
     private var divider: some View { Rectangle().fill(palette.borderColor).frame(height: 1) }
@@ -336,27 +495,32 @@ private struct LoungeWeatherCard: View {
     private func current(_ weather: LoungeWeather, now: Date) -> some View {
         // 받은 지 오래되었거나 새로 받지 못한 값은 점의 색으로도 알린다.
         let fresh = store.weatherMessage.isEmpty && now.timeIntervalSince(weather.checkedAt) < 3600
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 5) {
+        return HStack(alignment: .top, spacing: 8) {
+            VStack(alignment: .leading, spacing: 4) {
                 Text(weather.place).font(.system(size: 12, weight: .semibold)).lineLimit(1)
-                Spacer(minLength: 4)
-                Circle().fill(fresh ? palette.successColor : palette.warnColor).frame(width: 6, height: 6)
-                    .accessibilityHidden(true)
-                Text(weather.observedStamp.isEmpty ? "\(LoungeType.stamp(weather.checkedAt)) 확인" : "\(weather.observedStamp) 기준")
-                    .font(.caption2).foregroundColor(palette.mutedColor).lineLimit(1).fixedSize()
-                    .accessibilityLabel(fresh ? "" : "갱신 지연")
-            }
-            HStack(alignment: .center, spacing: 8) {
-                Text(LoungeWeather.emoji(weather.code, isDay: weather.isDay)).font(.system(size: 24)).accessibilityHidden(true)
-                Text(LoungeWeather.degrees(weather.temperature)).font(.system(size: 24, weight: .semibold)).monospacedDigit()
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(weather.label).font(.system(size: 12, weight: .medium)).foregroundColor(palette.text2Color)
-                    if let today = weather.days.first, weather.isToday(today, now: now) {
-                        Text("최고 \(LoungeWeather.degrees(today.high)) · 최저 \(LoungeWeather.degrees(today.low))")
-                            .font(.system(size: 11)).foregroundColor(palette.mutedColor)
+                HStack(alignment: .center, spacing: 8) {
+                    Text(LoungeWeather.emoji(weather.code, isDay: weather.isDay)).font(.system(size: 24)).accessibilityHidden(true)
+                    Text(LoungeWeather.degrees(weather.temperature)).font(.system(size: 24, weight: .semibold)).monospacedDigit()
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(weather.label).font(.system(size: 12, weight: .medium)).foregroundColor(palette.text2Color)
+                        if let today = weather.days.first, weather.isToday(today, now: now) {
+                            Text("최고 \(LoungeWeather.degrees(today.high)) · 최저 \(LoungeWeather.degrees(today.low))")
+                                .font(.system(size: 11)).foregroundColor(palette.mutedColor)
+                        }
                     }
                 }
-                Spacer(minLength: 0)
+            }
+            Spacer(minLength: 4)
+            VStack(alignment: .trailing, spacing: 4) {
+                locationButton
+                HStack(spacing: 5) {
+                    Circle().fill(fresh ? palette.successColor : palette.warnColor).frame(width: 6, height: 6)
+                        .accessibilityHidden(true)
+                    Text(weather.observedStamp.isEmpty ? "\(LoungeType.stamp(weather.checkedAt)) 확인" : "\(weather.observedStamp) 기준")
+                        .font(.caption2).foregroundColor(palette.mutedColor).lineLimit(1).fixedSize()
+                        .accessibilityLabel(fresh ? "" : "갱신 지연")
+                }
+                .padding(.trailing, Self.headerTextHorizontalInset)
             }
         }
     }
@@ -447,8 +611,11 @@ private struct LoungeCommunityColumn: View {
 
     @ObservedObject var store: LoungeStore
     @ObservedObject var preferences: BrowserPreferences
+    @ObservedObject var playerController: LoungePpabangPlayerController
+    var availableWidth: CGFloat
     var currentPage: LoungeLink?
     var openLinks: ([LoungeLink]) -> Void
+    var docking: LiveWidgetDocking
 
     @Environment(\.bkPalette) private var palette
     @FocusState private var focus: Field?
@@ -461,12 +628,25 @@ private struct LoungeCommunityColumn: View {
     private enum Field: Hashable { case reason }
 
     var body: some View {
+        let isStacked = availableWidth < 592
+        let topLayout = isStacked
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
+            : AnyLayout(HStackLayout(alignment: .top, spacing: 12))
+
         VStack(alignment: .leading, spacing: 18) {
-            LoungeWeatherCard(store: store)
+            widgetDock(.sideTop)
+            topLayout {
+                LoungeWeatherCard(store: store, isStacked: isStacked)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                LoungePpabangPlayerCard(controller: playerController, isStacked: isStacked)
+                    .frame(width: isStacked ? nil : 230)
+                    .frame(maxWidth: isStacked ? .infinity : nil, alignment: .leading)
+            }
+            .fixedSize(horizontal: false, vertical: !isStacked)
+            widgetDock(.belowWeather)
             switch store.community {
             case .ready:
                 favorites
-                memos
             case .loading:
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
@@ -477,6 +657,9 @@ private struct LoungeCommunityColumn: View {
             case .failed(let message):
                 unavailable(message)
             }
+            widgetDock(.belowFavorites)
+            if case .ready = store.community { memos }
+            widgetDock(.sideBottom)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .onAppear(perform: takeComposeRequest)
@@ -493,6 +676,10 @@ private struct LoungeCommunityColumn: View {
             Text(thread.replies.isEmpty ? "라운지에서 사라집니다. 내 즐겨찾기는 그대로입니다."
                  : "달린 답글 \(thread.replies.count)개도 함께 사라집니다. 내 즐겨찾기는 그대로입니다.")
         }
+    }
+
+    private func widgetDock(_ slot: LiveWidgetSlot) -> some View {
+        LiveWidgetDockView(slot: slot, columnWidth: availableWidth, docking: docking)
     }
 
     private func takeComposeRequest() {
@@ -513,29 +700,34 @@ private struct LoungeCommunityColumn: View {
         }
     }
 
-    // MARK: 함께 보는 즐겨찾기
+    // MARK: 즐겨찾기 공유
 
-    /// 같은 작성자의 모음이 이어지도록, 최근 활동 순서에서 작성자별로 모은다.
+    /// 내가 저장한 순서가 먼저다. 저장한 적이 없거나 새로 올라온 모음은, 같은 작성자의 모음이 이어지도록
+    /// 최근 활동 순서에서 작성자별로 모은 순서를 따른다.
     private var collections: [LoungeThread] {
         let all = store.threads.filter { $0.kind == .collection }
         var order: [String] = []
         for thread in all where !order.contains("\(thread.mine)|\(thread.authorName)") {
             order.append("\(thread.mine)|\(thread.authorName)")
         }
-        return order.flatMap { key in all.filter { "\($0.mine)|\($0.authorName)" == key } }
+        let grouped = order.flatMap { key in all.filter { "\($0.mine)|\($0.authorName)" == key } }
+        let byRef = Dictionary(grouped.map { ($0.ref, $0) }, uniquingKeysWith: { first, _ in first })
+        return store.collectionLayout.arranged(grouped.map(\.ref)).compactMap { byRef[$0] }
     }
 
     private var favorites: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            LoungeSectionTitle(title: "함께 보는 즐겨찾기")
+        let list = collections
+        let refs = list.map(\.ref)
+        return VStack(alignment: .leading, spacing: 10) {
+            LoungeSectionTitle(title: "즐겨찾기 공유", symbol: "bookmark")
             recommendControls
             if store.recommendation != nil { recommendationComposer }
             shelf
-            if collections.isEmpty {
+            if list.isEmpty {
                 Text("아직 나눈 즐겨찾기가 없습니다. 보던 페이지나 내 분류를 올리면 이름과 함께 보입니다.")
                     .font(.callout).foregroundColor(palette.mutedColor).fixedSize(horizontal: false, vertical: true)
             }
-            ForEach(collections) { collection($0) }
+            ForEach(list) { collection($0, visible: refs) }
         }
     }
 
@@ -649,10 +841,10 @@ private struct LoungeCommunityColumn: View {
     }
 
     /// 모음 하나: 머리줄의 분류 제목을 눌러 접고 펴며, 사이트마다 즐겨찾기와 같은 카드를 둔다.
-    private func collection(_ thread: LoungeThread) -> some View {
+    private func collection(_ thread: LoungeThread, visible: [String]) -> some View {
         let links = LoungeLinkPolicy.openable(thread.links)
         let open = Binding(get: { !store.collapsedCollections.contains(thread.ref) },
-                           set: { if $0 { store.collapsedCollections.remove(thread.ref) } else { store.collapsedCollections.insert(thread.ref) } })
+                           set: { store.setCollection(thread.ref, collapsed: !$0) })
         let author = thread.mine ? "\(thread.authorName) (나)" : thread.authorName
         return DisclosureGroup(isExpanded: open) {
             VStack(alignment: .leading, spacing: 8) {
@@ -669,8 +861,8 @@ private struct LoungeCommunityColumn: View {
         } label: {
             // 넓으면 한 줄, 좁거나 칸이 모자라면 오른쪽 올린이·시각·동작을 같은 순서로 세로로 쌓는다.
             ViewThatFits(in: .horizontal) {
-                collectionHeader(thread, links: links, author: author, open: open, compact: false)
-                collectionHeader(thread, links: links, author: author, open: open, compact: true)
+                collectionHeader(thread, links: links, author: author, open: open, visible: visible, compact: false)
+                collectionHeader(thread, links: links, author: author, open: open, visible: visible, compact: true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -679,7 +871,7 @@ private struct LoungeCommunityColumn: View {
 
     /// 모음 머리줄: 제목·사이트 수 단추만 접고 펴며, 오른쪽 끝의 동작은 각각 따로 누른다.
     private func collectionHeader(_ thread: LoungeThread, links: [LoungeLink], author: String,
-                                  open: Binding<Bool>, compact: Bool) -> some View {
+                                  open: Binding<Bool>, visible: [String], compact: Bool) -> some View {
         let trailing = compact ? AnyLayout(VStackLayout(alignment: .trailing, spacing: 4))
             : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 10))
         return HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -712,11 +904,32 @@ private struct LoungeCommunityColumn: View {
                 } else {
                     copyAction(thread, author: author)
                 }
+                moveControls(thread, author: author, visible: visible)
             }
             .font(.caption)
             .lineLimit(1)
             .fixedSize()
         }
+    }
+
+    /// 접힘·펼침과 관계없이 머리줄에서 모음을 한 칸씩 옮긴다.
+    private func moveControls(_ thread: LoungeThread, author: String, visible: [String]) -> some View {
+        HStack(spacing: 2) {
+            moveButton(thread, author: author, visible: visible, offset: -1, symbol: "chevron.up", direction: "위로")
+            moveButton(thread, author: author, visible: visible, offset: 1, symbol: "chevron.down", direction: "아래로")
+        }
+    }
+
+    private func moveButton(_ thread: LoungeThread, author: String, visible: [String],
+                            offset: Int, symbol: String, direction: String) -> some View {
+        let possible = visible.firstIndex(of: thread.ref).map { visible.indices.contains($0 + offset) } ?? false
+        return Button { store.moveCollection(thread.ref, by: offset, visible: visible) } label: {
+            Image(systemName: symbol).frame(width: 18, height: 16).contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .disabled(!store.savesCollectionLayout || !possible)
+        .help(store.savesCollectionLayout ? "\(direction) 이동" : "서버에서 순서를 저장할 수 있을 때 옮길 수 있습니다")
+        .accessibilityLabel("\(author)님의 \(thread.title) 모음 \(direction) 이동")
     }
 
     /// 다른 회원의 모음 전체를 내 즐겨찾기로 복사한다. 담은 분류가 남아 있으면 담았다고만 알린다.
@@ -800,9 +1013,8 @@ private struct LoungeCommunityColumn: View {
     private var memos: some View {
         let threads = store.threads.filter { $0.kind != .collection }
         return VStack(alignment: .leading, spacing: 10) {
-            LoungeSectionTitle(title: "지금 한마디")
-            if !store.canAddPost && store.postEdit == nil { memoLimit(threads.filter(\.mine)) }
-            if store.postEdit != nil || store.canAddPost || !store.draft.isEmpty { memoComposer }
+            LoungeSectionTitle(title: "지금 한마디", symbol: "bubble.left")
+            memoComposer
             if threads.isEmpty {
                 Text("아직 메모가 없습니다. 제목이나 링크 없이 한 줄이면 됩니다.")
                     .font(.callout).foregroundColor(palette.mutedColor)
@@ -816,28 +1028,6 @@ private struct LoungeCommunityColumn: View {
         }
     }
 
-    /// 한도(3개)에 닿으면 새로 쓰는 대신 내 글을 골라 고친다.
-    private func memoLimit(_ mine: [LoungeThread]) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("한마디는 한 사람이 \(LoungeLinkPolicy.maxPostsPerAccount)개까지입니다. 새로 쓰는 대신 내 글을 골라 고쳐 주세요.")
-                .font(.caption).foregroundColor(palette.mutedColor).fixedSize(horizontal: false, vertical: true)
-            Menu("고칠 내 글 고르기") {
-                ForEach(mine) { thread in
-                    Button("\(LoungeType.stamp(milliseconds: thread.createdAt)) · \(String(thread.text.prefix(30)).replacingOccurrences(of: "\n", with: " "))") {
-                        store.beginEdit(thread)
-                    }
-                }
-            }
-            .controlSize(.small)
-            .fixedSize()
-        }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 10).fill(palette.surfaceColor))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 1))
-        .id(Self.memoAnchor + ".limit")
-    }
-
     private var composerDraft: Binding<LoungeStore.Draft> {
         Binding(get: { store.postEdit?.draft ?? store.draft },
                 set: { if store.postEdit != nil { store.postEdit?.draft = $0 } else { store.draft = $0 } })
@@ -848,7 +1038,7 @@ private struct LoungeCommunityColumn: View {
         let editing = store.postEdit != nil
         let keptLinks = store.postEdit.map { $0.linkCount > 1 ? $0.linkCount : 0 } ?? 0
         let empty = draft.wrappedValue.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let blocked = empty || store.sending.contains("draft") || (!editing && !store.canAddPost)
+        let blocked = empty || store.sending.contains("draft")
         let submit = { _ = Task { if await store.submitMemo() { showsLinkField = false } } }
         return VStack(alignment: .leading, spacing: 8) {
             if editing {
@@ -1174,5 +1364,1068 @@ private struct LoungeComposeField: View {
         .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(palette.borderColor, lineWidth: 1))
         .help("Return 으로 보내고 Shift+Return 으로 줄을 바꿉니다")
         .onChange(of: focusRequest) { _, _ in isFocused = true }
+    }
+}
+
+// MARK: - 오른쪽 위: 빠방넷 미니 플레이어 카드
+
+private struct LoungePpabangPlayerCard: View {
+    @ObservedObject var controller: LoungePpabangPlayerController
+    var isStacked: Bool
+    @Environment(\.bkPalette) private var palette
+
+    private static let controlHeight: CGFloat = 26
+    private static let controlCornerRadius: CGFloat = 6
+    private static let iconButtonWidth: CGFloat = 40
+    private static let controlSpacing: CGFloat = 6
+
+    var body: some View {
+        let videoAspect: CGFloat = isStacked ? (16.0 / 9.0) : 1.0
+        VStack(alignment: .leading, spacing: 8) {
+            LoungeSplitFlapClock()
+
+            ZStack {
+                LoungePpabangWebView(controller: controller)
+                    .aspectRatio(videoAspect, contentMode: .fit)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.borderColor, lineWidth: 1))
+
+                if controller.isLoading {
+                    ProgressView()
+                        .controlSize(.small)
+                        .padding(6)
+                        .background(Circle().fill(palette.cardColor.opacity(0.85)))
+                }
+
+                if let errorMessage = controller.errorMessage {
+                    VStack(spacing: 6) {
+                        Text(errorMessage)
+                            .font(.caption2)
+                            .foregroundColor(palette.textColor)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(3)
+                        Button("다시 시도") { controller.reload() }
+                            .controlSize(.mini)
+                            .buttonStyle(.bkProminent)
+                    }
+                    .padding(8)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(palette.cardColor.opacity(0.94)))
+                    .accessibilityElement(children: .contain)
+                }
+            }
+            .aspectRatio(videoAspect, contentMode: .fit)
+
+            HStack(spacing: Self.controlSpacing) {
+                Button {
+                    controller.togglePlayPause()
+                } label: {
+                    Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .frame(width: Self.iconButtonWidth, height: Self.controlHeight)
+                }
+                .buttonStyle(LoungePlayerControlButtonStyle(palette: palette, isProminent: true, cornerRadius: Self.controlCornerRadius))
+                .disabled(!controller.isPlayerReady)
+                .help(controller.isPlaying ? "일시정지" : "플레이")
+                .accessibilityLabel(controller.isPlaying ? "일시정지" : "플레이")
+                .accessibilityValue(controller.isPlaying ? "재생 중" : "일시정지")
+                .accessibilityHint("재생하거나 일시정지합니다")
+
+                Button {
+                    controller.next()
+                } label: {
+                    Image(systemName: "forward.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .frame(width: Self.iconButtonWidth, height: Self.controlHeight)
+                }
+                .buttonStyle(LoungePlayerControlButtonStyle(palette: palette, isProminent: false, cornerRadius: Self.controlCornerRadius))
+                .disabled(!controller.isPlayerReady)
+                .help("다음 영상으로 넘어갑니다")
+                .accessibilityLabel("넘기기")
+                .accessibilityHint("다음 영상으로 넘어갑니다")
+
+                HStack(spacing: 4) {
+                    Text(controller.currentFeedLabel.flatMap { $0.isEmpty ? nil : $0 } ?? "카테고리")
+                        .font(.caption)
+                        .foregroundColor(palette.textColor)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(palette.mutedColor)
+                }
+                .padding(.horizontal, 8)
+                .frame(maxWidth: .infinity, minHeight: Self.controlHeight, maxHeight: Self.controlHeight)
+                .background(RoundedRectangle(cornerRadius: Self.controlCornerRadius).fill(palette.surfaceColor))
+                .overlay(RoundedRectangle(cornerRadius: Self.controlCornerRadius).strokeBorder(palette.borderColor, lineWidth: 1))
+                .contentShape(RoundedRectangle(cornerRadius: Self.controlCornerRadius))
+                .accessibilityHidden(true)
+                .overlay {
+                    LoungeCategoryPopUpOverlay(
+                        items: controller.feeds.map { ($0.label, $0.id == controller.currentFeedID) },
+                        currentLabel: controller.currentFeedLabel,
+                        onSelectIndex: { index in
+                            guard controller.feeds.indices.contains(index) else { return }
+                            controller.selectFeed(controller.feeds[index].id)
+                        }
+                    )
+                }
+                .frame(maxWidth: .infinity, minHeight: Self.controlHeight, maxHeight: Self.controlHeight)
+            }
+            .frame(maxWidth: .infinity)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, maxHeight: isStacked ? nil : .infinity, alignment: .topLeading)
+        .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardColor))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 1))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("빠방넷 미니 플레이어")
+    }
+}
+
+private struct LoungeCategoryPopUpOverlay: NSViewRepresentable {
+    let items: [(label: String, isSelected: Bool)]
+    let currentLabel: String?
+    let onSelectIndex: (Int) -> Void
+
+    final class TransparentPopUpButton: NSPopUpButton {
+        override var intrinsicContentSize: NSSize {
+            NSSize(width: NSView.noIntrinsicMetric, height: NSView.noIntrinsicMetric)
+        }
+
+        override func draw(_ dirtyRect: NSRect) {
+            // SwiftUI 라벨 위에 투명한 히트·키보드·접근성 영역만 겹친다.
+        }
+    }
+
+    final class Coordinator: NSObject {
+        var onSelectIndex: (Int) -> Void
+
+        init(onSelectIndex: @escaping (Int) -> Void) {
+            self.onSelectIndex = onSelectIndex
+        }
+
+        @objc func handleSelect(_ sender: NSMenuItem) {
+            onSelectIndex(sender.tag)
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onSelectIndex: onSelectIndex)
+    }
+
+    func makeNSView(context: Context) -> TransparentPopUpButton {
+        let button = TransparentPopUpButton(frame: .zero, pullsDown: false)
+        button.isBordered = false
+        button.setAccessibilityLabel("카테고리")
+        button.setAccessibilityHelp("재생할 피드 카테고리를 고릅니다")
+        return button
+    }
+
+    func updateNSView(_ nsView: TransparentPopUpButton, context: Context) {
+        context.coordinator.onSelectIndex = onSelectIndex
+        nsView.removeAllItems()
+
+        if items.isEmpty {
+            let emptyItem = NSMenuItem(title: "카테고리를 불러오는 중…", action: nil, keyEquivalent: "")
+            emptyItem.isEnabled = false
+            nsView.menu?.addItem(emptyItem)
+        } else {
+            var selectedIndex: Int?
+            for (index, item) in items.enumerated() {
+                let menuItem = NSMenuItem(
+                    title: item.label,
+                    action: #selector(Coordinator.handleSelect(_:)),
+                    keyEquivalent: ""
+                )
+                menuItem.target = context.coordinator
+                menuItem.tag = index
+                menuItem.state = item.isSelected ? .on : .off
+                nsView.menu?.addItem(menuItem)
+                if item.isSelected {
+                    selectedIndex = index
+                }
+            }
+            if let selectedIndex {
+                nsView.selectItem(at: selectedIndex)
+            } else {
+                nsView.selectItem(at: -1)
+            }
+        }
+
+        nsView.setAccessibilityValue(currentLabel ?? "선택 안 됨")
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: TransparentPopUpButton, context: Context) -> CGSize? {
+        CGSize(width: proposal.width ?? 0, height: proposal.height ?? 0)
+    }
+}
+
+private struct LoungeHeaderActionButtonStyle: ButtonStyle {
+    let palette: Palette
+    let horizontalInset: CGFloat
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var isHovered = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.caption)
+            .foregroundColor(isEnabled ? palette.textColor : palette.mutedColor)
+            .padding(.horizontal, horizontalInset)
+            .padding(.vertical, 3)
+            .background(
+                RoundedRectangle(cornerRadius: 5)
+                    .fill(backgroundColor(isPressed: configuration.isPressed))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 5)
+                    .strokeBorder(palette.borderColor.opacity(isEnabled ? 1 : 0.6), lineWidth: 1)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 5))
+            .onHover { isHovered = $0 }
+            .opacity(isEnabled ? 1 : 0.7)
+    }
+
+    private func backgroundColor(isPressed: Bool) -> Color {
+        if !isEnabled { return palette.surfaceColor.opacity(0.5) }
+        if isPressed { return palette.surface2Color }
+        if isHovered { return palette.surfaceColor }
+        return palette.surfaceColor.opacity(0.65)
+    }
+}
+
+private struct LoungePlayerControlButtonStyle: ButtonStyle {
+    let palette: Palette
+    let isProminent: Bool
+    let cornerRadius: CGFloat
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var isHovered = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundColor(foregroundColor)
+            .background(
+                RoundedRectangle(cornerRadius: cornerRadius)
+                    .fill(backgroundColor(isPressed: configuration.isPressed))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius)
+                    .strokeBorder(borderColor, lineWidth: 1)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: cornerRadius))
+            .onHover { isHovered = $0 }
+            .opacity(isEnabled ? 1 : 0.55)
+    }
+
+    private var foregroundColor: Color {
+        if isProminent { return .white }
+        return isEnabled ? palette.textColor : palette.mutedColor
+    }
+
+    private func backgroundColor(isPressed: Bool) -> Color {
+        if isProminent {
+            if !isEnabled { return palette.accentColor.opacity(0.45) }
+            if isPressed { return palette.accentColor.opacity(0.75) }
+            if isHovered { return palette.accentColor.opacity(0.9) }
+            return palette.accentColor
+        }
+        if !isEnabled { return palette.surfaceColor.opacity(0.5) }
+        if isPressed { return palette.surface2Color }
+        if isHovered { return palette.surface2Color.opacity(0.7) }
+        return palette.surfaceColor
+    }
+
+    private var borderColor: Color {
+        isProminent ? palette.accentColor.opacity(isEnabled ? 0.9 : 0.45) : palette.borderColor
+    }
+}
+
+// MARK: - 스플릿 플랩 시계
+
+private struct LoungeSplitFlapClock: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.bkPalette) private var palette
+
+    private static let tileWidth: CGFloat = 34
+    private static let tileHeight: CGFloat = 46
+
+    var body: some View {
+        TimelineView(.everyMinute) { context in
+            let parts = timeParts(for: context.date)
+            HStack(spacing: 0) {
+                Spacer(minLength: 0)
+                HStack(spacing: 6) {
+                    Text(parts.period)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(palette.text2Color)
+                        .frame(width: 24, alignment: .leading)
+
+                    HStack(spacing: 3) {
+                        SplitFlapDigitTile(digit: parts.h1, width: Self.tileWidth, height: Self.tileHeight, reduceMotion: reduceMotion)
+                        SplitFlapDigitTile(digit: parts.h2, width: Self.tileWidth, height: Self.tileHeight, reduceMotion: reduceMotion)
+                    }
+
+                    VStack(spacing: 6) {
+                        Circle()
+                            .fill(palette.mutedColor.opacity(0.8))
+                            .frame(width: 3, height: 3)
+                        Circle()
+                            .fill(palette.mutedColor.opacity(0.8))
+                            .frame(width: 3, height: 3)
+                    }
+                    .frame(width: 10)
+
+                    HStack(spacing: 3) {
+                        SplitFlapDigitTile(digit: parts.m1, width: Self.tileWidth, height: Self.tileHeight, reduceMotion: reduceMotion)
+                        SplitFlapDigitTile(digit: parts.m2, width: Self.tileWidth, height: Self.tileHeight, reduceMotion: reduceMotion)
+                    }
+                }
+                .fixedSize()
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity)
+            .background(
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                palette.surfaceColor,
+                                palette.surface2Color
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(palette.borderColor, lineWidth: 1)
+            )
+            .shadow(color: palette.isDark ? Color.black.opacity(0.28) : palette.textColor.opacity(0.08), radius: 2, x: 0, y: 1)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("현재 시각 \(LoungeType.time(context.date))")
+        }
+    }
+
+    private func timeParts(for date: Date) -> (period: String, h1: String, h2: String, m1: String, m2: String) {
+        let comps = Calendar.current.dateComponents([.hour, .minute], from: date)
+        let hour24 = comps.hour ?? 0
+        let minute = comps.minute ?? 0
+        let period = hour24 >= 12 ? "오후" : "오전"
+        let hour12 = hour24 % 12 == 0 ? 12 : hour24 % 12
+        let h1 = String(hour12 / 10)
+        let h2 = String(hour12 % 10)
+        let m1 = String(minute / 10)
+        let m2 = String(minute % 10)
+        return (period, h1, h2, m1, m2)
+    }
+}
+
+private struct SplitFlapDigitTile: View {
+    private struct FlipTransition: Equatable {
+        let oldDigit: String
+        let newDigit: String
+        let startDate: Date
+        let token: Int
+    }
+
+    private static let flipDuration: TimeInterval = 0.34
+
+    let digit: String
+    let width: CGFloat
+    let height: CGFloat
+    let reduceMotion: Bool
+
+    @Environment(\.bkPalette) private var palette
+    @State private var lastDigit: String
+    @State private var transition: FlipTransition?
+    @State private var flipToken = 0
+
+    init(digit: String, width: CGFloat, height: CGFloat, reduceMotion: Bool) {
+        self.digit = digit
+        self.width = width
+        self.height = height
+        self.reduceMotion = reduceMotion
+        _lastDigit = State(initialValue: digit)
+    }
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: transition == nil)) { context in
+            ZStack {
+                if let active = transition {
+                    let elapsed = context.date.timeIntervalSince(active.startDate)
+                    let progress = min(max(elapsed / Self.flipDuration, 0), 1)
+
+                    // Stationary top: new digit
+                    flapHalf(digit: active.newDigit, isTop: true)
+                        .frame(width: width, height: height / 2)
+                        .offset(y: -height / 4)
+
+                    // Stationary bottom: old digit
+                    flapHalf(digit: active.oldDigit, isTop: false)
+                        .frame(width: width, height: height / 2)
+                        .offset(y: height / 4)
+
+                    if progress < 0.5 {
+                        // Early phase: old top rotating down toward center edge
+                        let phase = progress / 0.5
+                        let eased = phase * phase
+                        let topAngle = -90.0 * eased
+                        flapHalf(digit: active.oldDigit, isTop: true)
+                            .frame(width: width, height: height / 2)
+                            .rotation3DEffect(.degrees(topAngle), axis: (x: 1, y: 0, z: 0), anchor: .bottom, perspective: 0.35)
+                            .offset(y: -height / 4)
+                    } else {
+                        // Late phase: new bottom rotating from center edge to settle
+                        let phase = (progress - 0.5) / 0.5
+                        let eased = 1.0 - pow(1.0 - phase, 2.0)
+                        let bottomAngle = 90.0 * (1.0 - eased)
+                        flapHalf(digit: active.newDigit, isTop: false)
+                            .frame(width: width, height: height / 2)
+                            .rotation3DEffect(.degrees(bottomAngle), axis: (x: 1, y: 0, z: 0), anchor: .top, perspective: 0.35)
+                            .offset(y: height / 4)
+                    }
+                } else {
+                    flapHalf(digit: digit, isTop: true)
+                        .frame(width: width, height: height / 2)
+                        .offset(y: -height / 4)
+
+                    flapHalf(digit: digit, isTop: false)
+                        .frame(width: width, height: height / 2)
+                        .offset(y: height / 4)
+                }
+
+                // Center seam & subtle mechanical hinge pins
+                ZStack {
+                    Rectangle()
+                        .fill(palette.border2Color.opacity(0.9))
+                        .frame(height: 1)
+                    Rectangle()
+                        .fill(palette.surfaceColor.opacity(0.5))
+                        .frame(height: 0.5)
+                        .offset(y: 0.75)
+                    HStack {
+                        RoundedRectangle(cornerRadius: 0.5)
+                            .fill(palette.mutedColor.opacity(0.45))
+                            .frame(width: 2, height: 3)
+                        Spacer()
+                        RoundedRectangle(cornerRadius: 0.5)
+                            .fill(palette.mutedColor.opacity(0.45))
+                            .frame(width: 2, height: 3)
+                    }
+                    .padding(.horizontal, 1.5)
+                }
+            }
+        }
+        .frame(width: width, height: height)
+        .clipShape(RoundedRectangle(cornerRadius: 4))
+        .overlay(
+            RoundedRectangle(cornerRadius: 4)
+                .strokeBorder(palette.borderColor, lineWidth: 0.75)
+        )
+        .onChange(of: digit) { _, newDigit in
+            guard newDigit != lastDigit else { return }
+            let oldDigit = lastDigit
+            lastDigit = newDigit
+            flipToken += 1
+
+            if reduceMotion {
+                transition = nil
+                return
+            }
+
+            transition = FlipTransition(
+                oldDigit: oldDigit,
+                newDigit: newDigit,
+                startDate: Date(),
+                token: flipToken
+            )
+        }
+        .task(id: flipToken) {
+            guard let active = transition, active.token == flipToken else { return }
+            try? await Task.sleep(nanoseconds: UInt64((Self.flipDuration + 0.03) * 1_000_000_000))
+            guard !Task.isCancelled, transition?.token == active.token else { return }
+            transition = nil
+        }
+    }
+
+    private func flapHalf(digit: String, isTop: Bool) -> some View {
+        let topColor = palette.cardColor
+        let bottomColor = palette.surfaceColor
+
+        return ZStack {
+            Rectangle()
+                .fill(isTop ? topColor : bottomColor)
+
+            Text(digit)
+                .font(.system(size: 31, weight: .semibold, design: .monospaced))
+                .foregroundColor(palette.textColor)
+                .frame(width: width, height: height, alignment: .center)
+                .offset(y: isTop ? height / 4 : -height / 4)
+        }
+        .frame(width: width, height: height / 2)
+        .clipped()
+    }
+}
+
+private struct LoungePpabangWebView: NSViewRepresentable {
+    let controller: LoungePpabangPlayerController
+
+    func makeNSView(context: Context) -> LoungePlayerContainerView {
+        let container = LoungePlayerContainerView(frame: .zero)
+        container.controller = controller
+        return container
+    }
+
+    func updateNSView(_ nsView: LoungePlayerContainerView, context: Context) {
+        controller.attach(to: nsView)
+    }
+
+    static func dismantleNSView(_ nsView: LoungePlayerContainerView, coordinator: ()) {
+        nsView.controller?.park(from: nsView)
+    }
+}
+
+/// 창에 붙은 뒤에 웹뷰를 넘겨받아, 웹뷰가 잠시라도 창 밖으로 나가지 않게 한다.
+private final class LoungePlayerContainerView: NSView {
+    weak var controller: LoungePpabangPlayerController?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        controller?.attach(to: self)
+    }
+}
+
+/// 라운지가 닫혀 있는 동안 재생 중인 웹뷰를 창 안에 보이지 않게 둔다.
+private final class LoungePlayerParkingView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+/// 앱에 하나뿐인 플레이어: 라운지를 닫거나 탭·화면을 옮겨도 같은 웹뷰에서 이어서 재생한다.
+@MainActor
+final class LoungePpabangPlayerController: NSObject, ObservableObject {
+    static let shared = LoungePpabangPlayerController()
+
+    struct Feed: Identifiable, Equatable {
+        let id: String
+        let label: String
+    }
+
+    @Published private(set) var isPlaying = false
+    @Published private(set) var isPlayerReady = false
+    @Published private(set) var isLoading = true
+    @Published private(set) var errorMessage: String?
+    @Published private(set) var feeds: [Feed] = []
+    @Published private(set) var currentFeedID: String?
+    @Published private(set) var currentFeedLabel: String?
+
+    let webView: WKWebView
+    private var readinessTimeoutTask: Task<Void, Never>?
+    private var hasLoadedOnce = false
+    private weak var hostWindow: NSWindow?
+    private let parkingView: NSView = {
+        let view = LoungePlayerParkingView(frame: .zero)
+        view.alphaValue = 0
+        view.setAccessibilityHidden(true)
+        return view
+    }()
+
+    private static let siteURL = URL(string: "https://ppabang.net/")!
+    private static let allowedHost = "ppabang.net"
+    private static let handlerName = "loungePlayer"
+
+    private override init() {
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        configuration.mediaTypesRequiringUserActionForPlayback = []
+        configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
+        configuration.preferences.inactiveSchedulingPolicy = WKPreferences.InactiveSchedulingPolicy.none
+
+        let userContentController = WKUserContentController()
+        let script = WKUserScript(source: Self.bridgeScript, injectionTime: .atDocumentEnd, forMainFrameOnly: true)
+        userContentController.addUserScript(script)
+        configuration.userContentController = userContentController
+
+        let view = WKWebView(frame: .zero, configuration: configuration)
+        self.webView = view
+
+        super.init()
+
+        userContentController.add(WeakScriptMessageHandler(self), name: Self.handlerName)
+        view.navigationDelegate = self
+        view.uiDelegate = self
+    }
+
+    func loadIfNeeded() {
+        guard !hasLoadedOnce else { return }
+        hasLoadedOnce = true
+        loadSite()
+    }
+
+    func reload() {
+        hasLoadedOnce = true
+        loadSite()
+    }
+
+    func attach(to container: NSView) {
+        guard let window = container.window else { return }
+        hostWindow = window
+        guard webView.superview !== container else { return }
+        webView.removeFromSuperview()
+        webView.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(webView)
+        NSLayoutConstraint.activate([
+            webView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            webView.topAnchor.constraint(equalTo: container.topAnchor),
+            webView.bottomAnchor.constraint(equalTo: container.bottomAnchor)
+        ])
+        parkingView.removeFromSuperview()
+    }
+
+    /// 플레이어 칸이 사라질 때: 다른 칸이 이미 가져갔으면 그대로 두고, 아니면 같은 창에 크기를 유지해 둔다.
+    func park(from container: NSView) {
+        guard hasLoadedOnce, webView.superview === container, let content = hostWindow?.contentView else { return }
+        parkingView.frame = NSRect(origin: .zero, size: webView.frame.size)
+        content.addSubview(parkingView, positioned: .below, relativeTo: content.subviews.first)
+        webView.removeFromSuperview()
+        webView.translatesAutoresizingMaskIntoConstraints = true
+        webView.frame = parkingView.bounds
+        parkingView.addSubview(webView)
+    }
+
+    /// 곡과 위치를 그대로 두고 일시정지만 한다.
+    func pause() {
+        guard hasLoadedOnce else { return }
+        webView.pauseAllMediaPlayback(completionHandler: nil)
+    }
+
+    func togglePlayPause() {
+        let js = """
+        (() => {
+            const startCover = document.getElementById('startCover');
+            if (startCover && !startCover.hidden && startCover.offsetParent !== null) {
+                startCover.click();
+                return;
+            }
+            const resumeCover = document.getElementById('resumeCover');
+            if (resumeCover && !resumeCover.hidden && resumeCover.offsetParent !== null) {
+                resumeCover.click();
+                return;
+            }
+            const player = (window.YT && typeof window.YT.get === 'function' ? window.YT.get('player') : null) || window.player;
+            if (player && typeof player.getPlayerState === 'function') {
+                const state = player.getPlayerState();
+                if (state === 1 || state === 3) {
+                    if (typeof player.pauseVideo === 'function') player.pauseVideo();
+                } else if (typeof player.playVideo === 'function') {
+                    player.playVideo();
+                }
+                return;
+            }
+            const iframe = document.querySelector('#player iframe') || (document.getElementById('player')?.tagName === 'IFRAME' ? document.getElementById('player') : null);
+            if (iframe && iframe.contentWindow && iframe.src) {
+                try {
+                    const origin = new URL(iframe.src).origin;
+                    if (origin === 'https://www.youtube.com' || origin === 'https://www.youtube-nocookie.com') {
+                        const cmd = window.__loungePpabangIsPlaying ? 'pauseVideo' : 'playVideo';
+                        iframe.contentWindow.postMessage(JSON.stringify({ event: 'command', func: cmd, args: '' }), origin);
+                    }
+                } catch (_) {}
+            }
+        })();
+        """
+        webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    func next() {
+        let js = "document.getElementById('nextButton')?.click();"
+        webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    func selectFeed(_ feedID: String) {
+        let js = """
+        const tabs = document.querySelectorAll('.feed-tabs [data-feed]');
+        for (const tab of tabs) {
+            if (tab.getAttribute('data-feed') === feedID) {
+                tab.click();
+                break;
+            }
+        }
+        """
+        webView.callAsyncJavaScript(js, arguments: ["feedID": feedID], in: nil, in: .page, completionHandler: nil)
+    }
+
+    private func loadSite() {
+        readinessTimeoutTask?.cancel()
+        readinessTimeoutTask = nil
+        errorMessage = nil
+        isPlayerReady = false
+        isPlaying = false
+        isLoading = true
+        webView.load(URLRequest(url: Self.siteURL))
+        readinessTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 12_000_000_000)
+            guard !Task.isCancelled, let self, !self.isPlayerReady, self.errorMessage == nil else { return }
+            self.isLoading = false
+            self.errorMessage = "플레이어 준비 시간이 초과되었습니다."
+        }
+    }
+
+    private static let bridgeScript = """
+    (() => {
+        if (window.__loungePpabangInstalled) return;
+        window.__loungePpabangInstalled = true;
+        window.__loungePpabangIsPlaying = false;
+
+        const style = document.createElement('style');
+        style.textContent = `
+            html, body {
+                margin: 0 !important;
+                padding: 0 !important;
+                width: 100% !important;
+                height: 100% !important;
+                overflow: hidden !important;
+                background: #000 !important;
+            }
+            header, .queue, .player-help, .skip-toast {
+                display: none !important;
+            }
+            #playerToolbar, .player-toolbar {
+                opacity: 0 !important;
+                pointer-events: none !important;
+                position: absolute !important;
+                width: 1px !important;
+                height: 1px !important;
+                overflow: hidden !important;
+            }
+            .shorts-shell, .stage, .player-frame, .video-surface, #player, iframe#player, #player iframe {
+                position: fixed !important;
+                inset: 0 !important;
+                width: 100vw !important;
+                height: 100vh !important;
+                min-width: 0 !important;
+                min-height: 0 !important;
+                max-width: none !important;
+                max-height: none !important;
+                margin: 0 !important;
+                padding: 0 !important;
+                border: 0 !important;
+                border-radius: 0 !important;
+                aspect-ratio: auto !important;
+                transform: none !important;
+            }
+            .start-cover, .resume-cover {
+                position: fixed !important;
+                inset: 0 !important;
+                width: 100vw !important;
+                height: 100vh !important;
+                z-index: 10 !important;
+            }
+        `;
+        (document.head || document.documentElement).appendChild(style);
+
+        let lastStateKey = '';
+        let boundPlayer = null;
+
+        let getYTPlayer = () => {
+            return (window.YT && typeof window.YT.get === 'function' ? window.YT.get('player') : null) || window.player || null;
+        };
+
+        let isReady = false;
+
+        const checkPlayerReady = () => {
+            if (isReady) return true;
+            const player = getYTPlayer();
+            if (player && typeof player.getPlayerState === 'function') {
+                const state = player.getPlayerState();
+                if (typeof state === 'number' && !Number.isNaN(state)) {
+                    isReady = true;
+                }
+            }
+            return isReady;
+        };
+
+        const postState = () => {
+            try {
+                const tabs = Array.from(document.querySelectorAll('.feed-tabs [data-feed]')).map(el => ({
+                    id: el.getAttribute('data-feed') || '',
+                    label: el.getAttribute('data-label') || el.textContent.trim(),
+                    selected: el.getAttribute('aria-selected') === 'true'
+                })).filter(t => t.id.length > 0);
+                const selected = tabs.find(t => t.selected) || null;
+                checkPlayerReady();
+                const player = getYTPlayer();
+                if (player && typeof player.getPlayerState === 'function') {
+                    const state = player.getPlayerState();
+                    if (typeof state === 'number' && !Number.isNaN(state)) {
+                        window.__loungePpabangIsPlaying = (state === 1 || state === 3);
+                    }
+                }
+                const payload = {
+                    ready: isReady,
+                    playing: !!window.__loungePpabangIsPlaying,
+                    feeds: tabs.map(({ id, label }) => ({ id, label })),
+                    currentFeedID: selected ? selected.id : null,
+                    currentFeedLabel: selected ? selected.label : null
+                };
+                const key = JSON.stringify(payload);
+                if (key === lastStateKey) return;
+                lastStateKey = key;
+                window.webkit?.messageHandlers?.loungePlayer?.postMessage(payload);
+            } catch (_) {}
+        };
+
+        const bindPlayerEvents = () => {
+            const player = getYTPlayer();
+            if (player && player !== boundPlayer && typeof player.addEventListener === 'function') {
+                boundPlayer = player;
+                try {
+                    player.addEventListener('onReady', () => {
+                        isReady = true;
+                        postState();
+                    });
+                    player.addEventListener('onStateChange', (event) => {
+                        isReady = true;
+                        const state = event && typeof event.data === 'number' ? event.data : -1;
+                        window.__loungePpabangIsPlaying = (state === 1 || state === 3);
+                        postState();
+                    });
+                } catch (_) {}
+            }
+        };
+
+        window.addEventListener('message', (event) => {
+            if (event.origin !== 'https://www.youtube.com' && event.origin !== 'https://www.youtube-nocookie.com') return;
+            try {
+                const data = typeof event.data === 'string' ? JSON.parse(event.data) : event.data;
+                if (!data || typeof data !== 'object') return;
+                if (data.event === 'onReady') {
+                    isReady = true;
+                    postState();
+                    return;
+                }
+                let state = null;
+                if (data.event === 'onStateChange' && typeof data.info === 'number') {
+                    state = data.info;
+                } else if (data.event === 'infoDelivery' && data.info && typeof data.info.playerState === 'number') {
+                    state = data.info.playerState;
+                }
+                if (state !== null) {
+                    isReady = true;
+                    window.__loungePpabangIsPlaying = (state === 1 || state === 3);
+                    postState();
+                }
+            } catch (_) {}
+        });
+
+        const feedTabs = document.querySelector('.feed-tabs');
+        if (feedTabs) {
+            const feedObserver = new MutationObserver(() => {
+                bindPlayerEvents();
+                postState();
+            });
+            feedObserver.observe(feedTabs, { attributes: true, attributeFilter: ['aria-selected'], childList: true, subtree: true });
+        }
+
+        const frame = document.getElementById('playerFrame');
+        if (frame) {
+            const frameObserver = new MutationObserver(() => {
+                bindPlayerEvents();
+                postState();
+            });
+            frameObserver.observe(frame, { childList: true, subtree: true });
+        }
+
+        document.addEventListener('click', (event) => {
+            if (event.target && event.target.closest('#startCover, #resumeCover, #nextButton, #prevButton, .feed-tabs')) {
+                setTimeout(() => {
+                    bindPlayerEvents();
+                    postState();
+                }, 100);
+            }
+        }, true);
+
+        bindPlayerEvents();
+        postState();
+
+        let readyProbeCount = 0;
+        const readyProbeTimer = setInterval(() => {
+            bindPlayerEvents();
+            checkPlayerReady();
+            if (isReady) {
+                clearInterval(readyProbeTimer);
+                postState();
+                return;
+            }
+            readyProbeCount += 1;
+            if (readyProbeCount >= 40) {
+                clearInterval(readyProbeTimer);
+            }
+        }, 250);
+    })();
+    """
+}
+
+extension LoungePpabangPlayerController: WKNavigationDelegate {
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard let url = navigationAction.request.url else {
+            decisionHandler(.cancel)
+            return
+        }
+        if navigationAction.targetFrame?.isMainFrame == true {
+            if url.scheme == "https", url.host == Self.allowedHost {
+                decisionHandler(.allow)
+            } else if navigationAction.navigationType == .linkActivated,
+                      Self.isTrustedOrigin(navigationAction.sourceFrame),
+                      let verifiedURL = Self.verifiedYouTubeExternalURL(url) {
+                NSWorkspace.shared.open(verifiedURL)
+                decisionHandler(.cancel)
+            } else {
+                decisionHandler(.cancel)
+            }
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        isLoading = false
+        errorMessage = nil
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        readinessTimeoutTask?.cancel()
+        readinessTimeoutTask = nil
+        isLoading = false
+        isPlayerReady = false
+        isPlaying = false
+        errorMessage = "플레이어를 불러오지 못했습니다."
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        readinessTimeoutTask?.cancel()
+        readinessTimeoutTask = nil
+        isLoading = false
+        isPlayerReady = false
+        isPlaying = false
+        errorMessage = "플레이어가 중단되었습니다."
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        readinessTimeoutTask?.cancel()
+        readinessTimeoutTask = nil
+        isLoading = false
+        isPlayerReady = false
+        errorMessage = "플레이어에 연결하지 못했습니다."
+    }
+}
+
+extension LoungePpabangPlayerController: WKUIDelegate {
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                 for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        guard navigationAction.navigationType == .linkActivated || navigationAction.navigationType == .other,
+              Self.isTrustedOrigin(navigationAction.sourceFrame),
+              let url = navigationAction.request.url,
+              let verifiedURL = Self.verifiedYouTubeExternalURL(url) else {
+            return nil
+        }
+        NSWorkspace.shared.open(verifiedURL)
+        return nil
+    }
+
+    private static let trustedSourceHosts: Set<String> = [
+        allowedHost,
+        "www.youtube.com",
+        "youtube.com",
+        "m.youtube.com",
+        "www.youtube-nocookie.com",
+        "youtube-nocookie.com"
+    ]
+
+    private static func isTrustedOrigin(_ frame: WKFrameInfo) -> Bool {
+        let origin = frame.securityOrigin
+        return origin.protocol.lowercased() == "https" && trustedSourceHosts.contains(origin.host.lowercased())
+    }
+
+    private static func verifiedYouTubeExternalURL(_ url: URL) -> URL? {
+        guard url.scheme?.lowercased() == "https",
+              url.user == nil,
+              url.password == nil,
+              let host = url.host?.lowercased() else {
+            return nil
+        }
+        let parts = url.pathComponents.filter { $0 != "/" }
+        switch host {
+        case "youtu.be":
+            guard let videoID = parts.first, !videoID.isEmpty else { return nil }
+            return url
+        case "youtube.com", "www.youtube.com", "m.youtube.com":
+            if parts == ["watch"] {
+                let hasVideoID = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                    .queryItems?
+                    .contains { $0.name == "v" && !($0.value ?? "").isEmpty } ?? false
+                return hasVideoID ? url : nil
+            }
+            if parts.count >= 2, parts[0] == "shorts" || parts[0] == "live", !parts[1].isEmpty {
+                return url
+            }
+            return nil
+        default:
+            return nil
+        }
+    }
+}
+
+extension LoungePpabangPlayerController: WKScriptMessageHandler {
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == Self.handlerName,
+              message.webView === webView,
+              message.frameInfo.isMainFrame,
+              message.frameInfo.securityOrigin.protocol == "https",
+              message.frameInfo.securityOrigin.host == Self.allowedHost,
+              let body = message.body as? [String: Any] else {
+            return
+        }
+        if let ready = body["ready"] as? Bool, isPlayerReady != ready {
+            isPlayerReady = ready
+            if ready {
+                readinessTimeoutTask?.cancel()
+                readinessTimeoutTask = nil
+            }
+        }
+        if let playing = body["playing"] as? Bool, isPlaying != playing {
+            isPlaying = playing
+        }
+        if let rawFeeds = body["feeds"] as? [[String: Any]] {
+            let parsed = rawFeeds.compactMap { item -> Feed? in
+                guard let id = item["id"] as? String, !id.isEmpty,
+                      let label = item["label"] as? String, !label.isEmpty else { return nil }
+                return Feed(id: id, label: label)
+            }
+            if parsed != feeds {
+                feeds = parsed
+            }
+        }
+        let nextID = body["currentFeedID"] as? String
+        if currentFeedID != nextID { currentFeedID = nextID }
+        let nextLabel = body["currentFeedLabel"] as? String
+        if currentFeedLabel != nextLabel { currentFeedLabel = nextLabel }
+    }
+}
+
+private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    private weak var target: WKScriptMessageHandler?
+
+    init(_ target: WKScriptMessageHandler) {
+        self.target = target
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        target?.userContentController(userContentController, didReceive: message)
     }
 }

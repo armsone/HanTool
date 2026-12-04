@@ -7,15 +7,16 @@ public final class TorrentWatchFolderManager: ObservableObject {
     public static let shared = TorrentWatchFolderManager()
 
     private static let enabledKey = "hantool.torrentWatchFolder.enabled"
-    private static let pathKey = "hantool.torrentWatchFolder.path"
     private static let fingerprintsPrefix = "hantool.torrentWatchFolder.fingerprints."
     private static let maxTorrentMetadataBytes: Int64 = 10 * 1024 * 1024
     private static let ignoredTempExtensions: Set<String> = ["part", "tmp", "crdownload", "download"]
 
     @Published public private(set) var isEnabled: Bool
-    @Published public private(set) var watchedFolderPath: String?
 
+    // Always the browser's default download folder; the old "hantool.torrentWatchFolder.path" value is left unread.
+    private var watchedFolderPath: String?
     private weak var appModel: AppModel?
+    private var destinationSubscription: AnyCancellable?
     private var directorySource: DispatchSourceFileSystemObject?
     private var directoryFD: Int32 = -1
     private var reconciliationTimer: Timer?
@@ -25,9 +26,7 @@ public final class TorrentWatchFolderManager: ObservableObject {
     private var failedAttempts: [String: (fingerprint: String, count: Int)] = [:]
 
     private init() {
-        let defaults = UserDefaults.standard
-        self.isEnabled = defaults.bool(forKey: Self.enabledKey)
-        self.watchedFolderPath = defaults.string(forKey: Self.pathKey)
+        self.isEnabled = UserDefaults.standard.bool(forKey: Self.enabledKey)
     }
 
     public static func isSavedWatchFolderEnabled() -> Bool {
@@ -35,31 +34,37 @@ public final class TorrentWatchFolderManager: ObservableObject {
     }
 
     public func restoreIfEnabled(appModel: AppModel) {
-        self.appModel = appModel
-        if isEnabled, let path = watchedFolderPath, !path.isEmpty {
-            startWatcher(at: path)
-        }
+        follow(appModel)
     }
 
     public func setEnabled(_ enabled: Bool, appModel: AppModel) {
-        self.appModel = appModel
         self.isEnabled = enabled
         UserDefaults.standard.set(enabled, forKey: Self.enabledKey)
 
-        if enabled, let path = watchedFolderPath, !path.isEmpty {
-            startWatcher(at: path)
+        if self.appModel === appModel {
+            restartWatcher()
         } else {
-            stop()
+            follow(appModel)
         }
     }
 
-    public func setWatchedFolder(_ path: String, appModel: AppModel) {
+    private func follow(_ appModel: AppModel) {
+        guard self.appModel !== appModel else { return }
         self.appModel = appModel
-        stop()
-        self.watchedFolderPath = path
-        UserDefaults.standard.set(path, forKey: Self.pathKey)
-        if isEnabled {
+        // Delivers the current folder immediately, then every later change, whichever view is shown.
+        destinationSubscription = appModel.$destinationFolder
+            .removeDuplicates()
+            .sink { [weak self] path in
+                self?.watchedFolderPath = path
+                self?.restartWatcher()
+            }
+    }
+
+    private func restartWatcher() {
+        if isEnabled, let path = watchedFolderPath, !path.isEmpty {
             startWatcher(at: path)
+        } else {
+            stop()
         }
     }
 
@@ -194,7 +199,7 @@ public final class TorrentWatchFolderManager: ObservableObject {
                 TorrentPeerDownloadSession.shared.bind(appModel: appModel)
                 TorrentPeerDownloadSession.shared.enqueue(
                     torrentURLs: acceptedURLs,
-                    destinationFolder: appModel.destinationFolder
+                    destinationFolder: folderPath
                 )
             }
         }

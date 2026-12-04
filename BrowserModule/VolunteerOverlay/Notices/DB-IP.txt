@@ -1,0 +1,4 @@
+IP Geolocation by DB-IP (https://db-ip.com)
+IP to Country Lite, December 2026. https://db-ip.com/db/download/ip-to-country-lite
+Licensed under CC BY 4.0: https://creativecommons.org/licenses/by/4.0/
+HanTool uses a binary conversion of the IPv4 ranges and excludes Korean and unknown exit countries.

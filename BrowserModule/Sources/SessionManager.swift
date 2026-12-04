@@ -700,6 +700,7 @@ public final class SessionManager: ObservableObject {
         restoredHosts.removeAll()
         if persistent {
             HTDBrowserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.globalSnapshotCutoffKey)
+            HTDBrowserDefaults.standard.removeObject(forKey: LoginBrowserModel.mlbparkNaverChoiceKey)
         }
         deleteAllKeychainSnapshots()
 

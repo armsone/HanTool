@@ -268,7 +268,8 @@ extension AppModel {
     /// Excludes active, completed, queued, awaitingSelection, and paused jobs.
     /// Skips redacted URLs unless pendingPublish reusable output exists in the work directory.
     public func bulkRetryQueue() {
-        let targetJobs = jobs.filter { isRetryEligibleState($0.state) }
+        // Newest first, independent of list order: decides which retries start first / get a tab under the limit.
+        let targetJobs = jobs.filter { isRetryEligibleState($0.state) }.sorted { $0.createdAt > $1.createdAt }
         guard !targetJobs.isEmpty else {
             setDropFeedback("다시 시도할 수 있는 작업이 없습니다.")
             return
@@ -319,7 +320,8 @@ extension AppModel {
     /// Opens original page references or valid source URLs in browser tabs for failed/retry-case jobs.
     /// Prioritizes validated browserPageReference, then validated retryPageURL, then current valid sourceURL.
     public func bulkOpenInBrowser() {
-        let targetJobs = jobs.filter { isRetryEligibleState($0.state) }
+        // Newest first, independent of list order: decides which retries start first / get a tab under the limit.
+        let targetJobs = jobs.filter { isRetryEligibleState($0.state) }.sorted { $0.createdAt > $1.createdAt }
         guard !targetJobs.isEmpty else {
             setDropFeedback("브라우저에서 열 수 있는 실패 또는 중단된 작업이 없습니다.")
             return

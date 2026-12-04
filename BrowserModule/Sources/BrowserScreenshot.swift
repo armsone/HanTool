@@ -58,6 +58,7 @@ public final class BrowserScreenshotManager: ObservableObject {
     public func cancelCapture() {
         currentCancelToken = nil
         activeModel = nil
+        isPinningLiveWidget = false
         tearDownSelection()
         closePreview()
         // A loop that is still cleaning the page keeps the capture busy until it is done.
@@ -131,23 +132,37 @@ public final class BrowserScreenshotManager: ObservableObject {
             return
         }
 
+        beginSelection(webView: wv, model: model,
+                       status: "캡처할 영역을 마우스로 드래그해 선택하세요. (Esc: 취소)",
+                       hint: nil, cancelNotice: "영역 캡처를 취소했습니다.") { [weak self, weak model, weak appModel] rect, overlay, identity, token in
+            guard let self = self, let model = model, let appModel = appModel else { return }
+            self.finishSelection(rect, overlay: overlay, identity: identity, token: token, appModel: appModel, model: model)
+        }
+    }
+
+    /// Shared drag-to-select setup of the area capture and the 라이브위젯 pin.
+    private func beginSelection(webView wv: WKWebView, model: LoginBrowserModel, status: String, hint: String?,
+                                cancelNotice: String, snapToPageElements: Bool = false,
+                                onSelect: @escaping (NSRect, ScreenshotSelectionView, PageIdentity, UUID) -> Void) {
         let token = UUID()
         let identity = PageIdentity(webView: wv, model: model)
         currentCancelToken = token
         activeModel = model
         isCapturing = true
-        captureStatus = "캡처할 영역을 마우스로 드래그해 선택하세요. (Esc: 취소)"
+        captureStatus = status
 
-        let overlay = ScreenshotSelectionView(frame: bounds)
+        let overlay = ScreenshotSelectionView(frame: wv.bounds)
         overlay.autoresizingMask = [.width, .height]
+        if snapToPageElements { overlay.widgetPage = wv }
+        if let hint = hint { overlay.hintText = hint }
         overlay.onCancel = { [weak self] in
             guard let self = self, self.currentCancelToken == token else { return }
             self.cancelCapture()
-            model.notice = "영역 캡처를 취소했습니다."
+            model.notice = cancelNotice
         }
-        overlay.onSelect = { [weak self, weak model, weak appModel] rect in
-            guard let self = self, self.currentCancelToken == token, let model = model, let appModel = appModel else { return }
-            self.finishSelection(rect, overlay: overlay, identity: identity, token: token, appModel: appModel, model: model)
+        overlay.onSelect = { [weak self, weak overlay] rect in
+            guard let self = self, self.currentCancelToken == token, let overlay = overlay else { return }
+            onSelect(rect, overlay, identity, token)
         }
         wv.addSubview(overlay)
         selectionOverlay = overlay
@@ -219,6 +234,88 @@ public final class BrowserScreenshotManager: ObservableObject {
                 } catch {
                     model.lastError = "화면 캡처 파일을 저장하지 못했습니다: \(error.localizedDescription)"
                 }
+            }
+        }
+    }
+
+    // MARK: - 라이브위젯
+
+    /// True from the start of a 라이브위젯 selection until it is saved or cancelled.
+    private var isPinningLiveWidget = false
+
+    /// Pick a page element or drag a rectangle and pin it to the local 라운지 (nothing is saved as an image or sent).
+    func pinLiveWidget(appModel: AppModel, model: LoginBrowserModel) {
+        guard !isCapturing, cleanupLock == nil, !BrowserAdHideManager.shared.isEditing else { return }
+        guard appModel.lounge != nil, model.sawProjectID == nil,
+              let wv = model.webView, !model.isShowingHome, wv.window != nil,
+              wv.bounds.width >= Self.minSelectionSide, wv.bounds.height >= Self.minSelectionSide else {
+            model.lastError = "라이브위젯을 만들 수 있는 웹 페이지가 열려 있지 않습니다."
+            return
+        }
+        if let problem = LiveWidgetRenderer.pinProblem(model: model, webView: wv) {
+            model.lastError = problem
+            return
+        }
+        beginSelection(webView: wv, model: model,
+                       status: "항목을 클릭하거나 원하는 영역을 드래그하세요. (Esc: 취소)",
+                       hint: "항목에 마우스를 올리고 클릭 · 자유 선택은 드래그 · Esc: 취소",
+                       cancelNotice: "라이브위젯 만들기를 취소했습니다.", snapToPageElements: true) { [weak self, weak model] rect, overlay, identity, token in
+            guard let self = self, let model = model else { return }
+            self.finishLiveWidgetSelection(rect, overlay: overlay, identity: identity, token: token, model: model)
+        }
+        isPinningLiveWidget = true
+    }
+
+    /// Another screen covered the page (라운지, 탭 모아 보기): only a 라이브위젯 selection is dropped.
+    func cancelLiveWidgetPin() {
+        if isPinningLiveWidget { cancelCapture() }
+    }
+
+    private func finishLiveWidgetSelection(_ overlayRect: NSRect, overlay: ScreenshotSelectionView, identity: PageIdentity,
+                                           token: UUID, model: LoginBrowserModel) {
+        let wv = identity.webView
+        guard identity.matches(model), let url = identity.url else {
+            cancelCapture()
+            model.lastError = "페이지가 바뀌어 라이브위젯 만들기를 취소했습니다."
+            return
+        }
+        // Same overlay -> web view conversion as the area capture.
+        let rect = overlay.convert(overlayRect, to: wv).intersection(wv.bounds).integral
+        guard rect.width >= Self.minSelectionSide, rect.height >= Self.minSelectionSide,
+              rect.origin.x.isFinite, rect.origin.y.isFinite else {
+            cancelCapture()
+            model.lastError = "선택한 영역이 너무 작아 라이브위젯을 만들지 않았습니다."
+            return
+        }
+        tearDownSelection()
+        captureStatus = "라이브위젯을 고정하는 중입니다..."
+        let title = BrowserPreferences.sanitizeTitle(model.pageTitle, fallback: url.host ?? "웹 페이지")
+
+        Task { @MainActor [weak self, weak model] in
+            let measured: Result<LiveWidget, Error>
+            do {
+                measured = .success(try await LiveWidgetRenderer.measure(webView: wv, rect: rect,
+                                                                          url: url.absoluteString, title: title))
+            } catch {
+                measured = .failure(error)
+            }
+            guard let self = self, self.currentCancelToken == token else { return }
+            self.currentCancelToken = nil
+            self.activeModel = nil
+            self.isPinningLiveWidget = false
+            self.isCapturing = false
+            self.captureStatus = nil
+            guard let model = model else { return }
+            guard identity.matches(model) else {
+                model.lastError = "탭이나 페이지가 바뀌어 라이브위젯을 저장하지 않았습니다."
+                return
+            }
+            do {
+                try LiveWidgetStore.shared.add(measured.get())
+                model.notice = "라이브위젯을 라운지에 추가했습니다."
+                model.lastError = nil
+            } catch {
+                model.lastError = "라이브위젯을 고정하지 못했습니다: \(error.localizedDescription)"
             }
         }
     }
@@ -1063,6 +1160,85 @@ final class ScreenshotSelectionView: NSView {
     var outlines: [NSRect]?
     var onPickOutline: ((Int) -> Void)?
 
+    weak var widgetPage: WKWebView?
+    private var widgetTracking: NSTrackingArea?
+    private var hoverTarget: NSRect?
+    private var pressedTarget: NSRect?
+    private var hoverPoint: NSPoint?
+    private var lookingUp = false
+
+    // The page stays untouched. Only geometry crosses from our isolated WebKit world to the overlay.
+    private static let widgetHitTest = """
+        const x = pointX / zoom, y = pointY / zoom;
+        const element = document.elementFromPoint(x, y);
+        let fallback = null;
+        for (let node = element; node && node !== document.body && node !== document.documentElement; node = node.parentElement) {
+            const r = node.getBoundingClientRect();
+            const left = Math.max(0, r.left), top = Math.max(0, r.top);
+            const right = Math.min(innerWidth, r.right), bottom = Math.min(innerHeight, r.bottom);
+            const width = right - left, height = bottom - top;
+            if (width < 12 || height < 12 || width * height > innerWidth * innerHeight * 0.95) continue;
+            const box = [left * zoom, top * zoom, width * zoom, height * zoom];
+            if (node.matches("article,li,figure,img,video,canvas,svg,iframe,table,[role=article],[role=listitem],[role=img]")) return box;
+            const cls = node.getAttribute("class") || "";
+            if (/(?:^|[\\s_-])(?:card|tile|panel)(?:$|[\\s_-])/i.test(cls) || node.matches("section,aside")) return box;
+            if (!fallback && getComputedStyle(node).display !== "inline") fallback = box;
+        }
+        return fallback;
+        """
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let widgetTracking { removeTrackingArea(widgetTracking); self.widgetTracking = nil }
+        guard widgetPage != nil else { return }
+        let area = NSTrackingArea(rect: .zero, options: [.inVisibleRect, .activeInKeyWindow, .mouseEnteredAndExited, .mouseMoved], owner: self, userInfo: nil)
+        widgetTracking = area
+        addTrackingArea(area)
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        if widgetPage != nil { updateHover(convert(event.locationInWindow, from: nil)) }
+        else { super.mouseEntered(with: event) }
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        if widgetPage != nil { updateHover(convert(event.locationInWindow, from: nil)) }
+        else { super.mouseMoved(with: event) }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hoverPoint = nil
+        hoverTarget = nil
+        needsDisplay = true
+        super.mouseExited(with: event)
+    }
+
+    private func updateHover(_ point: NSPoint) {
+        guard !finished, anchor == nil, let page = widgetPage, window != nil else { return }
+        hoverPoint = point
+        if hoverTarget?.contains(point) != true { hoverTarget = nil; needsDisplay = true }
+        guard !lookingUp else { return }
+        lookingUp = true
+        let local = convert(point, to: page)
+        let arguments: [String: Any] = ["pointX": local.x, "pointY": local.y, "zoom": page.pageZoom]
+        page.callAsyncJavaScript(Self.widgetHitTest, arguments: arguments, in: nil,
+                                 in: .world(name: "HanLiveWidget")) { [weak self, weak page] result in
+            guard let self else { return }
+            self.lookingUp = false
+            guard !self.finished, self.anchor == nil, let page, self.widgetPage === page,
+                  self.window != nil, let latest = self.hoverPoint else { return }
+            guard latest == point else { self.updateHover(latest); return }
+            self.hoverTarget = nil
+            if case .success(let value) = result, let n = value as? [NSNumber], n.count == 4,
+               n.allSatisfy({ $0.doubleValue.isFinite }) {
+                let box = NSRect(x: n[0].doubleValue, y: n[1].doubleValue, width: n[2].doubleValue, height: n[3].doubleValue)
+                let visible = self.convert(box, from: page).intersection(self.bounds)
+                if visible.width >= 8, visible.height >= 8, visible.contains(point) { self.hoverTarget = visible }
+            }
+            self.needsDisplay = true
+        }
+    }
+
     private var anchor: NSPoint?
     private var current: NSPoint?
     private var finished = false
@@ -1087,7 +1263,10 @@ final class ScreenshotSelectionView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         let dim = NSColor.black.withAlphaComponent(0.4)
         dim.setFill()
-        if let sel = selection, sel.width > 0, sel.height > 0 {
+        let dragged = selection
+        let preview = (widgetPage != nil && (dragged?.width ?? 0) < 4 && (dragged?.height ?? 0) < 4)
+            ? (anchor == nil ? hoverTarget : pressedTarget) : dragged
+        if let sel = preview, sel.width > 0, sel.height > 0 {
             let path = NSBezierPath(rect: bounds)
             path.appendRect(sel)
             path.windingRule = .evenOdd
@@ -1129,12 +1308,15 @@ final class ScreenshotSelectionView: NSView {
     }
 
     override func scrollWheel(with event: NSEvent) {
-        if outlines == nil { super.scrollWheel(with: event) }
+        if outlines == nil && widgetPage == nil { super.scrollWheel(with: event) }
     }
 
     override func mouseDown(with event: NSEvent) {
         anchor = convert(event.locationInWindow, from: nil)
         current = anchor
+        if let point = anchor, let target = hoverTarget, target.contains(point) { pressedTarget = target }
+        else { pressedTarget = nil }
+        hoverPoint = nil
         needsDisplay = true
     }
 
@@ -1151,6 +1333,10 @@ final class ScreenshotSelectionView: NSView {
         if let rect = rect, rect.width >= 8, rect.height >= 8, !finished {
             finished = true
             onSelect?(rect)
+        } else if let target = pressedTarget, widgetPage != nil, !finished, let point = current,
+                  target.contains(point), (rect?.width ?? 0) < 4, (rect?.height ?? 0) < 4 {
+            finished = true
+            onSelect?(target)
         } else if let outlines = outlines, !finished, (rect?.width ?? 0) < 8, (rect?.height ?? 0) < 8,
                   let point = current,
                   let hit = outlines.enumerated().filter({ $0.element.contains(point) })
@@ -1159,8 +1345,11 @@ final class ScreenshotSelectionView: NSView {
             onPickOutline?(hit)
         } else {
             // A click or a tiny drag is not a selection: stay in selection mode.
+            let point = current
             anchor = nil
             current = nil
+            pressedTarget = nil
+            if widgetPage != nil, let point { updateHover(point) }
             needsDisplay = true
         }
     }

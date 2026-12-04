@@ -4,6 +4,8 @@ import WebKit
 /// 라운지가 서버에 보낼 수 있는 요청 전부. 경로는 여기서만 만들며, 식별자는 UUID 형식만 받는다.
 enum LoungeRequest: Equatable {
     case feed
+    /// 내 계정의 공유 모음 접기·순서. 바꾼 항목만 보낸다.
+    case layout(Data)
     case share(Data)
     case unshare(id: String)
     case post(Data)
@@ -16,6 +18,7 @@ enum LoungeRequest: Equatable {
         func id(_ value: String) -> String? { UUID(uuidString: value) == nil ? nil : value.lowercased() }
         switch self {
         case .feed: return ("GET", "/api/lounge", nil)
+        case .layout(let body): return ("POST", "/api/lounge/layout", body)
         case .share(let body): return ("POST", "/api/lounge/share", body)
         case .unshare(let value): return id(value).map { ("DELETE", "/api/lounge/share/\($0)", nil) }
         case .post(let body): return ("POST", "/api/lounge/posts", body)
@@ -105,7 +108,7 @@ final class HanaLoungeTransport: LoungeTransport {
     static let requestScript = """
         \(pageGuard)
         if (!trusted) return { state: 'unavailable' };
-        const allowed = /^\\/api\\/lounge(\\/(share(\\/[0-9a-f-]{36})?|posts(\\/[0-9a-f-]{36})?|threads\\/[0-9a-f-]{36}\\/replies(\\/[0-9a-f-]{36})?))?$/;
+        const allowed = /^\\/api\\/lounge(\\/(layout|share(\\/[0-9a-f-]{36})?|posts(\\/[0-9a-f-]{36})?|threads\\/[0-9a-f-]{36}\\/replies(\\/[0-9a-f-]{36})?))?$/;
         const lounge = allowed.test(path);
         if (path !== '' && !lounge && path !== '/api/alfred/weather') return { state: 'unavailable' };
         if (path !== '' && expected === '') return { state: 'unavailable' };

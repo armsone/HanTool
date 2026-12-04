@@ -151,6 +151,18 @@ public final class HTDHostExport: ObservableObject {
         return true
     }
 
+    /// 메뉴의 닫기: 앞의 브라우저 창에 라운지가 보일 때만 라운지를 닫습니다. 아니면 아무것도 하지 않고 false.
+    public func closeLoungeIfShown(in key: NSWindow) -> Bool {
+        guard let window = cachedController?.view.window, window === key, window.attachedSheet == nil,
+              hostedToolID == nil, appModel.selectedTab == .browser,
+              UnifiedNavigationModel.shared.destination == .browser, appModel.isLoungePresented else {
+            return false
+        }
+        assistantFocusGeneration += 1
+        appModel.handleCloseBrowserShortcut()
+        return true
+    }
+
     /// 브라우저 창에서 비서(Hana/AI 패널)를 열고 포커스합니다.
     @discardableResult
     public func showAssistantInBrowser() -> Bool {

@@ -18,6 +18,7 @@ public struct BrowserTabStrip: View {
     @Environment(\.bkPalette) private var palette
     @ObservedObject private var audioController = PageAudioController.shared
     @ObservedObject private var bookmarkAppearance = BookmarkAppearanceManager.shared
+    @ObservedObject private var loungePlayer = LoungePpabangPlayerController.shared
 
     public init(appModel: AppModel, sidebarEdgeX: CGFloat = 0, rightLimitX: CGFloat = 0) {
         self.appModel = appModel
@@ -35,23 +36,27 @@ public struct BrowserTabStrip: View {
     public var body: some View {
         HStack(alignment: .bottom, spacing: 4) {
             Color.clear.frame(width: leadingInset, height: 1)
+            if appModel.lounge != nil {
+                loungeButton
+                    .padding(.bottom, Self.tabBottomExtension + 3)
+            }
             tabOverviewButton
+                .padding(.bottom, Self.tabBottomExtension + 3)
+            newTabButton
                 .padding(.bottom, Self.tabBottomExtension + 3)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 2) {
-                    ForEach(appModel.tabs, id: \.tabID) { tab in
+                    ForEach(appModel.pageTabs, id: \.tabID) { tab in
                         BrowserTabItem(
                             appModel: appModel,
                             tab: tab,
-                            isSelected: tab.tabID == appModel.selectedTabID,
+                            isSelected: !appModel.isFavoritesHomeVisible && tab.tabID == appModel.selectedTabID,
                             audioController: audioController,
                             bookmarkAppearance: bookmarkAppearance
                         )
                     }
                 }
             }
-            newTabButton
-                .padding(.bottom, Self.tabBottomExtension + 3)
         }
         // 남은 폭 안에서만 스크롤/축소해 우측 기존 컨트롤이 » 오버플로로 밀리지 않게 한다.
         .frame(width: stripWidth)
@@ -79,33 +84,72 @@ public struct BrowserTabStrip: View {
                 )
         }
         .buttonStyle(.plain)
-        .help(isActive ? "탭 전체보기 닫기 (Esc)" : "열린 탭 전체보기 (\(appModel.tabs.count)개)")
+        .help(isActive ? "탭 전체보기 닫기 (Esc)" : "열린 탭 전체보기 (\(appModel.pageTabs.count)개)")
         .accessibilityLabel("열린 탭 전체보기")
-        .accessibilityValue(isActive ? "열림, 탭 \(appModel.tabs.count)개" : "닫힘, 탭 \(appModel.tabs.count)개")
+        .accessibilityValue(isActive ? "열림, 탭 \(appModel.pageTabs.count)개" : "닫힘, 탭 \(appModel.pageTabs.count)개")
+        .accessibilityAddTraits(isActive ? [.isButton, .isSelected] : [.isButton])
+    }
+
+    /// 고정 라운지: 닫을 수 없는 아이콘 버튼. 다시 누르면 보던 페이지로 돌아간다.
+    private var loungeButton: some View {
+        let isActive = appModel.isLoungePresented && appModel.selectedTab == .browser && !appModel.isTabOverviewPresented
+        let isPlaying = loungePlayer.isPlaying
+        return Button {
+            if isActive {
+                appModel.closeLounge()
+            } else {
+                appModel.selectedTab = .browser
+                appModel.setLoungePresented(true)
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "sofa")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(isActive ? palette.accentColor : palette.mutedColor)
+
+                if isPlaying {
+                    Image(systemName: "speaker.wave.2.fill")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundColor(palette.accentColor)
+                }
+            }
+            .padding(.horizontal, 8)
+            .fixedSize(horizontal: true, vertical: false)
+            .frame(height: 24)
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(isActive ? palette.accentSoftColor : palette.surfaceColor.opacity(0.6))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .stroke(isActive ? palette.accentColor.opacity(0.45) : Color.clear, lineWidth: 0.75)
+            )
+        }
+        .buttonStyle(.plain)
+        .help((isActive ? (appModel.pageTabs.isEmpty ? "라운지" : "라운지 닫고 페이지로 돌아가기") : "라운지 열기") + (isPlaying ? " · 재생 중" : ""))
+        .accessibilityLabel("라운지")
+        .accessibilityValue((isActive ? "열림" : "닫힘") + (isPlaying ? ", 재생 중" : ""))
         .accessibilityAddTraits(isActive ? [.isButton, .isSelected] : [.isButton])
     }
 
     private var newTabButton: some View {
-        Button {
-            if appModel.tabs.count < AppModel.maxTabs {
-                if let created = appModel.newTab() {
-                    appModel.selectTab(created.tabID)
-                }
-            }
+        let active = appModel.isFavoritesHomeVisible
+        let label = active || appModel.lounge == nil ? "새 탭 열기" : "즐겨찾기 홈 열기"
+        return Button {
+            appModel.pressFavoritesButton()
         } label: {
-            Image(systemName: "plus")
+            Image(systemName: active ? "bookmark.fill" : "plus")
                 .font(.system(size: 11, weight: .semibold))
-                .foregroundColor(palette.mutedColor)
+                .foregroundColor(active ? palette.accentColor : palette.mutedColor)
                 .frame(width: 24, height: 24)
-                .background(
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(palette.surfaceColor.opacity(0.6))
-                )
+                .background(RoundedRectangle(cornerRadius: 6)
+                    .fill(active ? palette.accentSoftColor : palette.surfaceColor.opacity(0.6)))
         }
         .buttonStyle(.plain)
-        .disabled(appModel.tabs.count >= AppModel.maxTabs)
-        .help(appModel.tabs.count >= AppModel.maxTabs ? "더 이상 탭을 열 수 없습니다 (최대 \(AppModel.maxTabs)개)" : "새 탭 (⌘T)")
-        .accessibilityLabel("새 탭 열기")
+        .help(active ? "즐겨찾기 홈 · 새 탭 열기 (⌘T)" : label)
+        .accessibilityLabel(label)
+        .accessibilityValue(active ? "즐겨찾기 홈 선택됨" : "")
+        .accessibilityAddTraits(active ? [.isButton, .isSelected] : [.isButton])
     }
 }
 
@@ -120,6 +164,15 @@ private struct BrowserTabItem: View {
     @State private var isHovering = false
     @State private var isCloseHovering = false
 
+    private var displayTitle: String {
+        tab.tabTitle.isEmpty ? "새 탭" : tab.tabTitle
+    }
+
+    /// 라운지가 있으면 마지막 탭(빈 '새 탭' 포함)도 닫을 수 있다. 라운지가 없으면 하나뿐인 탭에는 닫기를 두지 않는다.
+    private var canClose: Bool {
+        appModel.tabs.count > 1 || appModel.lounge != nil
+    }
+
     private var tabShape: UnevenRoundedRectangle {
         UnevenRoundedRectangle(topLeadingRadius: 8, bottomLeadingRadius: 0, bottomTrailingRadius: 0, topTrailingRadius: 8)
     }
@@ -128,14 +181,15 @@ private struct BrowserTabItem: View {
         let audioState = audioController.audioState(for: tab.webView)
 
         Button {
-            if !isSelected || appModel.isTabOverviewPresented {
+            // 라운지가 떠 있으면 선택된 탭을 눌러도 그 페이지로 돌아간다(selectTab 이 라운지만 걷는다).
+            if !isSelected || appModel.isTabOverviewPresented || appModel.isLoungePresented {
                 appModel.selectTab(tab.tabID)
             }
         } label: {
             HStack(spacing: 6) {
                 tabFaviconView(size: 12)
 
-                Text(tab.tabTitle.isEmpty ? "새 탭" : tab.tabTitle)
+                Text(displayTitle)
                     .font(.system(size: 11.5, weight: isSelected ? .medium : .regular))
                     .foregroundColor(isSelected ? palette.textColor : palette.textColor.opacity(0.7))
                     .lineLimit(1)
@@ -153,7 +207,7 @@ private struct BrowserTabItem: View {
                         .foregroundColor(palette.warnColor)
                 }
 
-                if appModel.tabs.count > 1 {
+                if canClose {
                     Button {
                         appModel.closeTab(tab.tabID)
                     } label: {
@@ -208,19 +262,14 @@ private struct BrowserTabItem: View {
         }
         .onHover { isHovering = $0 }
         .help(tab.tabTitle)
-        .accessibilityLabel("탭: \(tab.tabTitle)")
+        .accessibilityLabel("탭: \(displayTitle)")
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
         .contextMenu {
             Button("새 탭") {
-                if appModel.tabs.count < AppModel.maxTabs {
-                    if let created = appModel.newTab() {
-                        appModel.selectTab(created.tabID)
-                    }
-                }
+                appModel.openExplicitBlankTab()
             }
-            .disabled(appModel.tabs.count >= AppModel.maxTabs)
 
-            if appModel.tabs.count > 1 {
+            if canClose {
                 Button("탭 닫기") {
                     appModel.closeTab(tab.tabID)
                 }

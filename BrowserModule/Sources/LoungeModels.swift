@@ -53,6 +53,51 @@ struct LoungePostRecord: Decodable, Equatable {
     var replies: [LoungeReply]
 }
 
+/// 로그인한 계정만의 공유 모음 보기 설정. 값은 모음의 `ref` 다.
+struct LoungeCollectionLayout: Codable, Equatable {
+    /// 서버가 받는 목록 길이(`lounge.mjs` 의 `layoutRefs`).
+    static let maxRefs = 1000
+
+    var collapsed: [String] = []
+    var order: [String] = []
+
+    /// 저장한 순서를 따르고, 순서에 없는 새 모음은 받은 순서 그대로 뒤에 붙인다.
+    func arranged(_ refs: [String]) -> [String] {
+        let present = Set(refs)
+        let known = order.filter { present.contains($0) }
+        let placed = Set(known)
+        return known + refs.filter { !placed.contains($0) }
+    }
+
+    /// 보이는 모음 `visible`(화면 순서)에서 `ref` 를 한 칸 옮긴 전체 순서. 옮길 수 없으면 nil.
+    /// 지금 안 보이는 모음의 저장 위치는 그대로 둔다.
+    func moving(_ ref: String, by offset: Int, visible: [String]) -> [String]? {
+        guard let from = visible.firstIndex(of: ref), visible.indices.contains(from + offset) else { return nil }
+        let saved = Set(order)
+        var next = order + visible.filter { !saved.contains($0) }
+        guard let a = next.firstIndex(of: ref), let b = next.firstIndex(of: visible[from + offset]) else { return nil }
+        next.swapAt(a, b)
+        return Self.bounded(next, keeping: Set(visible))
+    }
+
+    /// 한도를 넘으면 지금 안 보이는 식별자를 앞에서부터 버린다.
+    static func bounded(_ refs: [String], keeping visible: Set<String>) -> [String] {
+        var excess = refs.count - maxRefs
+        guard excess > 0 else { return refs }
+        let trimmed = refs.filter { ref in
+            guard excess > 0, !visible.contains(ref) else { return true }
+            excess -= 1
+            return false
+        }
+        return Array(trimmed.prefix(maxRefs))
+    }
+}
+
+/// `POST /api/lounge/layout` 의 응답.
+struct LoungeLayoutReply: Decodable {
+    var collectionLayout: LoungeCollectionLayout
+}
+
 struct LoungeFeed: Decodable, Equatable {
     struct Viewer: Decodable, Equatable {
         var accountKey: String
@@ -66,6 +111,8 @@ struct LoungeFeed: Decodable, Equatable {
     var myExpiredShareIds: [String]?
     /// 응답을 만든 서버 시각(ms). `expiresAt` 까지 남은 시간은 이 값으로만 계산한다.
     var now: Double?
+    /// 보기 설정을 저장하지 않는 이전 서버(또는 서버가 읽지 못한 때)는 보내지 않는다.
+    var collectionLayout: LoungeCollectionLayout?
 }
 
 enum LoungeThreadKind: String, Equatable {
@@ -291,8 +338,8 @@ enum LoungeLinkPolicy {
     static let maxShareTitle = 120
     static let maxText = 2000
     static let maxLinksPerShare = 100
-    /// 한 사람이 남길 수 있는 한마디(질문 포함) 수. 답글과 즐겨찾기 공유는 세지 않는다.
-    static let maxPostsPerAccount = 3
+    /// 한 사람이 남길 수 있는 최신 한마디(질문 포함) 수. 답글과 즐겨찾기 공유는 세지 않는다.
+    static let maxPostsPerAccount = 10
     private static let privateSuffixes: Set<String> = ["localhost", "local", "localdomain", "internal", "intranet", "lan", "home", "corp", "private", "test", "invalid", "example", "onion", "arpa"]
 
     /// 공인 인터넷의 이름(IP 주소·내부망 이름 제외).

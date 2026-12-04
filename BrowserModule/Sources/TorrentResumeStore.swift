@@ -12,6 +12,37 @@ public enum TorrentResumeState: String, Codable, Equatable {
     case cancelled
 }
 
+/// An explicit user hold. A `.paused` entry without it was paused by app shutdown and resumes automatically.
+public enum TorrentUserHold: String, Equatable {
+    case pause
+    case stop
+}
+
+public enum TorrentDiscardOutcome {
+    case discarded
+    case committed(targetURL: URL)
+    case refused(String)
+}
+
+/// The job's "내 IP 숨기기" choice. Only a JSON `false` turns hiding off; any other stored value reads as hidden
+/// without making the rest of the journal unreadable.
+public struct TorrentHideIPFlag: Codable, Equatable {
+    public let value: Bool
+
+    public init(_ value: Bool) {
+        self.value = value
+    }
+
+    public init(from decoder: Decoder) {
+        value = (try? decoder.singleValueContainer().decode(Bool.self)) ?? true
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(value)
+    }
+}
+
 public struct TorrentResumeEntry: Codable, Identifiable, Equatable {
     public let id: UUID
     public var title: String
@@ -33,6 +64,12 @@ public struct TorrentResumeEntry: Codable, Identifiable, Equatable {
     public var infoHash: String?
     public var infoHashV2: String?
     public var magnetFileName: String?
+    public var userHold: String?
+    public var uploadCoverage: TorrentUploadCoverage?
+    /// Written once at enqueue. Absent in older records, which stay hidden.
+    public let hideIP: TorrentHideIPFlag?
+
+    public var hidesIP: Bool { hideIP?.value ?? true }
 
     public init(
         id: UUID,
@@ -54,9 +91,14 @@ public struct TorrentResumeEntry: Codable, Identifiable, Equatable {
         sourceKind: String? = nil,
         infoHash: String? = nil,
         infoHashV2: String? = nil,
-        magnetFileName: String? = nil
+        magnetFileName: String? = nil,
+        userHold: String? = nil,
+        uploadCoverage: TorrentUploadCoverage? = nil,
+        hideIP: Bool = true
     ) {
+        self.hideIP = TorrentHideIPFlag(hideIP)
         self.id = id
+        self.userHold = userHold
         self.title = title
         self.originalSourcePath = originalSourcePath
         self.metadataFileName = metadataFileName
@@ -76,6 +118,7 @@ public struct TorrentResumeEntry: Codable, Identifiable, Equatable {
         self.infoHash = infoHash
         self.infoHashV2 = infoHashV2
         self.magnetFileName = magnetFileName
+        self.uploadCoverage = uploadCoverage
     }
 
     public var isPendingMagnetMetadata: Bool {
@@ -120,6 +163,7 @@ public final class TorrentResumeStore {
     public static let maxMetadataBytes: Int64 = 20 * 1024 * 1024
     public static let stagingPrefix = ".ht_torrent_staging_"
     public static let ownerMarkerFileName = ".ht_torrent_owner.json"
+    public static let stagingLockFileName = ".ht_torrent_lock"
 
     private var storeDirectory: URL
     private var entriesCache: [TorrentResumeEntry] = []
@@ -248,12 +292,54 @@ public final class TorrentResumeStore {
         }
     }
 
-    public func updateEntry(id: UUID, mutate: (inout TorrentResumeEntry) -> Void) {
+    /// Returns false only when an existing entry could not be saved.
+    @discardableResult
+    public func updateEntry(id: UUID, mutate: (inout TorrentResumeEntry) -> Void) -> Bool {
         var entries = loadEntries()
-        guard let idx = entries.firstIndex(where: { $0.id == id }) else { return }
+        guard let idx = entries.firstIndex(where: { $0.id == id }) else { return true }
         mutate(&entries[idx])
         entries[idx].updatedAt = Date()
-        _ = saveEntries(entries)
+        return saveEntries(entries)
+    }
+
+    public func uploadCoverage(for id: UUID) -> TorrentUploadCoverage? {
+        loadEntries().first { $0.id == id }?.uploadCoverage
+    }
+
+    /// Marks a run as open before the helper starts. False means this run is not measured; the
+    /// download itself is unaffected.
+    public func beginUploadAttempt(id: UUID) -> Bool {
+        guard loadEntries().contains(where: { $0.id == id }) else { return false }
+        let saved = updateEntry(id: id) { entry in
+            var coverage = entry.uploadCoverage ?? TorrentUploadCoverage(fromStart: false)
+            coverage.beginAttempt()
+            entry.uploadCoverage = coverage
+        }
+        // The open mark is not on disk: keep this run as a gap for the next successful save.
+        if !saved { finishUploadAttempt(id: id, tally: nil) }
+        return saved
+    }
+
+    /// One atomic save holding both the added bytes and the closed mark. No open run, no write.
+    public func finishUploadAttempt(id: UUID, tally: TorrentUploadTally?) {
+        guard uploadCoverage(for: id)?.open == true else { return }
+        updateEntry(id: id) { $0.uploadCoverage?.finishAttempt(tally) }
+    }
+
+    public func abortUploadAttempt(id: UUID) {
+        guard uploadCoverage(for: id)?.open == true else { return }
+        updateEntry(id: id) { $0.uploadCoverage?.abortAttempt() }
+    }
+
+    /// Runs left open by an app that quit or crashed can no longer report.
+    public func settleInterruptedUploadAttempts(excluding liveIDs: Set<UUID>) {
+        var entries = loadEntries()
+        var changed = false
+        for index in entries.indices where entries[index].uploadCoverage?.open == true && !liveIDs.contains(entries[index].id) {
+            entries[index].uploadCoverage?.finishAttempt(nil)
+            changed = true
+        }
+        if changed { _ = saveEntries(entries) }
     }
 
     public func removeEntry(id: UUID) {
@@ -325,7 +411,8 @@ public final class TorrentResumeStore {
         destinationPath: String,
         localTestMode: Bool,
         infoHash: String? = nil,
-        infoHashV2: String? = nil
+        infoHashV2: String? = nil,
+        hideIP: Bool = true
     ) -> Result<TorrentResumeEntry, TorrentResumeError> {
         do {
             try ensureDirectories()
@@ -360,7 +447,9 @@ public final class TorrentResumeStore {
             sourceKind: "file",
             infoHash: resolvedV1,
             infoHashV2: resolvedV2,
-            magnetFileName: nil
+            magnetFileName: nil,
+            uploadCoverage: TorrentUploadCoverage(fromStart: true),
+            hideIP: hideIP
         )
 
         var entries = loadEntries()
@@ -376,7 +465,8 @@ public final class TorrentResumeStore {
         id: UUID,
         validatedMagnet: ValidatedMagnetURI,
         destinationPath: String,
-        localTestMode: Bool
+        localTestMode: Bool,
+        hideIP: Bool = true
     ) -> Result<TorrentResumeEntry, TorrentResumeError> {
         do {
             try ensureDirectories()
@@ -412,7 +502,9 @@ public final class TorrentResumeStore {
             sourceKind: "magnet",
             infoHash: validatedMagnet.v1InfoHashHex,
             infoHashV2: validatedMagnet.v2InfoHashHex,
-            magnetFileName: magFileName
+            magnetFileName: magFileName,
+            uploadCoverage: TorrentUploadCoverage(fromStart: true),
+            hideIP: hideIP
         )
 
         var entries = loadEntries()
@@ -653,10 +745,15 @@ public final class TorrentResumeStore {
         return .notCommitted
     }
 
-    public func cleanupTaskArtifacts(for id: UUID, stagingURL: URL?, destinationURL: URL?, removeStaging: Bool) {
+    /// Returns false, keeping metadata, journal and entry for a later retry, when owned staging could not be retired.
+    @discardableResult
+    public func cleanupTaskArtifacts(for id: UUID, stagingURL: URL?, destinationURL: URL?, removeStaging: Bool) -> Bool {
         if removeStaging, let stagingURL, let destinationURL {
-            if Self.isVerifiedOwnedStagingDirectory(stagingURL: stagingURL, destinationURL: destinationURL, taskID: id) {
-                try? FileManager.default.removeItem(at: stagingURL)
+            switch Self.retireStaging(stagingURL: stagingURL, destinationURL: destinationURL, taskID: id) {
+            case .absent, .removed:
+                break
+            case .vetoed, .blocked:
+                return false
             }
         }
         let metaURL = metadataDirectory.appendingPathComponent("\(id.uuidString).torrent", isDirectory: false)
@@ -684,6 +781,172 @@ public final class TorrentResumeStore {
             }
         }
         removeEntry(id: id)
+        return true
+    }
+
+    /// Deletes only this task's incomplete staging data and its unfinished publish journal.
+    /// Holds the engine's staging lock so an orphaned helper is never pulled out from under,
+    /// and refuses whenever the publish journal cannot prove that nothing was committed.
+    public func discardIncompleteData(for entry: TorrentResumeEntry) -> TorrentDiscardOutcome {
+        let comps = (entry.destinationPath as NSString).pathComponents
+        if comps.count >= 3, comps[0] == "/", comps[1] == "Volumes" {
+            var volStat = stat()
+            var volumesStat = stat()
+            guard stat("/Volumes/" + comps[2], &volStat) == 0,
+                  stat("/Volumes", &volumesStat) == 0,
+                  volStat.st_dev != volumesStat.st_dev else {
+                return .refused("저장 볼륨이 연결되어 있지 않아 임시 데이터를 확인할 수 없습니다. 볼륨을 연결한 뒤 다시 시도해 주세요.")
+            }
+        }
+
+        let stageURL = stagingURL(for: entry)
+        let destURL = URL(fileURLWithPath: entry.destinationPath, isDirectory: true)
+
+        // With staging present this runs under its lock: a helper may have been publishing until now.
+        var veto: TorrentDiscardOutcome?
+        func journalAllowsDiscard() -> Bool {
+            if case .committed(let targetURL) = reconcilePublishJournal(for: entry) {
+                veto = .committed(targetURL: targetURL)
+            } else if !publishJournalProvesUncommitted(for: entry, stagingURL: stageURL) {
+                veto = .refused("저장 마무리 기록의 상태가 불명확해 파일 보호를 위해 삭제하지 않았습니다. 저장 폴더를 확인해 주세요.")
+            }
+            return veto == nil
+        }
+
+        switch Self.retireStaging(stagingURL: stageURL, destinationURL: destURL, taskID: entry.id, proceed: journalAllowsDiscard) {
+        case .removed:
+            break
+        case .absent:
+            if !journalAllowsDiscard(), let veto { return veto }
+        case .vetoed:
+            return veto ?? .refused("임시 데이터를 삭제하지 않았습니다.")
+        case .blocked(let message):
+            return .refused(message)
+        }
+
+        let pjPath = publishJournalURL(for: entry.id).path
+        if unlink(pjPath) != 0 && errno != ENOENT {
+            return .refused("저장 마무리 기록을 삭제하지 못했습니다 (오류 코드: \(errno)).")
+        }
+        return .discarded
+    }
+
+    private enum StagingRetirement {
+        case absent
+        case removed
+        case vetoed
+        case blocked(String)
+    }
+
+    /// The only way staging is deleted; mirrors the engine's `StagingHandle.Retire`. Under the staging lock the
+    /// directory is moved into a private sibling and only that detached copy is deleted, so a new owner of the
+    /// original path is never touched. A busy, replaced or unverified directory is left alone.
+    private static func retireStaging(
+        stagingURL: URL,
+        destinationURL: URL,
+        taskID: UUID,
+        proceed: () -> Bool = { true }
+    ) -> StagingRetirement {
+        let path = stagingURL.path
+        let unverified = "임시 스테이징 폴더의 소유권 또는 안전성을 확인할 수 없어 삭제하지 않았습니다: \(path)"
+        var before = stat()
+        if lstat(path, &before) != 0 {
+            return errno == ENOENT ? .absent : .blocked("임시 스테이징 폴더 상태를 확인할 수 없습니다 (오류 코드: \(errno)).")
+        }
+        // Verify before creating the lock file so nothing is written into a folder we do not own.
+        guard isVerifiedOwnedStagingDirectory(stagingURL: stagingURL, destinationURL: destinationURL, taskID: taskID) else {
+            return .blocked(unverified)
+        }
+        let lockFD = open(path + "/" + stagingLockFileName, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard lockFD >= 0 else {
+            return .blocked("스테이징 잠금 파일을 안전하게 열 수 없어 삭제하지 않았습니다.")
+        }
+        defer { _ = close(lockFD) } // closing releases the flock
+        var held = stat()
+        guard fstat(lockFD, &held) == 0,
+              (held.st_mode & S_IFMT) == S_IFREG,
+              held.st_uid == getuid(),
+              held.st_nlink == 1 else {
+            return .blocked("스테이징 잠금 파일을 안전하게 열 수 없어 삭제하지 않았습니다.")
+        }
+        guard flock(lockFD, LOCK_EX | LOCK_NB) == 0 else {
+            return .blocked("다른 도우미 프로세스가 아직 이 임시 폴더를 사용 중입니다. 잠시 후 다시 시도해 주세요.")
+        }
+        // The path may have been retired and recreated between open and lock.
+        func isStillBound(_ dirPath: String) -> Bool {
+            var dir = stat()
+            var lock = stat()
+            return lstat(dirPath, &dir) == 0 && (dir.st_mode & S_IFMT) == S_IFDIR
+                && dir.st_dev == before.st_dev && dir.st_ino == before.st_ino
+                && lstat(dirPath + "/" + stagingLockFileName, &lock) == 0
+                && lock.st_dev == held.st_dev && lock.st_ino == held.st_ino
+        }
+        guard isStillBound(path),
+              isVerifiedOwnedStagingDirectory(stagingURL: stagingURL, destinationURL: destinationURL, taskID: taskID) else {
+            return .blocked(unverified)
+        }
+        guard proceed() else { return .vetoed }
+
+        var template = Array((stagingURL.deletingLastPathComponent().path + "/.ht_torrent_retired_XXXXXX").utf8CString)
+        guard let holder = template.withUnsafeMutableBufferPointer({ buffer in
+            mkdtemp(buffer.baseAddress!).map { String(cString: $0) }
+        }) else {
+            return .blocked("스테이징 분리 폴더를 만들지 못했습니다 (오류 코드: \(errno)).")
+        }
+        let detached = holder + "/staging"
+        guard renamex_np(path, detached, UInt32(RENAME_EXCL)) == 0 else {
+            let code = errno
+            _ = rmdir(holder)
+            return .blocked("임시 스테이징 폴더를 분리하지 못했습니다 (오류 코드: \(code)).")
+        }
+        // Puts the folder back without replacing anything; a failed restore keeps the detached data.
+        func restore() -> String {
+            let restored = renamex_np(detached, path, UInt32(RENAME_EXCL)) == 0
+            _ = rmdir(holder) // succeeds only when empty
+            return restored ? path : detached
+        }
+        guard isStillBound(detached) else {
+            return .blocked("임시 스테이징 폴더가 교체되어 삭제하지 않았습니다: \(restore())")
+        }
+        do {
+            // The marker and lock go last so a partial failure stays verifiable and retryable.
+            let fm = FileManager.default
+            let last = [ownerMarkerFileName, stagingLockFileName]
+            for name in try fm.contentsOfDirectory(atPath: detached) where !last.contains(name) {
+                try fm.removeItem(atPath: detached + "/" + name)
+            }
+            for name in last where fm.fileExists(atPath: detached + "/" + name) {
+                try fm.removeItem(atPath: detached + "/" + name)
+            }
+        } catch {
+            return .blocked("임시 데이터를 모두 삭제하지 못했습니다 (\(restore())): \(error.localizedDescription)")
+        }
+        guard rmdir(detached) == 0, rmdir(holder) == 0 else {
+            return .blocked("분리한 임시 폴더를 삭제하지 못했습니다 (오류 코드: \(errno)): \(holder)")
+        }
+        return .removed
+    }
+
+    // True only with no journal, or a rename intent whose source is still inside staging.
+    private func publishJournalProvesUncommitted(for entry: TorrentResumeEntry, stagingURL: URL) -> Bool {
+        let path = publishJournalURL(for: entry.id).path
+        var st = stat()
+        if lstat(path, &st) != 0 {
+            return errno == ENOENT
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_uid == getuid(),
+              st.st_nlink == 1,
+              let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let pj = try? JSONDecoder().decode(TorrentPublishJournalRecord.self, from: data),
+              pj.task_id == entry.id.uuidString,
+              pj.state == "publishing",
+              let source = pj.staging_source, !source.isEmpty,
+              let sourceReal = Self.realPath(source),
+              let stageReal = Self.realPath(stagingURL.path) else {
+            return false
+        }
+        return sourceReal.hasPrefix(stageReal + "/")
     }
 
     public static func isVerifiedOwnedStagingDirectory(stagingURL: URL, destinationURL: URL, taskID: UUID) -> Bool {

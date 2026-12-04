@@ -154,6 +154,19 @@ final class AppInputLanguageController {
             return
         }
 
+        // iTerm2: select immediately on activation while frontmost and safe, skipping AX polling and typing-abandonment.
+        if targetBundleID == "com.googlecode.iterm2" {
+            guard let currentFront = NSWorkspace.shared.frontmostApplication,
+                  currentFront.processIdentifier == targetPID,
+                  currentFront.bundleIdentifier == targetBundleID,
+                  currentFront.isActive,
+                  !IsSecureEventInputEnabled() else {
+                return
+            }
+            selectAndReport(inputSourceID: expectedSourceID, for: targetBundleID)
+            return
+        }
+
         pendingInitialInputSourceID = initialSourceID
 
         pendingSwitchTask = Task { @MainActor [weak self] in
@@ -219,13 +232,15 @@ final class AppInputLanguageController {
             self.pendingInitialInputSourceID = nil
 
             // Attempt to select target input source; never fallback silently
-            let success = Self.select(inputSourceID: expectedSourceID)
+            self.selectAndReport(inputSourceID: expectedSourceID, for: targetBundleID)
+        }
+    }
 
-            if success {
-                self.logger.info("Applied input source \(expectedSourceID, privacy: .public) to \(targetBundleID, privacy: .public)")
-            } else {
-                self.logger.warning("Target input source \(expectedSourceID, privacy: .public) could not be selected for \(targetBundleID, privacy: .public)")
-            }
+    private func selectAndReport(inputSourceID: String, for bundleID: String) {
+        if Self.select(inputSourceID: inputSourceID) {
+            self.logger.info("Applied input source \(inputSourceID, privacy: .public) to \(bundleID, privacy: .public)")
+        } else {
+            self.logger.warning("Target input source \(inputSourceID, privacy: .public) could not be selected for \(bundleID, privacy: .public)")
         }
     }
 

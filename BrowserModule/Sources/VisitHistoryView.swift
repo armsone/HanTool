@@ -5,6 +5,7 @@ struct VisitHistoryView: View {
     @ObservedObject var appModel: AppModel
     @ObservedObject var navModel: UnifiedNavigationModel
     @ObservedObject var store: VisitHistoryStore
+    @Environment(\.bkPalette) private var palette
 
     @State private var showingClearConfirmation = false
     @State private var customDaysText: String = ""
@@ -99,8 +100,10 @@ struct VisitHistoryView: View {
                     }
                 }
                 .listStyle(InsetListStyle())
+                .scrollContentBackground(.hidden)
             }
         }
+        .background(palette.bgColor)
         .onAppear {
             store.refreshExpiry()
             syncCustomDaysField()
@@ -170,7 +173,8 @@ struct VisitHistoryView: View {
             }
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .frame(height: 44)
+        .background(palette.cardColor)
     }
 
     private func exitSelectionMode() {

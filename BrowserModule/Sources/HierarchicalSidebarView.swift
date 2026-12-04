@@ -207,15 +207,7 @@ struct HierarchicalSidebarView: View {
         }
         .frame(width: contentWidth, alignment: .leading)
         .frame(maxHeight: .infinity)
-        .background {
-            if onToggleSidebar != nil && !isCompact && !reduceTransparency {
-                Rectangle()
-                    .fill(.thinMaterial)
-                    .overlay(palette.cardColor.opacity(0.24))
-            } else {
-                palette.cardColor
-            }
-        }
+        .background(palette.cardColor)
         .contentShape(Rectangle())
         .urlDropTarget(appModel: appModel)
         .onAppear {
@@ -454,6 +446,10 @@ struct HierarchicalSidebarView: View {
         let isSettingsOwnerSelected = (navModel.destination == .settings && navModel.settingsOwner?.correspondingDestination == dest)
         // 라운지가 보이는 동안에는 '브라우저' 대신 '라운지' 줄이 선택된다.
         let isDestSelected = (isDestDirectSelected || isSettingsOwnerSelected) && !(dest == .browser && isLoungeShown)
+        // 다운로드를 펼치면 하위 줄이 진행률을 보여 주므로 상위 줄에는 표시하지 않는다.
+        let parentProgress: SidebarProgressState = dest == .downloads
+            ? (isExpanded ? .idle : downloadsAggregateProgress)
+            : (dest == .planner ? plannerProgress : .idle)
 
         VStack(spacing: 1) {
             HStack(spacing: 4) {
@@ -526,7 +522,7 @@ struct HierarchicalSidebarView: View {
                 .buttonStyle(.plain)
                 .help(dest == .downloads && activeQueueCount > 0 ? "\(dest.rawValue) (\(activeQueueCount)개 진행 중)" : dest.rawValue)
                 .accessibilityLabel(dest == .downloads && activeQueueCount > 0 ? "\(dest.rawValue), 진행 중 \(activeQueueCount)개" : dest.rawValue)
-                .accessibilityValue(dest == .downloads ? downloadsAggregateProgress.accessibilityDescription : (dest == .planner ? plannerProgress.accessibilityDescription : ""))
+                .accessibilityValue(parentProgress.accessibilityDescription)
                 .accessibilityAddTraits(isDestSelected ? [.isButton, .isSelected] : [.isButton])
             }
             .padding(.leading, 4)
@@ -536,7 +532,7 @@ struct HierarchicalSidebarView: View {
             )
             .sidebarRowHover(isSelected: isDestSelected, cornerRadius: 7)
             .sidebarRowProgress(
-                dest == .downloads ? downloadsAggregateProgress : (dest == .planner ? plannerProgress : .idle),
+                parentProgress,
                 horizontalInset: 4,
                 compact: isCompact
             )
@@ -572,7 +568,7 @@ struct HierarchicalSidebarView: View {
 
     @ViewBuilder
     private var browserChildren: some View {
-        VStack(spacing: 2) {
+        VStack(spacing: SidebarMetrics.childSpacing) {
             browserPaneLeaf(.history, label: "히스토리", icon: "clock")
             browserPaneLeaf(.general, label: "브라우저 및 주소창 설정", icon: "gearshape")
         }
@@ -612,7 +608,7 @@ struct HierarchicalSidebarView: View {
             }
             .padding(.leading, 26)
             .padding(.trailing, 8)
-            .padding(.vertical, 4)
+            .padding(.vertical, SidebarMetrics.childRowPadding)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -628,7 +624,7 @@ struct HierarchicalSidebarView: View {
 
     @ViewBuilder
     private var downloadsChildren: some View {
-        VStack(spacing: 2) {
+        VStack(spacing: SidebarMetrics.childSpacing) {
             let isQueueSelected = (navModel.destination == .downloads && navModel.downloadTab == .queue)
             let queueIconColor: Color = isQueueSelected ? palette.accentColor : palette.mutedColor
             Button {
@@ -656,7 +652,7 @@ struct HierarchicalSidebarView: View {
                 }
                 .padding(.leading, 26)
                 .padding(.trailing, 8)
-                .padding(.vertical, 4)
+                .padding(.vertical, SidebarMetrics.childRowPadding)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -690,7 +686,7 @@ struct HierarchicalSidebarView: View {
                 }
                 .padding(.leading, 26)
                 .padding(.trailing, 8)
-                .padding(.vertical, 4)
+                .padding(.vertical, SidebarMetrics.childRowPadding)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -721,7 +717,7 @@ struct HierarchicalSidebarView: View {
                 }
                 .padding(.leading, 26)
                 .padding(.trailing, 8)
-                .padding(.vertical, 4)
+                .padding(.vertical, SidebarMetrics.childRowPadding)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -740,14 +736,14 @@ struct HierarchicalSidebarView: View {
     @ViewBuilder
     private var plannerChildren: some View {
         let activeProjects = workspace.store.projects.filter { !$0.archived }
-        VStack(spacing: 2) {
+        VStack(spacing: SidebarMetrics.childSpacing) {
             if activeProjects.isEmpty {
                 Text("진행 중인 프로젝트가 없습니다.")
                     .font(.system(size: 11))
                     .foregroundColor(palette.mutedColor)
                     .padding(.leading, 26)
                     .padding(.trailing, 8)
-                    .padding(.vertical, 4)
+                    .padding(.vertical, SidebarMetrics.childRowPadding)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .opacity(isCompact ? 0 : 1)
             } else {
@@ -787,7 +783,7 @@ struct HierarchicalSidebarView: View {
                         }
                         .padding(.leading, 26)
                         .padding(.trailing, 8)
-                        .padding(.vertical, 4)
+                        .padding(.vertical, SidebarMetrics.childRowPadding)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -815,7 +811,7 @@ struct HierarchicalSidebarView: View {
             ("screen", "화면 번역", "viewfinder"),
             ("browser", "번역 확장", "puzzlepiece.extension")
         ]
-        VStack(spacing: 2) {
+        VStack(spacing: SidebarMetrics.childSpacing) {
             ForEach(items, id: \.id) { item in
                 let isSelected = (navModel.destination == .translation && navModel.activeTranslationChild == item.id)
                 Button {
@@ -835,7 +831,7 @@ struct HierarchicalSidebarView: View {
                     }
                     .padding(.leading, 26)
                     .padding(.trailing, 8)
-                    .padding(.vertical, 4)
+                    .padding(.vertical, SidebarMetrics.childRowPadding)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -861,7 +857,7 @@ struct HierarchicalSidebarView: View {
             ("input.personalDictionary", "개인 사전", "book"),
             ("input.trackpad", "트랙패드 잠금", "hand.raised")
         ]
-        VStack(spacing: 2) {
+        VStack(spacing: SidebarMetrics.childSpacing) {
             ForEach(items, id: \.id) { item in
                 let isSelected = (navModel.destination == .inputHelper && navModel.activeInputChild == item.id)
                 Button {
@@ -881,7 +877,7 @@ struct HierarchicalSidebarView: View {
                     }
                     .padding(.leading, 26)
                     .padding(.trailing, 8)
-                    .padding(.vertical, 4)
+                    .padding(.vertical, SidebarMetrics.childRowPadding)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -935,7 +931,7 @@ struct HierarchicalSidebarView: View {
             }
             .padding(.leading, 26)
             .padding(.trailing, 8)
-            .padding(.vertical, 4)
+            .padding(.vertical, SidebarMetrics.childRowPadding)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -1004,6 +1000,9 @@ private enum SidebarMetrics {
     /// 상위 메뉴 아이콘 중심 x: 목록 여백 + 행 여백 4 + 펼침 버튼 16 + 간격 4 + 아이콘 칸 18의 절반
     static let menuIconColumnCenter: CGFloat = listInset + 4 + 16 + 4 + 9
     static let compactProgressWidth: CGFloat = 22
+    /// 하위 메뉴 줄 사이 간격과 줄의 위아래 여백(이전 값 2·4 의 70%). 상위 제목 줄에는 쓰지 않는다.
+    static let childSpacing: CGFloat = 1.4
+    static let childRowPadding: CGFloat = 2.8
 }
 
 // MARK: - Sidebar Row Progress Indicator
