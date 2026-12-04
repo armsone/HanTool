@@ -150,6 +150,7 @@ struct LoungeWorkspaceView: View {
                 }
                 Button {
                     reader.retryIfFailed()
+                    LoungeFXStore.shared.refresh(force: true)
                     Task { await store.refresh(force: true) }
                 } label: {
                     if store.isRefreshing {
@@ -312,15 +313,29 @@ struct LoungeWorkspaceView: View {
         }
     }
 
+    /// 위 자리에는 위젯을 숨겨도 시장 시세가 남고, 모아보기 바로 위에 온다.
     @ViewBuilder
     private func readerDock(_ slot: LiveWidgetSlot, width: CGFloat, docking: LiveWidgetDocking) -> some View {
-        if showsWidgets && (isEditing || !liveWidgets.widgets(in: slot).isEmpty) {
+        let showsMarkets = slot == .readerTop
+        let hasWidgets = showsWidgets && (isEditing || !liveWidgets.widgets(in: slot).isEmpty)
+        if showsMarkets || hasWidgets {
             ScrollView {
-                LiveWidgetDockView(slot: slot, columnWidth: max(0, width - Self.sidePadding * 2), docking: docking)
-                    .padding(.horizontal, Self.sidePadding)
-                    .padding(.vertical, Self.sideTopPadding)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .leading, spacing: 0) {
+                    if hasWidgets {
+                        LiveWidgetDockView(slot: slot, columnWidth: max(0, width - Self.sidePadding * 2), docking: docking)
+                            .padding(.horizontal, Self.sidePadding)
+                            .padding(.vertical, Self.sideTopPadding)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    if showsMarkets {
+                        LoungeMarketPanel()
+                            .padding(.horizontal, Self.sidePadding)
+                            .padding(.top, hasWidgets ? 0 : Self.sideTopPadding)
+                            .padding(.bottom, 4)
+                    }
+                }
             }
+            .scrollBounceBehavior(.basedOnSize)
         } else {
             Color.clear.frame(height: 0)
         }
