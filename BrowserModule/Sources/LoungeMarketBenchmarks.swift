@@ -117,6 +117,11 @@ private struct LoungeKospiTicker: NSViewRepresentable {
                      decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
             guard let url = action.request.url else { decisionHandler(.cancel); return }
             if url.scheme == "about" { decisionHandler(.allow); return }
+            if action.targetFrame?.isMainFrame == false, url.scheme == "https",
+               url.host == "widgets.tradingview-widget.com", url.path == "/datafeed/tv.html" {
+                decisionHandler(.allow)
+                return
+            }
             if action.navigationType == .linkActivated, url.scheme == "https",
                let host = url.host, host == "tradingview.com" || host.hasSuffix(".tradingview.com") {
                 NSWorkspace.shared.open(url)
