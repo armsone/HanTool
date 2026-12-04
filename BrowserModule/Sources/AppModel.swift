@@ -182,7 +182,22 @@ public final class AppModel: ObservableObject {
     /// the tabs already open, so a saved session can be larger than the limits above and must come back whole.
     static let maxSessionTabs = 100
     /// Whether the browser tab overview grid is shown over the browser content area (memory only).
-    @Published public private(set) var isTabOverviewPresented: Bool = false
+    @Published public private(set) var isTabOverviewPresented: Bool = false {
+        didSet {
+            guard oldValue != isTabOverviewPresented else { return }
+            if isTabOverviewPresented {
+                // 새로 열 때마다 일시 실패한 미리보기에 한 번 더 기회를 준다.
+                resetTabPreviewQueue()
+                for tab in tabs { tab.resetPreviewForRetry() }
+            } else {
+                // 닫으면서 탭을 고른 경우를 위해, 선택이 끝난 다음에 남은 작업을 멈춘다.
+                Task { @MainActor [weak self] in
+                    guard let self, !self.isTabOverviewPresented else { return }
+                    self.resetTabPreviewQueue()
+                }
+            }
+        }
+    }
     /// Lightweight bounded in-memory page snapshots keyed by tabID (never persisted to disk).
     struct TabThumbnailEntry {
         let tabID: UUID
@@ -196,8 +211,14 @@ public final class AppModel: ObservableObject {
     /// 미리보기를 위해 한 번에 불러오는 뒤쪽 라운지 탭 수.
     private static let maxPreviewLoads = 2
     private var previewRequests: Set<UUID> = []
+    /// Overview cards on screen now: asked again after a connection change, since they do not reappear by themselves.
+    private var previewVisibleIDs: Set<UUID> = []
     private var previewLoads: [UUID: Date] = [:]
+    /// 연결 도움 준비를 기다리기 시작한 시각.
+    private var previewRouteWaits: [UUID: Date] = [:]
     private var previewPump: Task<Void, Never>?
+    private static let previewLoadLimit: TimeInterval = 10
+    private static let previewRouteLimit: TimeInterval = 15
     private static let maxThumbnailWidth: CGFloat = 320
     /// Tab whose address field should take input focus once its view is attached (built-in New Tab only).
     /// BrowserPane consumes and clears it; it is never persisted.
@@ -864,7 +885,7 @@ public final class AppModel: ObservableObject {
     }
 
     /// First browser screen (or the first external address, whichever comes first): recreates the saved tabs in order.
-    /// No page is loaded here; each web tab loads only when it is shown.
+    /// No page is loaded here; each web tab loads only when it is shown or its tab overview card is visible.
     func restoreBrowserSessionIfNeeded() {
         guard browserSessionPending else { return }
         browserSessionPending = false
@@ -877,6 +898,7 @@ public final class AppModel: ObservableObject {
             tab.appModel = self
             if let raw = entry.url, let url = URL(string: raw) {
                 tab.restoreDeferred(url, title: entry.title ?? "")
+                tab.previewsInOverview = true
             } else {
                 tab.skipStartPage = true
             }
@@ -1433,13 +1455,16 @@ public final class AppModel: ObservableObject {
             }
             tab.reopenAfterModeChange(snapshot, active: isActive)
         }
+        resumeVisibleTabPreviews()
     }
 
     /// Resets the other tabs that sit on the same store as the tab about to replace that store (their pages stay as
     /// remembered addresses only). Tabs on the other route's store are not touched.
     func teardownOtherTabs(usingPrimaryStore primary: Bool, except keep: LoginBrowserModel) {
         // A restored tab not shown yet holds no view on either store; tearing it down would only drop its address.
-        for tab in allBrowserTabs where tab !== keep && !tab.restoresOnActivate && tab.usesPrimaryStore == primary { tab.teardown() }
+        // The same holds for a tab that only remembers its address after a connection change.
+        for tab in allBrowserTabs where tab !== keep && !tab.restoresOnActivate && !tab.holdsPendingAddress
+            && tab.usesPrimaryStore == primary { tab.teardown() }
     }
 
     // MARK: - Per-site connection route
@@ -1532,6 +1557,7 @@ public final class AppModel: ObservableObject {
             }
             tab.reopenAfterModeChange(snapshot, active: isActive)
         }
+        resumeVisibleTabPreviews()
     }
 
     /// A pop-up / `target=_blank` whose destination has an explicit choice different from the opener's route cannot
@@ -1729,39 +1755,111 @@ public final class AppModel: ObservableObject {
         }
     }
 
-    /// 탭 전체보기에 아직 불러오지 않은 라운지 탭의 카드가 보였다.
+    /// 탭 전체보기에 아직 불러오지 않은 탭(되살린 탭·라운지 탭)의 카드가 보였다.
     func requestTabPreview(_ id: UUID) {
-        guard isTabOverviewPresented, tabs.contains(where: { $0.tabID == id && $0.previewsInOverview }) else { return }
-        previewRequests.insert(id)
+        previewVisibleIDs.insert(id)
+        guard isTabOverviewPresented, let tab = tabs.first(where: { $0.tabID == id }), !tab.previewFailed,
+              tab.previewsInOverview || (tab.isUnseenPreview && tabThumbnail(for: tab) == nil) else { return }
+        tab.previewState = .loading
+        // 이미 뒤에서 불러오는 중인 탭(라운지)도 같은 시간 제한으로 지켜본다.
+        if tab.isUnseenPreview {
+            if previewLoads[id] == nil { previewLoads[id] = Date() }
+        } else {
+            // 연결 변경으로 초기화된 탭의 이전 로드 기록은 버린다.
+            previewLoads[id] = nil
+            previewRequests.insert(id)
+        }
         guard previewPump == nil else { return }
         previewPump = Task { @MainActor [weak self] in
-            while let self, self.isTabOverviewPresented, self.advanceTabPreviews() {
+            while !Task.isCancelled, let self, self.isTabOverviewPresented, self.advanceTabPreviews() {
                 try? await Task.sleep(nanoseconds: 250_000_000)
             }
-            self?.previewPump = nil
-            if self?.isTabOverviewPresented == false { self?.previewRequests.removeAll() }
+            // 취소된 이전 작업은 새로 만든 작업의 자리를 비우지 않는다.
+            if !Task.isCancelled { self?.previewPump = nil }
         }
     }
 
     func cancelTabPreviewRequest(_ id: UUID) {
-        previewRequests.remove(id)
+        previewVisibleIDs.remove(id)
+        previewRouteWaits[id] = nil
+        if previewRequests.remove(id) != nil { tabs.first { $0.tabID == id }?.previewState = .none }
+    }
+
+    /// "다시 시도": 실패를 풀고 한 번 더 요청한다. 연결 도움은 여기서 다시 켜지 않는다.
+    func retryTabPreview(_ id: UUID) {
+        guard let tab = tabs.first(where: { $0.tabID == id }) else { return }
+        tab.resetPreviewForRetry()
+        requestTabPreview(id)
+    }
+
+    private func resetTabPreviewQueue() {
+        previewPump?.cancel()
+        previewPump = nil
+        // 전체보기가 맡은 것만 멈춘다. 닫은 직후 라운지가 시작한 뒤쪽 로드는 건드리지 않는다.
+        let tracked = previewRequests.union(previewLoads.keys)
+        previewRequests.removeAll()
+        previewRouteWaits.removeAll()
+        previewLoads.removeAll()
+        for tab in tabs where tracked.contains(tab.tabID) {
+            // 다 열린 미리보기 페이지는 그대로 두고, 끝나지 않은 것만 멈춘다.
+            if tab.isUnseenPreview && tab.previewPageReady {
+                tab.previewState = .none
+            } else {
+                tab.cancelUnfinishedPreview()
+            }
+        }
+    }
+
+    private func resumeVisibleTabPreviews() {
+        for id in previewVisibleIDs { requestTabPreview(id) }
     }
 
     /// 끝났거나 실패했거나 오래 걸리는 것은 자리에서 빼고, 보이는 카드를 탭 순서대로 이어서 불러온다. 남은 일이 없으면 false.
     private func advanceTabPreviews() -> Bool {
         previewLoads = previewLoads.filter { id, started in
             guard let tab = tabs.first(where: { $0.tabID == id }) else { return false }
-            return tab.isUnseenPreview && tab.lastError == nil && tabThumbnails[id] == nil
-                && Date().timeIntervalSince(started) < 10
+            if tabThumbnail(for: tab) != nil {
+                tab.previewState = .none
+                return false
+            }
+            // 선택했거나 이미 실패 처리된 탭.
+            guard tab.isUnseenPreview else {
+                if tab.previewState == .loading { tab.previewState = .none }
+                return false
+            }
+            let expired = Date().timeIntervalSince(started) >= Self.previewLoadLimit
+            if expired || (tab.lastError != nil && !tab.isLoading && !tab.previewPageReady) {
+                tab.failPreview("미리보기를 불러오지 못했습니다", retryable: true)
+                return false
+            }
+            if tab.previewPageReady { captureTabThumbnail(for: tab) }
+            return true
         }
-        while previewLoads.count < Self.maxPreviewLoads,
-              let tab = tabs.first(where: { previewRequests.contains($0.tabID) }) {
-            previewRequests.remove(tab.tabID)
-            guard tab.previewsInOverview else { continue }
-            previewLoads[tab.tabID] = Date()
-            tab.loadForOverviewPreview()
+        for tab in tabs where previewRequests.contains(tab.tabID) {
+            guard tab.previewsInOverview else {
+                previewRequests.remove(tab.tabID)
+                continue
+            }
+            switch tab.overviewPreviewRoute {
+            case .ready:
+                previewRouteWaits[tab.tabID] = nil
+                guard previewLoads.count < Self.maxPreviewLoads else { continue }
+                previewRequests.remove(tab.tabID)
+                previewLoads[tab.tabID] = Date()
+                tab.loadForOverviewPreview()
+            case .starting:
+                let since = previewRouteWaits[tab.tabID] ?? Date()
+                previewRouteWaits[tab.tabID] = since
+                guard Date().timeIntervalSince(since) >= Self.previewRouteLimit else { continue }
+                fallthrough
+            case .unavailable:
+                previewRequests.remove(tab.tabID)
+                previewRouteWaits[tab.tabID] = nil
+                tab.failPreview("연결 도움이 준비되지 않아 미리보기를 만들지 못했습니다", retryable: true)
+            }
         }
-        return !previewLoads.isEmpty || tabs.contains { previewRequests.contains($0.tabID) }
+        previewRequests.formIntersection(tabs.map(\.tabID))
+        return !previewLoads.isEmpty || !previewRequests.isEmpty
     }
 
     /// "+": a blank tab with the usual start behaviour (built-in home or the user's start page).

@@ -359,6 +359,17 @@ private struct TabOverviewCard: View {
             .accessibilityLabel("\(displayTitle), \(displayDomain)")
             .accessibilityValue(isCurrentTab ? "현재 탭" : "")
             .accessibilityAddTraits(isCurrentTab ? [.isSelected] : [])
+            // 카드 버튼 안에 버튼을 겹쳐 넣지 않도록 미리보기 영역 아래쪽에 따로 얹는다.
+            .overlay(alignment: .top) {
+                if canRetryPreview {
+                    Button("다시 시도") { appModel.retryTabPreview(tab.tabID) }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .padding(.bottom, 6)
+                        .frame(height: 136, alignment: .bottom)
+                        .accessibilityLabel("미리보기 다시 시도: \(displayTitle)")
+                }
+            }
 
             if canCloseCard {
                 Button {
@@ -389,6 +400,22 @@ private struct TabOverviewCard: View {
         .onDisappear { appModel.cancelTabPreviewRequest(tab.tabID) }
     }
 
+    private var canRetryPreview: Bool {
+        if thumbnail == nil, !tab.isShowingHome, case .failed(_, true) = tab.previewState { return true }
+        return false
+    }
+
+    /// 스냅샷이 없는 웹 페이지 카드의 설명(불러오는 중이 아닐 때).
+    private var previewFallbackText: String {
+        if case .failed(let message, _) = tab.previewState { return message }
+        if tab.lastError != nil { return "페이지를 열지 못했습니다" }
+        return "미리보기 없음 · 선택하면 열립니다"
+    }
+
+    private var isPreviewLoading: Bool {
+        !tab.previewFailed && (tab.previewState == .loading || tab.isLoading)
+    }
+
     @ViewBuilder
     private var thumbnailSection: some View {
         if let thumbnail = thumbnail, !tab.isShowingHome {
@@ -409,10 +436,10 @@ private struct TabOverviewCard: View {
                     Text("시작 화면")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundColor(palette.text2Color)
-                } else if tab.isLoading {
+                } else if isPreviewLoading {
                     ProgressView()
                         .controlSize(.small)
-                    Text("페이지 불러오는 중…")
+                    Text("미리보기 불러오는 중…")
                         .font(.system(size: 11))
                         .foregroundColor(palette.mutedColor)
                 } else {
@@ -422,9 +449,13 @@ private struct TabOverviewCard: View {
                         .foregroundColor(palette.text2Color)
                         .lineLimit(1)
                         .padding(.horizontal, 12)
-                    Text("미리보기 준비 전")
+                    Text(previewFallbackText)
                         .font(.system(size: 10))
                         .foregroundColor(palette.mutedColor)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
+                        .padding(.horizontal, 10)
+                        .padding(.bottom, canRetryPreview ? 22 : 0)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)

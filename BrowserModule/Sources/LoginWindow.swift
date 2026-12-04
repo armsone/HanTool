@@ -310,13 +310,53 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
     private var pendingURL: URL?
     /// A tab recreated from the saved session: `pendingURL` is opened like an entered address when first shown.
     private(set) var restoresOnActivate = false
-    /// 라운지에서 연 뒤쪽 탭: 탭 전체보기에 카드가 보이면 불러와 미리보기를 만들 수 있다(저장하지 않는다).
+    /// 되살린 탭·라운지에서 연 뒤쪽 탭·연결 방식 변경 뒤의 뒤쪽 탭: 탭 전체보기에 카드가 보이면 불러와 미리보기를 만들 수 있다(저장하지 않는다).
     var previewsInOverview = false
+    /// 전체보기 카드에 보일 미리보기 진행 상태. 실패한 탭은 다음 전체보기나 "다시 시도" 전에는 다시 부르지 않는다.
+    enum PreviewState: Equatable {
+        case none, loading
+        case failed(String, retryable: Bool)
+    }
+    @Published var previewState: PreviewState = .none
+    var previewFailed: Bool { if case .failed = previewState { return true } else { return false } }
     /// 미리보기용으로만 불러왔고 아직 화면에 보인 적 없는 상태: 소리·방문 기록·팝업·파일 저장·자동 입력은 하지 않는다.
     private(set) var isUnseenPreview = false
     /// 미리보기용 페이지가 다 열렸다. 그 전의 빈 화면은 미리보기로 남기지 않는다.
     private(set) var previewPageReady = false
-    private var previewSource: (url: URL, title: String)?
+    private var previewSource: (url: URL, title: String, route: BrowsingRoute?, restores: Bool)?
+    /// 뷰 없이 열 주소만 기억하고 있는 탭.
+    var holdsPendingAddress: Bool { webView == nil && pendingURL != nil }
+    /// 미리보기를 지금 시작할 수 있는지. 연결 도움이 필요한 경로면 준비를 요청한다. 멈춘 도움은 다시 켜지 않는다.
+    enum PreviewRoute { case ready, starting, unavailable }
+    var overviewPreviewRoute: PreviewRoute {
+        guard let app = appModel else { return .unavailable }
+        guard (pendingRoute ?? app.route(forHost: pendingURL?.host)) == .assist else { return .ready }
+        let helper = app.prepareAssistRoute()
+        return helper.isReady ? .ready : (helper.isStarting ? .starting : .unavailable)
+    }
+
+    /// 실패·시간 초과: 아직 보지 않은 로드는 멈추고 처음 주소만 기억하는 상태로 되돌린다.
+    func failPreview(_ message: String, retryable: Bool) {
+        if isUnseenPreview { revertUnseenPreview() }
+        previewsInOverview = false
+        previewState = .failed(message, retryable: retryable)
+    }
+
+    /// 전체보기를 닫을 때: 끝나지 않은 미리보기 로드를 멈추고 다음 전체보기에서 다시 할 수 있게 둔다.
+    func cancelUnfinishedPreview() {
+        if isUnseenPreview {
+            revertUnseenPreview()
+            previewsInOverview = holdsPendingAddress
+        }
+        if previewState == .loading { previewState = .none }
+    }
+
+    /// 다시 시도할 수 있는 실패만 풀어 준다. 되돌린 탭은 GET 으로 열던 처음 주소만 갖고 있다.
+    func resetPreviewForRetry() {
+        guard case .failed(_, true) = previewState else { return }
+        previewState = .none
+        previewsInOverview = holdsPendingAddress && !hasStartedUp
+    }
     /// The original action was a link with the HTML `download` attribute: the replayed load on `pendingURL` stays a save.
     private var pendingAsDownload = false
     /// Which start page applies when this tab starts up empty (first tab of a window = new window, "+" tab = new tab).
@@ -591,6 +631,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
     /// The tab became visible (also called each time the browser screen appears; the activation epoch only changes
     /// in `didDeactivate`, so re-showing the same tab never drops its own pending recovery).
     func activate() {
+        previewState = .none
         previewsInOverview = false
         let wasUnseen = isUnseenPreview
         isUnseenPreview = false
@@ -598,12 +639,13 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         if wasUnseen { showUnseenPreview() }
     }
 
-    /// 아직 보지 않은 라운지 탭을 선택·화면 이동 없이 보통 탭과 같은 방식으로 불러온다.
+    /// 아직 보지 않은 탭을 선택·화면 이동 없이 보통 탭과 같은 방식으로 불러온다.
     func loadForOverviewPreview() {
-        guard previewsInOverview, restoresOnActivate, let url = pendingURL else { return }
+        guard previewsInOverview, !hasStartedUp, webView == nil, let url = pendingURL else { return }
         previewsInOverview = false
-        previewSource = (url, pageTitle)
+        previewSource = (url, pageTitle, pendingRoute, restoresOnActivate)
         isUnseenPreview = true
+        previewState = .loading
         startUp()
     }
 
@@ -622,6 +664,9 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         teardown()
         isUnseenPreview = false
         restoreDeferred(source.url, title: source.title)
+        // 연결 방식 변경 뒤의 탭은 물려받은 경로와 선택 시 여는 방식을 그대로 돌려놓는다.
+        restoresOnActivate = source.restores
+        pendingRoute = source.route
     }
 
     private func startUp() {
@@ -1024,6 +1069,11 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         /// Same request either way; a link with the HTML `download` attribute is saved instead of displayed (it was already
     /// cancelled and replayed here for the connection policy, which would otherwise drop that intent).
     private func startLoad(_ request: URLRequest, in wv: WKWebView, asDownload: Bool) {
+        // 아직 보지 않은 미리보기에서는 경로 전환·다시 보내기를 거친 저장 요청도 시작하지 않는다.
+        if asDownload && isUnseenPreview {
+            failPreview("파일 내려받기 주소는 미리보기를 만들지 않습니다", retryable: false)
+            return
+        }
         guard asDownload, let scheme = request.url?.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
             wv.load(Self.youTubeEmbedReferer(request))
             return
@@ -1711,20 +1761,29 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         /// Route to carry over: a view on the alternate store (explicit rule or inherited route) keeps its route; a view on
         /// the primary store follows the default as before. A not-yet-built tab's pending route only when `carryPending`.
         let route: BrowsingRoute?
+        /// The shown page was a GET: a form / POST result is never loaded again without the user selecting the tab.
+        let wasGET: Bool
     }
 
     func captureModeSnapshot(carryPending: Bool = false) -> ModeSnapshot {
         cancelScheduledRecovery()
         startNewLogicalAttempt()
         let carried: BrowsingRoute? = webView != nil ? ((usesPrimaryStore || directFallbackHost != nil) ? nil : viewRoute) : (carryPending ? pendingRoute : nil)
-        return ModeSnapshot(last: currentURL ?? pendingURL, hadPage: webView != nil || pendingURL != nil,
+        // 미리보기 GET 을 WebKit 에 넘긴 뒤 첫 commit 전에는 currentURL·pendingURL 이 모두 비어 있을 수 있다.
+        let inFlightPreview = isUnseenPreview && currentMainFrameMethod == "GET" && !pendingAsDownload ? previewSource?.url : nil
+        return ModeSnapshot(last: currentURL ?? pendingURL ?? inFlightPreview,
+                            hadPage: webView != nil || pendingURL != nil || inFlightPreview != nil,
                             hadSession: appModel?.session.isAlive ?? false, wasWanted: wanted, wasHome: isShowingHome,
-                            route: carried)
+                            route: carried, wasGET: currentMainFrameMethod == "GET")
     }
 
     /// After the session was cleared (this tab is torn down): the active tab reopens its page in the new session as
-    /// before; a background tab keeps its address and opens it when selected.
+    /// before; a background tab keeps its address and opens it when selected, or earlier as an unseen preview when its
+    /// tab overview card is visible.
     func reopenAfterModeChange(_ s: ModeSnapshot, active: Bool) {
+        isUnseenPreview = false
+        previewsInOverview = false
+        previewState = .none
         guard s.hadPage || s.wasWanted else { return }
         let reopenURL: URL? = s.wasHome ? nil : s.last.flatMap { ["http", "https"].contains($0.scheme?.lowercased() ?? "") ? $0 : nil }
         if let url = reopenURL {
@@ -1748,6 +1807,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         } else if reopenURL != nil {
             // activate() builds the view and opens the remembered address when this tab is selected.
             isShowingHome = false
+            previewsInOverview = s.wasGET && sawWorkspace == nil && sawProjectID == nil && onOpenSAWPopup == nil
         }
     }
 
@@ -1758,7 +1818,8 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
 
     /// Helper became ready or failed.
     func connectionStatusChanged() {
-        if wanted && webView == nil && isCurrentActiveBrowser {
+        // 미리보기 요청이 연결 도움 준비보다 빨랐던 탭도 여기서 이어 연다(뷰가 없을 때 한 번만 만든다).
+        if wanted && webView == nil && (isCurrentActiveBrowser || isUnseenPreview) {
             prepare()
         } else if webView != nil, let app = appModel, let helper = routeConnection,
                   helper === app.browsingConnection, helper.isFailed {
@@ -2430,6 +2491,13 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         // above has already allowed this request; only http(s) is turned into a save.
         if policy == .allow, navigationAction.shouldPerformDownload,
            let scheme = navigationAction.request.url?.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+            // 아직 보지 않은 미리보기 페이지는 파일을 저장하지 않는다.
+            if isUnseenPreview {
+                if navigationAction.targetFrame?.isMainFrame == true {
+                    failPreview("파일 내려받기 주소는 미리보기를 만들지 않습니다", retryable: false)
+                }
+                return .cancel
+            }
             return .download
         }
         return policy
@@ -2739,7 +2807,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             .trimmingCharacters(in: .whitespaces).hasPrefix("attachment") == true
         if navigationResponse.isForMainFrame && (!navigationResponse.canShowMIMEType || isAttachment) {
             if isUnseenPreview {
-                revertUnseenPreview()
+                failPreview("파일 내려받기 주소는 미리보기를 만들지 않습니다", retryable: false)
                 return .cancel
             }
             // Ordinary file (zip, dmg, pdf attachment, ...): WebKit saves it itself via a WKDownload (see below).
@@ -2998,6 +3066,16 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         directFallbackChain = false
         offerDirectRetry(error, navigation: navigation)
         report(error)
+        failPreviewLoad(error)
+    }
+
+    /// 아직 보지 않은 미리보기의 로드 오류는 바로 실패로 끝낸다(취소·정책 중단은 다음 이동이 이어지므로 제외).
+    private func failPreviewLoad(_ error: Error) {
+        let ns = error as NSError
+        guard isUnseenPreview, !previewPageReady,
+              !(ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled),
+              !(ns.domain == "WebKitErrorDomain" && ns.code == 102) else { return }
+        failPreview("미리보기를 불러오지 못했습니다", retryable: true)
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -3013,6 +3091,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             return
         }
         report(error)
+        failPreviewLoad(error)
     }
 
     private func report(_ error: Error) {
