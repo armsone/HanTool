@@ -2,6 +2,53 @@ import AppKit
 import SwiftUI
 import Charts
 
+struct LoungeMarketGraphPoint: Identifiable {
+    let date: Date
+    let value: Double
+    var segment = 0
+    var id: Date { date }
+}
+
+/// Shared compact graph treatment for all Lounge market cards.
+struct LoungeMarketGraph: View {
+    let points: [LoungeMarketGraphPoint]
+    let label: String
+    let color: Color
+
+    var body: some View {
+        if let first = points.first, let last = points.last {
+            let values = points.map(\.value)
+            let low = values.min() ?? first.value
+            let high = values.max() ?? first.value
+            let inset = max(max((high - low) * 0.12, abs(high) * 0.001), 0.01)
+            let xStart = points.count > 1 ? first.date : first.date.addingTimeInterval(-86_400)
+            let xEnd = points.count > 1 ? last.date : last.date.addingTimeInterval(86_400)
+            Chart(points) { point in
+                if points.count > 1 {
+                    AreaMark(x: .value("날짜", point.date), y: .value("값", point.value),
+                             series: .value("구간", point.segment))
+                        .foregroundStyle(color.opacity(0.12))
+                    LineMark(x: .value("날짜", point.date), y: .value("값", point.value),
+                             series: .value("구간", point.segment))
+                        .foregroundStyle(color)
+                        .lineStyle(StrokeStyle(lineWidth: 1.5))
+                } else {
+                    PointMark(x: .value("날짜", point.date), y: .value("값", point.value))
+                        .foregroundStyle(color)
+                        .symbolSize(18)
+                }
+            }
+            .chartXScale(domain: xStart...xEnd)
+            .chartYScale(domain: (low - inset)...(high + inset))
+            .chartXAxis(.hidden).chartYAxis(.hidden)
+            .frame(height: 40).clipped()
+            .accessibilityLabel(label)
+        } else {
+            Color.clear.frame(height: 40).accessibilityLabel(label)
+        }
+    }
+}
+
 struct LoungeMarketQuote {
     let value: Double
     let asOf: Date
@@ -25,7 +72,6 @@ struct LoungeMarketIndexPoint: Codable, Identifiable {
 @MainActor
 final class LoungeMarketIndexStore: ObservableObject {
     static let shared = LoungeMarketIndexStore()
-    @Published private(set) var kospi: [LoungeMarketIndexPoint] = []
     @Published private(set) var kosdaq: [LoungeMarketIndexPoint] = []
     @Published private(set) var asOf: Date?
     @Published private(set) var loading = false
@@ -41,7 +87,6 @@ final class LoungeMarketIndexStore: ObservableObject {
     private init() {
         if let data = HTDBrowserDefaults.standard.data(forKey: "lounge.market.index.v1"),
            let saved = try? JSONDecoder().decode(Snapshot.self, from: data) {
-            kospi = saved.points["KOSPI"] ?? []
             kosdaq = saved.points["KOSDAQ"] ?? []
             asOf = saved.asOf
             fetchedAt = saved.fetchedAt
@@ -54,12 +99,11 @@ final class LoungeMarketIndexStore: ObservableObject {
         Task {
             do {
                 let result = try await LoungeMarketIndexClient.fetch()
-                kospi = result.kospi
                 kosdaq = result.kosdaq
                 asOf = result.asOf
                 fetchedAt = Date()
                 failed = false
-                let snapshot = Snapshot(points: ["KOSPI": result.kospi, "KOSDAQ": result.kosdaq],
+                let snapshot = Snapshot(points: ["KOSDAQ": result.kosdaq],
                                         asOf: result.asOf, fetchedAt: Date())
                 if let data = try? JSONEncoder().encode(snapshot) {
                     HTDBrowserDefaults.standard.set(data, forKey: "lounge.market.index.v1")
@@ -104,7 +148,7 @@ private enum LoungeMarketIndexClient {
         return URLSession(configuration: config)
     }()
 
-    static func fetch() async throws -> (kospi: [LoungeMarketIndexPoint], kosdaq: [LoungeMarketIndexPoint], asOf: Date) {
+    static func fetch() async throws -> (kosdaq: [LoungeMarketIndexPoint], asOf: Date) {
         let (data, response) = try await session.data(from: endpoint)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200,
               http.url?.host == endpoint.host, data.count <= 256 * 1024 else { throw URLError(.badServerResponse) }
@@ -122,9 +166,8 @@ private enum LoungeMarketIndexClient {
             LoungeFXDates.wire.date(from: String(raw.prefix(10)))
         }
         guard dates.count == payload.series.dates.count,
-              let kospiLine = payload.series.lines.first(where: { $0.isBenchmark && $0.market == "KOSPI" }),
               let kosdaqLine = payload.series.lines.first(where: { $0.isBenchmark && $0.market == "KOSDAQ" }),
-              kospiLine.values.count == dates.count, kosdaqLine.values.count == dates.count else {
+              kosdaqLine.values.count == dates.count else {
             throw URLError(.cannotParseResponse)
         }
         func points(_ values: [Double]) throws -> [LoungeMarketIndexPoint] {
@@ -132,7 +175,7 @@ private enum LoungeMarketIndexClient {
                   first >= 90 && first <= 110 else { throw URLError(.cannotParseResponse) }
             return zip(dates, values).map { LoungeMarketIndexPoint(date: $0.0, normalized: $0.1) }
         }
-        return (try points(kospiLine.values), try points(kosdaqLine.values), asOf)
+        return (try points(kosdaqLine.values), asOf)
     }
 }
 
@@ -247,7 +290,7 @@ enum LoungeMarketBenchmarks {
 }
 
 struct LoungeMarketBenchmarkCard: View {
-    enum Kind { case kospi, kosdaq, gold }
+    enum Kind { case kosdaq, gold }
     let kind: Kind
     var period: LoungeFXPeriod = .month
     @Environment(\.bkPalette) private var palette
@@ -271,7 +314,7 @@ struct LoungeMarketBenchmarkCard: View {
             .accessibilityAddTraits(.isHeader)
             if kind == .gold {
                 if let quote {
-                    Text(quote.value.formatted(.currency(code: "KRW").precision(.fractionLength(0))))
+                    Text("\(quote.value.formatted(.number.precision(.fractionLength(0)).locale(Locale(identifier: "ko_KR"))))원")
                         .font(.system(size: 18, weight: .semibold)).monospacedDigit()
                     Text("\(quote.asOf.formatted(date: .numeric, time: .shortened)) · 24K 현물 · \(quote.delayedMinutes)분 지연")
                         .font(.caption2).foregroundColor(palette.mutedColor)
@@ -282,13 +325,13 @@ struct LoungeMarketBenchmarkCard: View {
                 if failed {
                     Button("다시 시도") { Task { await refreshGold() } }.controlSize(.small)
                 }
-                goldChart
                 HStack(spacing: 3) {
-                    Text("국제 현물 1돈 환산 · 세금·매장 수수료 제외")
                     Spacer(minLength: 0)
                     Link("XAUS", destination: URL(string: "https://xaus.com/api/")!)
                 }
                 .font(.system(size: 9)).foregroundColor(palette.mutedColor).lineLimit(1)
+                Spacer(minLength: 0)
+                goldChart
             } else {
                 indexContent
             }
@@ -316,14 +359,13 @@ struct LoungeMarketBenchmarkCard: View {
 
     private var title: String {
         switch kind {
-        case .kospi: "코스피"
         case .kosdaq: "코스닥"
         case .gold: "금 현물"
         }
     }
 
     private var indexPoints: [LoungeMarketIndexPoint] {
-        kind == .kosdaq ? indices.kosdaq : indices.kospi
+        indices.kosdaq
     }
 
     @ViewBuilder private var indexContent: some View {
@@ -333,15 +375,16 @@ struct LoungeMarketBenchmarkCard: View {
             Text("\(change >= 0 ? "+" : "")\(change.formatted(.number.precision(.fractionLength(2))))%")
                 .font(.system(size: 18, weight: .semibold)).monospacedDigit()
                 .foregroundColor(change >= 0 ? palette.dangerColor : Palette.color(palette.isDark ? 0x8ab4ff : 0x2f5f9e))
-            indexChart(visible, first: first)
-            Text("\(period.title) · 기간 시작=100 · \(indices.asOf.map(LoungeFXDates.label) ?? LoungeFXDates.label(last.date))")
+            Text("\(period.title) · 시작 100 · \(indices.asOf.map(LoungeFXDates.label) ?? LoungeFXDates.label(last.date))")
                 .font(.system(size: 9)).foregroundColor(palette.mutedColor).lineLimit(1)
             HStack(spacing: 3) {
-                Text("파생 등락률 · CC BY 4.0")
+                Text("CC BY 4.0 ·")
                 Spacer(minLength: 0)
                 Link("K-Export Stars", destination: URL(string: "https://kexportstars.com/tools/")!)
             }
             .font(.system(size: 9)).foregroundColor(palette.mutedColor).lineLimit(1)
+            Spacer(minLength: 0)
+            indexChart(visible, first: first)
         } else {
             HStack(spacing: 5) {
                 Text(indices.failed ? "자료를 불러오지 못했습니다" : "등락률 자료를 불러오는 중…")
@@ -352,21 +395,9 @@ struct LoungeMarketBenchmarkCard: View {
     }
 
     private func indexChart(_ points: [LoungeMarketIndexPoint], first: LoungeMarketIndexPoint) -> some View {
-        let normalized = points.map { $0.normalized / first.normalized * 100 }
-        let low = normalized.min() ?? 100
-        let high = normalized.max() ?? 100
-        let padding = max((high - low) * 0.12, 0.15)
-        return Chart(points) { point in
-            let value = point.normalized / first.normalized * 100
-            AreaMark(x: .value("거래일", point.date), y: .value("기간 시작=100", value))
-                .foregroundStyle(palette.accentColor.opacity(0.12))
-            LineMark(x: .value("거래일", point.date), y: .value("기간 시작=100", value))
-                .foregroundStyle(palette.accentColor).lineStyle(StrokeStyle(lineWidth: 1.5))
-        }
-        .chartYScale(domain: (low - padding)...(high + padding))
-        .chartXAxis(.hidden).chartYAxis(.hidden)
-        .frame(height: 40).clipped()
-        .accessibilityLabel("\(title) \(period.title) 등락률 그래프")
+        return LoungeMarketGraph(
+            points: points.map { LoungeMarketGraphPoint(date: $0.date, value: $0.normalized / first.normalized * 100) },
+            label: "\(title) \(period.title) 등락률 그래프", color: palette.accentColor)
     }
 
     @MainActor private func refreshGold() async {
@@ -383,19 +414,10 @@ struct LoungeMarketBenchmarkCard: View {
     @ViewBuilder private var goldChart: some View {
         let end = goldPoints.last?.date ?? Date()
         let visible = goldPoints.filter { $0.date >= period.start(endingAt: end) }
-        let values = visible.map(\.krwPerDon)
-        if visible.count > 1, let low = values.min(), let high = values.max() {
-            let range = max((high - low) * 0.1, high * 0.001)
-            Chart(visible) { point in
-                AreaMark(x: .value("관측일", point.date), y: .value("원/돈", point.krwPerDon))
-                    .foregroundStyle(palette.accentColor.opacity(0.12))
-                LineMark(x: .value("관측일", point.date), y: .value("원/돈", point.krwPerDon))
-                    .foregroundStyle(palette.accentColor).lineStyle(StrokeStyle(lineWidth: 1.5))
-            }
-            .chartYScale(domain: (low - range)...(high + range))
-            .chartXAxis(.hidden).chartYAxis(.hidden)
-            .frame(height: 40).clipped()
-            .accessibilityLabel("금 1돈 원화 현물환산 \(period.title) 그래프")
+        if visible.count > 1 {
+            LoungeMarketGraph(
+                points: visible.map { LoungeMarketGraphPoint(date: $0.date, value: $0.krwPerDon) },
+                label: "금 1돈 원화 현물환산 \(period.title) 그래프", color: palette.accentColor)
         } else {
             HStack(spacing: 4) {
                 Text(historyFailed ? "금 그래프를 불러오지 못했습니다" : (goldPoints.isEmpty ? "\(period.title) 그래프를 불러오는 중…" : "\(period.title) 그래프 자료 부족"))

@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import WebKit
 import Charts
+import Combine
 
 private struct LoungeSalesPoint: Identifiable {
     let date: Date
@@ -9,45 +10,165 @@ private struct LoungeSalesPoint: Identifiable {
     var id: Date { date }
 }
 
-/// Reads only daily totals rendered in the owner's HTOMS calendar. No account or order detail leaves WebKit.
+/// Reads only daily and monthly totals from the owner's authenticated HTOMS session.
+/// Sales data stays in this Mac app and is never sent to another service.
 @MainActor
 private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDelegate {
     static let shared = LoungeSalesStore()
 
-    @Published private(set) var points: [LoungeSalesPoint] = []
+    @Published private(set) var weekPoints: [LoungeSalesPoint] = []
+    @Published private(set) var monthPoints: [LoungeSalesPoint] = []
+    @Published private(set) var yearPoints: [LoungeSalesPoint] = []
     @Published private(set) var month: Date?
+    @Published private(set) var todayAmount: Double?
+    @Published private(set) var monthTotal: Double?
     @Published private(set) var connected = false
+    @Published private(set) var hasYearData = false
     @Published private(set) var needsLogin = false
     @Published private(set) var loading = false
     @Published private(set) var failed = false
 
-    let webView: WKWebView
-    private var hasStarted = false
+    @Published private(set) var webView: WKWebView?
     private var scrapeGeneration = 0
+    private var sessionIsClearing = false
+    private weak var observedSession: SessionManager?
+    private var sessionClearingCancellable: AnyCancellable?
+    private let salesURL = URL(string: "https://htoms.cafe24.com/data-calendar")!
 
-    private override init() {
-        let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .default()
-        webView = WKWebView(frame: .zero, configuration: configuration)
-        super.init()
-        webView.navigationDelegate = self
-    }
+    private override init() { super.init() }
 
-    func connect() {
-        guard !loading else { return }
+    func connect(appModel: AppModel, presentLogin: Bool = false) {
+        observeSessionClearing(appModel)
+        if appModel.session.isClearing {
+            sessionClearingChanged(true, appModel: appModel)
+            return
+        }
+        guard !loading || presentLogin else { return }
+        guard let dataStore = salesDataStore(appModel: appModel) else {
+            loading = false
+            failed = true
+            return
+        }
         loading = true
+        connected = false
         failed = false
-        if !hasStarted {
-            hasStarted = true
-            webView.load(URLRequest(url: URL(string: "https://htoms.cafe24.com/data-calendar")!))
+        needsLogin = false
+        weekPoints = []
+        monthPoints = []
+        yearPoints = []
+        todayAmount = nil
+        monthTotal = nil
+        hasYearData = false
+        scrapeGeneration += 1
+        let generation = scrapeGeneration
+        let source = appModel.allBrowserTabs
+            .sorted { left, right in
+                let leftPreferred = left.isCurrentActiveBrowser || left.webView?.url?.path == "/data-calendar"
+                let rightPreferred = right.isCurrentActiveBrowser || right.webView?.url?.path == "/data-calendar"
+                return leftPreferred && !rightPreferred
+            }
+            .filter { $0.webView?.url?.host == salesURL.host }
+            .first { $0.webView?.configuration.websiteDataStore === dataStore }
+        if let source {
+            if presentLogin, let view = makeWebView(dataStore: dataStore) {
+                if view.url?.host == salesURL.host {
+                    readSales(in: view, generation: generation, attempt: 0)
+                } else {
+                    view.load(URLRequest(url: salesURL))
+                }
+            } else if let sourceView = source.webView {
+                readSales(in: sourceView, generation: generation, attempt: 0)
+            } else {
+                loading = false
+                failed = true
+            }
+            return
+        }
+        guard let view = makeWebView(dataStore: dataStore) else {
+            loading = false
+            failed = true
+            return
+        }
+        if view.url == nil || (presentLogin && view.url?.path != salesURL.path) {
+            view.load(URLRequest(url: salesURL))
         } else {
-            webView.reload()
+            readSales(in: view, generation: generation, attempt: 0)
         }
     }
 
-    func loadIfNeeded() {
-        guard !hasStarted else { return }
-        connect()
+    func loginSheetClosed() {
+        if loading && webView?.isLoading == false { loading = false }
+    }
+
+    func sessionClearingChanged(_ isClearing: Bool, appModel: AppModel) {
+        sessionIsClearing = isClearing
+        guard !isClearing else {
+            scrapeGeneration += 1
+            clearDisplayedSales()
+            loading = false
+            needsLogin = false
+            failed = true
+            return
+        }
+        connect(appModel: appModel)
+    }
+
+    private func observeSessionClearing(_ appModel: AppModel) {
+        guard observedSession !== appModel.session else { return }
+        observedSession = appModel.session
+        sessionClearingCancellable = appModel.session.$isClearing
+            .dropFirst()
+            .sink { [weak self, weak appModel] isClearing in
+                Task { @MainActor [weak self, weak appModel] in
+                    guard let self, let appModel else { return }
+                    self.sessionClearingChanged(isClearing, appModel: appModel)
+                }
+            }
+    }
+
+    private func clearDisplayedSales() {
+        connected = false
+        weekPoints = []
+        monthPoints = []
+        yearPoints = []
+        todayAmount = nil
+        monthTotal = nil
+        hasYearData = false
+    }
+
+    private func isCurrentSessionStore(_ candidate: WKWebsiteDataStore) -> Bool {
+        if let current = observedSession?.dataStore, current === candidate { return true }
+        if let current = observedSession?.alternateStore, current === candidate { return true }
+        return false
+    }
+
+    private func salesDataStore(appModel: AppModel) -> WKWebsiteDataStore? {
+        let route = appModel.route(forHost: salesURL.host)
+        let helper = route == .assist ? appModel.prepareAssistRoute() : nil
+        guard helper?.isReady != false else { return nil }
+        let proxy = route == .assist ? helper?.webProxyConfiguration() : nil
+        let mode = helper?.generation
+        if appModel.isPrimaryRoute(route) {
+            if let existing = appModel.session.dataStore { return existing }
+            return appModel.session.ensureStore(proxy: proxy, generation: mode)
+        }
+        if let existing = appModel.session.alternateStore { return existing }
+        return appModel.session.ensureAlternateStore(proxy: proxy, generation: mode)
+    }
+
+    private func makeWebView(dataStore: WKWebsiteDataStore) -> WKWebView? {
+        if let webView, webView.configuration.websiteDataStore === dataStore { return webView }
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = dataStore
+        let view = WKWebView(frame: .zero, configuration: configuration)
+        view.navigationDelegate = self
+        webView = view
+        return view
+    }
+
+    func loadIfNeeded(appModel: AppModel) {
+        guard !loading else { return }
+        connect(appModel: appModel)
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
@@ -58,54 +179,98 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
             decisionHandler(.cancel)
             return
         }
-        decisionHandler(.allow)
+        guard let session = observedSession else {
+            decisionHandler(.cancel)
+            return
+        }
+        let targetStore = webView.configuration.websiteDataStore
+        Task { @MainActor [weak self, weak webView] in
+            await session.restoreSessionCookiesIfNeeded(forHost: host, store: targetStore)
+            guard let self, let webView, !self.sessionIsClearing,
+                  self.isCurrentSessionStore(targetStore),
+                  webView.configuration.websiteDataStore === targetStore else {
+                decisionHandler(.cancel)
+                return
+            }
+            decisionHandler(.allow)
+        }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        guard webView.url?.host == "htoms.cafe24.com" else { return }
+        guard !sessionIsClearing, isCurrentSessionStore(webView.configuration.websiteDataStore),
+              webView.url?.host == salesURL.host else { return }
+        loading = true
+        failed = false
         scrapeGeneration += 1
-        readCalendar(generation: scrapeGeneration, attempt: 0)
+        readSales(in: webView, generation: scrapeGeneration, attempt: 0)
     }
 
-    /// HTOMS가 로그인 뒤 달력 자료를 비동기로 채우므로, 첫 화면이 비어 있으면 짧게 재확인한다.
-    private func readCalendar(generation: Int, attempt: Int) {
-        guard generation == scrapeGeneration, webView.url?.host == "htoms.cafe24.com" else { return }
+    /// Fetches Cafe24's own per-day and per-month summaries with the account already logged in to this WebView.
+    private func readSales(in source: WKWebView, generation: Int, attempt: Int) {
+        guard !sessionIsClearing, generation == scrapeGeneration,
+              isCurrentSessionStore(source.configuration.websiteDataStore),
+              source.url?.host == salesURL.host else { return }
+        let now = Date()
+        let calendar = Calendar.autoupdatingCurrent
+        let monthFormatter = DateFormatter()
+        monthFormatter.calendar = calendar
+        monthFormatter.timeZone = .autoupdatingCurrent
+        monthFormatter.locale = Locale(identifier: "en_US_POSIX")
+        monthFormatter.dateFormat = "yyyy-MM"
+        let currentMonth = monthFormatter.string(from: now)
+        let previousMonth = calendar.date(byAdding: .month, value: -1, to: now).map(monthFormatter.string(from:)) ?? currentMonth
         let script = """
-        (() => {
-          const visible = e => !!(e && e.getClientRects().length);
-          const password = [...document.querySelectorAll('input[type=password]')].some(visible);
-          const isCalendar = location.pathname === '/data-calendar' && !password;
-          const headings = [...document.querySelectorAll('h1,h2,h3,h4,[role=heading]')].map(e => (e.innerText || '').trim()).filter(Boolean);
-          const cells = isCalendar ? [...new Set(document.querySelectorAll('td,[role=gridcell],[role=cell],.ant-picker-cell'))].map(e => ({
-            text: (e.innerText || e.textContent || '').replace(/\\s+/g, ' ').trim(),
-            date: e.getAttribute('data-date') || e.getAttribute('aria-label') || e.getAttribute('title') || e.querySelector('[aria-label]')?.getAttribute('aria-label') || ''
-          })) : [];
-          return { password, path: location.pathname, headings, cells };
-        })()
+        const getJSON = async path => {
+          const headers = { Accept: 'application/json' };
+          try {
+            const response = await fetch(path, { credentials: 'include', headers });
+            const body = response.ok ? await response.json().catch(() => null) : null;
+            return { status: response.status, redirected: response.redirected,
+                     responsePath: new URL(response.url).pathname,
+                     contentType: response.headers.get('content-type') || '', body };
+          } catch (_) {
+            return { status: 0, responsePath: '', contentType: '', body: null };
+          }
+        };
+        const results = await Promise.all([
+          getJSON('/api/data-view/daily-sales-amount/\(currentMonth)'),
+          getJSON('/api/data-view/daily-sales-amount/\(previousMonth)'),
+          getJSON('/api/dynamic-crud/v_monthly_sales_amount/all')
+        ]);
+        return { path: location.pathname, currentDaily: results[0], previousDaily: results[1], monthly: results[2] };
         """
-        webView.evaluateJavaScript(script) { [weak self] result, error in
+        source.callAsyncJavaScript(script, arguments: [:], in: nil, in: .page) { [weak self] result in
             Task { @MainActor in
-                guard let self else { return }
-                guard generation == self.scrapeGeneration else { return }
-                guard error == nil, let payload = result as? [String: Any] else {
+                guard let self, !self.sessionIsClearing, generation == self.scrapeGeneration,
+                      self.isCurrentSessionStore(source.configuration.websiteDataStore) else { return }
+                guard let payload = (try? result.get()) as? [String: Any] else {
                     self.loading = false
                     self.failed = true
                     return
                 }
                 let path = payload["path"] as? String ?? ""
-                let hasPassword = payload["password"] as? Bool ?? false
-                self.needsLogin = hasPassword || path.localizedCaseInsensitiveContains("login")
-                guard path == "/data-calendar", !self.needsLogin else {
+                let currentResponse = payload["currentDaily"] as? [String: Any]
+                let currentStatus = currentResponse?["status"] as? Int
+                let currentPath = currentResponse?["responsePath"] as? String ?? ""
+                let monthStart = calendar.date(from: calendar.dateComponents([.year, .month], from: now)) ?? now
+                let currentRecords = Self.records(payload["currentDaily"])
+                let current = currentRecords.flatMap { Self.dailyPoints($0, month: monthStart, now: now) }
+                // A surviving login-page URL can coexist with a valid authenticated API response.
+                // Trust usable current-month data first; only treat the page URL as a login state
+                // when it did not yield valid sales records.
+                self.needsLogin = currentPath.localizedCaseInsensitiveContains("login")
+                    || currentStatus == 401 || currentStatus == 403
+                    || (path.localizedCaseInsensitiveContains("login") && current == nil)
+                guard !self.needsLogin else {
                     self.loading = false
                     return
                 }
-                let headings = payload["headings"] as? [String] ?? []
-                let records = payload["cells"] as? [[String: String]] ?? []
-                let parsed = Self.parse(records, headings: headings, now: Date())
-                guard !parsed.points.isEmpty else {
-                    if attempt < 12 {
+
+                let previousStart = calendar.date(byAdding: .month, value: -1, to: monthStart) ?? monthStart
+                guard let currentRecords, let current else {
+                    if attempt < 8 {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.75) { [weak self] in
-                            self?.readCalendar(generation: generation, attempt: attempt + 1)
+                            self?.readSales(in: source, generation: generation, attempt: attempt + 1)
                         }
                         return
                     }
@@ -113,9 +278,23 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
                     self.failed = true
                     return
                 }
+
+                let previousRecords = Self.records(payload["previousDaily"])
+                let previous = previousRecords.flatMap { Self.dailyPoints($0, month: previousStart, now: now, fillThroughToday: false) } ?? []
+                let monthlyRecords = Self.records(payload["monthly"])
+                let yearly = monthlyRecords.flatMap { Self.yearPoints($0, yearMonth: currentMonth, currentMonthTotal: current.reduce(0) { $0 + $1.amount }) } ?? []
+                let today = calendar.startOfDay(for: now)
+                let weekStart = calendar.date(byAdding: .day, value: -6, to: today) ?? today
+                let week = (previous + current).filter { $0.date >= weekStart && $0.date <= today }
+                    .sorted { $0.date < $1.date }
+                self.weekPoints = week.count == 7 ? week : []
+                self.monthPoints = current
+                self.yearPoints = yearly
+                self.hasYearData = !yearly.isEmpty
+                self.month = monthStart
+                self.todayAmount = current.first(where: { calendar.isDate($0.date, inSameDayAs: today) })?.amount ?? 0
+                self.monthTotal = current.reduce(0) { $0 + $1.amount }
                 self.loading = false
-                self.month = parsed.month
-                self.points = parsed.points
                 self.connected = true
                 self.failed = false
             }
@@ -134,71 +313,91 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
         failed = true
     }
 
-    private static func parse(_ records: [[String: String]], headings: [String], now: Date) -> (month: Date, points: [LoungeSalesPoint]) {
-        let calendar = Calendar(identifier: .gregorian)
-        let heading = headings.joined(separator: " ")
-        let yearMatch = heading.range(of: #"20\d{2}"#, options: .regularExpression).map { String(heading[$0]) }
-        let monthMatch = heading.range(of: #"\b(0?[1-9]|1[0-2])월\b"#, options: .regularExpression).map { String(heading[$0]) }
-        let year = yearMatch.flatMap(Int.init) ?? calendar.component(.year, from: now)
-        let monthNumber = monthMatch.flatMap { text in
-            text.range(of: #"\d+"#, options: .regularExpression).flatMap { Int(text[$0]) }
-        } ?? calendar.component(.month, from: now)
-        var monthParts = DateComponents()
-        monthParts.year = year
-        monthParts.month = monthNumber
-        monthParts.day = 1
-        let monthDate = calendar.date(from: monthParts) ?? now
+    private static func amount(_ value: Any?) -> Double? {
+        if let number = value as? NSNumber {
+            let result = number.doubleValue
+            return result.isFinite && result >= 0 ? result : nil
+        }
+        if let string = value as? String {
+            let normalized = string.replacingOccurrences(of: ",", with: "").replacingOccurrences(of: "원", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if let result = Double(normalized), result.isFinite, result >= 0 { return result }
+        }
+        return nil
+    }
 
+    /// Cafe24 endpoints may return rows directly or inside a small JSON envelope.
+    private static func records(_ value: Any?, depth: Int = 0) -> [[String: Any]]? {
+        guard depth < 4, let response = value as? [String: Any],
+              let body = response["body"] else { return nil }
+        if let rows = body as? [[String: Any]] { return rows }
+        guard let object = body as? [String: Any] else { return nil }
+        for key in ["data", "items", "results", "rows", "list"] {
+            if let rows = object[key] as? [[String: Any]] { return rows }
+            if let nested = object[key],
+               let rows = records(["body": nested], depth: depth + 1) { return rows }
+        }
+        return nil
+    }
+
+    private static func dailyPoints(_ records: [[String: Any]], month: Date, now: Date,
+                                    fillThroughToday: Bool = true) -> [LoungeSalesPoint]? {
+        let calendar = Calendar.autoupdatingCurrent
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.timeZone = .autoupdatingCurrent
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
         var byDate: [Date: Double] = [:]
         for record in records {
-            let text = record["text"] ?? ""
-            let hint = record["date"] ?? ""
-            let explicitDate = (hint + " " + text).range(of: #"20\d{2}[-/.](0?[1-9]|1[0-2])[-/.](0?[1-9]|[12]\d|3[01])"#, options: .regularExpression)
-            let day: Int
-            let tail: String
-            if let explicitDate {
-                let raw = String((hint + " " + text)[explicitDate])
-                let parts = raw.split(whereSeparator: { "-/.".contains($0) }).compactMap { Int($0) }
-                guard parts.count == 3, parts[0] == year, parts[1] == monthNumber else { continue }
-                day = parts[2]
-                if let labelDate = text.range(of: #"20\d{2}[-/.](0?[1-9]|1[0-2])[-/.](0?[1-9]|[12]\d|3[01])"#, options: .regularExpression) {
-                    tail = String(text[labelDate.upperBound...]).trimmingCharacters(in: .whitespaces)
-                } else if let labelDay = text.range(of: #"^\s*(0?[1-9]|[12]\d|3[01])\b"#, options: .regularExpression) {
-                    tail = String(text[labelDay.upperBound...]).trimmingCharacters(in: .whitespaces)
-                } else {
-                    tail = text
-                }
-            } else {
-                guard let match = text.range(of: #"^\s*(0?[1-9]|[12]\d|3[01])\b"#, options: .regularExpression),
-                      let parsedDay = Int(text[match].trimmingCharacters(in: .whitespaces)) else { continue }
-                day = parsedDay
-                tail = String(text[match.upperBound...]).trimmingCharacters(in: .whitespaces)
-            }
-            let amountMatch = tail.range(of: #"[0-9][0-9,]*(?:\.[0-9]+)?\s*(?:원)?\s*$"#, options: .regularExpression)
-            let amount: Double
-            if let amountMatch {
-                let rawAmount = String(tail[amountMatch]).replacingOccurrences(of: ",", with: "").replacingOccurrences(of: "원", with: "").trimmingCharacters(in: .whitespaces)
-                guard let parsed = Double(rawAmount), parsed.isFinite, parsed >= 0 else { continue }
-                amount = parsed
-            } else if tail.isEmpty {
-                amount = 0
-            } else {
-                continue
-            }
-            guard let date = calendar.date(from: DateComponents(year: year, month: monthNumber, day: day)) else { continue }
+            guard let rawDate = (record["date"] ?? record["sales_date"] ?? record["calendar_date"] ?? record["day"]) as? String,
+                  let date = formatter.date(from: String(rawDate.prefix(10))),
+                  let amount = amount(record["sales"] ?? record["sales_amount"] ?? record["daily_sales_amount"] ?? record["amount"]),
+                  calendar.isDate(date, equalTo: month, toGranularity: .month) else { continue }
             byDate[calendar.startOfDay(for: date)] = amount
         }
-        guard !byDate.isEmpty else { return (monthDate, []) }
-        let sameMonthAsNow = calendar.component(.year, from: now) == year && calendar.component(.month, from: now) == monthNumber
-        let monthDayCount = calendar.range(of: .day, in: .month, for: monthDate)?.count ?? 31
-        let endDay = sameMonthAsNow ? min(calendar.component(.day, from: now), monthDayCount) : monthDayCount
-        let points = (1...endDay).compactMap { day -> LoungeSalesPoint? in
-            guard let date = calendar.date(from: DateComponents(year: year, month: monthNumber, day: day)) else { return nil }
+        // An empty array is a valid no-sales month; an unrecognized nonempty response is not.
+        if !records.isEmpty && byDate.isEmpty { return nil }
+        let endDay = fillThroughToday && calendar.isDate(now, equalTo: month, toGranularity: .month)
+            ? calendar.component(.day, from: now)
+            : (calendar.range(of: .day, in: .month, for: month)?.count ?? 31)
+        return (1...max(1, endDay)).compactMap { day in
+            guard let date = calendar.date(byAdding: .day, value: day - 1, to: month) else { return nil }
             let start = calendar.startOfDay(for: date)
             return LoungeSalesPoint(date: start, amount: byDate[start] ?? 0)
         }
-        return (monthDate, points)
     }
+
+    private static func yearPoints(_ records: [[String: Any]], yearMonth: String,
+                                   currentMonthTotal: Double) -> [LoungeSalesPoint]? {
+        let calendar = Calendar.autoupdatingCurrent
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.timeZone = .autoupdatingCurrent
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM"
+        let year = String(yearMonth.prefix(4))
+        var byMonth: [String: Double] = [:]
+        for record in records {
+            guard let rawMonth = (record["year_month"] ?? record["month"]) as? String,
+                  rawMonth.hasPrefix(year),
+                  let total = amount(record["monthly_sales_amount"] ?? record["sales_amount"] ?? record["amount"]) else { continue }
+            byMonth[rawMonth] = total
+        }
+        if !records.isEmpty && byMonth.isEmpty { return nil }
+        byMonth[yearMonth] = currentMonthTotal
+        let endMonth = Int(yearMonth.suffix(2)) ?? 12
+        return (1...min(max(1, endMonth), 12)).compactMap { monthNumber in
+            let key = "\(year)-\(String(format: "%02d", monthNumber))"
+            guard let date = formatter.date(from: key) else { return nil }
+            return LoungeSalesPoint(date: calendar.startOfDay(for: date), amount: byMonth[key] ?? 0)
+        }
+    }
+}
+
+@MainActor
+func refreshLoungeSales(appModel: AppModel) {
+    LoungeSalesStore.shared.connect(appModel: appModel)
 }
 
 struct LoungePrivateSalesCard: View {
@@ -206,59 +405,104 @@ struct LoungePrivateSalesCard: View {
     @Environment(\.bkPalette) private var palette
     @State private var showingLogin = false
 
-    private var total: Double { store.points.reduce(0) { $0 + $1.amount } }
+    let period: LoungeFXPeriod
+    let appModel: AppModel
+
+    private var chartPoints: [LoungeSalesPoint] {
+        switch period {
+        case .week: store.weekPoints
+        case .month: store.monthPoints
+        case .year: store.yearPoints
+        }
+    }
+
+    private var periodCaption: String {
+        switch period {
+        case .week: "최근 7일 · 날짜별 매출"
+        case .month: "이번 달 · 날짜별 매출"
+        case .year: "올해 · 월별 매출"
+        }
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 5) {
                 Image(systemName: "chart.bar.xaxis").accessibilityHidden(true)
                 Text("한통 매출").font(.system(size: 12, weight: .semibold))
                 Spacer(minLength: 2)
-                if store.connected {
-                    Text(total.formatted(.number.precision(.fractionLength(0))))
-                        .font(.system(size: 16, weight: .semibold)).monospacedDigit()
-                    Text("월 합계").font(.caption2).foregroundColor(palette.mutedColor)
-                }
+                Text("KRW").font(.caption2).monospacedDigit().foregroundColor(palette.mutedColor)
             }
-            if store.connected, !store.points.isEmpty {
-                Chart(store.points) { point in
-                    AreaMark(x: .value("날짜", point.date), y: .value("일매출", point.amount))
-                        .foregroundStyle(palette.accentColor.opacity(0.12))
-                    LineMark(x: .value("날짜", point.date), y: .value("일매출", point.amount))
-                        .foregroundStyle(palette.accentColor).lineStyle(StrokeStyle(lineWidth: 1.5))
+            .lineLimit(1)
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isHeader)
+
+            if store.connected {
+                metric(label: "이번 달", value: store.monthTotal)
+                metric(label: "오늘", value: store.todayAmount)
+                Text(periodCaption).font(.system(size: 9)).foregroundColor(palette.mutedColor).lineLimit(1)
+                Spacer(minLength: 0)
+                if !chartPoints.isEmpty {
+                    LoungeMarketGraph(
+                        points: chartPoints.map { LoungeMarketGraphPoint(date: $0.date, value: $0.amount) },
+                        label: "한통 \(period.title) 매출 그래프", color: palette.accentColor)
+                } else {
+                    HStack(spacing: 4) {
+                        Text(emptyChartMessage).font(.system(size: 9)).foregroundColor(palette.mutedColor)
+                        Spacer(minLength: 0)
+                        Button("재시도") { store.connect(appModel: appModel) }.controlSize(.mini)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading).frame(height: 40)
                 }
-                .chartXAxis(.hidden).chartYAxis(.hidden)
-                .frame(height: 42)
-                .accessibilityLabel("한통 월간 일매출 그래프")
-                Text("\(store.month?.formatted(.dateTime.year().month(.wide).locale(Locale(identifier: "ko_KR"))) ?? "월별") · 달력 표기 단위")
-                    .font(.system(size: 9)).foregroundColor(palette.mutedColor)
             } else {
                 HStack(spacing: 8) {
                     Text(store.needsLogin ? "한통 로그인 후 매출을 불러옵니다" : (store.failed ? "한통 매출 자료를 읽지 못했습니다" : "로그인한 계정의 매출만 이 Mac에서 표시합니다"))
                         .font(.system(size: 10)).foregroundColor(palette.mutedColor)
                     Spacer(minLength: 2)
-                    Button(store.needsLogin ? "계속 로그인" : "한통 연결") { showingLogin = true; store.connect() }
+                    Button(store.needsLogin ? "계속 로그인" : "한통 연결") {
+                        showingLogin = true
+                        store.connect(appModel: appModel, presentLogin: true)
+                    }
                         .controlSize(.small)
                 }
             }
         }
         .foregroundColor(palette.textColor)
         .padding(.horizontal, 8).padding(.vertical, 6)
-        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardColor))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 1))
-        .onAppear { store.loadIfNeeded() }
-        .sheet(isPresented: $showingLogin) {
+        .onAppear { store.loadIfNeeded(appModel: appModel) }
+        .sheet(isPresented: $showingLogin, onDismiss: { store.loginSheetClosed() }) {
             VStack(spacing: 0) {
                 HStack {
                     Text("한통 매출 연결").font(.headline)
                     Spacer()
                     Button("완료") { showingLogin = false }
                 }.padding(10)
-                LoungeSalesWebView(webView: store.webView)
-                    .frame(minWidth: 620, minHeight: 440)
+                if let webView = store.webView {
+                    LoungeSalesWebView(webView: webView).frame(minWidth: 620, minHeight: 440)
+                } else {
+                    ProgressView("한통 연결을 준비하고 있습니다…").frame(minWidth: 620, minHeight: 440)
+                }
             }
         }
+    }
+
+    private func metric(label: String, value: Double?) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 4) {
+            Text(label).font(.system(size: 9)).foregroundColor(palette.mutedColor)
+            Spacer(minLength: 2)
+            Text(value.map { $0.formatted(.number.precision(.fractionLength(0))) } ?? "—")
+                .font(.system(size: 13, weight: .semibold)).monospacedDigit()
+                .lineLimit(1).minimumScaleFactor(0.75)
+                .accessibilityLabel("\(label) 매출 \(value.map { String(Int($0)) } ?? "자료 없음")원")
+        }
+    }
+
+    private var emptyChartMessage: String {
+        if period == .week { return "주간 매출 자료가 부족합니다" }
+        if period == .year && !store.hasYearData { return "연간 매출 자료를 읽지 못했습니다" }
+        return "그래프 자료를 불러오는 중입니다"
     }
 }
 

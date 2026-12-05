@@ -6,6 +6,53 @@ import WebKit
 /// 놀이터 `/reader` 주소의 문서로 열어, 분류·정렬·읽음·브리핑·페이지는 원본 문서와 놀이터의 `reader.js`·`reader.css` 가 담당한다.
 /// 네이티브는 원본이 정해 둔 연결(`HANA_BULK_*`: 제목은 글 하나, 순번은 안 읽은 글 10개)을 받아 지금 한브라 창의 일반 탭으로 열고,
 /// 화면에는 원래 있는 사진을 크게 보여 주기, 브리핑 전문 늘 보이기, 원본 데스크톱 배치만 더한다.
+/// 모아보기는 라운지 문서의 한 부분이다. WebKit이 마우스 휠을 먼저 소비하지 않도록
+/// 라운지 바깥 NSScrollView로 전달해, 포인터가 이 영역 위에 있어도 페이지 전체가 움직이게 한다.
+private final class LoungeReaderWebView: WKWebView {
+    override init(frame frameRect: NSRect, configuration: WKWebViewConfiguration) {
+        super.init(frame: frameRect, configuration: configuration)
+        hideInnerScrollChrome()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        hideInnerScrollChrome()
+    }
+
+    private func hideInnerScrollChrome() {
+        func hide(in view: NSView) {
+            if let scrollView = view as? NSScrollView {
+                scrollView.hasVerticalScroller = false
+                scrollView.hasHorizontalScroller = false
+                scrollView.borderType = .noBorder
+                scrollView.drawsBackground = false
+            }
+            view.subviews.forEach(hide(in:))
+        }
+        hide(in: self)
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        guard let scrollView = loungeScrollView() else {
+            super.scrollWheel(with: event)
+            return
+        }
+        // The reader document deliberately expands to its full height. Forward its wheel
+        // directly to the lounge's outer scroll view so the whole newspaper page moves.
+        scrollView.scrollWheel(with: event)
+    }
+
+    private func loungeScrollView() -> NSScrollView? {
+        guard window != nil else { return nil }
+        var ancestor = superview
+        while let view = ancestor {
+            if let scrollView = view as? NSScrollView { return scrollView }
+            ancestor = view.superview
+        }
+        return nil
+    }
+}
+
 @MainActor
 final class LoungeReaderHost: NSObject, ObservableObject {
     static let maxBulk = 30
@@ -39,7 +86,7 @@ final class LoungeReaderHost: NSObject, ObservableObject {
         configuration.websiteDataStore = dataStore
         // 새 창은 사용자가 누른 동작에서만 열린다.
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
-        webView = WKWebView(frame: .zero, configuration: configuration)
+        webView = LoungeReaderWebView(frame: .zero, configuration: configuration)
         super.init()
         heightHandler.host = self
         configuration.userContentController.add(heightHandler, contentWorld: Self.world, name: "loungeReaderHeight")
@@ -117,6 +164,8 @@ final class LoungeReaderHost: NSObject, ObservableObject {
     private func installScripts() {
         let controller = webView.configuration.userContentController
         controller.removeAllUserScripts()
+        controller.addUserScript(WKUserScript(source: Self.pageSizeScript, injectionTime: .atDocumentStart,
+                                              forMainFrameOnly: true, in: .page))
         // 하나 앱과 같은 표시: 앱용 한 줄 구성과 '제목 → 앱 안 읽기' 연결을 켠다.
         let marker = """
             window.__HANA_IOS_INTERNAL_BROWSER__ = true;
@@ -131,6 +180,46 @@ final class LoungeReaderHost: NSObject, ObservableObject {
         }
     }
 
+    /// 라운지에서는 기사 목록을 한 페이지에 50개씩 보이고 순번도 페이지에 맞춘다.
+    private static let pageSizeScript = #"""
+        (() => {
+          let grouping;
+          const install = (value) => {
+            if (!value || typeof value.buildGroupPage !== 'function') return value;
+            const original = value.buildGroupPage;
+            Object.defineProperty(value, 'buildGroupPage', {
+              configurable: true,
+              value(items, options) { return original.call(this, items, { ...(options || {}), pageSize: 50 }); }
+            });
+            return value;
+          };
+          Object.defineProperty(window, 'HanstreeReaderGrouping', {
+            configurable: true,
+            get() { return grouping; },
+            set(value) { grouping = install(value); }
+          });
+          const renumber = () => {
+            const page = Number((document.getElementById('readerPageInfo')?.textContent || '').split('/')[0]) || 1;
+            document.querySelectorAll('#readerList .reader-group-item .row-ordinal').forEach((button, index) => {
+              const ordinal = (page - 1) * 50 + index + 1;
+              if (button.textContent !== String(ordinal)) button.textContent = String(ordinal);
+              button.setAttribute('aria-label', `${ordinal}번 - 안 읽은 글 최대 20개 일괄 열기`);
+            });
+          };
+          const observe = () => {
+            const list = document.getElementById('readerList');
+            const page = document.getElementById('readerPageInfo');
+            if (!list || !page) return false;
+            new MutationObserver(renumber).observe(list, { childList: true });
+            new MutationObserver(renumber).observe(page, { childList: true });
+            renumber();
+            return true;
+          };
+          if (!observe()) new MutationObserver((_, observer) => { if (observe()) observer.disconnect(); })
+            .observe(document.documentElement, { childList: true, subtree: true });
+        })();
+        """#
+
     fileprivate func updateDocumentHeight(_ value: Double) {
         guard value.isFinite, value > 0 else { return }
         let height = CGFloat(min(100_000, max(180, value)))
@@ -142,11 +231,31 @@ final class LoungeReaderHost: NSObject, ObservableObject {
           const fit = () => {
             document.documentElement.style.overflow = 'hidden';
             if (document.body) document.body.style.overflow = 'hidden';
-            const height = Math.ceil(Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0));
+            const container = document.getElementById('readerContainer');
+            const main = document.getElementById('readerMainView');
+            const list = document.getElementById('readerList');
+            for (const node of [container, main, list]) {
+              if (!node) continue;
+              node.style.setProperty('height', 'auto', 'important');
+              node.style.setProperty('max-height', 'none', 'important');
+              node.style.setProperty('overflow', 'visible', 'important');
+              node.style.setProperty('flex', '0 0 auto', 'important');
+            }
+            if (list) {
+              const listHeight = Math.max(list.scrollHeight, Math.ceil(list.getBoundingClientRect().height));
+              list.style.setProperty('height', listHeight + 'px', 'important');
+            }
+            const height = Math.ceil(Math.max(document.documentElement.scrollHeight,
+              document.body ? document.body.scrollHeight : 0,
+              container ? container.scrollHeight : 0,
+              main ? main.scrollHeight : 0,
+              list ? list.scrollHeight : 0));
             window.webkit.messageHandlers.loungeReaderHeight.postMessage(height);
           };
           new ResizeObserver(fit).observe(document.documentElement);
           if (document.body) new ResizeObserver(fit).observe(document.body);
+          const list = document.getElementById('readerList');
+          if (list) new MutationObserver(() => requestAnimationFrame(fit)).observe(list, { childList: true, subtree: true });
           window.addEventListener('load', fit);
           fit();
         })();
@@ -207,7 +316,7 @@ final class LoungeReaderHost: NSObject, ObservableObject {
                 if (!text || text === shown) return;
                 shown = text;
                 try {
-                    const [digest, pool] = await Promise.all([read('/api/reader/digest'), read('/api/reader?limit=100&sort=latest')]);
+                    const [digest, pool] = await Promise.all([read('/api/reader/digest'), read('/api/reader?limit=50&sort=latest')]);
                     if (shown !== text) return;
                     const lines = [].concat((digest && digest.summaryLines) || [], (digest && digest.detailLines) || []);
                     const items = (pool && pool.items) || [];
@@ -287,7 +396,12 @@ final class LoungeReaderHost: NSObject, ObservableObject {
                 + '#btnCopyDigest:is([aria-label$="완료"],[aria-label$="실패"])::after{content:attr(aria-label);'
                 + 'position:absolute;right:0;top:calc(100% + 2px);z-index:1;padding:3px 6px;border:1px solid var(--line-2);'
                 + 'border-radius:4px;white-space:nowrap;font-size:12px;line-height:1.25;background:var(--surface);color:var(--ink)}'
-                + '#readerContainer{box-sizing:border-box;padding:\(paneTopInset)px \(paneInset)px 32px !important}'
+                + '#readerContainer{box-sizing:border-box;padding:\(paneTopInset)px 0 32px !important}'
+                // 목록 행의 원본 좌우 들여쓰기를 없애 기사 카드 가장자리를 모아보기 폭 안에서 맞춘다.
+                + '#readerList>*{box-sizing:border-box!important;width:100%!important;margin-left:0!important;margin-right:0!important}'
+                // 원본 목록의 높이 제한·내부 스크롤을 풀어 목록 전체 높이가 라운지 페이지에 포함되게 한다.
+                + '#readerContainer,#readerMainView,#readerList{height:auto !important;max-height:none !important;'
+                + 'overflow:visible !important;flex:0 0 auto !important}'
                 + 'html,body{scrollbar-width:none !important}'
                 + 'html::-webkit-scrollbar,body::-webkit-scrollbar{display:none !important;width:0 !important;height:0 !important}'
                 // 원본 문서가 바꿔 둔 글꼴을 공개 모아보기의 글꼴로.

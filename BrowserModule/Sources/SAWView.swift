@@ -277,6 +277,7 @@ final class PlannerNativeResizeHandle: NSView {
     var onDoubleClick: (() -> Void)?
 
     var drawsSeparator = true
+    var separatorColor: UInt32?
     var tracksSidebarEdge = false
     var sidebarCursorEnabled = true
     private var sidebarCursorMonitor: Any?
@@ -422,7 +423,7 @@ final class PlannerNativeResizeHandle: NSView {
         NSColor.clear.setFill()
         dirtyRect.fill(using: .copy)
         guard drawsSeparator else { return }
-        NSColor.htt(HTTThemeSnapshot.app.line2).setFill()
+        NSColor.htt(separatorColor ?? HTTThemeSnapshot.app.line2).setFill()
         let separatorWidth: CGFloat = 1.0
         let separatorRect = NSRect(
             x: bounds.midX - (separatorWidth / 2.0),
@@ -469,6 +470,7 @@ struct PlannerNativeResizeDivider: NSViewRepresentable {
     var onEnded: (CGFloat) -> Void
 
     var drawsSeparator = true
+    var separatorColor: UInt32? = nil
     var tracksSidebarEdge = false
     var accessibilityName: String? = nil
     var onDoubleClick: (() -> Void)? = nil
@@ -477,6 +479,7 @@ struct PlannerNativeResizeDivider: NSViewRepresentable {
         let view = PlannerNativeResizeHandle(frame: .zero)
         if let accessibilityName { view.setAccessibilityLabel(accessibilityName) }
         view.drawsSeparator = drawsSeparator
+        view.separatorColor = separatorColor
         view.tracksSidebarEdge = tracksSidebarEdge
         view.onBegan = onBegan
         view.onChanged = onChanged
@@ -486,6 +489,9 @@ struct PlannerNativeResizeDivider: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: PlannerNativeResizeHandle, context: Context) {
+        nsView.drawsSeparator = drawsSeparator
+        nsView.separatorColor = separatorColor
+        nsView.needsDisplay = true
         nsView.onBegan = onBegan
         nsView.onChanged = onChanged
         nsView.onEnded = onEnded

@@ -155,6 +155,7 @@ struct LoungeWorkspaceView: View {
                 Button {
                     reader.retryIfFailed()
                     LoungeFXStore.shared.refresh(force: true)
+                    refreshLoungeSales(appModel: appModel)
                     Task { await store.refresh(force: true) }
                 } label: {
                     if store.isRefreshing {
@@ -280,6 +281,7 @@ struct LoungeWorkspaceView: View {
                 dragStartWidth = nil
                 draggedWidth = nil
             },
+            separatorColor: palette.border,
             accessibilityName: "라운지 모아보기 너비 조절",
             onDoubleClick: {
                 dragStartWidth = nil
@@ -292,16 +294,22 @@ struct LoungeWorkspaceView: View {
 
     /// 왼쪽 지면: 시세(한통 매출 포함) 아래에 모아보기를 이어 배치한다.
     private func readerColumn(width: CGFloat, docking: LiveWidgetDocking) -> some View {
-        let innerWidth = max(0, width - Self.sidePadding * 2)
+        let leadingPadding = Self.sidePadding
+        let trailingPadding = Self.sidePadding
+        let innerWidth = max(0, width - leadingPadding - trailingPadding)
         return VStack(alignment: .leading, spacing: 10) {
             LiveWidgetDockView(slot: .readerTop, columnWidth: innerWidth, docking: docking)
-                .padding(.horizontal, Self.sidePadding)
-            LoungeMarketPanel()
-                .padding(.horizontal, Self.sidePadding)
+                .padding(.leading, leadingPadding)
+                .padding(.trailing, trailingPadding)
+            LoungeMarketPanel(appModel: appModel)
+                .padding(.leading, leadingPadding)
+                .padding(.trailing, trailingPadding)
             LiveWidgetDockView(slot: .readerBottom, columnWidth: innerWidth, docking: docking)
-                .padding(.horizontal, Self.sidePadding)
+                .padding(.leading, leadingPadding)
+                .padding(.trailing, trailingPadding)
             readerPane
-                .padding(.horizontal, Self.sidePadding)
+                .padding(.leading, leadingPadding)
+                .padding(.trailing, trailingPadding)
                 .padding(.top, 4)
                 .padding(.bottom, Self.bottomPadding)
         }
@@ -346,11 +354,12 @@ struct LoungeSectionTitle: View {
     let title: String
     var symbol: String? = nil
     var caption: String = ""
+    var showsRule = true
     @Environment(\.bkPalette) private var palette
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Rectangle().fill(palette.textColor.opacity(0.55)).frame(height: 1)
+            if showsRule { Rectangle().fill(palette.textColor.opacity(0.55)).frame(height: 1) }
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
                     if let symbol {
