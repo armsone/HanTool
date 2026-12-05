@@ -47,7 +47,11 @@ struct ProfileSyncSettingsSection: View {
 
                 Text("방문 기록은 이 Mac에만 저장됩니다.")
                     .font(.caption.bold())
-                Text("맞추는 것: 즐겨찾기·카테고리·순서, 시작 화면, 주소창 사이트·검색·길찾기, 직접 추가한 AI 서비스, 마우스 제스처·호출 단축키, 광고 차단·자동 재시도·쇼츠 설정, 사이드바와 표시 설정. 화면 테마는 기존 계정 테마를 씁니다. 열린 탭, 쿠키·비밀번호·자동완성, 앱 바로가기, 팝업·사이트별 연결 허용, 광고 가림 영역, 폴더 경로와 창 크기는 보내지 않습니다.")
+                Text("맞추는 설정: 즐겨찾기와 순서, 시작 화면, 주소창·검색·길찾기, AI 서비스와 호출 단축키, 광고·쇼츠·사이드바, 서버현황, 입력 도우미·트랙패드·앱별 언어·개인 사전, 라운지 시세와 화면 배치, 아이콘·클립보드 모양, Apple Intelligence 설정입니다.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("비밀번호·로그인 세션·키체인 값, 사이트별 연결 허용, 앱 권한, 방문 기록·열린 탭, 폴더 경로와 창 크기는 이 Mac에만 둡니다.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

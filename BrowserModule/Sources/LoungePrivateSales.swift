@@ -218,10 +218,12 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
         monthFormatter.locale = Locale(identifier: "en_US_POSIX")
         monthFormatter.dateFormat = "yyyy-MM"
         let currentMonth = monthFormatter.string(from: now)
-        let previousMonth = calendar.date(byAdding: .month, value: -1, to: now).map(monthFormatter.string(from:)) ?? currentMonth
         let script = """
         const getJSON = async path => {
           const headers = { Accept: 'application/json' };
+          const token = (localStorage.getItem('keep-signed-in') === 'true'
+            ? localStorage.getItem('token') : null) || sessionStorage.getItem('token');
+          if (token) headers.Authorization = 'Bearer ' + token;
           try {
             const response = await fetch(path, { credentials: 'include', headers });
             const body = response.ok ? await response.json().catch(() => null) : null;
@@ -233,11 +235,10 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
           }
         };
         const results = await Promise.all([
-          getJSON('/api/data-view/daily-sales-amount/\(currentMonth)'),
-          getJSON('/api/data-view/daily-sales-amount/\(previousMonth)'),
+          getJSON('/api/data-view/sales-chart-data/30'),
           getJSON('/api/dynamic-crud/v_monthly_sales_amount/all')
         ]);
-        return { path: location.pathname, currentDaily: results[0], previousDaily: results[1], monthly: results[2] };
+        return { path: location.pathname, currentDaily: results[0], monthly: results[1] };
         """
         source.callAsyncJavaScript(script, arguments: [:], in: nil, in: .page) { [weak self] result in
             Task { @MainActor in
@@ -254,20 +255,19 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
                 let currentPath = currentResponse?["responsePath"] as? String ?? ""
                 let monthStart = calendar.date(from: calendar.dateComponents([.year, .month], from: now)) ?? now
                 let currentRecords = Self.records(payload["currentDaily"])
-                let current = currentRecords.flatMap { Self.dailyPoints($0, month: monthStart, now: now) }
+                let allDailyPoints = currentRecords.flatMap(Self.chartPoints)
                 // A surviving login-page URL can coexist with a valid authenticated API response.
                 // Trust usable current-month data first; only treat the page URL as a login state
                 // when it did not yield valid sales records.
                 self.needsLogin = currentPath.localizedCaseInsensitiveContains("login")
                     || currentStatus == 401 || currentStatus == 403
-                    || (path.localizedCaseInsensitiveContains("login") && current == nil)
+                    || (path.localizedCaseInsensitiveContains("login") && allDailyPoints == nil)
                 guard !self.needsLogin else {
                     self.loading = false
                     return
                 }
 
-                let previousStart = calendar.date(byAdding: .month, value: -1, to: monthStart) ?? monthStart
-                guard let currentRecords, let current else {
+                guard let allDailyPoints else {
                     if attempt < 8 {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.75) { [weak self] in
                             self?.readSales(in: source, generation: generation, attempt: attempt + 1)
@@ -279,13 +279,12 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
                     return
                 }
 
-                let previousRecords = Self.records(payload["previousDaily"])
-                let previous = previousRecords.flatMap { Self.dailyPoints($0, month: previousStart, now: now, fillThroughToday: false) } ?? []
+                let current = Self.dailyPoints(allDailyPoints, month: monthStart, now: now)
                 let monthlyRecords = Self.records(payload["monthly"])
                 let yearly = monthlyRecords.flatMap { Self.yearPoints($0, yearMonth: currentMonth, currentMonthTotal: current.reduce(0) { $0 + $1.amount }) } ?? []
                 let today = calendar.startOfDay(for: now)
                 let weekStart = calendar.date(byAdding: .day, value: -6, to: today) ?? today
-                let week = (previous + current).filter { $0.date >= weekStart && $0.date <= today }
+                let week = allDailyPoints.filter { $0.date >= weekStart && $0.date <= today }
                     .sorted { $0.date < $1.date }
                 self.weekPoints = week.count == 7 ? week : []
                 self.monthPoints = current
@@ -332,6 +331,7 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
               let body = response["body"] else { return nil }
         if let rows = body as? [[String: Any]] { return rows }
         guard let object = body as? [String: Any] else { return nil }
+        if let rows = object["chartData"] as? [[String: Any]] { return rows }
         for key in ["data", "items", "results", "rows", "list"] {
             if let rows = object[key] as? [[String: Any]] { return rows }
             if let nested = object[key],
@@ -340,8 +340,7 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
         return nil
     }
 
-    private static func dailyPoints(_ records: [[String: Any]], month: Date, now: Date,
-                                    fillThroughToday: Bool = true) -> [LoungeSalesPoint]? {
+    private static func chartPoints(_ records: [[String: Any]]) -> [LoungeSalesPoint]? {
         let calendar = Calendar.autoupdatingCurrent
         let formatter = DateFormatter()
         formatter.calendar = calendar
@@ -350,15 +349,23 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
         formatter.dateFormat = "yyyy-MM-dd"
         var byDate: [Date: Double] = [:]
         for record in records {
-            guard let rawDate = (record["date"] ?? record["sales_date"] ?? record["calendar_date"] ?? record["day"]) as? String,
+            guard let rawDate = (record["dateTime"] ?? record["date"] ?? record["sales_date"] ?? record["calendar_date"] ?? record["day"]) as? String,
                   let date = formatter.date(from: String(rawDate.prefix(10))),
-                  let amount = amount(record["sales"] ?? record["sales_amount"] ?? record["daily_sales_amount"] ?? record["amount"]),
-                  calendar.isDate(date, equalTo: month, toGranularity: .month) else { continue }
+                  let amount = amount(record["sales"] ?? record["sales_amount"] ?? record["daily_sales_amount"] ?? record["amount"]) else { continue }
             byDate[calendar.startOfDay(for: date)] = amount
         }
-        // An empty array is a valid no-sales month; an unrecognized nonempty response is not.
-        if !records.isEmpty && byDate.isEmpty { return nil }
-        let endDay = fillThroughToday && calendar.isDate(now, equalTo: month, toGranularity: .month)
+        guard records.isEmpty || !byDate.isEmpty else { return nil }
+        return byDate.keys.sorted().compactMap { date in
+            byDate[date].map { LoungeSalesPoint(date: date, amount: $0) }
+        }
+    }
+
+    private static func dailyPoints(_ points: [LoungeSalesPoint], month: Date, now: Date) -> [LoungeSalesPoint] {
+        let calendar = Calendar.autoupdatingCurrent
+        let byDate = Dictionary(uniqueKeysWithValues: points
+            .filter { calendar.isDate($0.date, equalTo: month, toGranularity: .month) }
+            .map { ($0.date, $0.amount) })
+        let endDay = calendar.isDate(now, equalTo: month, toGranularity: .month)
             ? calendar.component(.day, from: now)
             : (calendar.range(of: .day, in: .month, for: month)?.count ?? 31)
         return (1...max(1, endDay)).compactMap { day in

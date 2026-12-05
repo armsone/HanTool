@@ -26,6 +26,44 @@ struct ContentView: View {
         VStack(spacing: 0) {
             StatusBar(model: model)
             Divider()
+            if isActive {
+                // 같은 동작의 이름은 상단 우측 '메일 번역' 팝오버와 메뉴 항목에서도 동일하게 쓴다.
+                HStack(spacing: 8) {
+                    Button("선택한 메일 번역") {
+                        model.translateSelectedMail()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(model.isLoading)
+
+                    Button("파일 열기…") {
+                        model.showImporter = true
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button("메일 삭제") {
+                        if let id = model.document?.id {
+                            model.trashCurrentMail(confirmedDocumentID: id)
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(!model.canTrashCurrentMail)
+
+                    Button("원격 이미지 불러오기") {
+                        confirmRemoteImages = true
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(!model.hasUnrequestedRemoteImages)
+
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                Divider()
+            }
             Group {
                 if model.isLoading {
                     ProgressView(model.loadingMessage)
@@ -47,44 +85,6 @@ struct ContentView: View {
             if model.document != nil, !model.isLoading, model.displayMode != .original {
                 Divider()
                 ExchangeRateStatusLine()
-            }
-
-            if isActive {
-                Divider()
-                HStack(spacing: 8) {
-                    Button("Mail에서 가져오기") {
-                        model.translateSelectedMail()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(model.isLoading)
-
-                    Button("파일 열기") {
-                        model.showImporter = true
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-
-                    Button("Mail 삭제") {
-                        if let id = model.document?.id {
-                            model.trashCurrentMail(confirmedDocumentID: id)
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(!model.canTrashCurrentMail)
-
-                    Button("원격 이미지") {
-                        confirmRemoteImages = true
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(!model.hasUnrequestedRemoteImages)
-
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
             }
         }
         .frame(minWidth: 520, minHeight: 380)
@@ -180,7 +180,7 @@ internal struct HostedTranslationToolbarButton: View {
                     Button {
                         model.translateSelectedMail()
                     } label: {
-                        Label("Mail에서 가져오기", systemImage: "envelope.badge")
+                        Label("선택한 메일 번역", systemImage: "envelope.badge")
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
@@ -328,7 +328,7 @@ private struct StatusBar: View {
                             }
                         }
                     }
-                    Button(".eml 파일 열기…") { model.showImporter = true }
+                    Button("파일 열기…") { model.showImporter = true }
                     Button("닫기") { model.errorMessage = nil }
                 }
                 .font(.callout)
@@ -467,8 +467,12 @@ private struct EmptyStateView: View {
                 .font(.title2.bold())
             VStack(alignment: .leading, spacing: 6) {
                 Text("1. Mail에서 번역할 메시지를 하나 선택합니다.")
-                Text("2. Mail 메뉴 막대의 Mail › 서비스 › 메일 전체 번역을 고릅니다.")
-                Text("   (도구 막대의 '선택한 메일 번역'(⇧⌘T), 메뉴 막대의 '선택한 메일 번역', 전역 단축키 \(GlobalHotKey.mailDisplayString)도 같은 동작입니다.)")
+                Text("2. 이 화면 맨 위의 ‘선택한 메일 번역’을 누릅니다.")
+                Text("   오른쪽 위 ‘메일 번역’을 열어도 ‘선택한 메일 번역’을 누를 수 있습니다.")
+                    .foregroundStyle(.secondary)
+                Text("   메뉴의 ‘Mail에서 선택한 메일 번역’ 또는 전역 단축키 \(GlobalHotKey.mailDisplayString)로도 실행할 수 있습니다.")
+                    .foregroundStyle(.secondary)
+                Text("   Mail 메뉴 막대의 Mail › 서비스 › 메일 전체 번역으로도 실행할 수 있습니다.")
                     .foregroundStyle(.secondary)
                 Text("처음에는 'Mail 제어' 허용 여부를 묻는 시스템 창이 나타날 수 있습니다.")
                     .foregroundStyle(.secondary)
@@ -477,7 +481,7 @@ private struct EmptyStateView: View {
                 Button("선택한 메일 번역") { model.translateSelectedMail() }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
-                Button(".eml/이미지 파일 열기…") { model.showImporter = true }
+                Button("파일 열기…") { model.showImporter = true }
             }
             Text("또는 .eml 파일이나 이미지를 이 화면으로 끌어다 놓으세요.")
                 .font(.caption)
@@ -600,7 +604,7 @@ private struct DocumentView: View {
                 list.append("원본 서식 보기에서 메일 밖 주소를 가리키는 CSS 배경 이미지·글꼴 등 \(blocked)개는 불러오지 않았습니다.")
             }
             if model.hasUnrequestedRemoteImages {
-                list.append("필요하면 도구 막대의 '원격 이미지 불러오기'로 이 메시지에 한해 불러올 수 있습니다.")
+                list.append("필요하면 이 화면 맨 위 버튼 막대의 '원격 이미지 불러오기'로 이 메시지에 한해 불러올 수 있습니다.")
             }
             return list + document.notices
         }()

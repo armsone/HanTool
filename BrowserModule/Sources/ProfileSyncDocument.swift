@@ -218,12 +218,20 @@ enum ProfileSchema {
     /// 배열 값이지만 순서 없는 집합으로 병합하는 설정.
     static let setSettings: Set<String> = ["sidebar.openSections", "aiSites.enabled"]
     static let startPageSettings = ["startPage.newWindow", "startPage.newTab"]
-    private static let boolSettings: Set<String> = ["mouseGestures", "adBlocking", "autoRetryTLS", "directions", "departFromCurrentLocation", "autoShorts", "sidebar.expanded", "sidebar.usageExpanded"]
+    private static let boolSettings: Set<String> = [
+        "mouseGestures", "adBlocking", "autoRetryTLS", "directions", "departFromCurrentLocation", "autoShorts",
+        "sidebar.expanded", "sidebar.usageExpanded", "ccmb.enabled", "ccmb.showMenuBar", "inputMate.rulesEnabled", "googleAutofill.enabled",
+        "appleIntelligenceRefine.enabled", "aibi.alwaysShowBrowser", "clipboard.useCustomColor"
+    ]
     private static let choiceSettings: [String: [String]] = [
         "networkRate.location": ["appTop", "menuBar"],
         "mediaPicker.size": ["작게", "보통", "크게"],
         "shortcut.browser": ["off", "command", "shift"],
         "shortcut.assistant": ["off", "command", "shift"],
+        "ccmb.dataSource": ["nas", "localMac"],
+        "lounge.market.period": ["week", "month", "year"],
+        "lounge.widgetDisplay": ["shown", "hidden"],
+        "appearance.iconStyle": ["simple", "dimension", "realistic"],
     ]
 
     static func isUUID(_ s: String) -> Bool { s == s.uppercased() && UUID(uuidString: s) != nil }
@@ -241,6 +249,65 @@ enum ProfileSchema {
     static func isValidSetting(_ key: String, _ value: SyncValue) -> Bool {
         if boolSettings.contains(key) { return value.boolValue != nil }
         if let choices = choiceSettings[key] { return value.stringValue.map(choices.contains) ?? false }
+        if key == "ccmb.serverTarget" {
+            guard let target = value.stringValue else { return false }
+            return target.isEmpty || (target.utf16.count <= 2048 && target.lowercased().hasPrefix("https://")
+                && ProfileSafety.isShareableURL(target))
+        }
+        if key == "lounge.market.selected" || key == "lounge.market.order" {
+            guard let text = value.stringValue else { return false }
+            let allowed: Set<String> = ["usd", "jpy", "gold", "sales", "php", "eur", "cny", "kospi", "kosdaq"]
+            let ids = text.split(separator: ",").map(String.init)
+            return text.utf16.count <= 512 && !ProfileSafety.containsSecretFormat(text)
+                && Set(ids).count == ids.count && ids.allSatisfy(allowed.contains)
+        }
+        if key == "aiSites.selected" {
+            guard let id = value.stringValue else { return false }
+            return id.isEmpty || isServiceID(id)
+        }
+        if key == "maxConcurrentJobs" { return value.intValue.map { (1...8).contains($0) } ?? false }
+        if key == "clipboard.customColorHex" {
+            guard let color = value.stringValue else { return false }
+            return color.isEmpty || color.range(of: #"^#?(?:[0-9A-Fa-f]{3}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$"#, options: .regularExpression) != nil
+        }
+        if key == "clipboard.opacityPermille" { return value.intValue.map { (100...1000).contains($0) } ?? false }
+        if key == "lounge.readerSharePermille" { return value.intValue.map { (100...1000).contains($0) } ?? false }
+        if key == "inputMate.preferences" {
+            guard let fields = value.objectValue else { return false }
+            let bools: Set<String> = ["isEnabled", "trackpadProtectionEnabled", "blockPointerMovement", "blockClicks", "blockScrolling",
+                                      "launchAtLogin", "restartProtectionAfterWake", "automaticallyRecoverFromHighLoad", "correctKoreanTypos",
+                                      "preferKoreanTypoCorrection", "correctMixedAndRestoreEnglish", "continuousLanguageSwitching",
+                                      "firstWordRecoveryEnabled", "manualWordConversionEnabled", "sentenceTranslationEnabled",
+                                      "personalDictionaryEnabled", "personalDictionaryAutoLearnEnabled"]
+            guard bools.allSatisfy({ fields[$0]?.boolValue != nil }),
+                  let bundleIDs = fields["firstWordRecoveryBundleIDs"]?.strings,
+                  bundleIDs.count <= 100, Set(bundleIDs).count == bundleIDs.count,
+                  let region = fields["activationRegion"]?.stringValue,
+                  region.utf8.count <= 4096, validActivationRegion(region),
+                  Set(fields.keys) == bools.union(Set(["firstWordRecoveryBundleIDs", "activationRegion"])) else { return false }
+            return bundleIDs.allSatisfy { isText($0, min: 1, max: 256) }
+        }
+        if key == "inputMate.appLanguageRules" {
+            guard let rules = value.objectValue, rules.count <= 500 else { return false }
+            return rules.allSatisfy { bundleID, value in
+                guard isText(bundleID, min: 1, max: 256), let fields = value.objectValue,
+                      Set(fields.keys) == Set(["displayName", "inputSourceID", "inputSourceName"]),
+                      let name = fields["displayName"]?.stringValue, let sourceID = fields["inputSourceID"]?.stringValue,
+                      let sourceName = fields["inputSourceName"]?.stringValue else { return false }
+                return isText(name, min: 0, max: 512) && isText(sourceID, min: 1, max: 512) && isText(sourceName, min: 0, max: 512)
+            }
+        }
+        if key == "inputMate.personalDictionary" || key == "inputMate.personalDictionaryOrigins" {
+            guard let entries = value.objectValue, entries.count <= 10_000 else { return false }
+            return entries.allSatisfy { source, value in
+                guard isText(source, min: 1, max: 32), source.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+                      let text = value.stringValue else { return false }
+                if key == "inputMate.personalDictionaryOrigins" {
+                    return ["manual", "automatic", "unknown"].contains(text)
+                }
+                return isText(text, min: 1, max: 512)
+            }
+        }
         if startPageSettings.contains(key) {
             guard let o = value.objectValue, Set(o.keys) == ["mode", "url"], let mode = o["mode"]?.stringValue, let url = o["url"]?.stringValue else { return false }
             if mode == "home" { return url.isEmpty }
@@ -255,6 +322,17 @@ enum ProfileSchema {
             return s.count <= 120 && Set(s).count == s.count && s.allSatisfy(isServiceID)
         }
         return false
+    }
+
+    private static func validActivationRegion(_ json: String) -> Bool {
+        guard let data = json.data(using: .utf8),
+              let region = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              Set(region.keys) == Set(["bottomLeft", "bottomRight", "topRight", "topLeft"]) else { return false }
+        return region.values.allSatisfy { value in
+            guard let point = value as? [String: Any], Set(point.keys) == Set(["x", "y"]),
+                  let x = point["x"] as? NSNumber, let y = point["y"] as? NSNumber else { return false }
+            return x.doubleValue.isFinite && y.doubleValue.isFinite && (0...1).contains(x.doubleValue) && (0...1).contains(y.doubleValue)
+        }
     }
 
     static func isValid(_ r: SyncRecord, in list: SyncList) -> Bool {
@@ -288,6 +366,9 @@ enum ProfileSchema {
     static func isValid(_ doc: SyncDocument) -> Bool {
         guard doc.schema == 1, Set(doc.lists.keys) == Set(SyncList.allCases.map(\.rawValue)),
               doc.settings.allSatisfy({ isValidSetting($0.key, $0.value) }) else { return false }
+        if let dictionary = doc.settings["inputMate.personalDictionary"]?.objectValue,
+           let origins = doc.settings["inputMate.personalDictionaryOrigins"]?.objectValue,
+           !origins.keys.allSatisfy({ dictionary[$0] != nil }) { return false }
         for list in SyncList.allCases {
             let items = doc[list]
             guard items.count <= list.limit, Set(items.map(\.syncID)).count == items.count,
@@ -345,6 +426,13 @@ enum ProfileMerge {
 
         for key in Set(mine.settings.keys).union(theirs.settings.keys).union(base?.settings.keys.map { $0 } ?? []) {
             let l = mine.settings[key], r = theirs.settings[key], b = base?.settings[key]
+            if l == nil, !held.settings.contains(key) {
+                // 새 Mac 에 아직 생성되지 않은 설정은 계정에 있는 값을 복원한다.
+                upload.settings[key] = r
+                local.settings[key] = r
+                next.settings[key] = r
+                continue
+            }
             guard let l, !held.settings.contains(key) else {
                 // 이 Mac 이 올리지 않는 값: 계정 값과 기준은 그대로 두고 이 Mac 값도 건드리지 않는다.
                 upload.settings[key] = r
@@ -431,6 +519,9 @@ enum ProfileMerge {
         if let enabled = doc.settings["aiSites.enabled"]?.strings {
             doc.settings["aiSites.enabled"] = .stringList(Set(enabled.map { map[$0] ?? $0 }).sorted())
         }
+        if let selected = doc.settings["aiSites.selected"]?.stringValue {
+            doc.settings["aiSites.selected"] = .string(map[selected] ?? selected)
+        }
         for list in SyncList.allCases {
             doc[list] = doc[list].map { record in
                 var record = record
@@ -481,6 +572,12 @@ enum ProfileMerge {
     private static func mergeSetting(_ key: String, base: SyncValue?, local: SyncValue, remote: SyncValue?, fallback: SyncValue?) -> SyncValue {
         guard let remote else { return local }
         if local == remote { return local }
+        if ["inputMate.personalDictionary", "inputMate.personalDictionaryOrigins", "inputMate.appLanguageRules", "inputMate.preferences"].contains(key),
+           let localMap = local.objectValue, let remoteMap = remote.objectValue {
+            let baseMap = base?.objectValue ?? [:]
+            return .object(mergeMap(base: baseMap, local: localMap, remote: remoteMap,
+                                    fallback: fallback?.objectValue ?? [:]))
+        }
         let isSet = ProfileSchema.setSettings.contains(key)
         guard let base else {
             // 처음 만남: 한쪽이 기본값이면 사용자가 바꾼 쪽을 남기고, 둘 다 바꿨으면 계정 값(집합은 합침).
@@ -496,6 +593,28 @@ enum ProfileMerge {
             return .stringList(Set(r).union(added).subtracting(removed).sorted())
         }
         return local
+    }
+
+    /// 입력 옵션은 필드별, 앱별 입력 규칙과 사전은 항목별로 병합한다.
+    private static func mergeMap(base: [String: SyncValue], local: [String: SyncValue],
+                                 remote: [String: SyncValue], fallback: [String: SyncValue]) -> [String: SyncValue] {
+        var result: [String: SyncValue] = [:]
+        for key in Set(base.keys).union(local.keys).union(remote.keys).union(fallback.keys) {
+            let mine = local[key], theirs = remote[key], before = base[key]
+            if mine == theirs { result[key] = mine; continue }
+            if mine == before { result[key] = theirs; continue }
+            if theirs == before { result[key] = mine; continue }
+            if before == nil, mine == fallback[key] { result[key] = theirs; continue }
+            if before == nil, theirs == fallback[key] { result[key] = mine; continue }
+            if let mineMap = mine?.objectValue, let theirMap = theirs?.objectValue {
+                result[key] = .object(mergeMap(base: before?.objectValue ?? [:], local: mineMap,
+                                                remote: theirMap, fallback: fallback[key]?.objectValue ?? [:]))
+            } else {
+                // 같은 설정을 양쪽에서 다르게 바꾼 경우 이 Mac 값을 유지한다.
+                result[key] = mine
+            }
+        }
+        return result
     }
 
     private static func mergeRecord(base: SyncRecord?, local: SyncRecord?, remote: SyncRecord?, fallback: SyncRecord?) -> SyncRecord? {

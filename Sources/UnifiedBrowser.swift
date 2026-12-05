@@ -89,6 +89,69 @@ public final class UnifiedBrowserManager {
                     shortcut.assistantModifier = value
                 }
             })
+        HTDHostExport.shared.hostedSettingsSyncApply = { keys in
+            let defaults = UserDefaults.standard
+            if keys.contains("inputMate.preferences") {
+                guard let data = defaults.data(forKey: "TrackpadGuard.preferences.v1"),
+                      let preferences = try? JSONDecoder().decode(GuardPreferences.self, from: data) else { return false }
+                InputMateCoordinator.shared.settings.preferences = preferences
+            }
+            if keys.contains("inputMate.rulesEnabled") || keys.contains("inputMate.appLanguageRules") {
+                guard let data = defaults.data(forKey: "TrackpadGuard.appInputLanguageRules.v1"),
+                      let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let enabled = raw["isEnabled"] as? Bool,
+                      let rulesData = try? JSONSerialization.data(withJSONObject: raw["rules"] ?? []),
+                      let rules = try? JSONDecoder().decode([AppInputLanguageRule].self, from: rulesData) else { return false }
+                InputMateCoordinator.shared.appInputLanguageStore.isEnabled = enabled
+                InputMateCoordinator.shared.appInputLanguageStore.rules = rules
+            }
+            if keys.contains("inputMate.personalDictionary") || keys.contains("inputMate.personalDictionaryOrigins") {
+                guard let entries = defaults.dictionary(forKey: "InputMate.personalDictionary") as? [String: String] else { return false }
+                let raw = defaults.dictionary(forKey: "InputMate.personalDictionaryOrigins.v1") as? [String: String] ?? [:]
+                let origins = raw.reduce(into: [String: PersonalDictionaryStore.EntryOrigin]()) { result, item in
+                    if let origin = PersonalDictionaryStore.EntryOrigin(rawValue: item.value) { result[item.key] = origin }
+                }
+                guard PersonalDictionaryStore.shared.applySynced(entries: entries, origins: origins) else { return false }
+            }
+            if keys.contains(where: { $0.hasPrefix("ccmb.") }) {
+                let server = CCMBIntegration.shared
+                if keys.contains("ccmb.dataSource") {
+                    server.setDataSource(defaults.string(forKey: CCMBIntegration.dataSourceKey) ?? CCMBIntegration.sourceNAS)
+                }
+                if keys.contains("ccmb.serverTarget") {
+                    server.targetDraft = defaults.string(forKey: CCMBIntegration.serverTargetKey) ?? ""
+                    guard server.applyTargetDraft() else { return false }
+                }
+                if keys.contains("ccmb.showMenuBar") {
+                    server.setShowMenuBar(defaults.bool(forKey: CCMBIntegration.showMenuBarKey))
+                }
+                if keys.contains("ccmb.enabled") {
+                    server.setEnabled(defaults.bool(forKey: CCMBIntegration.enabledKey))
+                }
+            }
+            if keys.contains("appleIntelligenceRefine.enabled") {
+                AppleTranslationRefiner.isEnabled = defaults.bool(forKey: "appleIntelligenceRefineEnabled")
+            }
+            if keys.contains("aibi.alwaysShowBrowser") {
+                AIBIAccounts.shared.alwaysShowBrowser = defaults.bool(forKey: "aibiAlwaysShowBrowser")
+            }
+            let clipboard = ClipboardPanelPreferences.shared
+            if keys.contains("clipboard.useCustomColor") {
+                clipboard.useCustomColor = defaults.bool(forKey: ClipboardPanelPreferences.useCustomColorKey)
+            }
+            if keys.contains("clipboard.customColorHex") {
+                clipboard.customColorHex = defaults.string(forKey: ClipboardPanelPreferences.customColorKey) ?? ""
+            }
+            if keys.contains("clipboard.opacityPermille") {
+                clipboard.opacity = (defaults.object(forKey: ClipboardPanelPreferences.opacityKey) as? Double) ?? 1.0
+            }
+            if keys.contains("appearance.iconStyle") {
+                guard let raw = defaults.string(forKey: "HTTIconStyleSelection"),
+                      let style = HTTIconStyle(rawValue: raw) else { return false }
+                HTTAppearanceStore.shared.iconStyle = style
+            }
+            return true
+        }
         HTDHostExport.shared.hostedImageTextRecognizer = { image in
             let regions = try await ImageTextRecognizer.recognize(image, assetID: "page-view")
             return regions.map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: "\n")

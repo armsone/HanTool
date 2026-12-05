@@ -149,6 +149,18 @@ public final class PersonalDictionaryStore: ObservableObject {
         remove(source: source)
     }
 
+    /// 계정에서 받은 전체 사전을 검증한 뒤 현재 화면과 저장소에 적용한다.
+    @discardableResult
+    public func applySynced(entries: [String: String], origins: [String: EntryOrigin]) -> Bool {
+        guard !InputMateMigration.migrationFailed,
+              entries.allSatisfy({ Self.isSingleWord($0.key) && Self.isValid(source: $0.key, replacement: $0.value) }),
+              origins.allSatisfy({ entries[$0.key] != nil }) else { return false }
+        self.entries = entries
+        self.origins = origins
+        persist()
+        return true
+    }
+
     private func persist() {
         guard !InputMateMigration.migrationFailed else { return }
         defaults.set(entries, forKey: Self.defaultsKey)

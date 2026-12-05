@@ -179,6 +179,104 @@ private enum LoungeMarketIndexClient {
     }
 }
 
+/// 국내 지수의 현재값. 거래 시각은 제공자가 알린 값을 그대로 쓴다.
+struct LoungeIndexQuote: Sendable {
+    let value: Double
+    /// 전일 대비 등락률(%).
+    let changePercent: Double
+    let tradedAt: Date
+}
+
+/// 지수 시각은 한국 시각으로 읽고 보인다.
+private enum LoungeIndexDates {
+    private static func formatter(_ format: String) -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = TimeZone(identifier: "Asia/Seoul")
+        formatter.dateFormat = format
+        return formatter
+    }
+
+    static let wire = formatter("yyyyMMddHHmmss")
+    static let stamp = formatter("yyyy.M.d HH:mm")
+    static let day = formatter("M/d")
+    static let time = formatter("HH:mm")
+}
+
+/// 네이버 증권의 지수 현재값과 하루 분봉. 쿠키·자격 증명은 보내지 않는다.
+private enum LoungeIndexClient {
+    private struct Basic: Decodable {
+        let closePrice: String
+        let fluctuationsRatio: String
+        let localTradedAt: String
+    }
+
+    private struct Minute: Decodable {
+        let localDateTime: String
+        let currentPrice: Double
+    }
+
+    private static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = 12
+        config.timeoutIntervalForResource = 30
+        config.httpAdditionalHeaders = ["User-Agent": "market-client", "Accept-Language": "ko",
+                                        "Accept": "application/json"]
+        return URLSession(configuration: config)
+    }()
+
+    private static func data(_ address: String) async throws -> Data {
+        guard let endpoint = URL(string: address) else { throw URLError(.badURL) }
+        let (data, response) = try await session.data(from: endpoint)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+              http.url == endpoint, data.count <= 1024 * 1024 else { throw URLError(.badServerResponse) }
+        return data
+    }
+
+    static func quote(code: String) async throws -> LoungeIndexQuote {
+        let payload = try await data("https://m.stock.naver.com/api/index/\(code)/basic")
+        let basic = try JSONDecoder().decode(Basic.self, from: payload)
+        let formatter = ISO8601DateFormatter()
+        var tradedAt = formatter.date(from: basic.localTradedAt)
+        if tradedAt == nil {
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            tradedAt = formatter.date(from: basic.localTradedAt)
+        }
+        func number(_ text: String) -> Double? {
+            Double(text.replacingOccurrences(of: ",", with: ""))
+        }
+        guard let tradedAt, let value = number(basic.closePrice), value.isFinite, value > 0,
+              let change = number(basic.fluctuationsRatio), change.isFinite else {
+            throw URLError(.cannotParseResponse)
+        }
+        return LoungeIndexQuote(value: value, changePercent: change, tradedAt: tradedAt)
+    }
+
+    /// 응답에서 가장 최근 거래일의 분 단위 값만 시각순으로 돌려준다.
+    static func intraday(code: String) async throws -> [LoungeMarketGraphPoint] {
+        let payload = try await data("https://api.stock.naver.com/chart/domestic/index/\(code)/minute?periodType=day")
+        let rows = try JSONDecoder().decode([Minute].self, from: payload)
+        let valid = rows.filter {
+            $0.localDateTime.count == 14 && $0.currentPrice.isFinite && $0.currentPrice > 0
+        }
+        guard let day = valid.map({ $0.localDateTime.prefix(8) }).max() else {
+            throw URLError(.cannotParseResponse)
+        }
+        var byDate: [Date: Double] = [:]
+        for row in valid where row.localDateTime.prefix(8) == day {
+            if let date = LoungeIndexDates.wire.date(from: row.localDateTime) { byDate[date] = row.currentPrice }
+        }
+        guard !byDate.isEmpty else { throw URLError(.cannotParseResponse) }
+        return byDate.sorted { $0.key < $1.key }.map { LoungeMarketGraphPoint(date: $0.key, value: $0.value) }
+    }
+}
+
 enum LoungeMarketBenchmarks {
     private struct Gold: Decodable {
         let currency: String
@@ -290,7 +388,7 @@ enum LoungeMarketBenchmarks {
 }
 
 struct LoungeMarketBenchmarkCard: View {
-    enum Kind { case kosdaq, gold }
+    enum Kind { case kospi, kosdaq, gold }
     let kind: Kind
     var period: LoungeFXPeriod = .month
     @Environment(\.bkPalette) private var palette
@@ -301,6 +399,11 @@ struct LoungeMarketBenchmarkCard: View {
     @State private var failed = false
     @State private var historyFetchedAt: Date?
     @State private var historyFailed = false
+    @State private var indexQuote: LoungeIndexQuote?
+    @State private var intraday: [LoungeMarketGraphPoint] = []
+    @State private var quoteFailed = false
+    @State private var intradayFailed = false
+    @State private var indexLoading = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -308,7 +411,7 @@ struct LoungeMarketBenchmarkCard: View {
                 Image(systemName: kind == .gold ? "scalemass" : "chart.line.uptrend.xyaxis").accessibilityHidden(true)
                 Text(title).font(.system(size: 12, weight: .semibold))
                 Spacer(minLength: 2)
-                Text(kind == .gold ? "24K · 원/돈" : "등락률").font(.caption2).foregroundColor(palette.mutedColor)
+                Text(kind == .gold ? "24K · 원/돈" : "지수").font(.caption2).foregroundColor(palette.mutedColor)
             }
             .accessibilityElement(children: .combine)
             .accessibilityAddTraits(.isHeader)
@@ -343,7 +446,11 @@ struct LoungeMarketBenchmarkCard: View {
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 1))
         .task {
             if kind != .gold {
-                indices.refresh()
+                while !Task.isCancelled {
+                    if kind == .kosdaq { indices.refresh() }
+                    await refreshIndex()
+                    try? await Task.sleep(nanoseconds: 60_000_000_000)
+                }
                 return
             }
             fx.refresh()
@@ -359,45 +466,98 @@ struct LoungeMarketBenchmarkCard: View {
 
     private var title: String {
         switch kind {
+        case .kospi: "코스피"
         case .kosdaq: "코스닥"
         case .gold: "금 현물"
         }
     }
 
-    private var indexPoints: [LoungeMarketIndexPoint] {
-        indices.kosdaq
-    }
+    private var indexCode: String { kind == .kospi ? "KOSPI" : "KOSDAQ" }
 
     @ViewBuilder private var indexContent: some View {
-        let visible = indexPoints.filter { $0.date >= period.start(endingAt: indexPoints.last?.date ?? Date()) }
-        if let first = visible.first, let last = visible.last, visible.count >= 2, first.normalized > 0 {
-            let change = (last.normalized / first.normalized - 1) * 100
-            Text("\(change >= 0 ? "+" : "")\(change.formatted(.number.precision(.fractionLength(2))))%")
-                .font(.system(size: 18, weight: .semibold)).monospacedDigit()
-                .foregroundColor(change >= 0 ? palette.dangerColor : Palette.color(palette.isDark ? 0x8ab4ff : 0x2f5f9e))
-            Text("\(period.title) · 시작 100 · \(indices.asOf.map(LoungeFXDates.label) ?? LoungeFXDates.label(last.date))")
-                .font(.system(size: 9)).foregroundColor(palette.mutedColor).lineLimit(1)
-            HStack(spacing: 3) {
-                Text("CC BY 4.0 ·")
-                Spacer(minLength: 0)
-                Link("K-Export Stars", destination: URL(string: "https://kexportstars.com/tools/")!)
+        if let current = indexQuote {
+            let change = current.changePercent
+            let percent = abs(change).formatted(.number.precision(.fractionLength(2)))
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                Text(current.value.formatted(.number.precision(.fractionLength(2)).locale(Locale(identifier: "ko_KR"))))
+                    .font(.system(size: 18, weight: .semibold)).monospacedDigit()
+                Text("\(change > 0 ? "▲" : change < 0 ? "▼" : "―")\(percent)%")
+                    .font(.system(size: 11, weight: .semibold)).monospacedDigit()
+                    .foregroundColor(change > 0 ? palette.dangerColor
+                        : change < 0 ? Palette.color(palette.isDark ? 0x8ab4ff : 0x2f5f9e) : palette.mutedColor)
+                    .accessibilityLabel("전일 대비 \(percent)퍼센트 \(change > 0 ? "상승" : change < 0 ? "하락" : "변동 없음")")
             }
-            .font(.system(size: 9)).foregroundColor(palette.mutedColor).lineLimit(1)
-            Spacer(minLength: 0)
-            indexChart(visible, first: first)
+            .lineLimit(1).minimumScaleFactor(0.7)
+            indexNote("\(LoungeIndexDates.stamp.string(from: current.tradedAt)) 기준\(quoteFailed ? " · 갱신 지연" : "")")
         } else {
-            HStack(spacing: 5) {
-                Text(indices.failed ? "자료를 불러오지 못했습니다" : "등락률 자료를 불러오는 중…")
-                    .font(.system(size: 9)).foregroundColor(palette.mutedColor)
-                if indices.failed { Button("다시 시도") { indices.refresh() }.controlSize(.mini) }
-            }.frame(height: 54)
+            indexNote(quoteFailed ? "지수를 불러오지 못했습니다" : "지수를 불러오는 중…")
+        }
+        if kind == .kosdaq { periodReturn }
+        if let first = intraday.first, let last = intraday.last {
+            indexNote("\(LoungeIndexDates.day.string(from: first.date)) 분봉 \(LoungeIndexDates.time.string(from: first.date))–\(LoungeIndexDates.time.string(from: last.date))\(intradayFailed ? " · 갱신 지연" : "")")
+        }
+        HStack(spacing: 4) {
+            if quoteFailed || intradayFailed {
+                Button("다시 시도") { Task { await refreshIndex() } }
+                    .controlSize(.mini).disabled(indexLoading)
+            }
+            Spacer(minLength: 0)
+            Link("네이버 증권", destination: URL(string: "https://m.stock.naver.com/domestic/index/\(indexCode)/total")!)
+        }
+        .font(.system(size: 9)).foregroundColor(palette.mutedColor).lineLimit(1)
+        Spacer(minLength: 0)
+        if let first = intraday.first {
+            LoungeMarketGraph(
+                points: intraday,
+                label: "\(title) \(LoungeIndexDates.day.string(from: first.date)) 하루 중 지수 그래프",
+                color: palette.accentColor)
+        } else {
+            indexNote(intradayFailed ? "분봉 그래프를 불러오지 못했습니다" : "분봉 그래프를 불러오는 중…")
+                .frame(height: 40)
         }
     }
 
-    private func indexChart(_ points: [LoungeMarketIndexPoint], first: LoungeMarketIndexPoint) -> some View {
-        return LoungeMarketGraph(
-            points: points.map { LoungeMarketGraphPoint(date: $0.date, value: $0.normalized / first.normalized * 100) },
-            label: "\(title) \(period.title) 등락률 그래프", color: palette.accentColor)
+    /// 선택한 기간의 코스닥 등락률. 현재값과 출처·기준일이 달라 따로 적는다.
+    @ViewBuilder private var periodReturn: some View {
+        let end = indices.kosdaq.last?.date ?? Date()
+        let visible = indices.kosdaq.filter { $0.date >= period.start(endingAt: end) }
+        if let first = visible.first, let last = visible.last, visible.count >= 2, first.normalized > 0 {
+            let change = (last.normalized / first.normalized - 1) * 100
+            indexNote("\(period.title) \(change >= 0 ? "+" : "")\(change.formatted(.number.precision(.fractionLength(2))))% · \(LoungeFXDates.short(indices.asOf ?? last.date))까지")
+            Link("K-Export Stars · CC BY 4.0", destination: URL(string: "https://kexportstars.com/tools/")!)
+                .font(.system(size: 9)).foregroundColor(palette.mutedColor).lineLimit(1)
+        } else {
+            indexNote(indices.failed ? "\(period.title) 등락률을 불러오지 못했습니다" : "\(period.title) 등락률 불러오는 중…")
+        }
+    }
+
+    private func indexNote(_ text: String) -> some View {
+        Text(text).font(.system(size: 9)).foregroundColor(palette.mutedColor)
+            .lineLimit(1).minimumScaleFactor(0.8)
+    }
+
+    /// 현재값과 분봉은 따로 받아, 한쪽이 실패해도 다른 쪽과 이전 값은 남긴다.
+    @MainActor private func refreshIndex() async {
+        guard kind != .gold, !indexLoading else { return }
+        indexLoading = true
+        defer { indexLoading = false }
+        let code = indexCode
+        async let latest = LoungeIndexClient.quote(code: code)
+        async let points = LoungeIndexClient.intraday(code: code)
+        do {
+            let received = try await latest
+            indexQuote = received
+            quoteFailed = false
+        } catch {
+            if !Task.isCancelled { quoteFailed = true }
+        }
+        do {
+            let received = try await points
+            intraday = received
+            intradayFailed = false
+        } catch {
+            if !Task.isCancelled { intradayFailed = true }
+        }
     }
 
     @MainActor private func refreshGold() async {

@@ -257,24 +257,71 @@ final class LoungeFXStore: ObservableObject {
 
 // MARK: - 패널
 
-/// 모아보기 바로 위의 시세. 선택한 통화와 지수를 로컬 설정에 저장한다.
+/// 모아보기 바로 위의 시세. 선택한 통화·지수와 카드 순서를 로컬 설정에 저장한다.
 struct LoungeMarketPanel: View {
     let appModel: AppModel
     @ObservedObject private var fx = LoungeFXStore.shared
     @AppStorage("lounge.market.period", store: HTDBrowserDefaults.standard)
     private var period = LoungeFXPeriod.month
     @AppStorage("lounge.market.selected", store: HTDBrowserDefaults.standard)
-    private var selectedRaw = "usd,jpy,gold,sales"
+    private var selectedRaw = "usd,jpy,gold,sales,kospi,kosdaq"
+    @AppStorage("lounge.market.order.v1", store: HTDBrowserDefaults.standard)
+    private var orderRaw = ""
+    @AppStorage("lounge.market.indices.defaulted.v1", store: HTDBrowserDefaults.standard)
+    private var didDefaultIndices = false
     @AppStorage("lounge.market.sales.defaulted.v1", store: HTDBrowserDefaults.standard)
     private var didDefaultSales = false
     @State private var showingSettings = false
+    @State private var reorder = LoungeMarketReorderController()
 
     private var selected: Set<String> { Set(selectedRaw.split(separator: ",").map(String.init)) }
-    private let marketOrder = ["usd", "jpy", "gold", "sales", "php", "eur", "cny", "kosdaq"]
+    private let marketOrder = ["usd", "jpy", "gold", "sales", "php", "eur", "cny", "kospi", "kosdaq"]
     private let choices: [(String, String)] = [
         ("usd", "미국 달러"), ("jpy", "일본 엔"), ("gold", "금 (원/돈)"),
-        ("sales", "한통 매출"), ("php", "필리핀 페소"), ("eur", "유로"), ("cny", "중국 위안"), ("kosdaq", "코스닥")
+        ("sales", "한통 매출"), ("php", "필리핀 페소"), ("eur", "유로"), ("cny", "중국 위안"),
+        ("kospi", "코스피"), ("kosdaq", "코스닥")
     ]
+
+    /// 숨긴 카드까지 포함한 전체 순서. 저장값에 없는 카드는 기본 순서대로 뒤에 둔다.
+    private var order: [String] {
+        var seen = Set<String>()
+        let saved = orderRaw.split(separator: ",").map(String.init)
+        return (saved + marketOrder).filter { marketOrder.contains($0) && seen.insert($0).inserted }
+    }
+
+    /// 끌어 놓은 카드를 대상 카드의 자리로 옮긴다. 앞·뒤 어느 방향이든 같다.
+    private func move(_ source: String, to target: String) {
+        var updated = order
+        guard source != target, let from = updated.firstIndex(of: source),
+              let to = updated.firstIndex(of: target) else { return }
+        updated.remove(at: from)
+        updated.insert(source, at: to)
+        orderRaw = updated.joined(separator: ",")
+    }
+
+    private func moveVisible(_ id: String, by offset: Int) {
+        let visible = order.filter(selected.contains)
+        guard let index = visible.firstIndex(of: id), visible.indices.contains(index + offset) else { return }
+        move(id, to: visible[index + offset])
+    }
+
+    private func title(for id: String) -> String {
+        choices.first { $0.0 == id }?.1 ?? id
+    }
+
+    @ViewBuilder private func card(_ id: String) -> some View {
+        if let currency = LoungeFXCurrency(rawValue: id) {
+            LoungeFXCard(currency: currency, period: period, store: fx)
+        } else if id == "gold" {
+            LoungeMarketBenchmarkCard(kind: .gold, period: period)
+        } else if id == "kospi" {
+            LoungeMarketBenchmarkCard(kind: .kospi, period: period)
+        } else if id == "kosdaq" {
+            LoungeMarketBenchmarkCard(kind: .kosdaq, period: period)
+        } else if id == "sales" {
+            LoungePrivateSalesCard(period: period, appModel: appModel)
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -314,26 +361,24 @@ struct LoungeMarketPanel: View {
                     .help("시세 그래프 기간")
             }
             LoungeMarketRowLayout {
-                ForEach(marketOrder, id: \.self) { id in
-                    if selected.contains(id), let currency = LoungeFXCurrency(rawValue: id) {
-                        LoungeFXCard(currency: currency, period: period, store: fx)
-                    } else if selected.contains(id), id == "gold" {
-                        LoungeMarketBenchmarkCard(kind: .gold, period: period)
-                    } else if selected.contains(id), id == "kosdaq" {
-                        LoungeMarketBenchmarkCard(kind: .kosdaq, period: period)
-                    } else if selected.contains(id), id == "sales" {
-                        LoungePrivateSalesCard(period: period, appModel: appModel)
-                    }
+                ForEach(order.filter(selected.contains), id: \.self) { id in
+                    card(id).modifier(LoungeMarketReorder(
+                        id: id, title: title(for: id), controller: reorder,
+                        move: { move(id, to: $0) },
+                        step: { moveVisible(id, by: $0) }))
                 }
             }
         }
         .onAppear {
-            // 코스피 선택은 제거하고, 기존 선택값을 유지하며 한통 매출은 처음 한 번 기본 목록에 보탠다.
+            // 기존 선택값을 유지하며 한통 매출과 코스피·코스닥은 각각 처음 한 번만 보탠다.
             var updated = selected
-            updated.remove("kospi")
             if !didDefaultSales {
                 updated.insert("sales")
                 didDefaultSales = true
+            }
+            if !didDefaultIndices {
+                updated.formUnion(["kospi", "kosdaq"])
+                didDefaultIndices = true
             }
             let normalized = marketOrder.filter(updated.contains).joined(separator: ",")
             if selectedRaw != normalized { selectedRaw = normalized }
@@ -350,33 +395,219 @@ struct LoungeMarketPanel: View {
     }
 }
 
-/// 한 줄에 들어갈 만큼 넓으면 가로, 좁아지면 한 열로 내린다.
+/// 제목 줄의 마우스를 직접 추적한다. 순서는 다른 카드 위에서 놓을 때만 바꾸므로 취소하면 그대로다.
+@MainActor
+private final class LoungeMarketReorderController: ObservableObject {
+    @Published private(set) var source: String?
+    @Published private(set) var target: String?
+    /// 카드 전체의 지금 위치를 읽는 view.
+    let cards = NSMapTable<NSString, NSView>.strongToWeakObjects()
+    private var pressed: (id: String, origin: NSPoint, window: NSWindow)?
+    private var monitor: Any?
+    private var observers: [NSObjectProtocol] = []
+
+    func press(_ id: String, event: NSEvent) {
+        cancel()
+        guard let window = event.window else { return }
+        pressed = (id, event.locationInWindow, window)
+        // Esc: 끌기만 취소하고 라운지는 닫지 않는다.
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            let isEscape = event.keyCode == 53
+            let consumed = MainActor.assumeIsolated { () -> Bool in
+                guard isEscape, let self, self.source != nil else { return false }
+                self.cancel()
+                return true
+            }
+            return consumed ? nil : event
+        }
+        // 앱·창을 벗어나 놓기를 받지 못할 수 있으면 취소한다.
+        for (name, object) in [(NSApplication.didResignActiveNotification, nil as AnyObject?),
+                               (NSWindow.didResignKeyNotification, window as AnyObject?)] {
+            observers.append(NotificationCenter.default.addObserver(forName: name, object: object, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.cancel() }
+            })
+        }
+    }
+
+    func drag(_ event: NSEvent) {
+        guard let pressed, event.window === pressed.window else { return }
+        let point = event.locationInWindow
+        if source == nil {
+            guard hypot(point.x - pressed.origin.x, point.y - pressed.origin.y) >= 3 else { return }
+            source = pressed.id
+        }
+        NSCursor.closedHand.set()
+        // 한 열 배치에서 화면 끝으로 끌면 따라 넘긴다.
+        cards.object(forKey: pressed.id as NSString)?.enclosingScrollView?.contentView.autoscroll(with: event)
+        let hit = card(at: point)
+        let next = hit == pressed.id ? nil : hit
+        if target != next { target = next }
+    }
+
+    /// 놓은 곳이 다른 카드의 보이는 영역이면 그 카드 id.
+    func release(_ event: NSEvent) -> String? {
+        defer { cancel() }
+        guard let pressed, let source, event.window === pressed.window,
+              let hit = card(at: event.locationInWindow), hit != source else { return nil }
+        return hit
+    }
+
+    func cancel() {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
+        observers.forEach { NotificationCenter.default.removeObserver($0) }
+        observers = []
+        pressed = nil
+        if target != nil { target = nil }
+        if source != nil {
+            source = nil
+            NSCursor.arrow.set()
+        }
+    }
+
+    private func card(at point: NSPoint) -> String? {
+        guard let window = pressed?.window, let content = window.contentView,
+              content.convert(content.bounds, to: nil).contains(point) else { return nil }
+        for case let id as NSString in cards.keyEnumerator() {
+            guard let view = cards.object(forKey: id), view.window === window, !view.isHiddenOrHasHiddenAncestor,
+                  view.convert(view.bounds, to: nil).contains(point) else { continue }
+            // 스크롤로 가려진 부분은 맞은 것으로 보지 않는다.
+            if let clip = view.enclosingScrollView?.contentView,
+               !clip.convert(clip.bounds, to: nil).contains(point) { continue }
+            return id as String
+        }
+        return nil
+    }
+}
+
+/// 카드 뒤에 깔아 지금 위치만 알려 준다(클릭은 받지 않는다).
+private struct LoungeMarketCardProbe: NSViewRepresentable {
+    let controller: LoungeMarketReorderController
+    let id: String
+
+    final class ProbeView: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    func makeNSView(context: Context) -> ProbeView { ProbeView() }
+
+    func updateNSView(_ view: ProbeView, context: Context) {
+        controller.cards.setObject(view, forKey: id as NSString)
+    }
+}
+
+/// 제목 줄 위에 덮는 손잡이.
+private struct LoungeMarketGrip: NSViewRepresentable {
+    let controller: LoungeMarketReorderController
+    let id: String
+    let title: String
+    let move: (String) -> Void
+    let step: (Int) -> Void
+
+    final class GripView: NSView {
+        var controller: LoungeMarketReorderController?
+        var id = ""
+        var move: (String) -> Void = { _ in }
+        var step: (Int) -> Void = { _ in }
+
+        override var mouseDownCanMoveWindow: Bool { false }
+        override func resetCursorRects() { addCursorRect(bounds, cursor: .openHand) }
+        override func mouseDown(with event: NSEvent) { controller?.press(id, event: event) }
+        override func mouseDragged(with event: NSEvent) { controller?.drag(event) }
+        override func mouseUp(with event: NSEvent) {
+            if let target = controller?.release(event) { move(target) }
+        }
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            super.viewWillMove(toWindow: newWindow)
+            if newWindow == nil, window != nil { controller?.cancel() }
+        }
+        override func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
+            [("앞으로 이동", -1), ("뒤로 이동", 1)].map { name, offset in
+                NSAccessibilityCustomAction(name: name) { [weak self] in
+                    self?.step(offset)
+                    return true
+                }
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> GripView {
+        let view = GripView()
+        view.setAccessibilityElement(true)
+        view.setAccessibilityRole(.handle)
+        return view
+    }
+
+    func updateNSView(_ view: GripView, context: Context) {
+        view.controller = controller
+        view.id = id
+        view.move = move
+        view.step = step
+        view.toolTip = "제목을 끌어 다른 카드에 놓으면 순서가 바뀝니다"
+        view.setAccessibilityLabel("\(title) 카드 순서 이동")
+    }
+}
+
+/// 카드 제목 줄만 끌기 손잡이로 덮고, 놓기는 카드 전체에서 받는다. 카드 안의 버튼은 가리지 않는다.
+private struct LoungeMarketReorder: ViewModifier {
+    let id: String
+    let title: String
+    @ObservedObject var controller: LoungeMarketReorderController
+    /// 놓은 대상 카드 id 를 받는다.
+    let move: (String) -> Void
+    let step: (Int) -> Void
+    @Environment(\.bkPalette) private var palette
+
+    /// 카드 위 여백과 제목 한 줄의 높이.
+    private static let handleHeight: CGFloat = 23
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(controller.source == id ? 0.6 : 1)
+            .background(LoungeMarketCardProbe(controller: controller, id: id))
+            .overlay(alignment: .top) {
+                LoungeMarketGrip(controller: controller, id: id, title: title, move: move, step: step)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: Self.handleHeight)
+            }
+            .overlay {
+                if controller.target == id {
+                    RoundedRectangle(cornerRadius: 10).strokeBorder(palette.accentColor, lineWidth: 2)
+                        .allowsHitTesting(false)
+                }
+            }
+    }
+}
+
+/// 5개까지 한 줄에 배치하고, 6번째부터 다음 줄에 배치한다.
 /// 스크롤 안에서 높이를 바르게 잴 수 있도록 제안받은 폭만으로 배치를 정한다.
 private struct LoungeMarketRowLayout: Layout {
-    private static let minCardWidth: CGFloat = 135
+    private static let fallbackCardWidth: CGFloat = 135
+    private static let maximumColumns = 5
     private static let spacing: CGFloat = 8
     private static let minimumCardHeight: CGFloat = 132
 
     private func frames(width proposed: CGFloat?, subviews: Subviews) -> (size: CGSize, frames: [CGRect]) {
-        let count = CGFloat(subviews.count)
-        let rowMinimum = count * Self.minCardWidth + max(0, count - 1) * Self.spacing
-        let width = proposed.flatMap { $0.isFinite ? $0 : nil } ?? rowMinimum
-        let isRow = width >= rowMinimum
-        let cardWidth = isRow ? (width - (count - 1) * Self.spacing) / count : width
+        guard !subviews.isEmpty else { return (.zero, []) }
+        let itemCount = subviews.count
+        let fallbackColumns = min(itemCount, Self.maximumColumns)
+        let fallbackWidth = CGFloat(fallbackColumns) * Self.fallbackCardWidth
+            + CGFloat(max(0, fallbackColumns - 1)) * Self.spacing
+        let width = proposed.flatMap { $0.isFinite ? $0 : nil } ?? fallbackWidth
+        let columns = min(itemCount, Self.maximumColumns)
+        let cardWidth = (width - CGFloat(columns - 1) * Self.spacing) / CGFloat(columns)
         let heights = subviews.map { $0.sizeThatFits(ProposedViewSize(width: cardWidth, height: nil)).height }
         let cardHeight = max(heights.max() ?? 0, Self.minimumCardHeight)
-        if isRow {
-            let frames = subviews.indices.map {
-                CGRect(x: CGFloat($0) * (cardWidth + Self.spacing), y: 0, width: cardWidth, height: cardHeight)
-            }
-            return (CGSize(width: width, height: cardHeight), frames)
+        let rows = (itemCount + columns - 1) / columns
+        let frames = subviews.indices.map { index in
+            let row = index / columns
+            let column = index % columns
+            return CGRect(x: CGFloat(column) * (cardWidth + Self.spacing),
+                          y: CGFloat(row) * (cardHeight + Self.spacing),
+                          width: cardWidth, height: cardHeight)
         }
-        var y: CGFloat = 0
-        let frames = subviews.map { _ -> CGRect in
-            defer { y += cardHeight + Self.spacing }
-            return CGRect(x: 0, y: y, width: cardWidth, height: cardHeight)
-        }
-        return (CGSize(width: width, height: max(0, y - Self.spacing)), frames)
+        let height = CGFloat(rows) * cardHeight + CGFloat(max(0, rows - 1)) * Self.spacing
+        return (CGSize(width: width, height: height), frames)
     }
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {

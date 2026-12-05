@@ -157,6 +157,8 @@ final class HanaProfileSync: NSObject, WKHTTPCookieStoreObserver {
         hooks.setNetworkRate = { raw in
             if let location = NetworkRateDisplayLocation(rawValue: raw) { NetworkRateDisplayStore.shared.location = location }
         }
+        hooks.maxConcurrentJobs = { appModel.maxConcurrentJobs }
+        hooks.setMaxConcurrentJobs = { appModel.maxConcurrentJobs = $0 }
         hooks.shortcuts = { HTDHostExportAccess.shortcuts?.read() }
         hooks.setShortcuts = { HTDHostExportAccess.shortcuts?.write($0) }
         hooks.didApply = { [weak appModel] changed in
@@ -173,6 +175,7 @@ final class HanaProfileSync: NSObject, WKHTTPCookieStoreObserver {
                 }
             }
         }
+        hooks.didApplyHostSettings = { HTDHostExportAccess.settingsSyncApply?($0) ?? true }
         let store = ProfileSyncLocalStore(preferences: appModel.preferences, aiServices: appModel.aiServices,
                                           suite: HTDBrowserDefaults.standard, standard: .standard, hooks: hooks)
         coordinator = ProfileSyncCoordinator(directory: directory.appendingPathComponent("profile-sync", isDirectory: true),
@@ -234,4 +237,5 @@ final class HanaProfileSync: NSObject, WKHTTPCookieStoreObserver {
 @MainActor
 enum HTDHostExportAccess {
     static var shortcuts: (read: () -> [String: String], write: ([String: String]) -> Void)?
+    static var settingsSyncApply: ((Set<String>) -> Bool)?
 }

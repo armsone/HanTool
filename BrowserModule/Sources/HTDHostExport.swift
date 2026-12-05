@@ -26,6 +26,10 @@ public final class HTDHostExport: ObservableObject {
     public var hostedShortcutSettings: (read: () -> [String: String], write: ([String: String]) -> Void)? = nil {
         didSet { HTDHostExportAccess.shortcuts = hostedShortcutSettings }
     }
+    /// 계정 동기화 설정을 저장한 뒤 이를 소유한 호스트 기능에도 반영한다.
+    public var hostedSettingsSyncApply: ((Set<String>) -> Bool)? = nil {
+        didSet { HTDHostExportAccess.settingsSyncApply = hostedSettingsSyncApply }
+    }
 
     private var cachedController: NSViewController? = nil
 

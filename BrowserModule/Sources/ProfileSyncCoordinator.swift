@@ -200,7 +200,11 @@ final class ProfileSyncCoordinator: ObservableObject {
         var record = readableRecord(account) ?? ProfileAccountRecord(account: account)
         let start: SyncDocument
         if let stash = record.stash {
-            start = stash
+            // 오래된 로컬 보관본에 새 동기화 항목이 없어도 직전 계정 값을 가져오지 않는다.
+            var restored = local.factoryDefaults()
+            for (key, value) in stash.settings { restored.settings[key] = value }
+            for list in SyncList.allCases { restored[list] = stash[list] }
+            start = restored
         } else {
             start = local.factoryDefaults()
             record.base = nil

@@ -311,13 +311,30 @@ final class LoungeReaderHost: NSObject, ObservableObject {
                 return response.ok ? response.json() : null;
             };
             let shown = '';
+            let retries = 0;
+            let retryTimer = 0;
+            const scheduleRetry = (text) => {
+                if (retries >= 4 || retryTimer) return;
+                retries += 1;
+                retryTimer = window.setTimeout(() => {
+                    retryTimer = 0;
+                    if (paragraph.textContent === text) decorate();
+                }, 1500);
+            };
             const decorate = async () => {
                 const text = paragraph.textContent;
-                if (!text || text === shown) return;
-                shown = text;
+                if (!text) return;
+                if (text !== shown) {
+                    shown = text;
+                    retries = 0;
+                    if (retryTimer) window.clearTimeout(retryTimer);
+                    retryTimer = 0;
+                } else if (document.getElementById('hanbraBriefingPhoto')) {
+                    return;
+                }
                 try {
-                    const [digest, pool] = await Promise.all([read('/api/reader/digest'), read('/api/reader?limit=50&sort=latest')]);
-                    if (shown !== text) return;
+                    const [digest, pool] = await Promise.all([read('/api/reader/digest'), read('/api/reader?limit=100&sort=latest')]);
+                    if (paragraph.textContent !== text) return;
                     const lines = [].concat((digest && digest.summaryLines) || [], (digest && digest.detailLines) || []);
                     const items = (pool && pool.items) || [];
                     let found = null;
@@ -327,7 +344,7 @@ final class LoungeReaderHost: NSObject, ObservableObject {
                     }
                     const old = document.getElementById('hanbraBriefingPhoto');
                     if (old) old.remove();
-                    if (!found) return;
+                    if (!found) { scheduleRetry(text); return; }
                     const link = document.createElement('a');
                     link.id = 'hanbraBriefingPhoto';
                     link.href = found.url;
@@ -342,7 +359,7 @@ final class LoungeReaderHost: NSObject, ObservableObject {
                     link.appendChild(image);
                     area.insertBefore(link, area.firstChild);
                 } catch (e) {
-                    shown = '';
+                    scheduleRetry(text);
                 }
             };
             new MutationObserver(decorate).observe(paragraph, { childList: true, characterData: true, subtree: true });

@@ -83,16 +83,17 @@ struct SidebarUsageSection: View {
                     ForEach(0..<sidebarUsageRows.count, id: \.self) { index in
                         let value = store.remaining[index]
                         if isCompact {
-                            HStack(spacing: 2) {
+                            HStack(spacing: 4) {
                                 Text(sidebarUsageRows[index].short)
                                     .lineLimit(1)
                                     .fixedSize(horizontal: true, vertical: false)
-                                    .frame(width: 13, alignment: .leading)
+                                    .frame(width: 16, alignment: .leading)
+                                // 퍼센트 열은 왼쪽 고정 시작점(라벨과의 간격 일정), 100%까지 잘리지 않는 폭
                                 Text(sidebarUsagePercentText(value))
                                     .lineLimit(1)
                                     .fixedSize(horizontal: true, vertical: false)
                                     .monospacedDigit()
-                                    .frame(width: 23, alignment: .trailing)
+                                    .frame(width: 30, alignment: .leading)
                             }
                             .frame(width: SidebarMetrics.menuIconColumnCenter * 2, height: 17)
                             .frame(maxWidth: .infinity, alignment: .leading)
