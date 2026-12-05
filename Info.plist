@@ -80,7 +80,7 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.48.0</string>
+	<string>1.48.1</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
@@ -96,7 +96,7 @@
 		</dict>
 	</array>
 	<key>CFBundleVersion</key>
-	<string>202612041541</string>
+	<string>202612051034</string>
 	<key>HTDBuildStamp</key>
 	<string>202611302029</string>
 	<key>LSApplicationCategoryType</key>

@@ -43,11 +43,18 @@ struct LoungeWorkspaceView: View {
     @State private var isEditingWidgets = false
     @Environment(\.bkPalette) private var palette
     @ObservedObject private var playerController = LoungePpabangPlayerController.shared
+    @AppStorage("lounge.readerShare", store: HTDBrowserDefaults.standard) private var readerShare = 0.58
+    @State private var dragStartWidth: CGFloat?
+    @State private var draggedWidth: CGFloat?
 
     /// 모아보기 문서 안의 카드 여백과 같은 값: 첫 카드의 위치와 창 가장자리·경계 양쪽 간격을 맞춘다.
     private static let sidePadding = CGFloat(LoungeReaderHost.paneInset)
     private static let sideTopPadding = CGFloat(LoungeReaderHost.paneTopInset)
     private static let bottomPadding: CGFloat = 18
+    private static let twoColumnWidth: CGFloat = 740
+    private static let minReaderWidth: CGFloat = 400
+    private static let minSideWidth: CGFloat = 300
+    private static let handleWidth: CGFloat = 10
 
     var body: some View {
         GeometryReader { geometry in
@@ -217,26 +224,88 @@ struct LoungeWorkspaceView: View {
                 }
             }
         case .signedIn:
-            let contentWidth = max(0, width - Self.sidePadding * 2)
-            VStack(alignment: .leading, spacing: 14) {
-                LiveWidgetDockView(slot: .readerTop, columnWidth: contentWidth, docking: docking)
-                    .padding(.horizontal, Self.sidePadding)
-                LoungeMarketPanel()
-                    .padding(.horizontal, Self.sidePadding)
-                LoungePrivateSalesCard()
-                    .padding(.horizontal, Self.sidePadding)
-                readerPane
-                    .padding(.horizontal, Self.sidePadding)
-                    .padding(.top, 4)
-                LiveWidgetDockView(slot: .readerBottom, columnWidth: contentWidth, docking: docking)
-                    .padding(.horizontal, Self.sidePadding)
-                community(availableWidth: contentWidth, docking: docking)
-                    .padding(.horizontal, Self.sidePadding)
-                    .padding(.bottom, Self.bottomPadding)
-            }
-            .padding(.top, 8)
-            .onAppear { playerController.loadIfNeeded() }
+            splitContent(docking, width: width)
         }
+    }
+
+    /// 원래 좌우 지면을 복원하고, 바깥 라운지 스크롤 하나로 두 지면을 함께 움직인다.
+    @ViewBuilder
+    private func splitContent(_ docking: LiveWidgetDocking, width: CGFloat) -> some View {
+        Group {
+            if width >= Self.twoColumnWidth {
+                let readerWidth = Self.readerWidth(draggedWidth ?? (width - Self.handleWidth) * readerShare, total: width)
+                let communityWidth = max(0, width - readerWidth - Self.handleWidth - Self.sidePadding * 2)
+                HStack(alignment: .top, spacing: 0) {
+                    readerColumn(width: readerWidth, docking: docking)
+                        .frame(width: readerWidth)
+                    splitHandle(width: readerWidth, total: width)
+                    community(availableWidth: communityWidth, docking: docking)
+                        .padding(.horizontal, Self.sidePadding)
+                        .padding(.top, Self.sideTopPadding)
+                        .padding(.bottom, Self.bottomPadding)
+                        .frame(width: communityWidth + Self.sidePadding * 2, alignment: .topLeading)
+                }
+                .frame(width: width, alignment: .topLeading)
+                .padding(.top, 8)
+            } else {
+                let contentWidth = max(0, width - Self.sidePadding * 2)
+                VStack(alignment: .leading, spacing: 14) {
+                    readerColumn(width: width, docking: docking)
+                    community(availableWidth: contentWidth, docking: docking)
+                        .padding(.horizontal, Self.sidePadding)
+                        .padding(.top, Self.sideTopPadding)
+                        .padding(.bottom, Self.bottomPadding)
+                }
+                .frame(width: width, alignment: .topLeading)
+                .padding(.top, 8)
+            }
+        }
+        .onAppear { playerController.loadIfNeeded() }
+    }
+
+    private static func readerWidth(_ wanted: CGFloat, total: CGFloat) -> CGFloat {
+        (max(minReaderWidth, min(total - minSideWidth - handleWidth, wanted)) * 2).rounded() / 2
+    }
+
+    private func splitHandle(width: CGFloat, total: CGFloat) -> some View {
+        PlannerNativeResizeDivider(
+            onBegan: { dragStartWidth = width },
+            onChanged: { delta in
+                if let start = dragStartWidth { draggedWidth = Self.readerWidth(start + delta, total: total) }
+            },
+            onEnded: { delta in
+                if let start = dragStartWidth, delta != 0 {
+                    readerShare = Double(Self.readerWidth(start + delta, total: total) / (total - Self.handleWidth))
+                }
+                dragStartWidth = nil
+                draggedWidth = nil
+            },
+            accessibilityName: "라운지 모아보기 너비 조절",
+            onDoubleClick: {
+                dragStartWidth = nil
+                draggedWidth = nil
+                readerShare = 0.5
+            })
+            .frame(width: Self.handleWidth)
+            .help("끌어서 모아보기와 나눔의 폭을 바꿉니다. 두 번 누르면 반반이 됩니다")
+    }
+
+    /// 왼쪽 지면: 시세(한통 매출 포함) 아래에 모아보기를 이어 배치한다.
+    private func readerColumn(width: CGFloat, docking: LiveWidgetDocking) -> some View {
+        let innerWidth = max(0, width - Self.sidePadding * 2)
+        return VStack(alignment: .leading, spacing: 10) {
+            LiveWidgetDockView(slot: .readerTop, columnWidth: innerWidth, docking: docking)
+                .padding(.horizontal, Self.sidePadding)
+            LoungeMarketPanel()
+                .padding(.horizontal, Self.sidePadding)
+            LiveWidgetDockView(slot: .readerBottom, columnWidth: innerWidth, docking: docking)
+                .padding(.horizontal, Self.sidePadding)
+            readerPane
+                .padding(.horizontal, Self.sidePadding)
+                .padding(.top, 4)
+                .padding(.bottom, Self.bottomPadding)
+        }
+        .frame(width: width, alignment: .topLeading)
     }
 
     private var readerPane: some View {

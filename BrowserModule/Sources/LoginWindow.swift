@@ -152,6 +152,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
     static let mlbparkNaverChoiceKey = "MLBPARKRememberedNaverLogin"
     private enum MLBPARKLoginState: Equatable {
         case idle
+        case openingArticle(articleURL: URL)
         case awaitingLogin(articleURL: URL, autoAssistArmed: Bool)
         case autoNavigatedNaver(articleURL: URL)
         case returnedToNotice(articleURL: URL)
@@ -2678,6 +2679,16 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             return switchRouteForNavigation(navigationAction, in: webView, to: needed, url: url)
         }
         if isMain {
+            if (isOrdinaryBrowsingTab || isUnseenPreview), scheme == "https",
+               Self.isMLBPARKSameSiteArticleURL(url),
+               (navigationAction.request.httpMethod?.uppercased() ?? "GET") == "GET" {
+                if case .returnedToNotice(let savedArticle) = mlbparkLoginState,
+                   Self.withoutFragment(url) == Self.withoutFragment(savedArticle) {
+                    // Keep the explicit return action state so the notice handler can reload the saved article.
+                } else {
+                    mlbparkLoginState = .openingArticle(articleURL: url)
+                }
+            }
             if isOrdinaryBrowsingTab && scheme == "https",
                let policy = handleMLBPARKNavigationAction(webView, navigationAction, url: url) {
                 return policy
@@ -2971,8 +2982,10 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
     }
 
     private func handleMLBPARKPageFinished(_ webView: WKWebView) {
-        guard isOrdinaryBrowsingTab, !isShowingHome, webView === self.webView, let finishedURL = webView.url else { return }
+        guard (isOrdinaryBrowsingTab || isUnseenPreview), !isShowingHome,
+              webView === self.webView, let finishedURL = webView.url else { return }
         if Self.isStandardHTTPS(finishedURL, host: "secure.donga.com", path: "/mlbpark/login.php") {
+            guard !isUnseenPreview else { return }
             if case .awaitingLogin(let articleURL, autoAssistArmed: true) = mlbparkLoginState,
                appModel?.session.isLoginContinuityEnabled(forHost: "secure.donga.com") == true && appModel?.session.isLoginContinuityEnabled(forHost: "mlbpark.donga.com") == true,
                HTDBrowserDefaults.standard.bool(forKey: Self.mlbparkNaverChoiceKey) {
@@ -3006,7 +3019,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         } else if Self.isMLBPARKPhoneNoticeURL(finishedURL) {
             let articleURL: URL?
             switch mlbparkLoginState {
-            case .awaitingLogin(let a, _), .autoNavigatedNaver(let a): articleURL = a
+            case .openingArticle(let a), .awaitingLogin(let a, _), .autoNavigatedNaver(let a): articleURL = a
             case .returnedToNotice, .idle: articleURL = nil
             }
             guard let target = articleURL, Self.isMLBPARKSameSiteArticleURL(target) else { return }
@@ -3045,6 +3058,9 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             webView.evaluateJavaScript(js, completionHandler: nil)
         } else if case .autoNavigatedNaver(let articleURL) = mlbparkLoginState,
                   Self.withoutFragment(finishedURL) == Self.withoutFragment(articleURL) {
+            mlbparkLoginState = .idle
+        } else if case .openingArticle = mlbparkLoginState,
+                  Self.isMLBPARKSameSiteArticleURL(finishedURL) {
             mlbparkLoginState = .idle
         }
     }

@@ -23,6 +23,7 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
 
     let webView: WKWebView
     private var hasStarted = false
+    private var scrapeGeneration = 0
 
     private override init() {
         let configuration = WKWebViewConfiguration()
@@ -44,6 +45,11 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
         }
     }
 
+    func loadIfNeeded() {
+        guard !hasStarted else { return }
+        connect()
+    }
+
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard let url = navigationAction.request.url, url.scheme == "https",
@@ -57,15 +63,22 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard webView.url?.host == "htoms.cafe24.com" else { return }
+        scrapeGeneration += 1
+        readCalendar(generation: scrapeGeneration, attempt: 0)
+    }
+
+    /// HTOMS가 로그인 뒤 달력 자료를 비동기로 채우므로, 첫 화면이 비어 있으면 짧게 재확인한다.
+    private func readCalendar(generation: Int, attempt: Int) {
+        guard generation == scrapeGeneration, webView.url?.host == "htoms.cafe24.com" else { return }
         let script = """
         (() => {
           const visible = e => !!(e && e.getClientRects().length);
           const password = [...document.querySelectorAll('input[type=password]')].some(visible);
           const isCalendar = location.pathname === '/data-calendar' && !password;
           const headings = [...document.querySelectorAll('h1,h2,h3,h4,[role=heading]')].map(e => (e.innerText || '').trim()).filter(Boolean);
-          const cells = isCalendar ? [...document.querySelectorAll('td,[role=gridcell]')].map(e => ({
+          const cells = isCalendar ? [...new Set(document.querySelectorAll('td,[role=gridcell],[role=cell],.ant-picker-cell'))].map(e => ({
             text: (e.innerText || e.textContent || '').replace(/\\s+/g, ' ').trim(),
-            date: e.getAttribute('data-date') || e.getAttribute('aria-label') || e.getAttribute('title') || ''
+            date: e.getAttribute('data-date') || e.getAttribute('aria-label') || e.getAttribute('title') || e.querySelector('[aria-label]')?.getAttribute('aria-label') || ''
           })) : [];
           return { password, path: location.pathname, headings, cells };
         })()
@@ -73,8 +86,9 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
         webView.evaluateJavaScript(script) { [weak self] result, error in
             Task { @MainActor in
                 guard let self else { return }
-                self.loading = false
+                guard generation == self.scrapeGeneration else { return }
                 guard error == nil, let payload = result as? [String: Any] else {
+                    self.loading = false
                     self.failed = true
                     return
                 }
@@ -82,15 +96,24 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
                 let hasPassword = payload["password"] as? Bool ?? false
                 self.needsLogin = hasPassword || path.localizedCaseInsensitiveContains("login")
                 guard path == "/data-calendar", !self.needsLogin else {
+                    self.loading = false
                     return
                 }
                 let headings = payload["headings"] as? [String] ?? []
                 let records = payload["cells"] as? [[String: String]] ?? []
                 let parsed = Self.parse(records, headings: headings, now: Date())
                 guard !parsed.points.isEmpty else {
+                    if attempt < 12 {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.75) { [weak self] in
+                            self?.readCalendar(generation: generation, attempt: attempt + 1)
+                        }
+                        return
+                    }
+                    self.loading = false
                     self.failed = true
                     return
                 }
+                self.loading = false
                 self.month = parsed.month
                 self.points = parsed.points
                 self.connected = true
@@ -100,11 +123,13 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        scrapeGeneration += 1
         loading = false
         failed = true
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        scrapeGeneration += 1
         loading = false
         failed = true
     }
@@ -222,6 +247,7 @@ struct LoungePrivateSalesCard: View {
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardColor))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 1))
+        .onAppear { store.loadIfNeeded() }
         .sheet(isPresented: $showingLogin) {
             VStack(spacing: 0) {
                 HStack {

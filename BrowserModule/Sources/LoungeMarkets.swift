@@ -263,14 +263,16 @@ struct LoungeMarketPanel: View {
     @AppStorage("lounge.market.period", store: HTDBrowserDefaults.standard)
     private var period = LoungeFXPeriod.month
     @AppStorage("lounge.market.selected", store: HTDBrowserDefaults.standard)
-    private var selectedRaw = "usd,jpy,gold,kospi"
+    private var selectedRaw = "usd,jpy,gold,kospi,sales"
+    @AppStorage("lounge.market.sales.defaulted.v1", store: HTDBrowserDefaults.standard)
+    private var didDefaultSales = false
     @State private var showingSettings = false
 
     private var selected: Set<String> { Set(selectedRaw.split(separator: ",").map(String.init)) }
-    private let marketOrder = ["usd", "jpy", "gold", "kospi", "php", "eur", "cny", "kosdaq"]
+    private let marketOrder = ["usd", "jpy", "gold", "kospi", "sales", "php", "eur", "cny", "kosdaq"]
     private let choices: [(String, String)] = [
         ("usd", "미국 달러"), ("jpy", "일본 엔"), ("gold", "금 (원/돈)"), ("kospi", "코스피"),
-        ("php", "필리핀 페소"), ("eur", "유로"), ("cny", "중국 위안"), ("kosdaq", "코스닥")
+        ("sales", "한통 매출"), ("php", "필리핀 페소"), ("eur", "유로"), ("cny", "중국 위안"), ("kosdaq", "코스닥")
     ]
 
     var body: some View {
@@ -320,9 +322,19 @@ struct LoungeMarketPanel: View {
                         LoungeMarketBenchmarkCard(kind: .kospi, period: period)
                     } else if selected.contains(id), id == "kosdaq" {
                         LoungeMarketBenchmarkCard(kind: .kosdaq, period: period)
+                    } else if selected.contains(id), id == "sales" {
+                        LoungePrivateSalesCard()
                     }
                 }
             }
+        }
+        .onAppear {
+            // 기존 저장 선택값을 유지하면서 한통 매출을 처음 한 번만 기본 목록에 보탠다.
+            guard !didDefaultSales else { return }
+            var updated = selected
+            updated.insert("sales")
+            selectedRaw = marketOrder.filter(updated.contains).joined(separator: ",")
+            didDefaultSales = true
         }
         .task {
             while !Task.isCancelled {
