@@ -422,6 +422,7 @@ struct ClipboardHistoryContentView: View {
     /// 검색어·선택은 아래 자체 상태를 쓰며 팝업 상태와 붙여넣기 대상은 건드리지 않는다.
     var embedded = false
     @ObservedObject var store = ClipboardHistoryStore.shared
+    var onOpenInCaptureEditor: ((ClipboardItem, ClipboardHistoryStore) -> Bool)? = nil
     @ObservedObject var appearanceStore = HTTAppearanceStore.shared
     @ObservedObject var panelPrefs = ClipboardPanelPreferences.shared
     @Environment(\.colorScheme) private var systemColorScheme
@@ -430,6 +431,7 @@ struct ClipboardHistoryContentView: View {
     @State private var embeddedQuery = ""
     @State private var embeddedSelectedID: UUID?
     @State private var copiedItemID: UUID?
+    @State private var actionErrorMessage: String?
     @State private var revealRequest = 0
     @State private var listFocus = ClipboardListFocus()
 
@@ -459,6 +461,7 @@ struct ClipboardHistoryContentView: View {
         let next = min(max(current + delta, 0), items.count - 1)
         embeddedSelectedID = items[next].id
         copiedItemID = nil
+        actionErrorMessage = nil
         revealRequest += 1
     }
 
@@ -472,6 +475,28 @@ struct ClipboardHistoryContentView: View {
         store.copyToPasteboard(item: item)
         embeddedSelectedID = item.id
         copiedItemID = item.id
+        actionErrorMessage = nil
+    }
+
+    private func openInCaptureEditor(_ item: ClipboardItem) {
+        guard item.type == .image else { return }
+        actionErrorMessage = nil
+
+        let fm = FileManager.default
+        guard let url = store.imageURL(for: item),
+              fm.fileExists(atPath: url.path),
+              let data = try? Data(contentsOf: url),
+              !data.isEmpty,
+              NSImage(data: data) != nil else {
+            actionErrorMessage = "원본 이미지 파일을 찾을 수 없어 캡처 편집기로 열 수 없습니다."
+            return
+        }
+
+        if !embedded {
+            controller.hide()
+        }
+        _ = onOpenInCaptureEditor?(item, store)
+            ?? HanCaptureStudio.shared.openClipboardHistoryImage(item, from: store)
     }
 
     private var themeIsDark: Bool {
@@ -600,6 +625,15 @@ struct ClipboardHistoryContentView: View {
                                 row(item: item, index: index, isSelected: index == selected)
                                     .id(item.id)
                                     .onTapGesture { activateRow(item: item, index: index) }
+                                    .contextMenu {
+                                        if item.type == .image {
+                                            Button {
+                                                openInCaptureEditor(item)
+                                            } label: {
+                                                Label("캡처 편집기로 열기", systemImage: "square.and.pencil")
+                                            }
+                                        }
+                                    }
                                     .accessibilityElement(children: .combine)
                                     .accessibilityAddTraits(index == selected ? [.isButton, .isSelected] : .isButton)
                                     .accessibilityAction { activateRow(item: item, index: index) }
@@ -608,16 +642,21 @@ struct ClipboardHistoryContentView: View {
                         .padding(.vertical, 4)
                     }
                     .onChange(of: controller.selectedIndex) { _, newIdx in
+                        actionErrorMessage = nil
                         let current = controller.filteredItems
                         guard !embedded, current.indices.contains(newIdx) else { return }
                         withAnimation(.easeInOut(duration: 0.1)) {
                             proxy.scrollTo(current[newIdx].id, anchor: .center)
                         }
                     }
+                    .onChange(of: controller.searchQuery) { _, _ in
+                        actionErrorMessage = nil
+                    }
                     // 브라우저 화면: 방향키/검색/기록 변화 후 선택 행이 보이도록 최소한만 스크롤
                     .onChange(of: revealRequest) { _, _ in revealEmbeddedSelection(proxy) }
                     .onChange(of: embeddedQuery) { _, _ in
                         copiedItemID = nil
+                        actionErrorMessage = nil
                         revealEmbeddedSelection(proxy)
                     }
                     // 검색 결과 없음 → 있음으로 목록이 다시 생길 때도 선택 행을 보여 준다.
@@ -633,6 +672,7 @@ struct ClipboardHistoryContentView: View {
     }
 
     private func activateRow(item: ClipboardItem, index: Int) {
+        actionErrorMessage = nil
         if embedded {
             embeddedSelectedID = item.id
             copiedItemID = nil
@@ -859,12 +899,22 @@ struct ClipboardHistoryContentView: View {
                     Divider()
                         .background(palette.border)
 
+                    if let actionErrorMessage, item.type == .image {
+                        Text(actionErrorMessage)
+                            .font(.system(size: 11))
+                            .foregroundColor(.red)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 4)
+                            .background(palette.card.opacity(0.6))
+                    }
+
                     // 하단 푸터 (단어/글자수 또는 해상도, 복사 시간)
                     if embedded {
                         embeddedFooterView(item: item)
                     } else {
                         previewFooterView(item: item, palette: palette)
-                            .frame(height: 32)
+                            .frame(minHeight: item.type == .image ? 36 : 32)
                             .padding(.horizontal, 14)
                             .background(palette.card.opacity(0.5))
                     }
@@ -929,34 +979,51 @@ struct ClipboardHistoryContentView: View {
     }
 
     private func previewFooterView(item: ClipboardItem, palette: HTTThemePalette) -> some View {
-        HStack {
+        HStack(spacing: 8) {
             if item.type == .text {
                 if let stats = item.textStats {
                     Text("\(stats.words) words; \(stats.chars) chars")
                         .font(.system(size: 11.5))
                         .foregroundColor(palette.text2)
                 }
+
+                Spacer()
+
+                if let appName = item.sourceAppName, !appName.isEmpty {
+                    Text(appName)
+                        .font(.system(size: 11.5))
+                        .foregroundColor(palette.muted)
+                    Text("•")
+                        .foregroundColor(palette.border2)
+                }
+
+                Text("Copied \(formattedRelativeDate(item.copiedAt))")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(palette.text2)
             } else if item.type == .image {
                 let w = item.imageWidth ?? 0
                 let h = item.imageHeight ?? 0
-                Text("\(w) × \(h)  •  \(fileSizeLabel(item))")
-                    .font(.system(size: 11.5))
+                let appSuffix = (item.sourceAppName.flatMap { $0.isEmpty ? nil : $0 }).map { " · \($0)" } ?? ""
+                Text("\(w) × \(h) · \(fileSizeLabel(item))\(appSuffix) · \(formattedRelativeDate(item.copiedAt))")
+                    .font(.system(size: 11))
                     .foregroundColor(palette.text2)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 4)
+
+                Button {
+                    openInCaptureEditor(item)
+                } label: {
+                    Label("캡처 편집기로 열기", systemImage: "square.and.pencil")
+                        .font(.system(size: 11.5))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .fixedSize()
+                .help("선택한 이미지를 캡처 편집기에서 엽니다")
+                .accessibilityLabel("캡처 편집기로 열기")
             }
-
-            Spacer()
-
-            if let appName = item.sourceAppName, !appName.isEmpty {
-                Text(appName)
-                    .font(.system(size: 11.5))
-                    .foregroundColor(palette.muted)
-                Text("•")
-                    .foregroundColor(palette.border2)
-            }
-
-            Text("Copied \(formattedRelativeDate(item.copiedAt))")
-                .font(.system(size: 11.5))
-                .foregroundColor(palette.text2)
         }
     }
 
@@ -980,6 +1047,17 @@ struct ClipboardHistoryContentView: View {
             .lineLimit(2)
 
             Spacer(minLength: 0)
+
+            if item.type == .image {
+                Button {
+                    openInCaptureEditor(item)
+                } label: {
+                    Label("캡처 편집기로 열기", systemImage: "square.and.pencil")
+                }
+                .fixedSize()
+                .help("선택한 이미지를 캡처 편집기에서 엽니다")
+                .accessibilityLabel("캡처 편집기로 열기")
+            }
 
             Button {
                 copyEmbedded(item)

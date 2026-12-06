@@ -693,6 +693,17 @@ public final class AppModel: ObservableObject {
         if pageTabs.isEmpty { openExplicitBlankTab() } else { setLoungePresented(false) }
     }
 
+    /// 사이드바 '브라우저' 제목/'웹 탐색' 선택: 실제 사용자 탭(`pageTabs`)이 있으면 현재(무효면 첫) 탭을,
+    /// 없으면 기존 즐겨찾기 홈을 보인다. 탭 URL·순서·개수는 바꾸지 않는다. 홈이 이미 보여도 홈을 유지한다(멱등).
+    /// 홈은 탭이 아니므로 새 탭이 생기지 않는다. 라운지는 명시 버튼(`setLoungePresented(true)`)으로만 연다.
+    func presentWebBrowsing() {
+        if let page = pageTabs.first(where: { $0.tabID == selectedTabID }) ?? pageTabs.first {
+            selectTab(page.tabID)
+        } else {
+            selectFavoritesHome()
+        }
+    }
+
     /// 두 번 누르기 단축키: 보던 페이지와 라운지를 번갈아 보인다. 탭·페이지·모아보기 위치는 그대로다.
     func toggleLounge() {
         guard lounge != nil else { return }

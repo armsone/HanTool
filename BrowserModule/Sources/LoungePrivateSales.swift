@@ -470,7 +470,7 @@ struct LoungePrivateSalesCard: View {
                 Image(systemName: "chart.bar.xaxis").accessibilityHidden(true)
                 Text("한통 매출").font(.system(size: 12, weight: .semibold))
                 Spacer(minLength: 2)
-                Text("KRW").font(.caption2).monospacedDigit().foregroundColor(palette.mutedColor)
+                Text("만원").font(.caption2).monospacedDigit().foregroundColor(palette.mutedColor)
             }
             .lineLimit(1)
             .accessibilityElement(children: .combine)
@@ -483,8 +483,8 @@ struct LoungePrivateSalesCard: View {
                 Spacer(minLength: 0)
                 if !chartPoints.isEmpty {
                     LoungeMarketGraph(
-                        points: chartPoints.map { LoungeMarketGraphPoint(date: $0.date, value: $0.amount) },
-                        label: "한통 \(period.title) 매출 그래프", color: palette.accentColor)
+                        points: chartPoints.map { LoungeMarketGraphPoint(date: $0.date, value: $0.amount / 10_000) },
+                        label: "한통 \(period.title) 매출 그래프 (만원 단위)", color: palette.accentColor)
                 } else {
                     HStack(spacing: 4) {
                         Text(emptyChartMessage).font(.system(size: 9)).foregroundColor(palette.mutedColor)
@@ -532,12 +532,15 @@ struct LoungePrivateSalesCard: View {
         HStack(alignment: .firstTextBaseline, spacing: 4) {
             Text(label).font(.system(size: 9)).foregroundColor(palette.mutedColor)
             Spacer(minLength: 2)
-            Text(value.map { $0.formatted(.number.precision(.fractionLength(0))) } ?? "—")
+            Text(value.map { Self.manwon($0).formatted(.number.precision(.fractionLength(0))) } ?? "—")
                 .font(.system(size: 13, weight: .semibold)).monospacedDigit()
                 .lineLimit(1).minimumScaleFactor(0.75)
-                .accessibilityLabel("\(label) 매출 \(value.map { String(Int($0)) } ?? "자료 없음")원")
+                .accessibilityLabel("\(label) 매출 \(value.map { String(Int(Self.manwon($0))) } ?? "자료 없음")\(value == nil ? "" : "만원")")
         }
     }
+
+    /// 화면 표시 전용: 원 단위 값을 만원 단위(500만원 = 500)로 환산한다. 저장·계산 값은 원 그대로 둔다.
+    private static func manwon(_ won: Double) -> Double { (won / 10_000).rounded() }
 
     private var emptyChartMessage: String {
         if period == .week { return "주간 매출 자료가 부족합니다" }

@@ -14,7 +14,19 @@ struct DetailView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 statusBanner
+                TopManagementCard(
+                    model: model,
+                    fileCare: model.fileCare,
+                    oneClickCare: model.oneClickCare,
+                    automaticDeepCare: model.automaticDeepCare
+                )
                 FileCareView(controller: model.fileCare, isManagementAllowed: model.canRunMonitoring)
+                OneClickCareCard(
+                    model: model,
+                    controller: model.oneClickCare,
+                    isShowingAdditionalTools: $isShowingAdditionalTools,
+                    isShowingDeveloperDiagnostics: $isShowingDeveloperDiagnostics
+                )
                 DisclosureGroup("추가 관리 도구", isExpanded: $isShowingAdditionalTools) {
                     VStack(alignment: .leading, spacing: 12) {
                         header
@@ -53,6 +65,129 @@ struct DetailView: View {
                     Label("새로고침", systemImage: "arrow.clockwise")
                 }
                 .disabled(!model.canRunMonitoring || model.isRefreshing)
+            }
+        }
+    }
+
+    private struct TopManagementCard: View {
+        @ObservedObject var model: MonitorViewModel
+        @ObservedObject var fileCare: FileCareController
+        @ObservedObject var oneClickCare: OneClickCareController
+        @ObservedObject var automaticDeepCare: AutomaticDeepCareController
+
+        private var isBusy: Bool {
+            oneClickCare.isRunning
+                || oneClickCare.isShowingBundledCleanOptimizeConfirmation
+                || oneClickCare.activeMoleSession != nil
+                || model.isCleanupBusy
+                || fileCare.isScanning
+                || model.isClearingDerivedData
+        }
+
+        private var autoManagementBinding: Binding<Bool> {
+            Binding(
+                get: {
+                    fileCare.isAutoScanEnabled && (!model.canExecuteCleanup || fileCare.isAutoSafeCleanupEnabled)
+                },
+                set: { enabled in
+                    if enabled {
+                        fileCare.isAutoScanEnabled = true
+                        fileCare.isAutoSafeCleanupEnabled = model.canExecuteCleanup
+                    } else {
+                        fileCare.isAutoScanEnabled = false
+                        fileCare.isAutoSafeCleanupEnabled = false
+                    }
+                }
+            )
+        }
+
+        private var autoManagementDescription: String {
+            if fileCare.isAutoScanEnabled && model.canExecuteCleanup && fileCare.isAutoSafeCleanupEnabled {
+                return "한툴이 실행 중이면 6시간마다 점검합니다. 안전한 항목은 휴지통으로 옮기고, 직접 확인할 항목이 새로 생기면 알려드립니다."
+            } else if fileCare.isAutoScanEnabled {
+                return "6시간마다 자동으로 저장 공간을 점검합니다. 현재는 점검만 실행합니다."
+            } else {
+                return "켜면 6시간마다 저장 공간을 점검하고 안전한 항목을 휴지통으로 옮깁니다."
+            }
+        }
+
+        var body: some View {
+            GroupBox("Mac 관리") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Toggle("항상 자동 관리", isOn: autoManagementBinding)
+                        .toggleStyle(.switch)
+                        .disabled(!model.canRunMonitoring)
+                        .accessibilityLabel("항상 자동 관리")
+
+                    Text(autoManagementDescription)
+                        .font(.caption)
+                        .foregroundStyle(HTTStyle(.muted))
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if automaticDeepCare.pendingReviewCount > 0 {
+                        HStack(spacing: 8) {
+                            Label(
+                                "직접 확인 필요 \(automaticDeepCare.pendingReviewCount)개 (\(DiagnosticEngine.formatBytes(UInt64(max(0, automaticDeepCare.pendingReviewBytes)))))",
+                                systemImage: automaticDeepCare.hasUnacknowledgedAlert ? "exclamationmark.circle.fill" : "tray.full"
+                            )
+                            .font(.caption.bold())
+                            .foregroundStyle(automaticDeepCare.hasUnacknowledgedAlert ? HTTStyle(.warn) : HTTStyle(.muted))
+
+                            Spacer()
+
+                            Button("확인하기") {
+                                automaticDeepCare.isShowingPendingReview = true
+                            }
+                            .controlSize(.small)
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!model.canRunMonitoring || isBusy)
+                        }
+                    }
+
+                    if let nextRun = fileCare.nextRunAt, fileCare.isAutoScanEnabled {
+                        Text("다음 자동 관리: \(nextRun.formatted(date: .omitted, time: .shortened))")
+                            .font(.caption2)
+                            .foregroundStyle(HTTStyle(.muted))
+                    }
+
+                    if let lastOutcome = automaticDeepCare.lastOutcomeSummary {
+                        Text(lastOutcome)
+                            .font(.caption2)
+                            .foregroundStyle(HTTStyle(.muted))
+                    }
+
+                    HStack(spacing: 8) {
+                        Button {
+                            oneClickCare.requestRun(model: model)
+                        } label: {
+                            Label("지금 간단 청소", systemImage: "sparkles")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!model.canRunMonitoring || !model.canExecuteCleanup || isBusy)
+                        .accessibilityLabel("지금 간단 청소")
+
+                        Button {
+                            oneClickCare.requestBundledCleanAndOptimize(model: model)
+                        } label: {
+                            Label("지금 깊은 청소", systemImage: "wand.and.stars")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(!model.canRunMonitoring || !model.canExecuteCleanup || isBusy)
+                        .accessibilityLabel("지금 깊은 청소")
+                    }
+
+                    Text("• 지금 간단 청소: Mac 상태·저장 공간을 점검하고 안전한 임시·캐시 항목만 정리합니다.\n• 지금 깊은 청소: 누르면 확인된 안전 항목을 즉시 휴지통으로 자동 정리한 뒤, 모호한 항목 선택과 Mole 캐시 정리·시스템 최적화를 이어갑니다.")
+                        .font(.caption)
+                        .foregroundStyle(HTTStyle(.muted))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(4)
+            }
+            .sheet(isPresented: $automaticDeepCare.isShowingPendingReview) {
+                DeepCareReviewSheet(model: model, controller: oneClickCare)
             }
         }
     }

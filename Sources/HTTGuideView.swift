@@ -120,7 +120,7 @@ public struct HTTGuideView: View {
                 Text("3. 원문보기 (Space 키): 번역 완료 후 Space를 누르면 번역 패치가 숨겨져 아래 실제 화면과 즉시 비교할 수 있습니다.")
 
                 HStack(spacing: 12) {
-                    Button("화면 번역 캡처 시작") {
+                    Button("화면 번역") {
                         MailWindowCoordinator.shared.startCaptureModeFromWorkbench()
                     }
                     Button("브라우저 번역 보기") {
@@ -147,7 +147,7 @@ public struct HTTGuideView: View {
                 Text("• Mail 상단 번역 버튼: Mail 창 상단 도구 막대에 번역 버튼을 연동하여 편리하게 이용할 수 있습니다 (앱 설정에서 켜기/끄기).")
 
                 HStack(spacing: 12) {
-                    Button("Mail에서 선택한 메일 번역") {
+                    Button("메일 번역") {
                         AppModel.shared.translateSelectedMail()
                     }
                     Button("메일·이미지 번역 보기") {

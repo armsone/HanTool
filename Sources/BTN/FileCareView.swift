@@ -20,6 +20,7 @@ struct FileCareView: View {
     @State private var showAllCaches = false
     @State private var showAllLeftovers = false
     @State private var showAllFolders = false
+    @State private var isSkippedDetailsExpanded = false
 
     private let defaultLimit = 5
 
@@ -31,7 +32,6 @@ struct FileCareView: View {
         GroupBox("저장 공간 점검") {
             VStack(alignment: .leading, spacing: 12) {
                 primaryActionSection
-                autoCareRow
                 scopeRow
 
                 if controller.isScanning {
@@ -115,27 +115,6 @@ struct FileCareView: View {
         }
     }
 
-    private var autoCareRow: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 12) {
-                Toggle("자동 관리", isOn: $controller.isAutoScanEnabled)
-                    .toggleStyle(.switch)
-                    .disabled(!isManagementAllowed)
-                    .accessibilityLabel("자동 관리")
-                Spacer()
-                if let last = controller.lastRunAt {
-                    Text("최근: \(last.formatted(date: .abbreviated, time: .shortened))")
-                        .font(.caption)
-                        .foregroundStyle(HTTStyle(.muted))
-                }
-            }
-            Text("6시간마다 자동으로 저장 공간을 점검합니다. 파일은 자동으로 삭제하지 않습니다.")
-                .font(.caption)
-                .foregroundStyle(HTTStyle(.muted))
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
     private var scopeRow: some View {
         Text("점검 범위: \(controller.rootURL.lastPathComponent) 폴더 · 앱 저장 공간")
             .font(.caption)
@@ -147,10 +126,7 @@ struct FileCareView: View {
     private func reportSummarySection(_ report: FileCareReport) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             if report.partial {
-                Text("일부 폴더에 접근할 수 없어 \(report.skippedCount)개 항목을 건너뛰었습니다.")
-                    .font(.caption)
-                    .foregroundStyle(HTTStyle(.warn))
-                    .fixedSize(horizontal: false, vertical: true)
+                skippedWarningSection(report)
             }
 
             topFindingBanner(report)
@@ -265,6 +241,82 @@ struct FileCareView: View {
                     .padding(.top, 4)
                 }
                 .accessibilityLabel("삭제된 앱 잔여물 추정 \(report.leftoverCandidates.count)개")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func skippedWarningSection(_ report: FileCareReport) -> some View {
+        let accessDeniedCount = report.skippedCount(for: .accessDenied)
+        let vanishedCount = report.skippedCount(for: .vanished)
+        let otherCount = report.skippedCount(for: .other)
+        VStack(alignment: .leading, spacing: 6) {
+            if accessDeniedCount > 0 {
+                Text("접근 권한이 없어 \(accessDeniedCount)개 경로를 건너뛰었습니다(전체 건너뜀 \(report.skippedCount)개).")
+                    .font(.caption)
+                    .foregroundStyle(HTTStyle(.warn))
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
+                    Button("폴더 다시 선택") {
+                        controller.chooseRootFolder()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button("다시 점검") {
+                        controller.runScanNow()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(controller.isScanning)
+
+                    Button("파일 및 폴더 설정") {
+                        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders") {
+                            NSWorkspace.shared.open(url)
+                        }
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption)
+
+                    if report.skippedEntries.contains(where: { $0.reason == .accessDenied && $0.path.contains("/Library/") }) {
+                        Button("전체 디스크 접근 권한") {
+                            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                    }
+                }
+            } else {
+                let notes = [
+                    vanishedCount > 0 ? "사라진 파일 \(vanishedCount)개" : nil,
+                    otherCount > 0 ? "기타 \(otherCount)개" : nil
+                ].compactMap { $0 }
+                let detailNote = notes.isEmpty ? "" : " (" + notes.joined(separator: " · ") + ")"
+                Text("일부 항목(\(report.skippedCount)개)을 건너뛰었습니다\(detailNote).")
+                    .font(.caption)
+                    .foregroundStyle(HTTStyle(.warn))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if !report.skippedEntries.isEmpty {
+                let sampleNote = report.skippedCount > report.skippedEntries.count
+                    ? " (표시 \(report.skippedEntries.count)개 / 전체 \(report.skippedCount)개)"
+                    : " (\(report.skippedEntries.count)개)"
+                DisclosureGroup("건너뛴 경로 상세\(sampleNote)", isExpanded: $isSkippedDetailsExpanded) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(report.skippedEntries) { entry in
+                            let detailSuffix = entry.detail.map { " — \($0)" } ?? ""
+                            Text("• [\(entry.reason.koreanLabel)] \(entry.path)\(detailSuffix)")
+                                .font(.caption2)
+                                .foregroundStyle(HTTStyle(.muted))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .padding(.top, 2)
+                }
+                .font(.caption)
             }
         }
     }

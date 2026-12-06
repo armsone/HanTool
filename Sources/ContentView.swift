@@ -218,7 +218,7 @@ internal struct HostedTranslationToolbarButton: View {
                     Button {
                         model.translateSelectedMail()
                     } label: {
-                        Label("선택한 메일 번역", systemImage: "envelope.badge")
+                        Label("메일 번역", systemImage: "envelope.badge")
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)

@@ -18,7 +18,6 @@ public struct BTNSettingsView: View {
     public var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                statusHeaderBox
                 statusCalloutBox
                 togglesBox
                 actionsRow

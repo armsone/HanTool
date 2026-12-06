@@ -1026,6 +1026,8 @@ final class RecordingDraftProject: ObservableObject {
     private var isInitialized = false
     private var editRevision: Int = 0
     private var activeExportTask: Task<Void, Never>?
+    private var activeExportID: UUID?
+    private var activeExportStagingDirectoryURL: URL?
 
     init(
         originalURL: URL,
@@ -1167,9 +1169,20 @@ final class RecordingDraftProject: ObservableObject {
             return
         }
 
+        let exportID = UUID()
+        let stagingDirectoryURL = targetURL.deletingLastPathComponent()
+            .appendingPathComponent(".hantool-export-\(exportID.uuidString)", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: stagingDirectoryURL, withIntermediateDirectories: false)
+        } catch {
+            errorMessage = "영상 내보내기 임시 폴더 생성 실패(\(error.localizedDescription)). 초안 상태는 유지됩니다."
+            return
+        }
+
         let config = HanRecordingExportConfig(
             sourceURL: originalURL,
             destinationURL: targetURL,
+            stagingDirectoryURL: stagingDirectoryURL,
             zoomRanges: zoomRanges,
             autoZoomEnabled: autoZoomEnabled,
             easeDuration: easeDuration,
@@ -1184,16 +1197,23 @@ final class RecordingDraftProject: ObservableObject {
         errorMessage = nil
         statusMessage = "확대·배경·주석을 적용해 영상을 렌더링하는 중입니다..."
         let startRevision = editRevision
+        activeExportID = exportID
+        activeExportStagingDirectoryURL = stagingDirectoryURL
 
         activeExportTask = Task { [weak self] in
             do {
                 try await HanRecordingMovieExporter.export(config: config) { progress in
                     Task { @MainActor [weak self] in
-                        self?.exportProgress = progress
+                        guard let self, self.activeExportID == exportID else { return }
+                        self.exportProgress = progress
                     }
                 }
                 await MainActor.run {
-                    guard let self else { return }
+                    try? FileManager.default.removeItem(at: stagingDirectoryURL)
+                    guard let self, self.activeExportID == exportID else { return }
+                    self.activeExportTask = nil
+                    self.activeExportID = nil
+                    self.activeExportStagingDirectoryURL = nil
                     self.isExporting = false
                     self.exportProgress = 1.0
                     self.hasExportedMovie = true
@@ -1203,14 +1223,22 @@ final class RecordingDraftProject: ObservableObject {
                 }
             } catch is CancellationError {
                 await MainActor.run {
-                    guard let self else { return }
+                    try? FileManager.default.removeItem(at: stagingDirectoryURL)
+                    guard let self, self.activeExportID == exportID else { return }
+                    self.activeExportTask = nil
+                    self.activeExportID = nil
+                    self.activeExportStagingDirectoryURL = nil
                     self.isExporting = false
                     self.exportProgress = 0
                     self.statusMessage = "내보내기를 중단했습니다. 초안 편집 상태는 그대로 유지됩니다."
                 }
             } catch {
                 await MainActor.run {
-                    guard let self else { return }
+                    try? FileManager.default.removeItem(at: stagingDirectoryURL)
+                    guard let self, self.activeExportID == exportID else { return }
+                    self.activeExportTask = nil
+                    self.activeExportID = nil
+                    self.activeExportStagingDirectoryURL = nil
                     self.isExporting = false
                     self.exportProgress = 0
                     self.errorMessage = "영상 내보내기 실패(\(error.localizedDescription)). 초안 상태는 유지됩니다."
@@ -1222,6 +1250,14 @@ final class RecordingDraftProject: ObservableObject {
     func cancelExport() {
         activeExportTask?.cancel()
         activeExportTask = nil
+        activeExportID = nil
+        if let stagingDir = activeExportStagingDirectoryURL {
+            activeExportStagingDirectoryURL = nil
+            try? FileManager.default.removeItem(at: stagingDir)
+        }
+        isExporting = false
+        exportProgress = 0
+        statusMessage = "내보내기를 중단했습니다. 초안 편집 상태는 그대로 유지됩니다."
     }
 
     private func updateAutoRangesScale() {
@@ -1250,6 +1286,7 @@ final class RecordingDraftProject: ObservableObject {
 struct HanRecordingExportConfig: Sendable {
     let sourceURL: URL
     let destinationURL: URL
+    let stagingDirectoryURL: URL
     let zoomRanges: [RecordingZoomRange]
     let autoZoomEnabled: Bool
     let easeDuration: TimeInterval
@@ -1288,10 +1325,10 @@ enum HanRecordingMovieExporter {
         let tempExt = isMOV ? "mov" : "mp4"
         let outputFileType: AVFileType = isMOV ? .mov : .mp4
 
-        let tempExportURL = config.destinationURL.deletingLastPathComponent()
-            .appendingPathComponent(".hantool-export-\(UUID().uuidString).\(tempExt)")
+        let tempExportURL = config.stagingDirectoryURL
+            .appendingPathComponent("export.\(tempExt)")
         defer {
-            try? FileManager.default.removeItem(at: tempExportURL)
+            try? FileManager.default.removeItem(at: config.stagingDirectoryURL)
         }
 
         let reader = try AVAssetReader(asset: asset)
@@ -1473,7 +1510,10 @@ enum HanRecordingMovieExporter {
             ])
         }
 
-        try atomicallyInstallFile(from: tempExportURL, to: config.destinationURL)
+        try await MainActor.run {
+            try Task.checkCancellation()
+            try atomicallyInstallFile(from: tempExportURL, to: config.destinationURL)
+        }
         onProgress(1.0)
     }
 

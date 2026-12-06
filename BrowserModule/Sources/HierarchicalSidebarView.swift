@@ -11,9 +11,6 @@ struct HierarchicalSidebarView: View {
     var onToggleSidebar: (() -> Void)?
     @ObservedObject private var workspace: SAWWorkspace
     @Environment(\.bkPalette) private var palette
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @ObservedObject private var audioController = PageAudioController.shared
-    @ObservedObject private var bookmarkAppearance = BookmarkAppearanceManager.shared
     @ObservedObject private var torrentSession = TorrentPeerDownloadSession.shared
 
     #if HTT_HOST
@@ -28,13 +25,11 @@ struct HierarchicalSidebarView: View {
     #endif
 
     private static let persistedExpandedKey = "HierarchicalSidebarView.expandedDestinations"
-    private static let defaultExpandedDestinations: Set<MainNavDestination> = [
-        .browser,
-        .downloads,
-        .planner,
-        .translation,
-        .inputHelper
-    ]
+    /// 처음에는 하위 메뉴를 모두 접어 둔다.
+    private static let defaultExpandedDestinations: Set<MainNavDestination> = []
+    /// 접힘/펼침 기본값을 바꾼 버전. 이 값보다 낮으면 이전 '전체 펼침' 저장값을 한 번 접는다.
+    private static let expandedMigrationKey = "HierarchicalSidebarView.expandedMigrationVersion"
+    private static let currentExpandedMigrationVersion = 1
 
     private static func destinationToID(_ dest: MainNavDestination) -> String {
         switch dest {
@@ -47,6 +42,9 @@ struct HierarchicalSidebarView: View {
         case .usbDrives: return "usbDrives"
         case .server: return "server"
         case .clipboardHistory: return "clipboardHistory"
+        case .capture: return "capture"
+        case .dictation: return "dictation"
+        case .appSettings: return "appSettings"
         case .settings: return "settings"
         case .help: return "help"
         }
@@ -63,6 +61,9 @@ struct HierarchicalSidebarView: View {
         case "usbDrives": return .usbDrives
         case "server": return .server
         case "clipboardHistory": return .clipboardHistory
+        case "capture": return .capture
+        case "dictation": return .dictation
+        case "appSettings": return .appSettings
         case "settings": return .settings
         case "help": return .help
         default: return nil
@@ -88,7 +89,19 @@ struct HierarchicalSidebarView: View {
     }
 
     @AppStorage(persistedExpandedKey) private var persistedExpandedRaw: String?
+    @AppStorage(expandedMigrationKey) private var expandedMigrationVersion: Int = 0
     @State private var expandedDestinations: Set<MainNavDestination> = []
+    /// '프로젝트 목록' 줄로 플래너 전체를 연 상태. 프로젝트 줄과 동시에 강조되지 않게 한다.
+    @State private var plannerListActive = false
+
+    #if HTT_HOST
+    private static let persistedExpandedCommandSectionsKey = "HierarchicalSidebarView.expandedCommandSections"
+    private static let defaultExpandedCommandSections: Set<String> = []
+    /// 이전 버전의 '전체 펼침'이 포함하던 기본 섹션 id (마이그레이션 판별용).
+    private static let legacyExpandedCommandSectionIDs: Set<String> = ["tools", "app"]
+    @AppStorage(persistedExpandedCommandSectionsKey) private var persistedExpandedCommandSectionsRaw: String?
+    @State private var expandedCommandSections: Set<String> = []
+    #endif
 
     private static let topDestinations: [MainNavDestination] = [
         .browser,
@@ -97,9 +110,7 @@ struct HierarchicalSidebarView: View {
         .translation,
         .inputHelper,
         .macManagement,
-        .usbDrives,
-        .server,
-        .clipboardHistory
+        .server
     ]
 
     private static let bottomDestinations: [MainNavDestination] = [
@@ -110,14 +121,6 @@ struct HierarchicalSidebarView: View {
 
     private var activeQueueCount: Int {
         appModel.jobs.filter { !$0.state.isTerminal || $0.state == .interrupted || $0.state == .selectionChanged }.count
-    }
-
-    private var isNativeDownloadLive: Bool {
-        appModel.jobs.contains { $0.state.isActive }
-    }
-
-    private var isTorrentLive: Bool {
-        torrentSession.tasks.contains { $0.state == .running }
     }
 
     private var nativeDownloadProgress: SidebarProgressState {
@@ -142,10 +145,6 @@ struct HierarchicalSidebarView: View {
             guard let sess = workspace.existingSession(for: proj.id) else { return false }
             return sess.runStatus == "running" || sess.runStatus == "userControl"
         }
-    }
-
-    private var isDownloadsAggregateLive: Bool {
-        isNativeDownloadLive || isTorrentLive
     }
 
     init(
@@ -213,11 +212,24 @@ struct HierarchicalSidebarView: View {
         .contentShape(Rectangle())
         .urlDropTarget(appModel: appModel)
         .onAppear {
+            migrateLegacyExpandedStateIfNeeded()
             restoreExpandedDestinationsIfNeeded()
+            #if HTT_HOST
+            restoreExpandedCommandSectionsIfNeeded()
+            hostExport.refreshHostCommands()
+            #endif
         }
         .onChange(of: persistedExpandedRaw) { _ in
             restoreExpandedDestinationsIfNeeded()
         }
+        #if HTT_HOST
+        .onChange(of: persistedExpandedCommandSectionsRaw) { _ in
+            restoreExpandedCommandSectionsIfNeeded()
+        }
+        .onChange(of: hostExport.hostedToolID) { _ in
+            revealHostSectionIfNeeded()
+        }
+        #endif
         .onChange(of: navModel.destination) { newDest in
             revealParentIfNeeded(newDest)
             revealSettingsOwnerParentIfNeeded()
@@ -260,18 +272,19 @@ struct HierarchicalSidebarView: View {
     private var fullTreeBody: some View {
         VStack(spacing: 0) {
             ScrollView(.vertical, showsIndicators: !isCompact) {
-                VStack(spacing: 3) {
+                VStack(spacing: SidebarMetrics.rowSpacing) {
                     ForEach(Self.topDestinations) { dest in
                         if dest == .browser { loungeNode }
                         destinationNode(dest)
                     }
-                    gestureNode
+                    #if HTT_HOST
+                    hostCommandSectionsView
+                    #endif
                 }
                 .padding(.top, 10)
                 .padding(.horizontal, 8)
             }
 
-            SidebarUsageSection(isCompact: isCompact)
             helpFooter
         }
         .frame(minWidth: contentWidth ?? 200, maxWidth: contentWidth ?? 260, alignment: .leading)
@@ -306,41 +319,9 @@ struct HierarchicalSidebarView: View {
         }
     }
 
-    @ViewBuilder
-    private func tabIconView(tab: LoginBrowserModel, size: CGFloat = 11) -> some View {
-        let urlString = tab.currentURL?.absoluteString ?? ""
-        Group {
-            if tab.isShowingHome {
-                Image(systemName: "house")
-                    .font(.system(size: size))
-                    .foregroundColor(navModel.destination == .browser && tab.tabID == appModel.selectedTabID ? palette.accentColor : palette.mutedColor)
-            } else if !urlString.isEmpty, let favicon = bookmarkAppearance.appearance(for: urlString)?.favicon {
-                Image(nsImage: favicon)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: size + 2, height: size + 2)
-                    .clipShape(RoundedRectangle(cornerRadius: 2))
-            } else {
-                Image(systemName: "globe")
-                    .font(.system(size: size))
-                    .foregroundColor(navModel.destination == .browser && tab.tabID == appModel.selectedTabID ? palette.accentColor : palette.mutedColor)
-            }
-        }
-        .onAppear {
-            if !tab.isShowingHome && !urlString.isEmpty {
-                bookmarkAppearance.loadIfNeeded(for: urlString)
-            }
-        }
-        .task(id: urlString) {
-            if !tab.isShowingHome && !urlString.isEmpty {
-                bookmarkAppearance.loadIfNeeded(for: urlString)
-            }
-        }
-    }
-
     private func isExpandable(_ dest: MainNavDestination) -> Bool {
         switch dest {
-        case .browser, .downloads, .planner, .translation, .inputHelper:
+        case .browser, .downloads, .planner, .translation, .inputHelper, .macManagement:
             return true
         default:
             return false
@@ -352,14 +333,28 @@ struct HierarchicalSidebarView: View {
     }
 
     private var allExpanded: Bool {
-        expandableDestinations.isSubset(of: expandedDestinations)
+        let destinationsExpanded = expandableDestinations.isSubset(of: expandedDestinations)
+        #if HTT_HOST
+        return destinationsExpanded && expandableCommandSectionIDs.isSubset(of: expandedCommandSections)
+        #else
+        return destinationsExpanded
+        #endif
     }
 
     private func toggleAllExpanded() {
         if allExpanded {
             expandedDestinations.subtract(expandableDestinations)
+            #if HTT_HOST
+            expandedCommandSections.removeAll()
+            persistCommandSectionPreference()
+            #endif
         } else {
             expandedDestinations.formUnion(expandableDestinations)
+            #if HTT_HOST
+            expandedCommandSections.formUnion(expandableCommandSectionIDs)
+            persistCommandSectionPreference()
+            hostExport.refreshHostCommands()
+            #endif
         }
         persistExplicitUserPreference()
     }
@@ -373,6 +368,44 @@ struct HierarchicalSidebarView: View {
         persistExplicitUserPreference()
     }
 
+    /// 제목 클릭: 그룹을 펼친 채로 두고(이미 펼쳤어도 접지 않음) 첫 하위 메뉴 동작을 그대로 실행. 다른 그룹은 건드리지 않는다.
+    private func openGroupFirstChild(_ dest: MainNavDestination) {
+        if !expandedDestinations.contains(dest) {
+            expandedDestinations.insert(dest)
+            persistExplicitUserPreference()
+        }
+        switch dest {
+        case .browser: selectBrowserWebFirst()
+        case .downloads: selectDownloadsQueueFirst()
+        case .planner: selectPlannerListFirst()
+        case .translation: navModel.selectTranslationChild("mail", selectTool: selectTool)
+        case .inputHelper: navModel.selectInputChild("input.appLanguage", selectTool: selectTool)
+        case .macManagement: selectMacHomeFirst()
+        default: break
+        }
+    }
+
+    private func selectBrowserWebFirst() {
+        navModel.navigateTo(destination: .browser, appModel: appModel,
+                            selectTool: selectTool, clearTool: clearHostedTool)
+        appModel.presentWebBrowsing()
+    }
+
+    private func selectDownloadsQueueFirst() {
+        navModel.selectDownloadTab(.queue, appModel: appModel, clearTool: clearHostedTool)
+    }
+
+    private func selectPlannerListFirst() {
+        plannerListActive = true
+        navModel.navigateTo(destination: .planner, appModel: appModel,
+                            selectTool: selectTool, clearTool: clearHostedTool)
+    }
+
+    private func selectMacHomeFirst() {
+        navModel.navigateTo(destination: .macManagement, appModel: appModel,
+                            selectTool: selectTool, clearTool: clearHostedTool)
+    }
+
     private func persistExplicitUserPreference() {
         persistedExpandedRaw = Self.encodeExpandedDestinations(expandedDestinations)
     }
@@ -381,15 +414,40 @@ struct HierarchicalSidebarView: View {
         expandedDestinations = Self.decodeExpandedDestinations(from: persistedExpandedRaw)
     }
 
+    /// 이전 업데이트가 저장한 '전체 펼침' 상태만 한 번 접는다. 사용자가 개별로 접거나 펼친 값은 그대로 둔다.
+    private func migrateLegacyExpandedStateIfNeeded() {
+        guard expandedMigrationVersion < Self.currentExpandedMigrationVersion else { return }
+        if let raw = persistedExpandedRaw,
+           Self.decodeExpandedDestinations(from: raw).isSuperset(of: expandableDestinations) {
+            persistedExpandedRaw = ""
+        }
+        #if HTT_HOST
+        if let raw = persistedExpandedCommandSectionsRaw,
+           Set(raw.split(separator: ",").map(String.init)).isSuperset(of: Self.legacyExpandedCommandSectionIDs) {
+            persistedExpandedCommandSectionsRaw = ""
+        }
+        #endif
+        expandedMigrationVersion = Self.currentExpandedMigrationVersion
+    }
+
+    /// 하위 줄로 옮긴 목적지의 부모 줄. 부모가 없으면 자기 자신.
+    private func parentDestination(of dest: MainNavDestination) -> MainNavDestination {
+        switch dest {
+        case .usbDrives: return .macManagement
+        case .dictation, .clipboardHistory: return .inputHelper
+        default: return dest
+        }
+    }
+
     private func revealParentIfNeeded(_ dest: MainNavDestination) {
-        if isExpandable(dest) && !expandedDestinations.contains(dest) {
-            expandedDestinations.insert(dest)
+        let parent = parentDestination(of: dest)
+        if isExpandable(parent) && !expandedDestinations.contains(parent) {
+            expandedDestinations.insert(parent)
         }
     }
 
     private func revealSettingsOwnerParentIfNeeded() {
-        if navModel.destination == .settings, let owner = navModel.settingsOwner,
-           !(owner == .browser && navModel.browserSettingsPane == .gestures) {
+        if navModel.destination == .settings, let owner = navModel.settingsOwner {
             let parentDest = owner.correspondingDestination
             if isExpandable(parentDest) && !expandedDestinations.contains(parentDest) {
                 expandedDestinations.insert(parentDest)
@@ -444,62 +502,18 @@ struct HierarchicalSidebarView: View {
         }
     }
 
-    private var isGesturesShown: Bool {
-        isBrowserPaneSelected(.gestures) && hostedToolID == nil
-    }
-
-    /// '제스쳐': 마우스 제스쳐와 단축키를 모은 한 화면.
-    private var gestureNode: some View {
-        let isSelected = isGesturesShown
-        return HStack(spacing: 4) {
-            Spacer()
-                .frame(width: 16)
-            Button {
-                openBrowserPane(.gestures)
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "hand.draw")
-                        .font(.system(size: 14))
-                        .frame(width: 18, height: 18, alignment: .center)
-                        .foregroundColor(isSelected ? palette.accentColor : palette.textColor)
-                    Text("제스쳐")
-                        .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
-                        .foregroundColor(isSelected ? palette.accentColor : palette.textColor)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .opacity(isCompact ? 0 : 1)
-                    Spacer()
-                }
-                .padding(.vertical, 5)
-                .padding(.trailing, 8)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help("제스쳐: 마우스 제스쳐와 단축키")
-            .accessibilityLabel("제스쳐")
-            .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
-        }
-        .padding(.leading, 4)
-        .background(
-            RoundedRectangle(cornerRadius: 7)
-                .fill(isSelected ? palette.accentSoftColor : Color.clear)
-        )
-        .sidebarRowHover(isSelected: isSelected, cornerRadius: 7)
-    }
-
     @ViewBuilder
     private func destinationNode(_ dest: MainNavDestination) -> some View {
         let hasChildren = isExpandable(dest)
         let isExpanded = hasChildren && expandedDestinations.contains(dest)
-        let isDestDirectSelected = (navModel.destination == dest)
-        // '제스쳐' 화면은 자기 줄이 선택된다.
+        let isDestDirectSelected = (parentDestination(of: navModel.destination) == dest)
         let isSettingsOwnerSelected = (navModel.destination == .settings && navModel.settingsOwner?.correspondingDestination == dest)
-            && !(dest == .browser && navModel.browserSettingsPane == .gestures)
         // 라운지가 보이는 동안에는 '브라우저' 대신 '라운지' 줄이 선택된다.
-        let isDestSelected = (isDestDirectSelected || isSettingsOwnerSelected) && !(dest == .browser && isLoungeShown)
+        // 펼침 부모는 자식 줄이 현재 위치를 표시하므로 절대 선택 강조를 갖지 않는다(실제 선택은 leaf 하나).
+        let isDestSelected = !hasChildren && (isDestDirectSelected || isSettingsOwnerSelected)
         // 다운로드를 펼치면 하위 줄이 진행률을 보여 주므로 상위 줄에는 표시하지 않는다.
-        let parentProgress: SidebarProgressState = dest == .downloads
-            ? (isExpanded ? .idle : downloadsAggregateProgress)
-            : (dest == .planner ? plannerProgress : .idle)
+        // 진행률·개수는 오른쪽 기존 화면에만 보인다.
+        let parentProgress: SidebarProgressState = .idle
 
         VStack(spacing: 1) {
             HStack(spacing: 4) {
@@ -523,20 +537,16 @@ struct HierarchicalSidebarView: View {
                 }
 
                 Button {
-                    navModel.navigateTo(
-                        destination: dest,
-                        appModel: appModel,
-                        selectTool: selectTool,
-                        clearTool: clearHostedTool
-                    )
-                    // 라운지에서 '브라우저'를 고르면 보던 페이지로 돌아간다.
-                    if dest == .browser && appModel.isLoungePresented { appModel.setLoungePresented(false) }
-                    if hasChildren && !isExpanded {
-                        expandedDestinations.insert(dest)
-                        persistExplicitUserPreference()
-                    }
-                    if dest == .planner {
-                        revealParentIfNeeded(.planner)
+                    if hasChildren {
+                        // 펼침 부모 제목: 항상 펼친 상태로 보장하고 첫 하위 메뉴를 실제 클릭과 같은 경로로 선택한다. 접지 않는다.
+                        openGroupFirstChild(dest)
+                    } else {
+                        navModel.navigateTo(
+                            destination: dest,
+                            appModel: appModel,
+                            selectTool: selectTool,
+                            clearTool: clearHostedTool
+                        )
                     }
                 } label: {
                     let iconColor: Color = isDestSelected ? palette.accentColor : palette.textColor
@@ -554,26 +564,40 @@ struct HierarchicalSidebarView: View {
                             .opacity(isCompact ? 0 : 1)
 
                         Spacer()
-
-                        if dest == .downloads && activeQueueCount > 0 {
-                            Text("\(activeQueueCount)")
-                                .font(.caption.bold())
-                                .foregroundColor(palette.accentColor)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Capsule().fill(palette.accentSoftColor))
-                                .opacity(isCompact ? 0 : 1)
-                        }
                     }
                     .padding(.vertical, 5)
                     .padding(.trailing, 8)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(dest == .downloads && activeQueueCount > 0 ? "\(dest.rawValue) (\(activeQueueCount)개 진행 중)" : dest.rawValue)
-                .accessibilityLabel(dest == .downloads && activeQueueCount > 0 ? "\(dest.rawValue), 진행 중 \(activeQueueCount)개" : dest.rawValue)
-                .accessibilityValue(parentProgress.accessibilityDescription)
+                .help(dest.rawValue)
+                .accessibilityLabel(dest.rawValue)
+                .accessibilityValue(hasChildren ? (isExpanded ? "펼침" : "접힘") : parentProgress.accessibilityDescription)
                 .accessibilityAddTraits(isDestSelected ? [.isButton, .isSelected] : [.isButton])
+
+                if let gear = featureGearInfo(for: dest) {
+                    Button {
+                        gear.action()
+                    } label: {
+                        Image(systemName: "gearshape")
+                            .font(.system(size: 12))
+                            .foregroundColor(gear.isSelected ? palette.accentColor : palette.mutedColor)
+                            .frame(width: 24, height: 24)
+                            .background(
+                                RoundedRectangle(cornerRadius: 5)
+                                    .fill(gear.isSelected ? palette.accentSoftColor : Color.clear)
+                            )
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(gear.help)
+                    .accessibilityLabel(gear.axLabel)
+                    .accessibilityAddTraits(gear.isSelected ? [.isButton, .isSelected] : [.isButton])
+                    // 좁은 레일에서는 잘리는 영역이므로 숨기고 클릭을 가로채지 않는다.
+                    .opacity(isCompact ? 0 : 1)
+                    .allowsHitTesting(!isCompact)
+                    .accessibilityHidden(isCompact)
+                }
             }
             .padding(.leading, 4)
             .background(
@@ -589,7 +613,7 @@ struct HierarchicalSidebarView: View {
 
             if isExpanded {
                 destinationChildren(dest)
-                    .padding(.bottom, 2)
+                    .padding(.bottom, SidebarMetrics.groupBottomPadding)
             }
         }
     }
@@ -609,8 +633,6 @@ struct HierarchicalSidebarView: View {
             inputHelperChildren
         case .macManagement:
             macManagementChildren
-        case .server:
-            serverChildren
         default:
             EmptyView()
         }
@@ -619,8 +641,21 @@ struct HierarchicalSidebarView: View {
     @ViewBuilder
     private var browserChildren: some View {
         VStack(spacing: SidebarMetrics.childSpacing) {
-            browserPaneLeaf(.history, label: "히스토리", icon: "clock")
-            browserPaneLeaf(.general, label: "브라우저 및 주소창 설정", icon: "gearshape")
+            // 기존 부모 제목의 본문(열린 탭·브라우저 홈)으로 가는 유일한 길.
+            childLeafRow(
+                label: "웹 탐색",
+                icon: "safari",
+                isSelected: navModel.destination == .browser && !isLoungeShown,
+                help: "웹 탐색: 열린 탭 또는 브라우저 홈"
+            ) {
+                selectBrowserWebFirst()
+            }
+            childLeafRow(label: "방문 기록", icon: "clock", isSelected: isBrowserPaneSelected(.history)) {
+                openBrowserPane(.history)
+            }
+            childLeafRow(label: "제스쳐", icon: "hand.draw", isSelected: isBrowserPaneSelected(.gestures), help: "제스쳐: 마우스 제스쳐와 단축키") {
+                openBrowserPane(.gestures)
+            }
         }
     }
 
@@ -638,12 +673,15 @@ struct HierarchicalSidebarView: View {
         )
     }
 
-    /// One child screen under 브라우저 (주소창 · 검색 · 실행 · 브라우저 설정), same row style as the other child leaves.
-    private func browserPaneLeaf(_ pane: BrowserSettingsPane, label: String, icon: String) -> some View {
-        let isSelected = isBrowserPaneSelected(pane)
-        return Button {
-            openBrowserPane(pane)
-        } label: {
+    /// 하위 메뉴 한 줄(브라우저 화면, 번역·입력 도우미 기능, 기능 설정). 같은 들여쓰기·여백·선택 표시를 쓴다.
+    private func childLeafRow(
+        label: String,
+        icon: String,
+        isSelected: Bool,
+        help: String? = nil,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
             HStack(spacing: 6) {
                 Image(systemName: icon)
                     .font(.system(size: 11))
@@ -652,11 +690,11 @@ struct HierarchicalSidebarView: View {
                 Text(label)
                     .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
                     .foregroundColor(isSelected ? palette.accentColor : palette.textColor)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(1)
                     .opacity(isCompact ? 0 : 1)
                 Spacer()
             }
-            .padding(.leading, 26)
+            .padding(.leading, SidebarMetrics.childLeadingInset)
             .padding(.trailing, 8)
             .padding(.vertical, SidebarMetrics.childRowPadding)
             .contentShape(Rectangle())
@@ -667,7 +705,7 @@ struct HierarchicalSidebarView: View {
                 .fill(isSelected ? palette.accentSoftColor : Color.clear)
         )
         .sidebarRowHover(isSelected: isSelected, cornerRadius: 6)
-        .help(label)
+        .help(help ?? label)
         .accessibilityLabel(label)
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
     }
@@ -678,7 +716,7 @@ struct HierarchicalSidebarView: View {
             let isQueueSelected = (navModel.destination == .downloads && navModel.downloadTab == .queue)
             let queueIconColor: Color = isQueueSelected ? palette.accentColor : palette.mutedColor
             Button {
-                navModel.selectDownloadTab(.queue, appModel: appModel, clearTool: clearHostedTool)
+                selectDownloadsQueueFirst()
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "arrow.down.circle")
@@ -690,17 +728,8 @@ struct HierarchicalSidebarView: View {
                         .foregroundColor(isQueueSelected ? palette.accentColor : palette.textColor)
                         .opacity(isCompact ? 0 : 1)
                     Spacer()
-                    if activeQueueCount > 0 {
-                        Text("\(activeQueueCount)")
-                            .font(.caption2.bold())
-                            .foregroundColor(palette.accentColor)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Capsule().fill(palette.accentSoftColor))
-                            .opacity(isCompact ? 0 : 1)
-                    }
                 }
-                .padding(.leading, 26)
+                .padding(.leading, SidebarMetrics.childLeadingInset)
                 .padding(.trailing, 8)
                 .padding(.vertical, SidebarMetrics.childRowPadding)
                 .contentShape(Rectangle())
@@ -711,9 +740,7 @@ struct HierarchicalSidebarView: View {
                     .fill(isQueueSelected ? palette.accentSoftColor : Color.clear)
             )
             .sidebarRowHover(isSelected: isQueueSelected, cornerRadius: 6)
-            .sidebarRowProgress(nativeDownloadProgress, horizontalInset: 26, compact: isCompact)
-            .accessibilityLabel(activeQueueCount > 0 ? "진행 중, \(activeQueueCount)개" : "진행 중")
-            .accessibilityValue(nativeDownloadProgress.accessibilityDescription)
+            .accessibilityLabel("진행 중")
             .accessibilityAddTraits(isQueueSelected ? [.isButton, .isSelected] : [.isButton])
 
             let isTorrentSelected = (navModel.destination == .downloads && navModel.downloadTab == .torrent)
@@ -734,7 +761,7 @@ struct HierarchicalSidebarView: View {
                         .opacity(isCompact ? 0 : 1)
                     Spacer()
                 }
-                .padding(.leading, 26)
+                .padding(.leading, SidebarMetrics.childLeadingInset)
                 .padding(.trailing, 8)
                 .padding(.vertical, SidebarMetrics.childRowPadding)
                 .contentShape(Rectangle())
@@ -745,9 +772,7 @@ struct HierarchicalSidebarView: View {
                     .fill(isTorrentSelected ? palette.accentSoftColor : Color.clear)
             )
             .sidebarRowHover(isSelected: isTorrentSelected, cornerRadius: 6)
-            .sidebarRowProgress(torrentProgress, horizontalInset: 26, compact: isCompact)
             .accessibilityLabel("토렌트")
-            .accessibilityValue(torrentProgress.accessibilityDescription)
             .accessibilityAddTraits(isTorrentSelected ? [.isButton, .isSelected] : [.isButton])
 
             let isHistorySelected = (navModel.destination == .downloads && navModel.downloadTab == .history)
@@ -759,13 +784,13 @@ struct HierarchicalSidebarView: View {
                         .font(.system(size: 11))
                         .frame(width: 14, height: 14, alignment: .center)
                         .foregroundColor(isHistorySelected ? palette.accentColor : palette.mutedColor)
-                    Text("완료 기록")
+                    Text("완료")
                         .font(.system(size: 12, weight: isHistorySelected ? .semibold : .regular))
                         .foregroundColor(isHistorySelected ? palette.accentColor : palette.textColor)
                         .opacity(isCompact ? 0 : 1)
                     Spacer()
                 }
-                .padding(.leading, 26)
+                .padding(.leading, SidebarMetrics.childLeadingInset)
                 .padding(.trailing, 8)
                 .padding(.vertical, SidebarMetrics.childRowPadding)
                 .contentShape(Rectangle())
@@ -776,37 +801,29 @@ struct HierarchicalSidebarView: View {
                     .fill(isHistorySelected ? palette.accentSoftColor : Color.clear)
             )
             .sidebarRowHover(isSelected: isHistorySelected, cornerRadius: 6)
-            .accessibilityLabel("완료 기록")
+            .help("완료된 다운로드 기록")
+            .accessibilityLabel("완료 다운로드")
             .accessibilityAddTraits(isHistorySelected ? [.isButton, .isSelected] : [.isButton])
-
-            featureSettingsLeaf(for: .downloads, label: "다운로드 설정")
         }
     }
 
     @ViewBuilder
     private var plannerChildren: some View {
         let activeProjects = workspace.store.projects.filter { !$0.archived }
+        let isListSelected = navModel.destination == .planner && (plannerListActive || activeProjects.isEmpty)
         VStack(spacing: SidebarMetrics.childSpacing) {
-            if activeProjects.isEmpty {
-                Text("진행 중인 프로젝트가 없습니다.")
-                    .font(.system(size: 11))
-                    .foregroundColor(palette.mutedColor)
-                    .padding(.leading, 26)
-                    .padding(.trailing, 8)
-                    .padding(.vertical, SidebarMetrics.childRowPadding)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .opacity(isCompact ? 0 : 1)
-            } else {
-                ForEach(activeProjects) { proj in
-                    let isProjectSelected = (navModel.destination == .planner && proj.id == workspace.selectedProjectID)
-                    let isProjectLive: Bool = {
-                        guard let sess = workspace.existingSession(for: proj.id) else { return false }
-                        return sess.runStatus == "running" || sess.runStatus == "userControl"
-                    }()
+            // 기존 워크스페이스 전체 화면. 프로젝트가 없어도 항상 열 수 있다.
+            childLeafRow(label: "프로젝트 목록", icon: "list.bullet", isSelected: isListSelected) {
+                selectPlannerListFirst()
+            }
+            ForEach(activeProjects) { proj in
+                    let isProjectSelected = (navModel.destination == .planner && !plannerListActive && proj.id == workspace.selectedProjectID)
                     let projectIconColor: Color = isProjectSelected ? palette.accentColor : palette.mutedColor
-                    let projectProgress: SidebarProgressState = isProjectLive ? .indeterminate : .idle
+                    // 진행 표시는 오른쪽 플래너 화면에만 둔다. 왼쪽은 프로젝트 이동 줄만.
+                    let projectProgress: SidebarProgressState = .idle
 
                     Button {
+                        plannerListActive = false
                         workspace.selectProject(proj.id)
                         let targetSess = workspace.session(for: proj.id)
                         if targetSess.tabs.isEmpty {
@@ -831,7 +848,7 @@ struct HierarchicalSidebarView: View {
                                 .opacity(isCompact ? 0 : 1)
                             Spacer()
                         }
-                        .padding(.leading, 26)
+                        .padding(.leading, SidebarMetrics.childLeadingInset)
                         .padding(.trailing, 8)
                         .padding(.vertical, SidebarMetrics.childRowPadding)
                         .contentShape(Rectangle())
@@ -842,123 +859,214 @@ struct HierarchicalSidebarView: View {
                             .fill(isProjectSelected ? palette.accentSoftColor : Color.clear)
                     )
                     .sidebarRowHover(isSelected: isProjectSelected, cornerRadius: 6)
-                    .sidebarRowProgress(projectProgress, horizontalInset: 26, compact: isCompact)
+                    .sidebarRowProgress(projectProgress, horizontalInset: SidebarMetrics.childLeadingInset, compact: isCompact)
                     .help(proj.title)
                     .accessibilityLabel("프로젝트: \(proj.title)")
                     .accessibilityValue(projectProgress.accessibilityDescription)
                     .accessibilityAddTraits(isProjectSelected ? [.isButton, .isSelected] : [.isButton])
-                }
             }
-
-            featureSettingsLeaf(for: .planner, label: "플래너 설정")
+        }
+        .onChange(of: navModel.destination) { newValue in
+            if newValue != .planner { plannerListActive = false }
         }
     }
 
     @ViewBuilder
     private var translationChildren: some View {
-        let items: [(id: String, label: String, icon: String)] = [
-            ("mail", "메일 번역", "envelope"),
-            ("screen", "화면 번역", "viewfinder"),
-            ("browser", "번역 확장", "puzzlepiece.extension")
-        ]
         VStack(spacing: SidebarMetrics.childSpacing) {
-            ForEach(items, id: \.id) { item in
-                let isSelected = (navModel.destination == .translation && navModel.activeTranslationChild == item.id)
-                Button {
-                    navModel.selectTranslationChild(item.id, selectTool: selectTool)
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: item.icon)
-                            .font(.system(size: 11))
-                            .frame(width: 14, height: 14, alignment: .center)
-                            .foregroundColor(isSelected ? palette.accentColor : palette.mutedColor)
-                        Text(item.label)
-                            .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
-                            .foregroundColor(isSelected ? palette.accentColor : palette.textColor)
-                            .lineLimit(1)
-                            .opacity(isCompact ? 0 : 1)
-                        Spacer()
-                    }
-                    .padding(.leading, 26)
-                    .padding(.trailing, 8)
-                    .padding(.vertical, SidebarMetrics.childRowPadding)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .background(
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(isSelected ? palette.accentSoftColor : Color.clear)
-                )
-                .sidebarRowHover(isSelected: isSelected, cornerRadius: 6)
-                .help(item.label)
-                .accessibilityLabel(item.label)
-                .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
-            }
+            // 한 줄 목적지: 누르면 오른쪽 본문만 바뀐다. 실행·취소·원문보기·상태는 본문에서 한다.
+            translationLeaf(childID: "mail", label: "메일 번역", icon: "envelope")
+            translationLeaf(childID: "screen", label: "화면 번역", icon: "viewfinder")
+            translationLeaf(childID: "browser", label: "번역 확장", icon: "puzzlepiece.extension")
+        }
+    }
 
-            featureSettingsLeaf(for: .translation, label: "번역 설정")
+    private func translationLeaf(childID: String, label: String, icon: String) -> some View {
+        childLeafRow(
+            label: label,
+            icon: icon,
+            isSelected: navModel.destination == .translation && navModel.activeTranslationChild == childID
+        ) {
+            navModel.selectTranslationChild(childID, selectTool: selectTool)
         }
     }
 
     @ViewBuilder
     private var inputHelperChildren: some View {
         let items: [(id: String, label: String, icon: String)] = [
-            ("input.appLanguage", "앱별 언어 전환", "character.bubble"),
+            ("input.appLanguage", "앱별 언어", "character.bubble"),
             ("input.koreanTypo", "한글 오타 교정", "pencil.and.outline"),
             ("input.personalDictionary", "개인 사전", "book"),
             ("input.trackpad", "트랙패드 잠금", "hand.raised")
         ]
         VStack(spacing: SidebarMetrics.childSpacing) {
             ForEach(items, id: \.id) { item in
-                let isSelected = (navModel.destination == .inputHelper && navModel.activeInputChild == item.id)
-                Button {
+                childLeafRow(
+                    label: item.label,
+                    icon: item.icon,
+                    isSelected: navModel.destination == .inputHelper && navModel.activeInputChild == item.id
+                ) {
                     navModel.selectInputChild(item.id, selectTool: selectTool)
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: item.icon)
-                            .font(.system(size: 11))
-                            .frame(width: 14, height: 14, alignment: .center)
-                            .foregroundColor(isSelected ? palette.accentColor : palette.mutedColor)
-                        Text(item.label)
-                            .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
-                            .foregroundColor(isSelected ? palette.accentColor : palette.textColor)
-                            .lineLimit(1)
-                            .opacity(isCompact ? 0 : 1)
-                        Spacer()
-                    }
-                    .padding(.leading, 26)
-                    .padding(.trailing, 8)
-                    .padding(.vertical, SidebarMetrics.childRowPadding)
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .background(
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(isSelected ? palette.accentSoftColor : Color.clear)
-                )
-                .sidebarRowHover(isSelected: isSelected, cornerRadius: 6)
-                .help(item.label)
-                .accessibilityLabel(item.label)
-                .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
             }
 
-            featureSettingsLeaf(for: .inputHelper, label: "입력 도우미 설정")
+            #if HTT_HOST
+            destinationLeaf(.dictation, selected: isHostDestinationSelected(.dictation))
+            #endif
+            destinationLeaf(.clipboardHistory, selected: navModel.destination == .clipboardHistory, help: "클립보드: 입력 및 붙여넣기")
         }
     }
 
     @ViewBuilder
     private var macManagementChildren: some View {
-        EmptyView()
+        VStack(spacing: SidebarMetrics.childSpacing) {
+            childLeafRow(label: "관리 홈", icon: "house", isSelected: navModel.destination == .macManagement) {
+                selectMacHomeFirst()
+            }
+            destinationLeaf(.usbDrives, selected: navModel.destination == .usbDrives)
+        }
+    }
+
+    /// 오른쪽 목적지로만 이동하는 하위 한 줄.
+    private func destinationLeaf(_ dest: MainNavDestination, selected: Bool, help: String? = nil) -> some View {
+        childLeafRow(label: dest.rawValue, icon: dest.iconName, isSelected: selected, help: help) {
+            navModel.navigateTo(destination: dest, appModel: appModel,
+                                selectTool: selectTool, clearTool: clearHostedTool)
+        }
+    }
+
+    #if HTT_HOST
+    /// 번역 실행/상태/취소 섹션 id: 오른쪽 본문(화면 번역)이 같은 명령을 보여 주므로 사이드바 하단 목록에서는 제외한다.
+    private static let embeddedTranslationSectionID = "translationActions"
+    /// 펼침 버튼을 가진 호스트 섹션 id. 나머지 호스트 섹션은 한 줄 목적지다.
+    private static let groupedCommandSectionIDs: Set<String> = []
+
+    private var sidebarCommandSections: [HTDHostCommandSection] {
+        hostExport.hostCommandSections.filter { $0.id != Self.embeddedTranslationSectionID }
+    }
+
+    private var expandableCommandSectionIDs: Set<String> {
+        Set(sidebarCommandSections.map(\.id)).intersection(Self.groupedCommandSectionIDs)
     }
 
     @ViewBuilder
-    private var serverChildren: some View {
-        EmptyView()
+    private var hostCommandSectionsView: some View {
+        // 왼쪽은 이동 목적지만: 모두 펼침 없는 한 줄이다. 상태·설정·실행은 오른쪽 본문에서 한다.
+        hostDestinationRow(.capture, title: MainNavDestination.capture.rawValue, icon: MainNavDestination.capture.iconName)
+        hostDestinationRow(.appSettings, title: "권한·연결", icon: MainNavDestination.appSettings.iconName)
     }
 
+    private func toggleCommandSection(_ id: String) {
+        if expandedCommandSections.contains(id) {
+            expandedCommandSections.remove(id)
+        } else {
+            expandedCommandSections.insert(id)
+        }
+        persistCommandSectionPreference()
+    }
+
+    private func persistCommandSectionPreference() {
+        persistedExpandedCommandSectionsRaw = expandedCommandSections.sorted().joined(separator: ",")
+    }
+
+    private func restoreExpandedCommandSectionsIfNeeded() {
+        guard let raw = persistedExpandedCommandSectionsRaw else {
+            expandedCommandSections = Self.defaultExpandedCommandSections
+            return
+        }
+        expandedCommandSections = Set(raw.split(separator: ",").map(String.init))
+    }
+
+    /// 선택한 호스트 목적지의 부모 섹션을 자동으로 펼친다.
+    private func revealHostSectionIfNeeded() {
+        switch hostedToolID {
+        case "capture", "dictation":
+            if !expandedCommandSections.contains("tools") {
+                expandedCommandSections.insert("tools")
+                persistCommandSectionPreference()
+            }
+        default:
+            break
+        }
+    }
+
+    private func isHostDestinationSelected(_ dest: MainNavDestination) -> Bool {
+        navModel.destination == dest && hostedToolID == Self.hostToolID(for: dest)
+    }
+
+    private static func hostToolID(for dest: MainNavDestination) -> String {
+        switch dest {
+        case .capture: return "capture"
+        case .dictation: return "dictation"
+        default: return "appSettings"
+        }
+    }
+
+    /// 이동만 한다: 행을 눌러도 캡처·녹화·받아쓰기·종료 같은 동작은 실행하지 않고 오른쪽 본문만 바꾼다.
+    private func openHostDestination(_ dest: MainNavDestination) {
+        navModel.navigateTo(
+            destination: dest,
+            appModel: appModel,
+            selectTool: selectTool,
+            clearTool: clearHostedTool
+        )
+    }
+
+    /// 상위 줄과 같은 모양의 한 줄 목적지(펼침 버튼 없음).
     @ViewBuilder
-    private func featureSettingsLeaf(for owner: SettingsOwner, label: String) -> some View {
-        let isSettingsSelected = (navModel.destination == .settings && navModel.settingsOwner == owner)
-        Button {
+    private func hostDestinationRow(_ dest: MainNavDestination, title: String, icon: String) -> some View {
+        let isSelected = isHostDestinationSelected(dest)
+        HStack(spacing: 4) {
+            Spacer()
+                .frame(width: 16)
+            Button {
+                openHostDestination(dest)
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: icon)
+                        .font(.system(size: 14))
+                        .frame(width: 18, height: 18, alignment: .center)
+                        .foregroundColor(isSelected ? palette.accentColor : palette.textColor)
+                    Text(title)
+                        .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
+                        .foregroundColor(isSelected ? palette.accentColor : palette.textColor)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .opacity(isCompact ? 0 : 1)
+                    Spacer()
+                }
+                .padding(.vertical, 5)
+                .padding(.trailing, 8)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(title)
+            .accessibilityLabel(title)
+            .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
+        }
+        .padding(.leading, 4)
+        .background(
+            RoundedRectangle(cornerRadius: 7)
+                .fill(isSelected ? palette.accentSoftColor : Color.clear)
+        )
+        .sidebarRowHover(isSelected: isSelected, cornerRadius: 7)
+    }
+    #endif
+
+    /// 기능 제목 행의 독립 톱니 버튼 정보. 브라우저는 기존 일반 설정(openBrowserPane), 나머지는 기능별 설정 소유자로 이동한다.
+    private func featureGearInfo(for dest: MainNavDestination) -> (help: String, axLabel: String, isSelected: Bool, action: () -> Void)? {
+        let owner: SettingsOwner
+        let ax: String
+        switch dest {
+        case .browser:
+            return ("주소창·브라우저 설정", "브라우저 설정", isBrowserPaneSelected(.general), { openBrowserPane(.general) })
+        case .downloads: owner = .downloads; ax = "다운로드 설정"
+        case .planner: owner = .planner; ax = "플래너 설정"
+        case .translation: owner = .translation; ax = "번역 설정"
+        case .inputHelper: owner = .inputHelper; ax = "입력 도우미 설정"
+        case .macManagement: owner = .macManagement; ax = "Mac 관리 설정"
+        default: return nil
+        }
+        return (ax, ax, navModel.destination == .settings && navModel.settingsOwner == owner, {
             navModel.openFeatureSettings(
                 for: owner,
                 appModel: appModel,
@@ -966,33 +1074,7 @@ struct HierarchicalSidebarView: View {
                 selectTool: selectTool,
                 clearTool: clearHostedTool
             )
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "gearshape")
-                    .font(.system(size: 11))
-                    .frame(width: 14, height: 14, alignment: .center)
-                    .foregroundColor(isSettingsSelected ? palette.accentColor : palette.mutedColor)
-                Text(label)
-                    .font(.system(size: 12, weight: isSettingsSelected ? .semibold : .regular))
-                    .foregroundColor(isSettingsSelected ? palette.accentColor : palette.textColor)
-                    .lineLimit(1)
-                    .opacity(isCompact ? 0 : 1)
-                Spacer()
-            }
-            .padding(.leading, 26)
-            .padding(.trailing, 8)
-            .padding(.vertical, SidebarMetrics.childRowPadding)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .background(
-            RoundedRectangle(cornerRadius: 6)
-                .fill(isSettingsSelected ? palette.accentSoftColor : Color.clear)
-        )
-        .sidebarRowHover(isSelected: isSettingsSelected, cornerRadius: 6)
-        .help(label)
-        .accessibilityLabel(label)
-        .accessibilityAddTraits(isSettingsSelected ? [.isButton, .isSelected] : [.isButton])
+        })
     }
 }
 
@@ -1050,9 +1132,15 @@ enum SidebarMetrics {
     /// 상위 메뉴 아이콘 중심 x: 목록 여백 + 행 여백 4 + 펼침 버튼 16 + 간격 4 + 아이콘 칸 18의 절반
     static let menuIconColumnCenter: CGFloat = listInset + 4 + 16 + 4 + 9
     static let compactProgressWidth: CGFloat = 22
-    /// 하위 메뉴 줄 사이 간격과 줄의 위아래 여백(이전 값 2·4 의 70%). 상위 제목 줄에는 쓰지 않는다.
-    static let childSpacing: CGFloat = 1.4
-    static let childRowPadding: CGFloat = 2.8
+    /// 상위 메뉴 줄 사이 간격.
+    static let rowSpacing: CGFloat = 3
+    /// 펼쳐진 그룹 아래 호흡 여백: 다음 상위 메뉴와 떨어뜨린다.
+    static let groupBottomPadding: CGFloat = 5
+    /// 하위 메뉴 들여쓰기: 아이콘 중심이 상위 메뉴 아이콘 중심(menuIconColumnCenter)에 맞는다.
+    static let childLeadingInset: CGFloat = 26
+    /// 하위 메뉴 줄 사이 간격과 줄의 위아래 여백. 클릭·터치 높이를 약 23pt로 확보한다.
+    static let childSpacing: CGFloat = 1
+    static let childRowPadding: CGFloat = 2
 }
 
 // MARK: - Sidebar Row Progress Indicator

@@ -16,6 +16,9 @@ public enum SettingsSection: Hashable, CaseIterable, Identifiable {
     case serverStatus
     case serverStatusSettings
     case clipboardHistory
+    case capture
+    case dictation
+    case appSettings
     case help
     case general
 
@@ -33,6 +36,9 @@ public enum SettingsSection: Hashable, CaseIterable, Identifiable {
         case .cleanUSB: return "USB 드라이브"
         case .serverStatus, .serverStatusSettings: return "서버 현황"
         case .clipboardHistory: return "클립보드"
+        case .capture: return "캡처·녹화"
+        case .dictation: return "받아쓰기"
+        case .appSettings: return "앱 설정"
         case .help: return "사용 안내"
         case .general: return "브라우저 설정"
         }
@@ -49,6 +55,9 @@ public enum SettingsSection: Hashable, CaseIterable, Identifiable {
         case .macManagement, .cleanUSB, .serverStatus: return "device_files"
         case .macManagementSettings, .serverStatusSettings: return "settings"
         case .clipboardHistory: return "device_files"
+        case .capture: return "screen"
+        case .dictation: return "edit"
+        case .appSettings: return "settings"
         case .help: return "help"
         case .general: return "settings"
         }
@@ -355,6 +364,12 @@ public struct SettingsView: View {
             CCMBStatusView(initiallyExpandedOptions: true)
         case .clipboardHistory:
             ClipboardHistoryBrowserPane()
+        case .capture:
+            CaptureToolPane()
+        case .dictation:
+            DictationToolPane()
+        case .appSettings:
+            AppSettingsToolPane()
         case .help:
             HTTGuideView(settingsStore: store)
         case .general:
@@ -407,6 +422,11 @@ private struct MacManagementPane: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                 Spacer()
+                Text(integration.modeBadgeTitle)
+                    .font(.caption)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(.quaternary, in: Capsule())
             }
             .padding(.horizontal, 16)
             .frame(height: 44)
@@ -416,7 +436,7 @@ private struct MacManagementPane: View {
                 DetailView(model: integration.model)
             } else {
                 VStack(spacing: 0) {
-                    BTNSettingsView(integration: integration, onShowStatus: { store.section = .macManagement })
+                    BTNSettingsView(integration: integration)
                     Divider()
                     AISettingsView(scope: .macManagement)
                 }
@@ -453,16 +473,11 @@ private struct ScreenTranslationPane: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(8)
                 }
-                HStack {
-                    Button {
-                        MailWindowCoordinator.shared.startCaptureModeFromWorkbench()
-                    } label: {
-                        Label("캡처 모드 시작", systemImage: "viewfinder")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-                    Spacer()
-                }
+                // 실행·취소·원문보기·상태: 상단 상태 메뉴와 같은 명령(translationActions)을 그대로 쓴다.
+                // 명령이 아직 준비되지 않았으면 기존 시작 버튼만 보인다.
+                TranslationActionsCard(
+                    fallbackStart: { MailWindowCoordinator.shared.startCaptureModeFromWorkbench() }
+                )
             }
             .padding(24)
             .frame(maxWidth: .infinity, alignment: .leading)

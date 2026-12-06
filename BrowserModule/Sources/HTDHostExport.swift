@@ -14,7 +14,9 @@ public final class HTDHostExport: ObservableObject {
     let appearance: AppearanceStore
 
     @Published public private(set) var hostedToolID: String? = nil
+    @Published public private(set) var hostCommandSections: [HTDHostCommandSection] = []
 
+    public var hostCommandsProvider: (() -> [HTDHostCommandSection])? = nil
     public var onToolSelected: ((String) -> Void)? = nil
     public var onScreenCaptureRequested: (() -> Void)? = nil
     public var hostedTranslationControl: ((String) -> AnyView?)? = nil
@@ -404,6 +406,15 @@ public final class HTDHostExport: ObservableObject {
         self.hostedToolID = nil
     }
 
+    public func refreshHostCommands() {
+        guard let provider = hostCommandsProvider else { return }
+        hostCommandSections = provider()
+    }
+
+    public func applyHostCommandSections(_ sections: [HTDHostCommandSection]) {
+        hostCommandSections = sections
+    }
+
     /// 정상 종료 직전(탭 해제 전): 열려 있는 일반 탭을 다음 실행용으로 저장한다.
     public func saveBrowserSession() {
         appModel.saveBrowserSession()
@@ -445,5 +456,77 @@ private struct AppearanceThemingModifier: ViewModifier {
         content
             .environmentObject(appearance)
             .byungkiThemed(appearance.palette)
+    }
+}
+
+public struct HTDHostCommandItem: Identifiable {
+    public enum Kind {
+        case action
+        case info
+        case separator
+        case submenu([HTDHostCommandItem])
+    }
+
+    public let id: String
+    public let title: String
+    public let systemImage: String?
+    public let toolTip: String?
+    public let shortcutHint: String?
+    public let keyEquivalent: String
+    public let keyEquivalentModifierMask: NSEvent.ModifierFlags
+    public let isEnabled: Bool
+    public let isToggle: Bool
+    public let isChecked: Bool
+    public let isWarning: Bool
+    public let kind: Kind
+    public let perform: (() -> Void)?
+
+    public init(
+        id: String,
+        title: String,
+        systemImage: String? = nil,
+        toolTip: String? = nil,
+        shortcutHint: String? = nil,
+        keyEquivalent: String = "",
+        keyEquivalentModifierMask: NSEvent.ModifierFlags = [],
+        isEnabled: Bool = true,
+        isToggle: Bool = false,
+        isChecked: Bool = false,
+        isWarning: Bool = false,
+        kind: Kind = .action,
+        perform: (() -> Void)? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.systemImage = systemImage
+        self.toolTip = toolTip
+        self.shortcutHint = shortcutHint
+        self.keyEquivalent = keyEquivalent
+        self.keyEquivalentModifierMask = keyEquivalentModifierMask
+        self.isEnabled = isEnabled
+        self.isToggle = isToggle
+        self.isChecked = isChecked
+        self.isWarning = isWarning
+        self.kind = kind
+        self.perform = perform
+    }
+}
+
+public struct HTDHostCommandSection: Identifiable {
+    public let id: String
+    public let title: String
+    public let systemImage: String
+    public let items: [HTDHostCommandItem]
+
+    public init(
+        id: String,
+        title: String,
+        systemImage: String,
+        items: [HTDHostCommandItem]
+    ) {
+        self.id = id
+        self.title = title
+        self.systemImage = systemImage
+        self.items = items
     }
 }

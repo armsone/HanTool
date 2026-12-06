@@ -5,9 +5,9 @@ import Carbon.HIToolbox
 import CryptoKit
 
 /// 시스템 전체 오프라인 받아쓰기 컨트롤러.
-/// - 선택 기능(기본 꺼짐). 켜면 단독 🌐/Fn 키를 두 번 탭(누름·뗌 ×2)해 녹음을 시작하고, 다시 두 번 탭하면 끝내고 받아쓴다.
-/// - 인식은 앱 번들의 Contents/Helpers/whisper-cli 와 다국어 small 모델(ggml-small.bin) 하나만 사용한다. 온라인 인식 없음.
-/// - 모델은 켤 때 사용자 확인 후 한 번만 내려받고(SHA-256 검증), 이후에는 네트워크 없이 동작한다.
+/// - 선택 기능(기본 꺼짐). 켜면 단독 🌐/Fn 키를 두 번 탭(누름·뗌 ×2)해 녹음을 시작하고, 녹음 중 한 번 탭하면 바로 끝내고 받아쓴다. 녹음·변환 중 Esc 는 취소한다.
+/// - 인식은 앱 번들의 Contents/Helpers/whisper-cli 와, 사용자가 고른 다국어 모델 하나(HandyDictationModel: small / turbo-q5 / turbo-q8)만 사용한다. 온라인 인식 없음.
+/// - 모델은 사용자 확인 후 내려받고(크기·SHA-256 검증), 이후에는 네트워크 없이 동작한다. 설치·이어받기 파일의 총합은 1,000,000,000바이트를 넘지 않으므로 모델은 한 번에 하나만 저장한다.
 /// - 입력된 글자는 읽지 않는다. 키 이벤트는 제스처 무효화 용도로만 쓰고 characters 는 접근하지 않는다.
 /// - 모든 비동기 결과(권한 콜백·내려받기·변환·정리)는 고유 토큰(세대)에 묶여, 끄기/중지로 무효화된 뒤에는 아무 영향도 주지 못한다.
 @MainActor
@@ -16,16 +16,14 @@ final class HandyDictationController: NSObject {
 
     // MARK: - 상수
 
-    static let modelURL = URL(string: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin")!
-    static let modelFileName = "ggml-small.bin"
-    static let modelSHA256 = "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b"
-    /// 허용하는 최대 총 크기(바이트). 스트리밍 중 초과하면 즉시 중단하고 저장하지 않는다.
-    static let maxModelBytes: Int64 = 1_000_000_000
-    private static let approxModelMB = 488
+    private typealias Storage = HandyDictationModelStorage
 
     private let enabledKey = "HandyDictationEnabled"
-    private let verifiedKey = "HandyDictationModelVerified" // "크기:수정시각" 표식
+    private let modelKey = "HandyDictationModel"
+    private let languageKey = "HandyDictationLanguage"
+    private let pendingModelKey = "HandyDictationPendingModel" // 전환 중 이전 모델을 지운 뒤 아직 끝나지 않은 목표
     private let fnKeyCode: UInt16 = 63
+    private let escKeyCode: UInt16 = 53
     private let maxTapDuration: TimeInterval = 0.45
     private let maxTapInterval: TimeInterval = 0.45
     private let maxRecordingSeconds: TimeInterval = 300
@@ -33,7 +31,7 @@ final class HandyDictationController: NSObject {
     private let transcribeTimeout: TimeInterval = 180
 
     private static let globeHelp = """
-        한툴 받아쓰기는 🌐(Fn) 키를 두 번 탭해 시작·종료합니다. macOS가 같은 키에 동작을 걸어 두었다면 겹칠 수 있습니다.
+        한툴 받아쓰기는 🌐(Fn) 키를 두 번 탭해 시작하고, 녹음 중 한 번 탭하면 끝내고 받아씁니다. 녹음·변환 중 Esc를 누르면 입력 없이 취소합니다. macOS가 같은 키에 동작을 걸어 두었다면 겹칠 수 있습니다.
 
         • 시스템 설정 › 키보드 › '🌐 키를 눌러서'(이모지/입력 소스 전환/받아쓰기)를 '아무것도 안 함'으로 두면 가장 깔끔합니다.
         • 시스템 설정 › 키보드 › 받아쓰기 단축키가 '🌐 두 번 누르기'(또는 Fn 두 번)라면 다른 단축키로 바꾸거나 끄세요.
@@ -47,15 +45,25 @@ final class HandyDictationController: NSObject {
         case off
         case idle
         case downloading(percent: Int)
+        case needsModel // 켜 둔 상태인데 선택한 모델 파일이 없다(복구 필요)
         case recording
         case transcribing
     }
 
+    var onMenuStateChanged: (() -> Void)?
     private(set) var state: State = .off {
-        didSet { if state != oldValue { updateHUD() } }
+        didSet {
+            guard state != oldValue else { return }
+            updateHUD()
+            onMenuStateChanged?()
+        }
     }
     var isEnabled: Bool { UserDefaults.standard.bool(forKey: enabledKey) }
-    private(set) var lastTranscript: String?
+    private(set) var lastTranscript: String? {
+        didSet {
+            if (oldValue == nil) != (lastTranscript == nil) { onMenuStateChanged?() }
+        }
+    }
 
     private var started = false
     private var monitors: [Any] = []
@@ -85,7 +93,25 @@ final class HandyDictationController: NSObject {
     private var recordingStart: Date?
     private var recordingTimer: Timer?
 
-    private var downloader: ModelDownloader?
+    /// 모델 내려받기를 요청한 이유. enable 은 켜기 절차(setupToken)에 묶인다.
+    private enum Purpose {
+        case enable(setup: UInt64)
+        case select
+        case recover
+    }
+    private struct ActiveDownload {
+        let id: UInt64
+        let model: HandyDictationModel
+        let previous: HandyDictationModel
+        let purpose: Purpose
+        let downloader: ModelDownloader
+        var cancelled = false
+    }
+    /// 완료 콜백이 올 때까지 유지한다(취소해도 마찬가지). 그동안 새 모델 작업은 거절해 .part 경합을 막는다.
+    private var activeDownload: ActiveDownload? { didSet { onMenuStateChanged?() } }
+    /// 확인·삭제·내려받기를 포함한 모델 작업 하나의 토큰(0 = 없음)
+    private var modelRequestToken: UInt64 = 0 { didSet { if (oldValue == 0) != (modelRequestToken == 0) { onMenuStateChanged?() } } }
+    private var deletingOldModel = false
     private var hud: DictationHUD?
     private var hudHideWork: DispatchWorkItem?
 
@@ -97,11 +123,66 @@ final class HandyDictationController: NSObject {
 
     private func setEnabled(_ on: Bool) { UserDefaults.standard.set(on, forKey: enabledKey) }
 
+    // MARK: - 모델·언어 선택 (저장값)
+
+    private var savedModel: HandyDictationModel? {
+        UserDefaults.standard.string(forKey: modelKey).flatMap(HandyDictationModel.init(rawValue:))
+    }
+    /// 저장된 선택. 저장값이 없으면 새 설치는 Turbo Q5 이며, 기존 설치는 start() 에서 검증된 파일에 맞춰 저장된다.
+    var selectedModel: HandyDictationModel { savedModel ?? .turboQ5 }
+    private var pendingModel: HandyDictationModel? {
+        UserDefaults.standard.string(forKey: pendingModelKey).flatMap(HandyDictationModel.init(rawValue:))
+    }
+    private lazy var defaultLanguage: HandyDictationLanguage = HandyDictationLanguage.systemDefault()
+    var selectedLanguage: HandyDictationLanguage {
+        UserDefaults.standard.string(forKey: languageKey).flatMap(HandyDictationLanguage.init(rawValue:)) ?? defaultLanguage
+    }
+
+    private func setSelected(_ model: HandyDictationModel) {
+        UserDefaults.standard.set(model.rawValue, forKey: modelKey)
+        UserDefaults.standard.removeObject(forKey: pendingModelKey)
+        onMenuStateChanged?()
+    }
+
+    /// 저장된 선택이 없을 때만: 검증된 Small 이 있으면 Small 유지, 아니면 검증된 Turbo 가 있으면 그것, 없으면 저장하지 않는다(새 설치 = Turbo Q5).
+    /// 파일을 내려받거나 옮기거나 지우지 않는다.
+    private func adoptExistingModelIfUnset() {
+        guard savedModel == nil else { return }
+        for m in [HandyDictationModel.small, .turboQ5, .turboQ8] where Storage.quickReady(m) {
+            UserDefaults.standard.set(m.rawValue, forKey: modelKey)
+            return
+        }
+    }
+
+    var canChangeModel: Bool {
+        switch state {
+        case .off, .idle, .needsModel: break
+        default: return false
+        }
+        return session == nil && setupToken == 0 && modelRequestToken == 0 && activeDownload == nil
+    }
+
+    func isModelInstalled(_ model: HandyDictationModel) -> Bool { Storage.looksInstalled(model) }
+
+    /// 지금 내려받는 중인 모델(없으면 nil). 오른쪽 본문의 진행 표시에 쓴다.
+    var downloadingModel: HandyDictationModel? { activeDownload?.model }
+
+    /// 마지막 알림(HUD와 같은 문구)과 오류 여부. 오른쪽 본문이 진행·오류를 보여 주는 데 쓴다.
+    private(set) var lastNotice: (message: String, isError: Bool, date: Date)?
+
+    func selectLanguage(_ language: HandyDictationLanguage) {
+        UserDefaults.standard.set(language.rawValue, forKey: languageKey)
+        onMenuStateChanged?()
+        flash("받아쓰기 언어: \(language.koreanName)", isError: false)
+    }
+
     // MARK: - 수명 주기
 
     func start() {
         guard !started else { return }
         started = true
+        Storage.removeStalePartials() // 이 프로세스에 진행 중인 내려받기가 없으므로 앱 이름 규칙의 .part 만 정리
+        adoptExistingModelIfUnset()
         guard isEnabled else { state = .off; return }
 
         // 시작 시점에 실제 권한·모델을 확인한다. 하나라도 빠지면 켜진 척하지 않고 끈 뒤 이유를 알린다.
@@ -112,8 +193,18 @@ final class HandyDictationController: NSObject {
         guard Self.accessibilityReady() else {
             fail("손쉬운 사용 권한이 없어 받아쓰기를 껐습니다. 시스템 설정에서 한툴을 허용한 뒤 메뉴에서 다시 켜 주세요."); return
         }
-        guard helperURL != nil, modelIsReady() else {
-            fail("음성 인식 모델/도우미를 찾지 못해 받아쓰기를 껐습니다. 메뉴에서 다시 켜 주세요."); return
+        guard helperURL != nil else {
+            fail("받아쓰기 도우미를 찾지 못해 받아쓰기를 껐습니다. 앱을 다시 설치해 주세요."); return
+        }
+        guard modelIsReady(selectedModel) else {
+            // 켜 둔 의도는 유지한 채 복구 경로를 안내한다(모델 전환이 중단된 경우 포함).
+            state = .needsModel
+            if let p = pendingModel {
+                flash("모델 전환(\(p.shortName))이 끝나지 않았습니다. 메뉴의 '받아쓰기 모델 복구'로 이어서 진행해 주세요.", isError: true)
+            } else {
+                flash("받아쓰기 모델(\(selectedModel.shortName))이 없습니다. 메뉴의 '받아쓰기 모델 복구'를 눌러 주세요.", isError: true)
+            }
+            return
         }
         installMonitors()
         state = .idle
@@ -128,7 +219,8 @@ final class HandyDictationController: NSObject {
 
     func stop() {
         setupToken = 0
-        downloader?.cancel(); downloader = nil
+        modelRequestToken = 0
+        activeDownload?.downloader.cancel(); activeDownload = nil
         cancelSession()
         removeMonitors()
         hud?.orderOut(nil)
@@ -138,13 +230,17 @@ final class HandyDictationController: NSObject {
 
     /// 메뉴에서 호출. 켜기는 권한·모델 준비를 포함하고, 끄기는 즉시 모든 감시와 진행 중 작업을 무효화한다.
     func toggleEnabled() {
-        var downloading = false
-        if case .downloading = state { downloading = true }
-        if setupToken != 0 || downloading {
+        if activeDownload != nil { cancelDownload(); return }
+        if deletingOldModel {
+            flash("이전 모델을 정리하는 중입니다. 잠시 후 다시 눌러 주세요.", isError: true); return
+        }
+        if setupToken != 0 || modelRequestToken != 0 {
+            let wasEnabling = setupToken != 0
             cancelSetup()
-            flash(downloading ? "모델 내려받기를 취소했습니다." : "받아쓰기 켜기를 취소했습니다.", isError: false)
+            flash(wasEnabling ? "받아쓰기 켜기를 취소했습니다." : "모델 작업을 취소했습니다.", isError: false)
             return
         }
+        if state == .needsModel { recoverModel(); return }
         if isEnabled {
             setEnabled(false)
             cancelSession()
@@ -156,24 +252,52 @@ final class HandyDictationController: NSObject {
         }
     }
 
+    /// 내려받기 이전 단계(권한 대기·검증·확인)를 취소한다. 켜기 절차였다면 꺼진 상태로 돌아간다.
     private func cancelSetup() {
+        let wasEnabling = setupToken != 0
         setupToken = 0
-        downloader?.cancel(); downloader = nil
-        setEnabled(false)
-        state = .off
+        modelRequestToken = 0
+        if wasEnabling { setEnabled(false); state = .off }
+    }
+
+    /// 진행 중인 내려받기를 취소한다. .part 는 완료 콜백에서 정리되고, 그 전에는 새 모델 작업이 거절된다.
+    private func cancelDownload() {
+        guard var a = activeDownload else { return }
+        if a.cancelled { flash("취소 중입니다. 잠시만 기다려 주세요.", isError: false); return }
+        // 취소가 확정된 경우에만 표시한다. 이미 게시가 끝났다면 대기 중인 완료 처리가 그대로 진행된다.
+        guard a.downloader.cancelIfPossible() else {
+            flash("내려받기가 거의 끝나 취소할 수 없습니다. 곧 완료됩니다.", isError: false)
+            return
+        }
+        a.cancelled = true
+        activeDownload = a
+        if case .enable = a.purpose {
+            setupToken = 0
+            setEnabled(false)
+            state = .off
+            flash("모델 내려받기를 취소했습니다.", isError: false)
+        } else {
+            state = isEnabled ? .needsModel : .off
+            if Storage.looksInstalled(selectedModel) {
+                flash("모델 내려받기를 취소했습니다.", isError: false)
+            } else {
+                flash("내려받기를 취소했습니다. 이전 모델 파일이 없어 오프라인 받아쓰기를 쓸 수 없습니다. 메뉴에서 모델을 다시 골라 받아 주세요.", isError: true)
+            }
+        }
     }
 
     /// 메뉴 항목 제목
     var menuTitle: String {
         switch state {
-        case .off, .idle: return "오프라인 받아쓰기"
-        case .downloading(let p): return "받아쓰기 모델 내려받는 중… \(p)% (클릭하면 취소)"
-        case .recording: return "받아쓰기 녹음 중…"
-        case .transcribing: return "받아쓰기 변환 중…"
+        case .off, .idle: return "받아쓰기"
+        case .downloading(let p): return "받아쓰기 모델 받는 중 \(p)% (클릭: 취소)"
+        case .needsModel: return "받아쓰기 모델 복구 필요"
+        case .recording: return "받아쓰기 녹음 중 (🌐 끝내기, Esc 취소)"
+        case .transcribing: return "받아쓰기 변환 중 (Esc 취소)"
         }
     }
 
-    var menuIsOn: Bool { isEnabled }
+    var menuIsOn: Bool { isEnabled && state != .needsModel }
 
     func copyLastTranscript() {
         guard let text = lastTranscript, !text.isEmpty else {
@@ -276,22 +400,12 @@ final class HandyDictationController: NSObject {
             return
         }
         // 3) 모델 확인/내려받기
-        if modelIsReady() {
+        let model = selectedModel
+        if modelIsReady(model) {
             finishEnable(token)
             return
         }
-        let a = NSAlert()
-        a.messageText = "음성 인식 모델을 내려받을까요?"
-        a.informativeText = "오프라인 받아쓰기를 위해 다국어 Whisper small 모델(약 \(Self.approxModelMB)MB)을 Hugging Face에서 한 번만 내려받습니다. 내려받은 뒤에는 인터넷 없이 동작하며 음성은 Mac 밖으로 나가지 않습니다."
-        a.addButton(withTitle: "내려받기")
-        a.addButton(withTitle: "취소")
-        NSApp.activate(ignoringOtherApps: true)
-        guard a.runModal() == .alertFirstButtonReturn else {
-            if setupToken == token { setupToken = 0; state = .off }
-            return
-        }
-        guard setupToken == token else { return }
-        startDownload(token)
+        requestModelInstall(model, purpose: .enable(setup: token))
     }
 
     private func finishEnable(_ token: UInt64) {
@@ -311,71 +425,263 @@ final class HandyDictationController: NSObject {
 
     // MARK: - 모델 저장소·검증
 
-    private var modelDirectory: URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        return base.appendingPathComponent("HanTool/HandyDictation", isDirectory: true)
-    }
-    private var modelPath: URL { modelDirectory.appendingPathComponent(Self.modelFileName) }
-
     private var helperURL: URL? {
         let url = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/whisper-cli")
         return FileManager.default.isExecutableFile(atPath: url.path) ? url : nil
     }
 
-    private func modelStamp() -> String? {
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: modelPath.path),
-              let size = (attrs[.size] as? NSNumber)?.int64Value,
-              let mtime = attrs[.modificationDate] as? Date else { return nil }
-        return "\(size):\(Int(mtime.timeIntervalSince1970))"
+    /// 선택한 모델 파일이 있고 크기·검증 표식/SHA-256이 맞으면 true. 맞지 않는 파일은 건드리지 않는다.
+    private func modelIsReady(_ model: HandyDictationModel) -> Bool {
+        Storage.quickReady(model)
     }
 
-    /// 파일이 있고 크기 상한 이내이며, 검증 표식이 맞거나 SHA-256이 일치하면 true.
-    private func modelIsReady() -> Bool {
-        guard let stamp = modelStamp() else { return false }
-        let size = Int64(stamp.split(separator: ":")[0]) ?? Int64.max
-        guard size > 0, size <= Self.maxModelBytes else { return false }
-        if UserDefaults.standard.string(forKey: verifiedKey) == stamp { return true }
-        guard let digest = ModelDownloader.sha256(of: modelPath), digest == Self.modelSHA256 else {
-            try? FileManager.default.removeItem(at: modelPath)
-            UserDefaults.standard.removeObject(forKey: verifiedKey)
-            return false
+    // MARK: - 모델 선택·전환 (한 번에 하나만 저장)
+
+    /// 메뉴에서 호출. 켜기 여부와 무관하게 선택할 수 있고, 마이크 권한은 요청하지 않으며 받아쓰기를 켜지도 않는다.
+    func selectModel(_ model: HandyDictationModel) {
+        guard canChangeModel else {
+            flash("녹음·변환·내려받기 중에는 모델을 바꿀 수 없습니다. 끝난 뒤 다시 선택해 주세요.", isError: true)
+            return
         }
-        UserDefaults.standard.set(stamp, forKey: verifiedKey)
-        return true
+        if model == selectedModel, modelIsReady(model), pendingModel == nil {
+            flash("이미 선택된 모델입니다.", isError: false); return
+        }
+        requestModelInstall(model, purpose: .select)
     }
 
-    private func startDownload(_ token: UInt64) {
-        try? FileManager.default.createDirectory(at: modelDirectory, withIntermediateDirectories: true)
+    /// 켜 둔 채 모델 파일이 없을 때(시작 시 복구 필요, 전환 중단 등)의 복구 안내.
+    private func recoverModel() {
+        guard modelRequestToken == 0, activeDownload == nil else { return }
+        let sel = selectedModel
+        let pending = pendingModel.flatMap { $0 != sel ? $0 : nil }
+        let a = NSAlert()
+        a.alertStyle = .warning
+        a.messageText = "받아쓰기 모델을 복구할까요?"
+        if let p = pending {
+            a.informativeText = "모델을 '\(sel.shortName)'에서 '\(p.shortName)'(으)로 바꾸는 중에 중단되어 지금은 쓸 수 있는 모델 파일이 없습니다. 모델이 준비될 때까지 오프라인 받아쓰기는 동작하지 않습니다. 이어서 '\(p.shortName)' \(p.sizeLabel)을 내려받거나, 이전 모델을 다시 받을 수 있습니다."
+            a.addButton(withTitle: "'\(p.shortName)' 내려받기")
+            a.addButton(withTitle: "이전 '\(sel.shortName)' 다시 받기")
+        } else {
+            a.informativeText = "선택한 모델 '\(sel.shortName)'(\(sel.sizeLabel)) 파일이 없어 오프라인 받아쓰기를 쓸 수 없습니다. 다시 내려받으시겠어요?"
+            a.addButton(withTitle: "다시 내려받기")
+        }
+        a.addButton(withTitle: "받아쓰기 끄기")
+        a.addButton(withTitle: "나중에")
+        NSApp.activate(ignoringOtherApps: true)
+        let r = a.runModal()
+        let buttons = pending != nil ? 4 : 3
+        let index = r.rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
+        switch index {
+        case 0:
+            requestModelInstall(pending ?? sel, purpose: .recover)
+        case 1 where buttons == 4:
+            requestModelInstall(sel, purpose: .recover)
+        case (buttons - 2):
+            setEnabled(false); state = .off
+            flash("받아쓰기를 껐습니다.", isError: false)
+        default: break
+        }
+    }
+
+    /// 모델 파일을 준비한다: 이미 검증된 파일이면 네트워크 없이 선택, 아니면 (필요 시 이전 모델 삭제 확인 후) 내려받는다.
+    private func requestModelInstall(_ target: HandyDictationModel, purpose: Purpose) {
+        func refuse(_ message: String) {
+            if case .enable(let t) = purpose, setupToken == t { setupToken = 0; state = .off }
+            flash(message, isError: true)
+        }
+        guard modelRequestToken == 0, activeDownload == nil else {
+            refuse("이전 모델 작업을 정리하는 중입니다. 잠시 후 다시 시도해 주세요."); return
+        }
+        let token = newToken()
+        modelRequestToken = token
+        let previous = selectedModel
+        Task { [weak self] in
+            let plan = await Task.detached(priority: .userInitiated) { Storage.plan(for: target) }.value
+            guard let self, self.modelRequestToken == token else { return }
+            self.handlePlan(plan, target: target, previous: previous, purpose: purpose, token: token)
+        }
+    }
+
+    private func abortRequest(_ token: UInt64, purpose: Purpose) {
+        guard modelRequestToken == token else { return }
+        modelRequestToken = 0
+        if case .enable(let t) = purpose, setupToken == t { setupToken = 0; state = .off }
+    }
+
+    private func handlePlan(_ plan: Storage.Plan, target: HandyDictationModel, previous: HandyDictationModel,
+                            purpose: Purpose, token: UInt64) {
+        let dir = Storage.directory.path
+        switch plan {
+        case .alreadyVerified:
+            // 이미 받아 둔 검증된 파일: 네트워크 없이 바로 선택한다.
+            modelRequestToken = 0
+            Storage.markVerified(target)
+            setSelected(target)
+            modelBecameReady(target, purpose: purpose, downloaded: false)
+        case .blockedTarget:
+            abortRequest(token, purpose: purpose)
+            alert("같은 이름의 파일이 이미 있습니다", "'\(target.fileName)' 이름의 파일이 있지만 올바른 모델이 아니거나 일반 파일이 아니어서 덮어쓰거나 지우지 않았습니다. 직접 확인해 옮기거나 지운 뒤 다시 선택해 주세요.\n\(dir)")
+        case .blockedOther(let m):
+            abortRequest(token, purpose: purpose)
+            alert("저장 공간 한도 때문에 진행할 수 없습니다", "받아쓰기 모델 저장 공간은 합쳐서 1GB로 제한됩니다. '\(m.fileName)' 파일이 올바른 모델이 아니라서 한툴이 지우지 않습니다. 직접 확인해 옮기거나 지운 뒤 다시 선택해 주세요.\n\(dir)")
+        case .ready(let deleting):
+            confirmAndInstall(deleting: deleting, target: target, previous: previous, purpose: purpose, token: token)
+        }
+    }
+
+    private func confirmAndInstall(deleting: [HandyDictationModel], target: HandyDictationModel, previous: HandyDictationModel,
+                                   purpose: Purpose, token: UInt64) {
+        let a = NSAlert()
+        if deleting.isEmpty {
+            a.messageText = "음성 인식 모델을 내려받을까요?"
+            a.informativeText = "오프라인 받아쓰기를 위해 다국어 '\(target.shortName)' 모델(\(target.sizeLabel))을 Hugging Face에서 한 번만 내려받습니다. 내려받은 뒤에는 인터넷 없이 동작하며 음성은 Mac 밖으로 나가지 않습니다."
+            a.addButton(withTitle: "내려받기")
+        } else {
+            let names = deleting.map { "'\($0.shortName)'" }.joined(separator: ", ")
+            a.alertStyle = .warning
+            a.messageText = "\(names)을(를) 지우고 '\(target.shortName)'(으)로 바꿀까요?"
+            a.informativeText = "모델 저장 공간은 합쳐서 1GB로 제한되어 두 모델을 함께 둘 수 없습니다. 확인하면 먼저 \(names) 파일(크기·SHA-256 검증을 마친 한툴 모델)을 삭제한 뒤 '\(target.shortName)' \(target.sizeLabel)을 내려받습니다. 내려받는 동안과, 실패·취소·중단되면 새 모델이 준비될 때까지 오프라인 받아쓰기를 쓸 수 없습니다(다시 시도하거나 이전 모델을 다시 받을 수 있습니다). 현재 선택은 새 모델 검증이 끝난 뒤에만 바뀝니다."
+            a.addButton(withTitle: "삭제하고 내려받기")
+        }
+        a.addButton(withTitle: "취소")
+        NSApp.activate(ignoringOtherApps: true)
+        guard a.runModal() == .alertFirstButtonReturn, modelRequestToken == token else {
+            abortRequest(token, purpose: purpose)
+            return
+        }
+        if case .enable(let t) = purpose, setupToken != t { modelRequestToken = 0; return }
+
+        // 녹음·감시를 멈추고 내려받는 동안 사용할 수 없음을 상태로 드러낸다.
+        removeMonitors()
+        state = .downloading(percent: 0)
+        guard !deleting.isEmpty else {
+            startDownload(target, previous: previous, purpose: purpose, token: token)
+            return
+        }
+        // 의도(목표)를 먼저 남겨, 중간에 앱이 꺼져도 시작 시 복구 경로가 생기게 한다. 저장된 선택은 아직 그대로다.
+        UserDefaults.standard.set(target.rawValue, forKey: pendingModelKey)
+        deletingOldModel = true
+        Task { [weak self] in
+            let ok = await Task.detached(priority: .userInitiated) { Storage.deleteVerified(deleting) }.value
+            guard let self else { return }
+            self.deletingOldModel = false
+            guard self.modelRequestToken == token else { return }
+            guard ok else {
+                self.modelRequestToken = 0
+                if Storage.looksInstalled(self.selectedModel) { UserDefaults.standard.removeObject(forKey: self.pendingModelKey) }
+                if case .enable(let t) = purpose, self.setupToken == t { self.setupToken = 0; self.setEnabled(false) }
+                self.state = (self.isEnabled && !Storage.looksInstalled(self.selectedModel)) ? .needsModel : (self.isEnabled ? .idle : .off)
+                if self.state == .idle { self.installMonitors() }
+                self.alert("이전 모델을 지우지 못했습니다", "파일이 바뀌었거나 삭제할 수 없어 아무것도 바꾸지 않았습니다.")
+                return
+            }
+            self.startDownload(target, previous: previous, purpose: purpose, token: token)
+        }
+    }
+
+    private func startDownload(_ target: HandyDictationModel, previous: HandyDictationModel, purpose: Purpose, token: UInt64) {
+        guard modelRequestToken == token else { return }
+        func failNow(_ f: ModelDownloader.Failure) {
+            modelRequestToken = 0
+            downloadFailed(f, target: target, previous: previous, purpose: purpose)
+        }
+        do {
+            try FileManager.default.createDirectory(at: Storage.directory, withIntermediateDirectories: true)
+        } catch { return failNow(.disk) }
+        // 이미 있는 바이트(다른 모델·조각)를 한도에서 뺀 만큼만 쓸 수 있다. 모자라면 한 바이트도 받지 않는다.
+        let room = Storage.maxTotalBytes - Storage.bytesInUse(excluding: target)
+        guard room >= target.byteCount else { return failNow(.tooLarge) }
+        let id = token
         let dl = ModelDownloader(
-            url: Self.modelURL, maxBytes: Self.maxModelBytes, expectedSHA256: Self.modelSHA256,
-            directory: modelDirectory, finalURL: modelPath,
+            model: target, limit: min(target.byteCount, room), directory: Storage.directory,
             progress: { [weak self] p in
                 Task { @MainActor in
-                    guard let self, self.setupToken == token else { return }
+                    guard let self, let a = self.activeDownload, a.id == id, !a.cancelled else { return }
                     self.state = .downloading(percent: p)
                 }
             },
             completion: { [weak self] result in
-                Task { @MainActor in
-                    // 무효화된(취소·끄기) 내려받기의 결과는 상태·활성화·파일에 어떤 영향도 주지 않는다.
-                    guard let self, self.setupToken == token else { return }
-                    self.downloader = nil
-                    switch result {
-                    case .success:
-                        UserDefaults.standard.removeObject(forKey: self.verifiedKey)
-                        if self.modelIsReady() { self.finishEnable(token) }
-                        else { self.setupToken = 0; self.state = .off; self.flash("모델 검증에 실패했습니다. 다시 시도해 주세요.", isError: true) }
-                    case .failure(let err):
-                        self.setupToken = 0
-                        self.state = .off
-                        if case ModelDownloader.Failure.cancelled = err { return }
-                        self.flash(err.koreanMessage, isError: true)
-                    }
-                }
+                Task { @MainActor in self?.downloadFinished(id: id, result: result) }
             })
-        downloader = dl
+        activeDownload = ActiveDownload(id: id, model: target, previous: previous, purpose: purpose, downloader: dl)
         state = .downloading(percent: 0)
         dl.start()
+    }
+
+    private func downloadFinished(id: UInt64, result: Result<Void, ModelDownloader.Failure>) {
+        // 무효화된 내려받기(stop)의 결과는 무시한다. 취소된 것은 상태가 이미 정리됐으므로 점유만 해제한다.
+        guard let a = activeDownload, a.id == id else { return }
+        activeDownload = nil
+        modelRequestToken = 0
+        if a.cancelled { return }
+        switch result {
+        case .success:
+            // 게시된 최종 파일을 다시 확인한다. 통과해야만 저장된 선택이 바뀐다.
+            Storage.invalidateStamp(a.model)
+            if modelIsReady(a.model) {
+                setSelected(a.model)
+                modelBecameReady(a.model, purpose: a.purpose, downloaded: true)
+            } else {
+                downloadFailed(.hashMismatch, target: a.model, previous: a.previous, purpose: a.purpose)
+            }
+        case .failure(let f):
+            downloadFailed(f, target: a.model, previous: a.previous, purpose: a.purpose)
+        }
+    }
+
+    /// 선택이 확정된 뒤: 켜기 절차면 켜고, 켜져 있던 상태면 감시를 되살리며, 꺼져 있었다면 꺼진 채로 둔다.
+    private func modelBecameReady(_ model: HandyDictationModel, purpose: Purpose, downloaded: Bool) {
+        let verb = downloaded ? "내려받아 선택했습니다" : "선택했습니다(내려받기 없이 사용)"
+        if case .enable(let t) = purpose, setupToken == t {
+            finishEnable(t); return
+        }
+        if isEnabled {
+            if Self.accessibilityReady() {
+                installMonitors()
+                state = .idle
+                flash("받아쓰기 모델: \(model.shortName) — \(verb).", isError: false)
+            } else {
+                setEnabled(false); state = .off
+                flash("모델은 준비됐지만 손쉬운 사용 권한이 없어 받아쓰기를 껐습니다.", isError: true)
+            }
+        } else {
+            state = .off
+            flash("받아쓰기 모델: \(model.shortName) — \(verb). 받아쓰기는 꺼져 있습니다.", isError: false)
+        }
+    }
+
+    private func downloadFailed(_ failure: ModelDownloader.Failure, target: HandyDictationModel,
+                                previous: HandyDictationModel, purpose: Purpose) {
+        var enableRetry = false
+        if case .enable(let t) = purpose, setupToken == t {
+            setupToken = 0; setEnabled(false); state = .off; enableRetry = true
+        } else {
+            state = (isEnabled && !Storage.looksInstalled(selectedModel)) ? .needsModel : (isEnabled ? .idle : .off)
+            if state == .idle, Self.accessibilityReady() { installMonitors() }
+        }
+        if case .cancelled = failure { return }
+        let previousMissing = previous != target && !Storage.looksInstalled(previous)
+        flash(failure.koreanMessage, isError: true)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.started, self.modelRequestToken == 0, self.activeDownload == nil,
+                  !self.deletingOldModel else { return }
+            let a = NSAlert()
+            a.alertStyle = .warning
+            a.messageText = "'\(target.shortName)' 모델을 받지 못했습니다"
+            var info = failure.koreanMessage
+            if previousMissing { info += "\n\n이전 모델 '\(previous.shortName)' 파일은 이미 지워져 지금은 오프라인 받아쓰기를 쓸 수 없습니다." }
+            a.informativeText = info
+            a.addButton(withTitle: "다시 시도")
+            if previousMissing { a.addButton(withTitle: "이전 '\(previous.shortName)' 다시 받기") }
+            a.addButton(withTitle: "닫기")
+            NSApp.activate(ignoringOtherApps: true)
+            let index = a.runModal().rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
+            if index == 0 {
+                if enableRetry { self.enableWithSetup() } else { self.requestModelInstall(target, purpose: .recover) }
+            } else if index == 1, previousMissing {
+                self.requestModelInstall(previous, purpose: .recover)
+            }
+        }
     }
 
     // MARK: - 키 감시 (🌐/Fn 단독 두 번 탭)
@@ -392,10 +698,10 @@ final class HandyDictationController: NSObject {
         }) { monitors.append(m) }
         // 다른 키/마우스 입력은 제스처 무효화에만 쓴다(Fn+방향키·Fn+F키 등 다른 조합은 그대로 통과, 문자 값은 읽지 않음).
         if let m = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { [weak self] e in
-            self?.phase = .idle; return e
+            self?.handleKeyDown(e); return e
         }) { monitors.append(m) }
-        if let m = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: { [weak self] _ in
-            self?.phase = .idle
+        if let m = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: { [weak self] e in
+            self?.handleKeyDown(e)
         }) { monitors.append(m) }
         let mouse: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
         if let m = NSEvent.addLocalMonitorForEvents(matching: mouse, handler: { [weak self] e in
@@ -410,6 +716,25 @@ final class HandyDictationController: NSObject {
         monitors.forEach { NSEvent.removeMonitor($0) }
         monitors.removeAll()
         phase = .idle
+    }
+
+    /// 키 입력은 제스처 무효화에만 쓰고, 보조키 없는 단독 Esc(반복 제외)만 녹음·변환 취소로 처리한다. 문자 값은 읽지 않는다.
+    private func handleKeyDown(_ event: NSEvent) {
+        phase = .idle
+        guard isEnabled, event.keyCode == escKeyCode, !event.isARepeat else { return }
+        guard event.modifierFlags.intersection([.command, .shift, .option, .control, .function]).isEmpty else { return }
+        cancelDictation()
+    }
+
+    /// 녹음 중이거나 변환 중일 때만 취소한다. 세션을 무효화하므로 늦게 도착한 변환 결과는 입력되지 않고, 이전 받아쓰기 기록은 그대로 둔다.
+    private func cancelDictation() {
+        switch state {
+        case .recording, .transcribing:
+            cancelSession()
+            state = isEnabled ? .idle : .off
+            flash("받아쓰기를 취소했습니다. 입력하지 않았습니다.", isError: false)
+        default: break
+        }
     }
 
     private func handleFlags(_ event: NSEvent) {
@@ -430,7 +755,7 @@ final class HandyDictationController: NSObject {
         case .pressed(let t, let taps):
             if !down, ts - t <= maxTapDuration {
                 let n = taps + 1
-                if n >= 2 { phase = .idle; gestureCompleted() } else { phase = .released(ts, taps: n) }
+                if n >= (state == .recording ? 1 : 2) { phase = .idle; gestureCompleted() } else { phase = .released(ts, taps: n) }
             } else { phase = .idle }
         case .released(let t, let taps):
             if down, ts - t <= maxTapInterval { phase = .pressed(ts, taps: taps) }
@@ -443,7 +768,7 @@ final class HandyDictationController: NSObject {
         switch state {
         case .idle: beginRecording()
         case .recording: finishRecording()
-        case .transcribing: flash("변환 중입니다. 잠시만 기다려 주세요.", isError: false)
+        case .transcribing: flash("변환 중입니다. 취소하려면 Esc를 누르세요.", isError: false)
         default: break
         }
     }
@@ -468,9 +793,14 @@ final class HandyDictationController: NSObject {
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
             flash("마이크 권한이 꺼져 있습니다. 시스템 설정 › 개인정보 보호 및 보안 › 마이크를 확인해 주세요.", isError: true); return
         }
-        guard modelIsReady(), helperURL != nil else {
+        guard helperURL != nil else {
             setEnabled(false); removeMonitors(); state = .off
-            flash("음성 인식 모델이 없습니다. 메뉴에서 받아쓰기를 다시 켜 모델을 내려받아 주세요.", isError: true)
+            flash("받아쓰기 도우미를 찾을 수 없습니다. 앱을 다시 설치해 주세요.", isError: true)
+            return
+        }
+        guard modelIsReady(selectedModel) else {
+            removeMonitors(); state = .needsModel
+            flash("음성 인식 모델이 없습니다. 메뉴의 '받아쓰기 모델 복구'를 눌러 다시 받아 주세요.", isError: true)
             return
         }
 
@@ -542,7 +872,9 @@ final class HandyDictationController: NSObject {
             cancelSession(); state = isEnabled ? .idle : .off
             flash("받아쓰기 도우미를 찾을 수 없습니다.", isError: true); return
         }
-        let model = modelPath
+        // 변환 시작 시점의 정확한 모델과 언어를 고정한다. 폴백(GPU 끔)에서도 같은 값을 쓴다.
+        let model = Storage.url(for: selectedModel)
+        let language = selectedLanguage.whisperCode
         let timeout = transcribeTimeout
         let threads = max(2, min(8, ProcessInfo.processInfo.activeProcessorCount - 1))
         let job = WhisperJob()
@@ -551,10 +883,10 @@ final class HandyDictationController: NSObject {
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var result = HandyDictationController.runWhisper(job: job, helper: helper, model: model, wav: wav,
-                                                             threads: threads, noGPU: false, timeout: timeout)
+                                                             language: language, threads: threads, noGPU: false, timeout: timeout)
             if case .failure(.exitCode) = result, !job.isCancelled {
                 result = HandyDictationController.runWhisper(job: job, helper: helper, model: model, wav: wav,
-                                                             threads: threads, noGPU: true, timeout: timeout)
+                                                             language: language, threads: threads, noGPU: true, timeout: timeout)
             }
             Task { @MainActor in self?.transcriptionFinished(token: token, dir: dir, result) }
         }
@@ -586,12 +918,12 @@ final class HandyDictationController: NSObject {
         }
     }
 
-    private nonisolated static func runWhisper(job: WhisperJob, helper: URL, model: URL, wav: URL, threads: Int,
+    private nonisolated static func runWhisper(job: WhisperJob, helper: URL, model: URL, wav: URL, language: String, threads: Int,
                                                noGPU: Bool, timeout: TimeInterval) -> Result<String, WhisperFailure> {
         if job.isCancelled { return .failure(.cancelled) }
         let p = Process()
         p.executableURL = helper
-        var args = ["-m", model.path, "-f", wav.path, "-l", "auto", "-nt", "-np", "-t", String(threads)]
+        var args = ["-m", model.path, "-f", wav.path, "-l", language, "-nt", "-np", "-t", String(threads)]
         if noGPU { args.append("-ng") }
         p.arguments = args
         p.environment = ["PATH": "/usr/bin:/bin", "LANG": "ko_KR.UTF-8"]
@@ -691,16 +1023,18 @@ final class HandyDictationController: NSObject {
 
     private func updateHUD() {
         switch state {
-        case .recording: showHUD("녹음 중 — 🌐(Fn)를 두 번 눌러 끝내기", color: .systemRed, sticky: true)
-        case .transcribing: showHUD("글자로 바꾸는 중…", color: .systemBlue, sticky: true)
+        case .recording: showHUD("녹음 중 — 🌐(Fn)를 한 번 눌러 끝내기 · Esc 취소", color: .systemRed, sticky: true)
+        case .transcribing: showHUD("글자로 바꾸는 중… · Esc 취소", color: .systemBlue, sticky: true)
         case .downloading(let p): showHUD("모델 내려받는 중 \(p)%", color: .systemBlue, sticky: true)
-        case .idle, .off:
+        case .idle, .off, .needsModel:
             hudHideWork?.cancel()
             hud?.orderOut(nil)
         }
     }
 
     private func flash(_ message: String, isError: Bool) {
+        lastNotice = (message, isError, Date())
+        onMenuStateChanged?()
         showHUD(message, color: isError ? .systemOrange : .systemGreen, sticky: false)
     }
 
@@ -722,6 +1056,8 @@ final class HandyDictationController: NSObject {
     }
 
     private func alert(_ title: String, _ info: String) {
+        lastNotice = ("\(title) — \(info)", true, Date())
+        onMenuStateChanged?()
         let a = NSAlert()
         a.messageText = title
         a.informativeText = info
@@ -811,6 +1147,10 @@ private struct DictationTarget {
     /// 1순위: AX 선택 텍스트 교체(클립보드 미사용). 2순위: 우리 앱 입력 클라이언트. 3순위: 대상 PID 로 보내는 유니코드 키 이벤트.
     func deliver(_ text: String) -> Bool {
         if let element {
+            // Codex 의 AXTextArea 는 AXSelectedText 쓰기에 성공을 반환하지만 값이 바뀌지 않는다 → 검증된 유니코드 키 이벤트로 직접 입력(AX 쓰기와 중복하지 않음).
+            if NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.openai.codex" {
+                return postUnicode(text)
+            }
             if Self.selectedTextSettable(element),
                AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString, text as CFString) == .success {
                 return true
@@ -824,17 +1164,13 @@ private struct DictationTarget {
 
     /// 클립보드를 건드리지 않고, 대상 프로세스에만 유니코드 키 이벤트를 보낸다(이벤트당 최대 16 UTF-16 단위, 글자 경계 유지).
     private func postUnicode(_ text: String) -> Bool {
-        guard let src = CGEventSource(stateID: .privateState) else { return false }
-        var chunk: [UniChar] = []
-        var chunks: [[UniChar]] = []
+        guard let src = CGEventSource(stateID: .combinedSessionState) else { return false }
+        var posted = false
+        // 합성된 글자(Character) 하나당 키 이벤트 한 쌍. 여러 UTF-16 단위/문장부호도 그대로 유지한다.
         for ch in text {
             let units = Array(String(ch).utf16)
-            if chunk.count + units.count > 16, !chunk.isEmpty { chunks.append(chunk); chunk = [] }
-            chunk.append(contentsOf: units)
-        }
-        if !chunk.isEmpty { chunks.append(chunk) }
-        for units in chunks {
-            guard let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
+            guard !units.isEmpty,
+                  let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
                   let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) else { return false }
             for e in [down, up] {
                 e.flags = []
@@ -842,8 +1178,9 @@ private struct DictationTarget {
             }
             down.postToPid(pid)
             up.postToPid(pid)
+            posted = true
         }
-        return !chunks.isEmpty
+        return posted
     }
 }
 
@@ -901,29 +1238,28 @@ private final class DictationHUD: NSPanel {
     }
 }
 
-// MARK: - 모델 다운로더 (스트리밍 상한 + SHA-256)
+// MARK: - 모델 다운로더 (정확한 크기 + 스트리밍 상한 + SHA-256)
 
 private final class ModelDownloader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     enum Failure: Error {
-        case cancelled, network, tooLarge, badResponse, hashMismatch, disk
+        case cancelled, network, tooLarge, badResponse, hashMismatch, disk, occupied
 
         var koreanMessage: String {
             switch self {
             case .cancelled: return "내려받기를 취소했습니다."
-            case .network: return "네트워크 오류로 모델을 내려받지 못했습니다. 연결을 확인하고 다시 켜 주세요."
-            case .tooLarge: return "모델 크기가 허용 한도(1GB)를 넘어 중단했습니다."
+            case .network: return "네트워크 오류로 모델을 내려받지 못했습니다. 연결을 확인한 뒤 다시 시도해 주세요."
+            case .tooLarge: return "모델 크기가 예상과 달랐거나 저장 한도(1GB)를 넘을 수 있어 중단했습니다."
             case .badResponse: return "모델 서버 응답이 올바르지 않습니다."
             case .hashMismatch: return "내려받은 모델의 SHA-256 검증에 실패해 폐기했습니다."
             case .disk: return "모델을 저장하지 못했습니다. 저장 공간을 확인해 주세요."
+            case .occupied: return "같은 이름의 다른 파일이 있어 덮어쓰지 않고 중단했습니다."
             }
         }
     }
 
-    private let url: URL
-    private let maxBytes: Int64
-    private let expected: String
+    private let model: HandyDictationModel
+    private let limit: Int64          // 이 내려받기가 쓸 수 있는 최대 바이트(모델 크기와 남은 저장 한도 중 작은 값)
     private let directory: URL
-    private let finalURL: URL
     private let progress: @Sendable (Int) -> Void
     private let completion: @Sendable (Result<Void, Failure>) -> Void
 
@@ -938,12 +1274,12 @@ private final class ModelDownloader: NSObject, URLSessionDataDelegate, @unchecke
     private var finished = false
     private let lock = NSLock()
     private var cancelled = false
+    private var committed = false    // 게시(publish)가 끝난 뒤에는 취소할 수 없다(lock 보호)
 
-    init(url: URL, maxBytes: Int64, expectedSHA256: String, directory: URL, finalURL: URL,
+    init(model: HandyDictationModel, limit: Int64, directory: URL,
          progress: @escaping @Sendable (Int) -> Void,
          completion: @escaping @Sendable (Result<Void, Failure>) -> Void) {
-        self.url = url; self.maxBytes = maxBytes; self.expected = expectedSHA256
-        self.directory = directory; self.finalURL = finalURL
+        self.model = model; self.limit = limit; self.directory = directory
         self.progress = progress; self.completion = completion
     }
 
@@ -954,7 +1290,7 @@ private final class ModelDownloader: NSObject, URLSessionDataDelegate, @unchecke
         let queue = OperationQueue()
         queue.maxConcurrentOperationCount = 1
         session = URLSession(configuration: cfg, delegate: self, delegateQueue: queue)
-        var req = URLRequest(url: url)
+        var req = URLRequest(url: model.downloadURL)
         req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         session?.dataTask(with: req).resume()
     }
@@ -962,6 +1298,16 @@ private final class ModelDownloader: NSObject, URLSessionDataDelegate, @unchecke
     func cancel() {
         lock.lock(); cancelled = true; lock.unlock()
         session?.invalidateAndCancel()
+    }
+
+    /// UI 취소용. 이미 게시가 확정됐다면 취소하지 않고 false 를 돌려준다.
+    func cancelIfPossible() -> Bool {
+        lock.lock()
+        if committed { lock.unlock(); return false }
+        cancelled = true
+        lock.unlock()
+        session?.invalidateAndCancel()
+        return true
     }
 
     // 리디렉션은 https 만 허용
@@ -976,23 +1322,23 @@ private final class ModelDownloader: NSObject, URLSessionDataDelegate, @unchecke
             failure = .badResponse; completionHandler(.cancel); return
         }
         let len = http.expectedContentLength
-        if len > maxBytes { failure = .tooLarge; completionHandler(.cancel); return }
+        // 길이를 알리는 응답은 기대 크기와 정확히 같아야 하고, 한도를 넘으면 한 바이트도 쓰기 전에 중단한다.
+        if len > limit || (len > 0 && len != model.byteCount) { failure = .tooLarge; completionHandler(.cancel); return }
         total = len > 0 ? len : 0
-        // 최종 위치 밖(임시 .part)에 쓰고 검증 후에만 옮긴다.
-        let part = directory.appendingPathComponent(".ggml-small.bin.\(UUID().uuidString).part")
-        guard FileManager.default.createFile(atPath: part.path, contents: nil, attributes: [.posixPermissions: 0o600]),
-              let h = try? FileHandle(forWritingTo: part) else {
-            failure = .disk; completionHandler(.cancel); return
-        }
-        partURL = part; handle = h
+        // 최종 위치 밖(임시 .part)에 O_EXCL|O_NOFOLLOW 로 만들고 검증 후에만 게시한다.
+        let part = directory.appendingPathComponent(".\(model.fileName).\(UUID().uuidString).part")
+        let fd = open(part.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { failure = .disk; completionHandler(.cancel); return }
+        partURL = part
+        handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         completionHandler(.allow)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        received += Int64(data.count)
-        if received > maxBytes { // 저장 전에 스트리밍 중 즉시 차단
+        if received + Int64(data.count) > limit { // 한도를 넘기는 조각은 쓰기 전에 차단
             failure = .tooLarge; dataTask.cancel(); return
         }
+        received += Int64(data.count)
         hasher.update(data: data)
         do { try handle?.write(contentsOf: data) } catch { failure = .disk; dataTask.cancel(); return }
         if total > 0 {
@@ -1016,32 +1362,18 @@ private final class ModelDownloader: NSObject, URLSessionDataDelegate, @unchecke
         if wasCancelled { return fail(.cancelled) }
         if let f = failure { return fail(f) }
         if error != nil { return fail(.network) }
-        guard received > 0, received <= maxBytes, total == 0 || received == total else { return fail(.badResponse) }
+        guard received == model.byteCount, total == 0 || received == total else { return fail(.badResponse) }
         let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
-        guard digest == expected else { return fail(.hashMismatch) }
+        guard digest == model.sha256 else { return fail(.hashMismatch) }
         guard let part = partURL else { return fail(.disk) }
-        // 취소 확인과 이동을 같은 잠금 안에서 해, 취소된 내려받기가 기존/새 모델 파일을 건드리지 못하게 한다.
+        // 취소 확인과 게시를 같은 잠금 안에서 해, 취소된 내려받기가 모델 파일을 건드리지 못하게 한다. 기존 파일은 덮어쓰지 않는다.
         lock.lock()
         if cancelled { lock.unlock(); return fail(.cancelled) }
-        do {
-            try? FileManager.default.removeItem(at: finalURL)
-            try FileManager.default.moveItem(at: part, to: finalURL)
-        } catch { lock.unlock(); return fail(.disk) }
+        let published = HandyDictationModelStorage.publish(part: part, as: model)
+        if published { committed = true }
         lock.unlock()
+        guard published else { return fail(.occupied) }
         completion(.success(()))
-    }
-
-    /// 파일 SHA-256(64KB 청크)
-    static func sha256(of url: URL) -> String? {
-        guard let h = try? FileHandle(forReadingFrom: url) else { return nil }
-        defer { try? h.close() }
-        var hasher = SHA256()
-        while true {
-            let chunk = (try? h.read(upToCount: 1 << 20)) ?? nil
-            guard let chunk, !chunk.isEmpty else { break }
-            hasher.update(data: chunk)
-        }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 }
 

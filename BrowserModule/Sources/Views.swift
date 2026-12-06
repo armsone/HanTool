@@ -642,12 +642,6 @@ public struct MainView: View {
                         }
 
                         Spacer()
-
-                        Button("Mac 관리 설정") {
-                            navModel.selectSettingsTab(.macSettings, appModel: appModel, selectTool: selectTool, clearTool: clearHostedTool)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
                     }
                     .padding(.horizontal, 16)
                     .frame(height: BrowserView.headerHeight)
@@ -683,6 +677,27 @@ public struct MainView: View {
                                 .font(.system(size: 14, weight: .bold))
                                 .foregroundColor(palette.textColor)
                             Text("복사한 텍스트와 이미지를 로컬에 안전하게 보관하고 관리합니다.")
+                                .font(.system(size: 11))
+                                .foregroundColor(palette.mutedColor)
+                        }
+
+                        Spacer()
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(height: BrowserView.headerHeight)
+                    .background(palette.cardColor)
+                    Divider()
+                } else if navModel.destination == .capture || navModel.destination == .dictation || navModel.destination == .appSettings {
+                    HStack(alignment: .center, spacing: 16) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(navModel.destination.rawValue)
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundColor(palette.textColor)
+                            Text(navModel.destination == .capture
+                                 ? "화면 캡처와 녹화를 시작하고 상태를 확인합니다."
+                                 : (navModel.destination == .dictation
+                                    ? "받아쓰기 켜기, 인식 모델과 언어를 고릅니다."
+                                    : "설정 열기, 권한·연결 상태, 업데이트와 종료를 관리합니다."))
                                 .font(.system(size: 11))
                                 .foregroundColor(palette.mutedColor)
                         }

@@ -43,12 +43,41 @@ struct FileCareDuplicateGroup: Codable, Sendable, Identifiable, Equatable {
     let files: [FileCareItem]
 }
 
+enum FileCareSkipReason: String, Codable, Sendable {
+    case accessDenied
+    case vanished
+    case icloudNotDownloaded
+    case missingOptionalRoot
+    case scanLimitReached
+    case other
+
+    var koreanLabel: String {
+        switch self {
+        case .accessDenied: return "접근 권한 필요"
+        case .vanished: return "스캔 중 사라진 파일"
+        case .icloudNotDownloaded: return "iCloud 미다운로드"
+        case .missingOptionalRoot: return "선택 경로 없음"
+        case .scanLimitReached: return "스캔 제한 도달"
+        case .other: return "기타 오류"
+        }
+    }
+}
+
+struct FileCareSkippedEntry: Codable, Sendable, Identifiable, Equatable {
+    let id: String
+    let path: String
+    let reason: FileCareSkipReason
+    let detail: String?
+}
+
 struct FileCareReport: Codable, Sendable, Equatable {
     let timestamp: Date
     let scope: String
     let units: String
     let partial: Bool
     let skippedCount: Int
+    let skippedCountsByReason: [String: Int]
+    let skippedEntries: [FileCareSkippedEntry]
     let volume: FileCareVolumeInfo
     let largeFiles: [FileCareItem]
     let oldInstallers: [FileCareItem]
@@ -56,6 +85,10 @@ struct FileCareReport: Codable, Sendable, Equatable {
     let appCaches: [FileCareItem]
     let leftoverCandidates: [FileCareItem]
     let folderBreakdown: [FileCareItem]
+
+    func skippedCount(for reason: FileCareSkipReason) -> Int {
+        skippedCountsByReason[reason.rawValue] ?? 0
+    }
 
     static func encodeJSON(_ report: FileCareReport) -> String? {
         let encoder = JSONEncoder()
@@ -80,10 +113,70 @@ enum FileCareScanner {
         "org.apple."
     ]
 
+    private final class SkipCollector {
+        private let sampleLimit = 100
+        private(set) var totalCount = 0
+        private(set) var countsByReason: [String: Int] = [:]
+        private(set) var samples: [FileCareSkippedEntry] = []
+        var partial = false
+
+        func record(path: String, reason: FileCareSkipReason, detail: String? = nil, marksPartial: Bool = true) {
+            totalCount += 1
+            countsByReason[reason.rawValue, default: 0] += 1
+            if marksPartial {
+                partial = true
+            }
+            if samples.count < sampleLimit {
+                samples.append(FileCareSkippedEntry(
+                    id: "\(reason.rawValue):\(path):\(totalCount)",
+                    path: path,
+                    reason: reason,
+                    detail: detail
+                ))
+            }
+        }
+
+        func record(path: String, error: Error, marksPartial: Bool = true) {
+            let nsError = error as NSError
+            let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError
+            let reason = classify(nsError: nsError, underlying: underlying)
+            var detail = nsError.localizedDescription
+            if let underlying, underlying.localizedDescription != detail {
+                detail += " (\(underlying.domain) \(underlying.code): \(underlying.localizedDescription))"
+            }
+            record(path: path, reason: reason, detail: detail, marksPartial: marksPartial)
+        }
+
+        static func isNoSuchFile(_ error: Error) -> Bool {
+            let nsError = error as NSError
+            let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError
+            return isNoSuchFile(nsError: nsError) || (underlying.map(isNoSuchFile(nsError:)) ?? false)
+        }
+
+        private func classify(nsError: NSError, underlying: NSError?) -> FileCareSkipReason {
+            if Self.isAccessDenied(nsError: nsError) || (underlying.map(Self.isAccessDenied(nsError:)) ?? false) {
+                return .accessDenied
+            }
+            if Self.isNoSuchFile(nsError: nsError) || (underlying.map(Self.isNoSuchFile(nsError:)) ?? false) {
+                return .vanished
+            }
+            return .other
+        }
+
+        private static func isAccessDenied(nsError: NSError) -> Bool {
+            (nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileReadNoPermissionError)
+                || (nsError.domain == NSPOSIXErrorDomain && (nsError.code == EACCES || nsError.code == EPERM))
+        }
+
+        private static func isNoSuchFile(nsError: NSError) -> Bool {
+            (nsError.domain == NSCocoaErrorDomain && (nsError.code == NSFileNoSuchFileError || nsError.code == NSFileReadNoSuchFileError))
+                || (nsError.domain == NSPOSIXErrorDomain && nsError.code == ENOENT)
+        }
+    }
+
     static func scan(rootURL: URL, folderOnly: Bool = false) -> FileCareReport {
         let now = Date()
-        var skippedCount = 0
-        var partial = false
+        let collector = SkipCollector()
 
         let volume = readVolumeInfo(at: rootURL)
         var folderSizes: [String: Int64] = [:]
@@ -112,20 +205,21 @@ enum FileCareScanner {
             at: rootURL,
             includingPropertiesForKeys: Array(resourceKeys),
             options: options,
-            errorHandler: { _, _ in
-                skippedCount += 1
-                partial = true
+            errorHandler: { url, error in
+                collector.record(path: url.path, error: error)
                 return !Task.isCancelled
             }
         ) {
             for case let fileURL as URL in enumerator {
                 if Task.isCancelled {
-                    partial = true
+                    collector.partial = true
                     break
                 }
-                guard let values = try? fileURL.resourceValues(forKeys: resourceKeys) else {
-                    skippedCount += 1
-                    partial = true
+                let values: URLResourceValues
+                do {
+                    values = try fileURL.resourceValues(forKeys: resourceKeys)
+                } catch {
+                    collector.record(path: fileURL.path, error: error)
                     continue
                 }
                 if values.isSymbolicLink == true {
@@ -140,7 +234,7 @@ enum FileCareScanner {
                 }
                 if values.isUbiquitousItem == true,
                    values.ubiquitousItemDownloadingStatus == .notDownloaded {
-                    skippedCount += 1
+                    collector.record(path: fileURL.path, reason: .icloudNotDownloaded, marksPartial: false)
                     continue
                 }
                 guard values.isRegularFile == true else { continue }
@@ -190,8 +284,7 @@ enum FileCareScanner {
                 }
             }
         } else {
-            partial = true
-            skippedCount += 1
+            collector.record(path: rootURL.path, reason: .accessDenied, detail: "루트 폴더를 열 수 없음")
         }
 
         let folderBreakdown = folderSizes.map { folderName, size in
@@ -206,9 +299,9 @@ enum FileCareScanner {
             )
         }.sorted { $0.sizeBytes > $1.sizeBytes }
 
-        let duplicateGroups = findDuplicates(in: sizeBuckets, partial: &partial, skippedCount: &skippedCount)
-        let appCaches = folderOnly ? [] : scanAppCaches(skippedCount: &skippedCount, partial: &partial)
-        let leftovers = folderOnly ? [] : scanLeftovers(skippedCount: &skippedCount, partial: &partial)
+        let duplicateGroups = findDuplicates(in: sizeBuckets, collector: collector)
+        let appCaches = folderOnly ? [] : scanAppCaches(collector: collector)
+        let leftovers = folderOnly ? [] : scanLeftovers(collector: collector)
 
         largeFiles.sort { $0.sizeBytes > $1.sizeBytes }
         oldInstallers.sort { $0.sizeBytes > $1.sizeBytes }
@@ -217,8 +310,10 @@ enum FileCareScanner {
             timestamp: now,
             scope: rootURL.path,
             units: "bytes",
-            partial: partial,
-            skippedCount: skippedCount,
+            partial: collector.partial,
+            skippedCount: collector.totalCount,
+            skippedCountsByReason: collector.countsByReason,
+            skippedEntries: collector.samples,
             volume: volume,
             largeFiles: largeFiles,
             oldInstallers: oldInstallers,
@@ -253,16 +348,8 @@ enum FileCareScanner {
 
     private static func directorySize(
         at url: URL,
-        skippedCount: inout Int,
-        partial: inout Bool
+        collector: SkipCollector
     ) -> Int64 {
-        var localSkipped = 0
-        var localPartial = false
-        defer {
-            skippedCount += localSkipped
-            if localPartial { partial = true }
-        }
-
         let keys: Set<URLResourceKey> = [
             .isRegularFileKey,
             .isSymbolicLinkKey,
@@ -274,26 +361,26 @@ enum FileCareScanner {
             at: url,
             includingPropertiesForKeys: Array(keys),
             options: [],
-            errorHandler: { _, _ in
-                localSkipped += 1
-                localPartial = true
+            errorHandler: { itemURL, error in
+                collector.record(path: itemURL.path, error: error)
                 return !Task.isCancelled
             }
         ) else {
-            localPartial = true
-            localSkipped += 1
+            collector.record(path: url.path, reason: .accessDenied, detail: "폴더를 열 수 없음")
             return 0
         }
 
         var total: Int64 = 0
         for case let itemURL as URL in enumerator {
             if Task.isCancelled {
-                localPartial = true
+                collector.partial = true
                 break
             }
-            guard let values = try? itemURL.resourceValues(forKeys: keys) else {
-                localSkipped += 1
-                localPartial = true
+            let values: URLResourceValues
+            do {
+                values = try itemURL.resourceValues(forKeys: keys)
+            } catch {
+                collector.record(path: itemURL.path, error: error)
                 continue
             }
             if values.isSymbolicLink == true { continue }
@@ -310,14 +397,13 @@ enum FileCareScanner {
 
     private static func findDuplicates(
         in sizeBuckets: [Int64: [(url: URL, name: String, modified: Date?, fileID: AnyHashable?)]],
-        partial: inout Bool,
-        skippedCount: inout Int
+        collector: SkipCollector
     ) -> [FileCareDuplicateGroup] {
         var groups: [FileCareDuplicateGroup] = []
 
         for (size, candidates) in sizeBuckets where candidates.count >= 2 {
             if Task.isCancelled {
-                partial = true
+                collector.partial = true
                 break
             }
             // Deduplicate hardlinks sharing the same fileResourceIdentifier
@@ -335,12 +421,18 @@ enum FileCareScanner {
             var hashBuckets: [String: [FileCareItem]] = [:]
             for item in uniqueCandidates {
                 if Task.isCancelled {
-                    partial = true
+                    collector.partial = true
                     break
                 }
-                guard let digest = chunkedSHA256(at: item.url) else {
-                    skippedCount += 1
-                    partial = true
+                let digest: String
+                do {
+                    guard let result = try chunkedSHA256Throwing(at: item.url) else {
+                        collector.partial = true
+                        break
+                    }
+                    digest = result
+                } catch {
+                    collector.record(path: item.url.path, error: error)
                     continue
                 }
                 hashBuckets[digest, default: []].append(FileCareItem(
@@ -371,54 +463,65 @@ enum FileCareScanner {
     }
 
     static func chunkedSHA256(at url: URL) -> String? {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        try? chunkedSHA256Throwing(at: url)
+    }
+
+    private static func chunkedSHA256Throwing(at url: URL) throws -> String? {
+        let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
 
         var hasher = SHA256()
         let chunkSize = 1024 * 1024 // 1 MB
-        do {
-            while true {
-                if Task.isCancelled { return nil }
-                guard let data = try handle.read(upToCount: chunkSize), !data.isEmpty else { break }
-                hasher.update(data: data)
-            }
-        } catch {
-            return nil
+        while true {
+            if Task.isCancelled { return nil }
+            guard let data = try handle.read(upToCount: chunkSize), !data.isEmpty else { break }
+            hasher.update(data: data)
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func scanAppCaches(skippedCount: inout Int, partial: inout Bool) -> [FileCareItem] {
+    private static func scanAppCaches(collector: SkipCollector) -> [FileCareItem] {
         guard let cachesURL = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
             return []
         }
-        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
-        guard let entries = try? FileManager.default.contentsOfDirectory(
-            at: cachesURL,
-            includingPropertiesForKeys: Array(keys),
-            options: [.skipsHiddenFiles]
-        ) else {
-            partial = true
-            skippedCount += 1
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey]
+        let entries: [URL]
+        do {
+            entries = try FileManager.default.contentsOfDirectory(
+                at: cachesURL,
+                includingPropertiesForKeys: Array(keys),
+                options: [.skipsHiddenFiles]
+            )
+        } catch {
+            if SkipCollector.isNoSuchFile(error) {
+                collector.record(path: cachesURL.path, reason: .missingOptionalRoot, detail: (error as NSError).localizedDescription, marksPartial: false)
+            } else {
+                collector.record(path: cachesURL.path, error: error)
+            }
             return []
         }
 
         var items: [FileCareItem] = []
         for entry in entries {
             if Task.isCancelled {
-                partial = true
+                collector.partial = true
                 break
             }
-            guard let values = try? entry.resourceValues(forKeys: keys),
-                  values.isSymbolicLink != true else {
+            let values: URLResourceValues
+            do {
+                values = try entry.resourceValues(forKeys: keys)
+            } catch {
+                collector.record(path: entry.path, error: error)
+                continue
+            }
+            guard values.isSymbolicLink != true else {
                 continue
             }
             let size: Int64
             if values.isDirectory == true {
-                size = directorySize(at: entry, skippedCount: &skippedCount, partial: &partial)
+                size = directorySize(at: entry, collector: collector)
             } else {
-                let fileSize = (try? entry.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
-                size = Int64(fileSize)
+                size = Int64(values.fileSize ?? 0)
             }
             if size > 0 {
                 let rawName = entry.lastPathComponent
@@ -447,7 +550,7 @@ enum FileCareScanner {
         return items
     }
 
-    private static func scanLeftovers(skippedCount: inout Int, partial: inout Bool) -> [FileCareItem] {
+    private static func scanLeftovers(collector: SkipCollector) -> [FileCareItem] {
         guard let libraryURL = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first else {
             return []
         }
@@ -457,21 +560,35 @@ enum FileCareScanner {
 
         for subdir in subdirs {
             let dirURL = libraryURL.appendingPathComponent(subdir, isDirectory: true)
-            guard let entries = try? FileManager.default.contentsOfDirectory(
-                at: dirURL,
-                includingPropertiesForKeys: Array(keys),
-                options: [.skipsHiddenFiles]
-            ) else {
+            let entries: [URL]
+            do {
+                entries = try FileManager.default.contentsOfDirectory(
+                    at: dirURL,
+                    includingPropertiesForKeys: Array(keys),
+                    options: [.skipsHiddenFiles]
+                )
+            } catch {
+                if SkipCollector.isNoSuchFile(error) {
+                    collector.record(path: dirURL.path, reason: .missingOptionalRoot, detail: (error as NSError).localizedDescription, marksPartial: false)
+                } else {
+                    collector.record(path: dirURL.path, error: error)
+                }
                 continue
             }
 
             for entry in entries {
                 if Task.isCancelled {
-                    partial = true
+                    collector.partial = true
                     break
                 }
-                guard let values = try? entry.resourceValues(forKeys: keys),
-                      values.isSymbolicLink != true else {
+                let values: URLResourceValues
+                do {
+                    values = try entry.resourceValues(forKeys: keys)
+                } catch {
+                    collector.record(path: entry.path, error: error)
+                    continue
+                }
+                guard values.isSymbolicLink != true else {
                     continue
                 }
                 let rawName = entry.lastPathComponent
@@ -486,7 +603,7 @@ enum FileCareScanner {
 
                 let size: Int64
                 if values.isDirectory == true {
-                    size = directorySize(at: entry, skippedCount: &skippedCount, partial: &partial)
+                    size = directorySize(at: entry, collector: collector)
                 } else {
                     size = Int64(values.fileSize ?? 0)
                 }

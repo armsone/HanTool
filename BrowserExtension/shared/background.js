@@ -780,7 +780,9 @@ async function updateTabIcon(tabId) {
   const autoSelected = await isHtdAutoSelected();
   const icons = await iconReady;
   if (tabProgress.get(tabId) !== info) return;
-  if (autoSelected) {
+  // 자동 선택만으로는 진행 색(파랑 회전)을 쓰지 않는다: 자동 대기·판단 전은 주황, 실제 번역이 시작돼 running이면
+  // 아래 처리 중 분기(기존 파랑 + 회전 화살표)로 가고, 끝·취소·실패로 running:false가 오면 다시 주황으로 돌아온다.
+  if (autoSelected && !info.running) {
     stopSpinner(info);
     if (typeof api.action?.setIcon === "function") {
       await callActionApi(api.action.setIcon.bind(api.action), { tabId, path: AUTO_ICON_PATHS });
@@ -812,6 +814,9 @@ async function updateTabIcon(tabId) {
     // 첫 프레임을 기다리기 전에 핸들을 저장해 중복 생성·종료 직후 재시작을 막는다.
     info.timer = setInterval(paintFrame, SPINNER_INTERVAL_MS);
     await paintFrame();
+  } else if (!icons && autoSelected && typeof api.action?.setIcon === "function") {
+    // 회전 프레임을 만들 수 없는 환경: 자동의 주황이 진행 중에 남지 않도록 기존 파랑 아이콘으로 바꾼다.
+    await callActionApi(api.action.setIcon.bind(api.action), { tabId, path: DEFAULT_ICON_PATHS });
   }
   if (typeof api.action?.setBadgeText === "function") {
     await callActionApi(api.action.setBadgeText.bind(api.action), { tabId, text: "" });

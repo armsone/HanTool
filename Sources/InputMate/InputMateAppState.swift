@@ -40,6 +40,12 @@ final class InputMateAppState: ObservableObject {
     init(settings: SettingsStore) {
         self.settings = settings
 
+        eventTap.onSpacePanKeyDown = { [weak self] event in
+            guard let self, self.isStarted else { return false }
+            guard HanCaptureEditorPanIntent.isSpacePanEvent(event) else { return false }
+            self.unlock(reason: nil)
+            return true
+        }
         eventTap.beforeEvent = { [weak self] type, event, proxy in
             guard let self, self.isStarted else { return false }
             let consumed = self.firstWordRecovery.handleEvent(type: type, event: event, proxy: proxy)

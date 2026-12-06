@@ -222,13 +222,13 @@ public struct HTTHomeView: View {
                     Button {
                         MailWindowCoordinator.shared.startCaptureModeFromWorkbench()
                     } label: {
-                        Label("화면 번역 캡처", systemImage: "viewfinder")
+                        Label("화면 번역", systemImage: "viewfinder")
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     Button {
                         AppModel.shared.translateSelectedMail()
                     } label: {
-                        Label("선택 메일 번역", systemImage: "envelope")
+                        Label("메일 번역", systemImage: "envelope")
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     Button {

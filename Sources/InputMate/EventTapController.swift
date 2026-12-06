@@ -5,6 +5,7 @@ import OSLog
 private let eventTapLogger = Logger(subsystem: "com.local.screentranslator", category: "EventTap")
 
 final class EventTapController {
+    var onSpacePanKeyDown: ((CGEvent) -> Bool)?
     var beforeEvent: ((CGEventType, CGEvent, CGEventTapProxy) -> Bool)?
     var onKeyDown: ((CGEvent) -> Bool)?
     var onEmergencyUnlock: (() -> Void)?
@@ -133,6 +134,9 @@ final class EventTapController {
             let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
             if keyCode == 53 && event.flags.intersection(emergencyModifiers) == emergencyModifiers {
                 onEmergencyUnlock?()
+                return Unmanaged.passUnretained(event)
+            }
+            if keyCode == 49, onSpacePanKeyDown?(event) == true {
                 return Unmanaged.passUnretained(event)
             }
         }

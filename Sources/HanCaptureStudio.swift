@@ -189,6 +189,211 @@ private final class HanRegionOverlayView: NSView {
     }
 }
 
+final class HanCaptureStudioWindow: NSWindow {
+    var onEscapePressed: (() -> Bool)?
+
+    override func sendEvent(_ event: NSEvent) {
+        if attachedSheet == nil,
+           (event.type == .leftMouseDown || event.type == .leftMouseDragged || event.type == .leftMouseUp),
+           let root = contentView,
+           let canvas = visibleEditorCanvasView(in: root),
+           canvas.handleWindowPanEvent(event) {
+            return
+        }
+        super.sendEvent(event)
+    }
+
+    private func visibleEditorCanvasView(in view: NSView) -> HanCaptureCanvasNSView? {
+        if let canvas = view as? HanCaptureCanvasNSView,
+           !canvas.isHiddenOrHasHiddenAncestor,
+           !canvas.visibleRect.isEmpty {
+            return canvas
+        }
+        for subview in view.subviews {
+            if let found = visibleEditorCanvasView(in: subview) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        if attachedSheet == nil, onEscapePressed?() == true {
+            return
+        }
+        super.cancelOperation(sender)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53,
+           event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting(.capsLock).isEmpty,
+           attachedSheet == nil,
+           onEscapePressed?() == true {
+            return
+        }
+        super.keyDown(with: event)
+    }
+}
+
+// MARK: - Recording Target Picker Panel (Shift+Cmd+5)
+
+@MainActor
+private final class HanRecordingModePickerController {
+    private var panel: HanCaptureStudioWindow?
+
+    var isVisible: Bool {
+        panel?.isVisible == true
+    }
+
+    func show(
+        displays: [RecordingSourceDescriptor],
+        onChooseRegion: @escaping () -> Void,
+        onChooseDisplay: @escaping (Int) -> Void,
+        onOpenStudio: @escaping () -> Void,
+        onCancel: @escaping () -> Void
+    ) {
+        dismiss()
+
+        let root = HanRecordingModePickerView(
+            displays: displays,
+            onChooseRegion: { [weak self] in
+                self?.dismiss()
+                onChooseRegion()
+            },
+            onChooseDisplay: { [weak self] idx in
+                self?.dismiss()
+                onChooseDisplay(idx)
+            },
+            onOpenStudio: { [weak self] in
+                self?.dismiss()
+                onOpenStudio()
+            },
+            onCancel: { [weak self] in
+                self?.dismiss()
+                onCancel()
+            }
+        )
+
+        let hosting = NSHostingController(rootView: root)
+        let width: CGFloat = 460
+        let height: CGFloat = CGFloat(146 + max(1, displays.count) * 34)
+        let win = HanCaptureStudioWindow(
+            contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+            styleMask: [.titled, .closable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = "화면 녹화 선택 (⇧⌘5)"
+        win.titleVisibility = .hidden
+        win.titlebarAppearsTransparent = true
+        win.isMovableByWindowBackground = true
+        win.level = .floating
+        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        win.isReleasedWhenClosed = false
+        win.contentViewController = hosting
+        win.onEscapePressed = { [weak self] in
+            self?.dismiss()
+            onCancel()
+            return true
+        }
+
+        let targetScreen = NSScreen.screens.first(where: { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) })
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
+        if let screen = targetScreen {
+            let vf = screen.visibleFrame
+            let x = vf.midX - width * 0.5
+            let y = vf.minY + max(48, vf.height * 0.14)
+            win.setFrameOrigin(NSPoint(x: x, y: y))
+        } else {
+            win.center()
+        }
+
+        self.panel = win
+        win.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func dismiss() {
+        panel?.orderOut(nil)
+        panel = nil
+    }
+}
+
+private struct HanRecordingModePickerView: View {
+    let displays: [RecordingSourceDescriptor]
+    let onChooseRegion: () -> Void
+    let onChooseDisplay: (Int) -> Void
+    let onOpenStudio: () -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("화면 녹화 선택", systemImage: "record.circle")
+                    .font(.headline)
+                Text("⇧⌘5")
+                    .font(.caption.monospaced())
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color.secondary.opacity(0.18)))
+                Spacer()
+                Button("취소 (Esc)") {
+                    onCancel()
+                }
+                .buttonStyle(.borderless)
+                .font(.caption)
+            }
+
+            Button {
+                onChooseRegion()
+            } label: {
+                HStack {
+                    Label("영역 드래그 후 녹화 시작", systemImage: "rectangle.dashed")
+                    Spacer()
+                    Text("클릭 후 영역 선택")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.85))
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 4)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.red)
+
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(Array(displays.enumerated()), id: \.offset) { idx, display in
+                    Button {
+                        onChooseDisplay(idx)
+                    } label: {
+                        HStack {
+                            Label("화면 녹화: \(display.label)", systemImage: "display")
+                            Spacer()
+                            Text("바로 녹화")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+
+            HStack {
+                Spacer()
+                Button("스튜디오 열기") {
+                    onOpenStudio()
+                }
+                .font(.caption)
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+            }
+        }
+        .padding(16)
+        .frame(width: 460)
+    }
+}
+
 // MARK: - Studio Coordinator & Public Entry Points
 
 final class HanCaptureStudio: NSObject, NSWindowDelegate {
@@ -196,23 +401,174 @@ final class HanCaptureStudio: NSObject, NSWindowDelegate {
 
     private var windowController: NSWindowController?
     private var studioViewModel: HanCaptureStudioViewModel?
+    private var recordingPicker: HanRecordingModePickerController?
 
     private override init() {
         super.init()
     }
 
-    func show() {
+    var isRecordingActive: Bool {
         if Thread.isMainThread {
+            return MainActor.assumeIsolated { studioViewModel?.recorder.isSessionActive ?? false }
+        }
+        return false
+    }
+
+    /// 메뉴의 "캡처·녹화 스튜디오" 재실행 진입점.
+    /// 메뉴·본문 "스튜디오 열기"가 함께 쓰는 진입점.
+    /// 창이 없거나 숨겨져 있으면 창만 연다(캡처 시작 안 함). 창이 떠 있고 진행 중 작업이 없으면
+    /// 탭과 관계없이 직전 방식(없으면 영역·창)으로 새로 캡처한다. 기존 녹화 초안은 그대로 보존된다.
+    /// 캡처 지연·영역 선택 중에는 아무것도 하지 않고(숨겨진 창을 다시 올리지 않음),
+    /// 녹화·내보내기 중에는 창만 앞에 둔다.
+    func showOrRecapture() {
+        let work = { [self] in
             MainActor.assumeIsolated {
-                self.presentStudioWindowOnMain()
+                // 캡처 지연·영역 선택 중에는 창이 숨겨져 있어도 다시 올리지 않는다.
+                if let vm = studioViewModel, vm.isCapturePendingOrSelecting { return }
+                guard let vm = studioViewModel,
+                      windowController?.window?.isVisible == true else {
+                    presentStudioWindowOnMain()
+                    return
+                }
+                if vm.isScreenshotBlockedByActiveWork {
+                    presentStudioWindowOnMain()
+                    return
+                }
+                vm.recaptureWithLastMode()
             }
-        } else {
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
+        }
+        if Thread.isMainThread { work() } else { DispatchQueue.main.async { work() } }
+    }
+
+    @MainActor
+    func performShortcutAction(_ action: HanCaptureShortcutAction) {
+        let vm = ensureViewModel()
+        switch action {
+        case .screenshotScreen:
+            vm.captureScreenshot(mode: .screen, fromHotkey: true)
+        case .screenshotRegion:
+            vm.captureScreenshot(mode: .region, fromHotkey: true)
+        case .screenRecording:
+            startRecordingPicker(fromHotkey: true)
+        }
+    }
+
+    @MainActor
+    func captureFromMenu(mode: ScreenshotCaptureMode) {
+        let vm = ensureViewModel()
+        vm.captureScreenshot(mode: mode, fromHotkey: false)
+    }
+
+    @MainActor
+    @discardableResult
+    func openClipboardHistoryImage(_ item: ClipboardItem, from store: ClipboardHistoryStore? = nil) -> Bool {
+        let vm = ensureViewModel()
+        return vm.openClipboardHistoryImage(item, from: store ?? vm.clipboardStore)
+    }
+
+    @MainActor
+    func startRecordingPicker(fromHotkey: Bool = false) {
+        dismissRecordingPicker()
+        let vm = ensureViewModel()
+        if vm.recorder.isSessionActive || vm.recorder.activeDraft?.isExporting == true {
+            vm.selectedTab = .recording
+            presentStudioWindowOnMain()
+            return
+        }
+
+        if vm.recorder.activeDraft != nil {
+            vm.selectedTab = .recording
+            presentStudioWindowOnMain()
+            guard vm.confirmDiscardForExternalRecordingStart() else { return }
+            vm.recorder.discardDraftAndCleanup()
+        }
+
+        guard CGPreflightScreenCaptureAccess() else {
+            CGRequestScreenCaptureAccess()
+            vm.selectedTab = .recording
+            vm.recorder.phase = .permissionDenied(
+                "화면 녹화 권한이 필요합니다. 시스템 설정 > 개인정보 보호 및 보안 > 화면 및 시스템 오디오 녹음에서 HanTool을 허용한 뒤 다시 시도해 주세요."
+            )
+            presentStudioWindowOnMain()
+            return
+        }
+
+        vm.refreshDisplays()
+        let wasVisible = (windowController?.window?.isVisible == true)
+        if wasVisible {
+            windowController?.window?.orderOut(nil)
+        }
+
+        let picker = HanRecordingModePickerController()
+        self.recordingPicker = picker
+        picker.show(
+            displays: vm.displays,
+            onChooseRegion: { [weak self] in
+                guard let self else { return }
+                self.recordingPicker = nil
+                vm.selectedTab = .recording
+                vm.startRegionRecording(restoreStudioOnlyIfWasVisible: wasVisible)
+            },
+            onChooseDisplay: { [weak self] index in
+                guard let self else { return }
+                self.recordingPicker = nil
+                vm.selectedDisplayIndex = index
+                vm.selectedTab = .recording
+                vm.startDisplayRecording()
+                self.presentStudioWindowOnMain()
+            },
+            onOpenStudio: { [weak self] in
+                guard let self else { return }
+                self.recordingPicker = nil
+                vm.selectedTab = .recording
+                self.presentStudioWindowOnMain()
+            },
+            onCancel: { [weak self] in
+                guard let self else { return }
+                self.recordingPicker = nil
+                if wasVisible {
                     self.presentStudioWindowOnMain()
                 }
             }
+        )
+    }
+
+    @MainActor
+    func stopRecordingFromMenu() {
+        guard let vm = studioViewModel, vm.recorder.isSessionActive else { return }
+        vm.selectedTab = .recording
+        presentStudioWindowOnMain()
+        vm.recorder.stopRecording()
+    }
+
+    @MainActor
+    func dismissRecordingPicker() {
+        recordingPicker?.dismiss()
+        recordingPicker = nil
+    }
+
+    @MainActor
+    func closeFromEditor() {
+        windowController?.window?.performClose(nil)
+    }
+
+    @MainActor
+    private func ensureViewModel() -> HanCaptureStudioViewModel {
+        if let vm = studioViewModel {
+            return vm
         }
+        let vm = HanCaptureStudioViewModel()
+        vm.isStudioWindowVisible = { [weak self] in
+            self?.windowController?.window?.isVisible == true
+        }
+        vm.onHideWindowForCapture = { [weak self] in
+            self?.windowController?.window?.orderOut(nil)
+        }
+        vm.onRestoreWindowAfterCapture = { [weak self] in
+            self?.presentStudioWindowOnMain()
+        }
+        self.studioViewModel = vm
+        return vm
     }
 
     @MainActor
@@ -223,21 +579,11 @@ final class HanCaptureStudio: NSObject, NSWindowDelegate {
             return
         }
 
-        let vm = HanCaptureStudioViewModel()
-        vm.onHideWindowForCapture = { [weak self] in
-            self?.windowController?.window?.orderOut(nil)
-        }
-        vm.onRestoreWindowAfterCapture = { [weak self] in
-            guard let window = self?.windowController?.window else { return }
-            window.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-        }
-        self.studioViewModel = vm
-
+        let vm = ensureViewModel()
         let rootView = HanCaptureStudioView(viewModel: vm)
         let hostingController = NSHostingController(rootView: rootView)
 
-        let window = NSWindow(contentViewController: hostingController)
+        let window = HanCaptureStudioWindow(contentViewController: hostingController)
         window.title = "HanTool 화면 캡처·녹화"
         window.setContentSize(NSSize(width: 980, height: 680))
         window.minSize = NSSize(width: 820, height: 560)
@@ -245,11 +591,43 @@ final class HanCaptureStudio: NSObject, NSWindowDelegate {
         window.center()
         window.isReleasedWhenClosed = false
         window.delegate = self
+        window.onEscapePressed = { [weak self, weak vm] in
+            guard let self, let vm else { return false }
+            return self.handleEscapeInStudio(viewModel: vm)
+        }
 
         let controller = NSWindowController(window: window)
         self.windowController = controller
         controller.showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @MainActor
+    private func handleEscapeInStudio(viewModel: HanCaptureStudioViewModel) -> Bool {
+        guard viewModel.selectedTab == .screenshot else {
+            return false
+        }
+        if viewModel.editorState.pendingCropRect != nil {
+            viewModel.editorState.cancelPendingCrop()
+            return true
+        }
+        if viewModel.editorState.pendingTextNormalizedPoint != nil {
+            viewModel.editorState.cancelPendingText()
+            return true
+        }
+        if viewModel.editorState.activeDraft != nil {
+            viewModel.editorState.activeDraft = nil
+            viewModel.editorState.liveMeasurementText = nil
+            return true
+        }
+        if viewModel.editorState.baseImage != nil {
+            guard viewModel.editorState.copyToClipboard() else {
+                return true
+            }
+        }
+        // Hide rather than closing/cleaning up so any unsaved recording draft or active video session is preserved.
+        windowController?.window?.orderOut(nil)
+        return true
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
@@ -559,17 +937,26 @@ final class HanCaptureStudioViewModel: ObservableObject {
     @Published var isCapturingScreenshot: Bool = false
     @Published var screenshotBannerMessage: String?
 
-    let editorState = CaptureEditorState()
+    let clipboardStore: ClipboardHistoryStore
+    let editorState: CaptureEditorState
     let recorder = HanScreenRecorder()
 
+    var isStudioWindowVisible: (() -> Bool)?
     var onHideWindowForCapture: (() -> Void)?
     var onRestoreWindowAfterCapture: (() -> Void)?
+    var confirmDiscardHandler: ((_ title: String, _ message: String, _ confirmTitle: String) -> Bool)?
 
     private var tempScreenshotURLs: [URL] = []
     private var regionSelector: HanRegionSelectionController?
     private var activeScreenshotProcess: Process?
+    private var lastScreenshotMode: ScreenshotCaptureMode?
+    /// 창 닫기/종료 정리 후 늦게 도착한 캡처 결과가 닫힌 스튜디오를 되살리지 않도록 하는 세대 번호.
+    private var screenshotGeneration: Int = 0
 
-    init() {
+    init(clipboardStore: ClipboardHistoryStore? = nil) {
+        let resolvedStore = clipboardStore ?? .shared
+        self.clipboardStore = resolvedStore
+        self.editorState = CaptureEditorState(clipboardStore: resolvedStore)
         refreshDisplays()
     }
 
@@ -592,25 +979,59 @@ final class HanCaptureStudioViewModel: ObservableObject {
         )
     }
 
-    func captureScreenshot(mode: ScreenshotCaptureMode) {
+    private func displayUnderCursorOrSelected() -> RecordingSourceDescriptor {
+        let mouse = NSEvent.mouseLocation
+        if let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) {
+            let displayID = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)
+                .map { CGDirectDisplayID($0.uint32Value) } ?? CGMainDisplayID()
+            let bounds = CGDisplayBounds(displayID)
+            let name = screen.localizedName.isEmpty ? "현재 디스플레이" : screen.localizedName
+            return RecordingSourceDescriptor(
+                label: "\(name) (\(Int(bounds.width))×\(Int(bounds.height)))",
+                quartzBounds: bounds,
+                backingScale: screen.backingScaleFactor
+            )
+        }
+        return currentSelectedDisplay
+    }
+
+    /// 직전에 성공한 스크린샷 방식. 없으면 기본 방식(영역·창)을 쓴다.
+    var screenshotModeForRecapture: ScreenshotCaptureMode { lastScreenshotMode ?? .region }
+
+    /// 스튜디오가 이미 떠 있을 때 메뉴/재실행/툴바 "다시 캡처"가 쓰는 공용 진입점.
+    func recaptureWithLastMode(fromHotkey: Bool = false) {
+        captureScreenshot(mode: screenshotModeForRecapture, fromHotkey: fromHotkey)
+    }
+
+    /// 스크린샷 지연/촬영 또는 영역 선택이 진행 중인지(이때 창이 숨겨져 있을 수 있음).
+    var isCapturePendingOrSelecting: Bool { isCapturingScreenshot || regionSelector != nil }
+
+    /// 새 스크린샷을 시작할 수 없는 진행 중 작업(녹화·내보내기·영역 선택·다른 캡처)이 있는지.
+    var isScreenshotBlockedByActiveWork: Bool {
+        isCapturingScreenshot ||
+        regionSelector != nil ||
+        recorder.isSessionActive ||
+        recorder.activeDraft?.isExporting == true
+    }
+
+    func captureScreenshot(mode: ScreenshotCaptureMode, fromHotkey: Bool = false) {
         guard !isCapturingScreenshot else { return }
 
-        if editorState.hasUnsavedWork || !tempScreenshotURLs.isEmpty {
-            let title = editorState.hasUnsavedWork
-                ? "저장하지 않은 캡처 또는 주석이 있습니다."
-                : "현재 열려 있는 캡처 이미지가 있습니다."
-            let confirmed = confirmDiscardIfNeeded(
-                title: title,
-                message: "새 스크린샷을 캡처하면 현재 이미지와 주석이 새 캡처로 대체됩니다.",
-                confirmTitle: "버리고 새로 캡처"
-            )
-            guard confirmed else { return }
+        // 진행 중인 녹화/내보내기/영역 선택은 건드리지 않는다(중단·취소 없음). 안내만 하고 창을 앞에 둔다.
+        if isScreenshotBlockedByActiveWork {
+            screenshotBannerMessage = "녹화 또는 영역 선택이 진행 중이라 지금은 새 스크린샷을 찍지 않았습니다. 끝난 뒤 다시 시도해 주세요."
+            onRestoreWindowAfterCapture?()
+            return
         }
+        HanCaptureStudio.shared.dismissRecordingPicker()
 
+        // 기존 캡처/주석은 새 캡처가 성공해 교체될 때까지 그대로 보존한다(확인창 없음).
         guard CGPreflightScreenCaptureAccess() else {
             CGRequestScreenCaptureAccess()
             screenshotPermissionMissing = true
             screenshotBannerMessage = "화면 녹화 권한이 필요합니다. 시스템 설정 > 개인정보 보호 및 보안 > 화면 및 시스템 오디오 녹음에서 HanTool을 허용한 뒤 다시 시도해 주세요."
+            selectedTab = .screenshot
+            onRestoreWindowAfterCapture?()
             return
         }
 
@@ -619,14 +1040,20 @@ final class HanCaptureStudioViewModel: ObservableObject {
         isCapturingScreenshot = true
         refreshDisplays()
 
-        let displayTarget = currentSelectedDisplay
+        let displayTarget = fromHotkey ? displayUnderCursorOrSelected() : currentSelectedDisplay
         let tempURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("hantool-shot-\(UUID().uuidString).png")
 
-        onHideWindowForCapture?()
+        let currentlyVisible = isStudioWindowVisible?() ?? false
+        if currentlyVisible {
+            onHideWindowForCapture?()
+        }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { [weak self] in
-            guard let self else { return }
+        // 스튜디오 창이 화면에서 완전히 사라진 뒤에 찍어 스튜디오 자신이 캡처에 들어가지 않게 한다.
+        let delay: TimeInterval = currentlyVisible ? 0.35 : 0.05
+        let generation = screenshotGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, generation == self.screenshotGeneration else { return }
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
 
@@ -674,7 +1101,8 @@ final class HanCaptureStudioViewModel: ObservableObject {
                     .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
                 DispatchQueue.main.async { [weak self] in
-                    guard let self else {
+                    guard let self, generation == self.screenshotGeneration else {
+                        // 정리된 세션의 결과: 이번 캡처의 임시 파일만 지우고 UI는 건드리지 않는다.
                         try? FileManager.default.removeItem(at: tempURL)
                         return
                     }
@@ -682,11 +1110,13 @@ final class HanCaptureStudioViewModel: ObservableObject {
                         self.activeScreenshotProcess = nil
                     }
                     self.isCapturingScreenshot = false
-                    self.onRestoreWindowAfterCapture?()
 
                     if let runError {
                         try? FileManager.default.removeItem(at: tempURL)
                         self.screenshotBannerMessage = "캡처 실행 오류(\(runError.localizedDescription)). 기존 편집 내용은 유지됩니다."
+                        if currentlyVisible {
+                            self.onRestoreWindowAfterCapture?()
+                        }
                         return
                     }
 
@@ -701,6 +1131,9 @@ final class HanCaptureStudioViewModel: ObservableObject {
                                 ? "캡처 이미지를 가져오지 못했습니다. 화면 녹화 권한을 확인해 주세요."
                                 : "캡처 오류: \(errText)"
                         }
+                        if currentlyVisible {
+                            self.onRestoreWindowAfterCapture?()
+                        }
                         return
                     }
 
@@ -708,15 +1141,103 @@ final class HanCaptureStudioViewModel: ObservableObject {
                         try? fm.removeItem(at: oldURL)
                     }
                     self.tempScreenshotURLs = [tempURL]
+                    self.lastScreenshotMode = mode
                     self.editorState.loadCapture(
                         url: tempURL,
                         image: image,
                         sourceLabel: sourceLabel,
                         backingScale: displayTarget.backingScale
                     )
+                    self.editorState.copyOriginalPixelsToClipboard(image: image, pngURL: tempURL)
+                    self.selectedTab = .screenshot
+                    self.onRestoreWindowAfterCapture?()
                 }
             }
         }
+    }
+
+    @discardableResult
+    func openClipboardHistoryImage(_ item: ClipboardItem, from store: ClipboardHistoryStore? = nil) -> Bool {
+        let targetStore = store ?? clipboardStore
+        guard item.type == .image else { return false }
+
+        let fm = FileManager.default
+        guard let sourceURL = targetStore.imageURL(for: item),
+              fm.fileExists(atPath: sourceURL.path),
+              let imageData = try? Data(contentsOf: sourceURL),
+              !imageData.isEmpty,
+              let image = NSImage(data: imageData),
+              image.size.width > 0,
+              image.size.height > 0 else {
+            screenshotBannerMessage = "클립보드 기록 이미지를 불러올 수 없습니다. 원본 캐시 파일이 없거나 손상되었습니다."
+            return false
+        }
+
+        let wasWindowVisible = isStudioWindowVisible?() ?? false
+        if hasPreexistingEditorDraft(wasWindowVisible: wasWindowVisible) {
+            if !wasWindowVisible {
+                selectedTab = .screenshot
+                onRestoreWindowAfterCapture?()
+            }
+            let title = (editorState.hasUnsavedAnnotationChanges || editorState.isCropped || editorState.pendingTextNormalizedPoint != nil)
+                ? "저장하지 않은 캡처 편집 내용이 있습니다."
+                : "현재 열려 있는 캡처 이미지가 있습니다."
+            let confirmed = confirmDiscardIfNeeded(
+                title: title,
+                message: "클립보드 기록 이미지를 열면 현재 이미지와 주석이 대체됩니다.",
+                confirmTitle: "버리고 열기"
+            )
+            guard confirmed else { return false }
+        }
+
+        let ownedTempURL = fm.temporaryDirectory
+            .appendingPathComponent("hantool-history-\(UUID().uuidString).png")
+        let isSourcePNG = ClipboardHistoryStore.isPNGData(imageData)
+        let canonicalPNG: Data? = isSourcePNG ? imageData : ClipboardHistoryStore.encodePNGData(from: image)
+        let writeData = canonicalPNG ?? imageData
+
+        do {
+            try writeData.write(to: ownedTempURL, options: .atomic)
+        } catch {
+            screenshotBannerMessage = "클립보드 기록 이미지를 작업용 임시 파일로 열지 못했습니다(\(error.localizedDescription))."
+            return false
+        }
+
+        for oldURL in tempScreenshotURLs where oldURL != ownedTempURL {
+            try? fm.removeItem(at: oldURL)
+        }
+        tempScreenshotURLs = [ownedTempURL]
+
+        let backingScale: CGFloat
+        if let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil), image.size.width > 0 {
+            backingScale = max(1.0, CGFloat(cg.width) / image.size.width)
+        } else {
+            backingScale = NSScreen.main?.backingScaleFactor ?? 2.0
+        }
+
+        screenshotPermissionMissing = false
+        screenshotBannerMessage = nil
+        editorState.loadHistoryImage(
+            url: ownedTempURL,
+            image: image,
+            pngData: canonicalPNG,
+            item: item,
+            backingScale: backingScale
+        )
+        selectedTab = .screenshot
+        onRestoreWindowAfterCapture?()
+        return true
+    }
+
+    private func hasPreexistingEditorDraft(wasWindowVisible: Bool) -> Bool {
+        guard editorState.baseImage != nil else { return false }
+        if editorState.hasUnsavedAnnotationChanges || editorState.isCropped || editorState.pendingTextNormalizedPoint != nil {
+            return true
+        }
+        if editorState.openedHistoryItemID == nil && !editorState.hasSavedToFile {
+            return !editorState.isCopiedSinceLastEdit || wasWindowVisible
+        }
+        return false
     }
 
     func startDisplayRecording() {
@@ -726,25 +1247,36 @@ final class HanCaptureStudioViewModel: ObservableObject {
         recorder.startRecording(descriptor: currentSelectedDisplay, requireClickTracking: true)
     }
 
-    func startRegionRecording() {
+    func startRegionRecording(restoreStudioOnlyIfWasVisible: Bool? = nil) {
         guard !recorder.isSessionActive, recorder.activeDraft?.isExporting != true, regionSelector == nil else { return }
         guard confirmDiscardExistingRecordingDraftIfNeeded(confirmTitle: "버리고 새 녹화") else { return }
         refreshDisplays()
+        let wasVisible = restoreStudioOnlyIfWasVisible ?? (isStudioWindowVisible?() ?? false)
         onHideWindowForCapture?()
         let selector = HanRegionSelectionController()
         regionSelector = selector
         selector.selectRegion { [weak self] quartzRect in
             guard let self else { return }
             self.regionSelector = nil
-            self.onRestoreWindowAfterCapture?()
-            guard let quartzRect else { return }
+            guard let quartzRect else {
+                if wasVisible {
+                    self.onRestoreWindowAfterCapture?()
+                }
+                return
+            }
             let descriptor = RecordingSourceDescriptor(
                 label: "지정 영역 (\(Int(quartzRect.width))×\(Int(quartzRect.height)))",
                 quartzBounds: quartzRect,
                 backingScale: NSScreen.main?.backingScaleFactor ?? 2.0
             )
+            self.selectedTab = .recording
+            self.onRestoreWindowAfterCapture?()
             self.recorder.startRecording(descriptor: descriptor, requireClickTracking: true)
         }
+    }
+
+    func confirmDiscardForExternalRecordingStart() -> Bool {
+        confirmDiscardExistingRecordingDraftIfNeeded(confirmTitle: "버리고 새 녹화")
     }
 
     var hasUnsavedOrActiveWork: Bool {
@@ -758,6 +1290,23 @@ final class HanCaptureStudioViewModel: ObservableObject {
     }
 
     func handleWindowCloseRequest(window: NSWindow) -> Bool {
+        if selectedTab == .screenshot,
+           !isCapturingScreenshot,
+           regionSelector == nil,
+           !recorder.isSessionActive,
+           recorder.activeDraft == nil {
+            if editorState.baseImage != nil {
+                editorState.cancelPendingCrop()
+                editorState.cancelPendingText()
+                editorState.activeDraft = nil
+                editorState.liveMeasurementText = nil
+                guard editorState.copyToClipboard() else {
+                    return false
+                }
+            }
+            return true
+        }
+
         guard hasUnsavedOrActiveWork else {
             return true
         }
@@ -794,36 +1343,10 @@ final class HanCaptureStudioViewModel: ObservableObject {
     }
 
     func handleApplicationTerminateRequest() -> NSApplication.TerminateReply {
-        guard hasUnsavedOrActiveWork else {
-            return .terminateNow
-        }
-
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        if recorder.isSessionActive {
-            alert.messageText = "화면 녹화가 진행 중이거나 일시 중지 상태입니다."
-            alert.informativeText = "지금 종료하면 진행 중인 녹화와 임시 파일이 삭제됩니다."
-        } else if recorder.activeDraft?.isExporting == true {
-            alert.messageText = "영상 내보내기가 진행 중입니다."
-            alert.informativeText = "지금 종료하면 내보내기가 중단되고 임시 녹화 초안이 삭제됩니다."
-        } else {
-            alert.messageText = "저장하지 않은 캡처 또는 녹화 초안이 있습니다."
-            alert.informativeText = "지금 종료하면 현재 캡처 이미지·녹화 초안·편집 내용이 삭제됩니다."
-        }
-
-        let keepBtn = alert.addButton(withTitle: "유지하고 계속 작업")
-        keepBtn.keyEquivalent = "\u{1b}"
-        let discardBtn = alert.addButton(withTitle: "버리고 종료")
-        discardBtn.hasDestructiveAction = true
-
-        switch alert.runModal() {
-        case .alertSecondButtonReturn:
+        if hasUnsavedOrActiveWork {
             cleanupOnClose()
-            return .terminateNow
-        default:
-            onRestoreWindowAfterCapture?()
-            return .terminateCancel
         }
+        return .terminateNow
     }
 
     func requestNewRecordingFromDraft() {
@@ -857,6 +1380,9 @@ final class HanCaptureStudioViewModel: ObservableObject {
     }
 
     private func confirmDiscardIfNeeded(title: String, message: String, confirmTitle: String) -> Bool {
+        if let confirmDiscardHandler {
+            return confirmDiscardHandler(title, message, confirmTitle)
+        }
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = title
@@ -881,6 +1407,7 @@ final class HanCaptureStudioViewModel: ObservableObject {
     }
 
     func cleanupOnClose() {
+        HanCaptureStudio.shared.dismissRecordingPicker()
         regionSelector?.cancel()
         regionSelector = nil
         if let shotProc = activeScreenshotProcess {
@@ -890,6 +1417,7 @@ final class HanCaptureStudioViewModel: ObservableObject {
             activeScreenshotProcess = nil
         }
         isCapturingScreenshot = false
+        screenshotGeneration += 1
         recorder.cancelRecordingAndDiscard()
         editorState.clearCapture()
         for url in tempScreenshotURLs {
@@ -909,6 +1437,7 @@ private final class StudioUncheckedSendableBox<T>: @unchecked Sendable {
 struct HanCaptureStudioView: View {
     @ObservedObject var viewModel: HanCaptureStudioViewModel
     @ObservedObject private var recorder: HanScreenRecorder
+    @ObservedObject private var shortcuts = HanCaptureShortcuts.shared
 
     init(viewModel: HanCaptureStudioViewModel) {
         self.viewModel = viewModel
@@ -918,6 +1447,8 @@ struct HanCaptureStudioView: View {
     var body: some View {
         VStack(spacing: 0) {
             topHeader
+            Divider()
+            shortcutStatusStrip
             Divider()
 
             switch viewModel.selectedTab {
@@ -957,7 +1488,7 @@ struct HanCaptureStudioView: View {
                     Button {
                         viewModel.captureScreenshot(mode: .screen)
                     } label: {
-                        Label("전체 화면", systemImage: "macwindow.on.rectangle")
+                        Label("전체 화면 (⇧⌘3)", systemImage: "macwindow.on.rectangle")
                     }
                     .disabled(viewModel.isCapturingScreenshot)
 
@@ -971,16 +1502,76 @@ struct HanCaptureStudioView: View {
                     Button {
                         viewModel.captureScreenshot(mode: .region)
                     } label: {
-                        Label("영역 선택", systemImage: "crop")
+                        Label("영역·창 (⇧⌘4)", systemImage: "crop")
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(viewModel.isCapturingScreenshot)
+                    .help("드래그로 영역 선택, Space 키로 창 선택 전환, Esc 취소")
                 }
+            } else {
+                Button {
+                    HanCaptureStudio.shared.startRecordingPicker(fromHotkey: false)
+                } label: {
+                    Label("녹화 선택 (⇧⌘5)", systemImage: "record.circle")
+                }
+                .disabled(recorder.isSessionActive || recorder.activeDraft?.isExporting == true)
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
         .background(.bar)
+    }
+
+    private var shortcutStatusStrip: some View {
+        HStack(spacing: 10) {
+            ForEach(shortcuts.statuses) { item in
+                Button {
+                    shortcuts.trigger(item.action)
+                } label: {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(item.isAvailable ? Color.green : Color.orange)
+                            .frame(width: 6, height: 6)
+                        Text("\(item.action.keyDisplay) \(item.action.title)")
+                            .font(.caption2)
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(Color.primary.opacity(0.06)))
+                }
+                .buttonStyle(.plain)
+                .help(item.statusDescription)
+            }
+
+            Spacer()
+
+            if let summary = shortcuts.statusSummaryBanner {
+                Text(summary)
+                    .font(.caption2)
+                    .foregroundStyle(shortcuts.hasUnavailableShortcuts ? .orange : .secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+
+            if shortcuts.needsPermissionForFallback {
+                Button("손쉬운 사용 설정") {
+                    shortcuts.openAccessibilitySettings()
+                }
+                .font(.caption2)
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+
+            Button("다시 확인") {
+                shortcuts.refreshRegistration()
+            }
+            .font(.caption2)
+            .buttonStyle(.borderless)
+            .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
+        .background(shortcuts.hasUnavailableShortcuts ? Color.orange.opacity(0.08) : Color.clear)
     }
 
     private var screenshotTabContent: some View {
@@ -1005,9 +1596,15 @@ struct HanCaptureStudioView: View {
                 Divider()
             }
 
-            HanCaptureEditorView(state: viewModel.editorState) {
-                viewModel.captureScreenshot(mode: .region)
-            }
+            HanCaptureEditorView(
+                state: viewModel.editorState,
+                onRecapture: {
+                    viewModel.recaptureWithLastMode()
+                },
+                onClose: {
+                    HanCaptureStudio.shared.closeFromEditor()
+                }
+            )
         }
     }
 

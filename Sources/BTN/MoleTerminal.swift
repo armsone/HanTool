@@ -14,8 +14,10 @@ final class MoleTerminalSession: NSObject, ObservableObject, Identifiable {
 
     let title: String
     let commandSummary: String
-    let fixedArguments: [String]
+    let argumentSequence: [[String]]
     let requiresCleanup: Bool
+    let usesPairedCareRunner: Bool
+    private let canStartStep: (@MainActor () -> Bool)?
 
     private var process: Process?
     private var stdinPipe: Pipe?
@@ -24,12 +26,39 @@ final class MoleTerminalSession: NSObject, ObservableObject, Identifiable {
     private var pendingOutputBase64: [String] = []
     private var isTerminalReady = false
     private var shouldStartWhenReady = false
+    private var currentStepIndex = 0
+    private var isTerminated = false
 
-    init(title: String, commandSummary: String, fixedArguments: [String], requiresCleanup: Bool = false) {
+    init(
+        title: String,
+        commandSummary: String,
+        fixedArguments: [String],
+        requiresCleanup: Bool = false,
+        canStartStep: (@MainActor () -> Bool)? = nil
+    ) {
         self.title = title
         self.commandSummary = commandSummary
-        self.fixedArguments = fixedArguments
+        self.argumentSequence = [fixedArguments]
         self.requiresCleanup = requiresCleanup
+        self.usesPairedCareRunner = false
+        self.canStartStep = canStartStep
+        super.init()
+    }
+
+    init(
+        title: String,
+        commandSummary: String,
+        argumentSequence: [[String]],
+        requiresCleanup: Bool = false,
+        usesPairedCareRunner: Bool = false,
+        canStartStep: (@MainActor () -> Bool)? = nil
+    ) {
+        self.title = title
+        self.commandSummary = commandSummary
+        self.argumentSequence = argumentSequence.isEmpty ? [[]] : argumentSequence
+        self.requiresCleanup = requiresCleanup
+        self.usesPairedCareRunner = usesPairedCareRunner
+        self.canStartStep = canStartStep
         super.init()
     }
 
@@ -59,18 +88,45 @@ final class MoleTerminalSession: NSObject, ObservableObject, Identifiable {
 
     func start() {
         guard !isRunning, process == nil else { return }
+        isTerminated = false
+        currentStepIndex = 0
+        errorMessage = nil
+        exitCode = nil
+        startCurrentStep()
+    }
+
+    private func startCurrentStep() {
+        guard !isTerminated, process == nil else { return }
+        if let canStartStep, !canStartStep() {
+            isRunning = false
+            errorMessage = "실행 조건이 충족되지 않아 작업을 시작하지 않았습니다."
+            return
+        }
+        guard currentStepIndex < argumentSequence.count else {
+            isRunning = false
+            return
+        }
         guard let moleURL = Bundle.main.resourceURL?.appendingPathComponent("Mole/mole"),
               FileManager.default.fileExists(atPath: moleURL.path) else {
+            isRunning = false
             errorMessage = "번들된 Mole 실행 파일을 찾을 수 없습니다."
             return
         }
 
-        errorMessage = nil
-        exitCode = nil
-
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/script")
-        proc.arguments = ["-q", "/dev/null", "/bin/bash", moleURL.path] + fixedArguments
+        if usesPairedCareRunner {
+            guard let pairURL = Bundle.main.resourceURL?.appendingPathComponent("Mole/bin/hantool-care-pair.sh"),
+                  FileManager.default.fileExists(atPath: pairURL.path) else {
+                isRunning = false
+                errorMessage = "번들된 통합 정리 실행기를 찾을 수 없습니다."
+                return
+            }
+            proc.arguments = ["-q", "/dev/null", "/bin/bash", pairURL.path]
+        } else {
+            let stepArgs = argumentSequence[currentStepIndex]
+            proc.arguments = ["-q", "/dev/null", "/bin/bash", moleURL.path] + stepArgs
+        }
 
         var env = ProcessInfo.processInfo.environment
         env["TERM"] = "xterm-256color"
@@ -104,14 +160,28 @@ final class MoleTerminalSession: NSObject, ObservableObject, Identifiable {
                 if let remainingB64 {
                     self.enqueueOutputBase64(remainingB64)
                 }
-                self.isRunning = false
-                self.exitCode = finishedProc.terminationStatus
                 self.process = nil
                 self.stdinPipe = nil
                 self.stdoutPipe = nil
                 let statusLine = "\r\n\u{001B}[90m[종료 코드: \(finishedProc.terminationStatus)]\u{001B}[0m\r\n"
                 if let data = statusLine.data(using: .utf8) {
                     self.enqueueOutputBase64(data.base64EncodedString())
+                }
+                let nextIndex = self.currentStepIndex + 1
+                if !self.isTerminated,
+                   !self.usesPairedCareRunner,
+                   finishedProc.terminationStatus == 0,
+                   nextIndex < self.argumentSequence.count {
+                    self.currentStepIndex = nextIndex
+                    let nextArgs = self.argumentSequence[nextIndex].joined(separator: " ")
+                    let nextLine = "\r\n\u{001B}[90m[다음 단계 시작: \(nextArgs)]\u{001B}[0m\r\n"
+                    if let data = nextLine.data(using: .utf8) {
+                        self.enqueueOutputBase64(data.base64EncodedString())
+                    }
+                    self.startCurrentStep()
+                } else {
+                    self.isRunning = false
+                    self.exitCode = finishedProc.terminationStatus
                 }
             }
         }
@@ -136,6 +206,7 @@ final class MoleTerminalSession: NSObject, ObservableObject, Identifiable {
     }
 
     func terminate() {
+        isTerminated = true
         shouldStartWhenReady = false
         stdoutPipe?.fileHandleForReading.readabilityHandler = nil
         if let proc = process, proc.isRunning {

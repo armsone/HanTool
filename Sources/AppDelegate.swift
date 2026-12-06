@@ -12,6 +12,18 @@ private final class PassthroughHostingView<Content: View>: NSHostingView<Content
     }
 }
 
+private final class MenuActionBox: NSObject {
+    private let handler: () -> Void
+
+    init(_ handler: @escaping () -> Void) {
+        self.handler = handler
+    }
+
+    @objc func invoke(_ sender: Any?) {
+        handler()
+    }
+}
+
 /// 메뉴 항목 우측에 순수 단축키 모양의 힌트 텍스트("⇧ + ⌘ ⌘")를 표시하는 커스텀 뷰.
 /// 기본 메뉴 행(높이 24pt)의 아이콘, 제목, 호버 강조, 클릭/키보드 실행 및 손쉬운 사용(AX)을 온전히 유지하며,
 /// 다른 기본 단축키와 동일한 위치(우측 가장자리), 시스템 메뉴 폰트 및 뮤트 색상(tertiaryLabelColor)으로 표시한다.
@@ -181,8 +193,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// '제스쳐 › 단축키'에 보여 주는 전역 단축키의 지금 등록 상태.
     var globalShortcuts: [(keys: String, title: String, status: String)] {
         [(GlobalHotKey.displayString, "투명 캡처 영역 번역", hotKey?.statusDescription ?? "등록 전"),
-         (GlobalHotKey.mailDisplayString, "Mail에서 선택한 메일 번역", mailHotKey?.statusDescription ?? "등록 전"),
+         (GlobalHotKey.mailDisplayString, "메일 번역", mailHotKey?.statusDescription ?? "등록 전"),
          (GlobalHotKey.browserDisplayString, "한툴 브라우저 열기", browserHotKey?.statusDescription ?? "등록 전")]
+        + HanCaptureShortcuts.shared.diagnosticItems
     }
     private var statusItem: NSStatusItem?
     private var networkRateStatusItem: NSStatusItem?
@@ -191,6 +204,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var mainStatusMenu: NSMenu?
     private var networkRateMenu: NSMenu?
     private var networkRateCancellables = Set<AnyCancellable>()
+    private var hostCommandCancellables = Set<AnyCancellable>()
     private var trackpadLockCancellable: AnyCancellable?
     private var isStatusMenuOpen = false
     private var explicitAppTerminationRequested = false
@@ -301,6 +315,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.viewModel.windowWillHide()
             // 캡처 모드가 끝나면 원래의 작업 창 포커스/가시성 상태를 복원한다.
             MailWindowCoordinator.shared.captureModeDidEnd()
+            self?.refreshHostCommandsIfNeeded()
         }
         viewModel.onHideRequested = { [weak self] in self?.overlay.hide() }
         // 작업 창과 캡처 영역의 상태를 코디네이터가 조회·제어할 수 있게 연결한다.
@@ -349,6 +364,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             viewModel.status = .error(browserHotKey.statusDescription)
         }
 
+        // 화면 캡처·녹화 전역 단축키(⇧⌘3 / ⇧⌘4 / ⇧⌘5) 등록 (Carbon 우선, 충돌 시 제한된 이벤트 탭)
+        HanCaptureShortcuts.shared.start()
+
         // 보조키 더블탭 감시는 willFinishLaunching에서 정식 프로세스 판별 즉시 시작됨 (중복 등록 방지)
         // 클립보드 히스토리 및 단축키(Shift 유지 + Command 2회 탭) 감시 시작
         ClipboardHistoryStore.shared.start()
@@ -373,6 +391,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         BrowserIntegration.shared.applicationDidLaunch()
         UnifiedBrowserManager.shared.restoreTorrentWatchFolderIfEnabled()
         writeDiagnostics()
+        setupHostCommandBridge()
 
         // 콜드 유저 론칭(Dock/Finder/수동 실행): 브라우저 메인 창을 열고 Dock 아이콘을 표시한다.
         // 로그인 항목·잠자기 헬퍼·브라우저 도우미 백그라운드 시작 시에는 메뉴 막대 전용으로 유지한다.
@@ -496,6 +515,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hotKey?.unregister()
         mailHotKey?.unregister()
         browserHotKey?.unregister()
+        HanCaptureShortcuts.shared.stop()
         overlay.stopMonitoring()
         overlay.hide()
     }
@@ -821,69 +841,304 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(navClipboard)
         menu.addItem(.separator())
 
-        // 3. 번역 및 도구 명령 (번역 명령/동적 상태/취소)
-        let overlayVisible = overlay.isVisible
-        let screenItem = item(overlayVisible ? "화면 번역 캡처 끝내기" : "화면 번역 캡처 시작", #selector(toggleOverlay),
-                               symbol: "text.viewfinder")
-        if !overlayVisible {
-            applyKeyEquivalent(screenItem, GlobalHotKey.screenKeyEquivalent, GlobalHotKey.screenModifierMask)
-        }
-        menu.addItem(screenItem)
+        // 3~5. 번역·도구 / 설정·진단·업데이트 / 종료 (사이드바와 동일 팩토리 공유)
+        let sections = buildHostCommandSections()
+        HTDHostExport.shared.applyHostCommandSections(sections)
+        populateMenu(menu, with: sections)
+    }
 
-        let primary: NSMenuItem
-        if viewModel.isExternalRunning {
-            primary = item("외부 AI 번역 취소", #selector(cancelExternalTranslation), symbol: "xmark.circle")
-            primary.isEnabled = true
-        } else if viewModel.isProcessing {
-            primary = item("선택 영역 번역 중…", nil, symbol: "camera.viewfinder")
-            primary.isEnabled = false
-        } else {
-            let title = (viewModel.primaryAction == .showOriginal) ? "원문보기" : "선택 영역 번역"
-            primary = item(title, #selector(performPrimaryAction), symbol: viewModel.primaryAction.systemImage)
-            primary.isEnabled = true
+    private func setupHostCommandBridge() {
+        HandyDictationController.shared.onMenuStateChanged = { [weak self] in
+            self?.refreshHostCommandsIfNeeded()
         }
-        menu.addItem(primary)
+        viewModel.statusPublisher
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.refreshHostCommandsIfNeeded() }
+            .store(in: &hostCommandCancellables)
+        HTDHostExport.shared.hostCommandsProvider = { [weak self] in
+            self?.buildHostCommandSections() ?? []
+        }
+        refreshHostCommandsIfNeeded()
+
+        NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.refreshHostCommandsIfNeeded()
+            }
+            .store(in: &hostCommandCancellables)
+
+        InputMateCoordinator.shared.appState.$isLocked
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.refreshHostCommandsIfNeeded()
+            }
+            .store(in: &hostCommandCancellables)
+    }
+
+    private func refreshHostCommandsIfNeeded() {
+        HTDHostExport.shared.refreshHostCommands()
+    }
+
+    private func buildHostCommandSections() -> [HTDHostCommandSection] {
+        // 3. 번역 실행/상태/취소 명령 (사이드바에서는 번역 그룹 하위에, 메뉴 막대에서는 첫 묶음으로 표시)
+        let overlayVisible = overlay.isVisible
+        var translationItems: [HTDHostCommandItem] = [
+            HTDHostCommandItem(
+                id: "tools.screenCaptureToggle",
+                title: overlayVisible ? "번역 종료" : "화면 번역",
+                systemImage: "text.viewfinder",
+                toolTip: overlayVisible ? "화면 번역 캡처를 끝낸다" : "화면 번역 캡처를 시작한다",
+                shortcutHint: overlayVisible ? nil : GlobalHotKey.displayString,
+                keyEquivalent: overlayVisible ? "" : GlobalHotKey.screenKeyEquivalent,
+                keyEquivalentModifierMask: overlayVisible ? [] : GlobalHotKey.screenModifierMask,
+                perform: { [weak self] in self?.toggleOverlay() }
+            )
+        ]
+
+        if viewModel.isExternalRunning {
+            translationItems.append(HTDHostCommandItem(
+                id: "tools.primaryAction",
+                title: "AI 번역 취소",
+                systemImage: "xmark.circle",
+                isEnabled: true,
+                perform: { [weak self] in self?.cancelExternalTranslation() }
+            ))
+        } else if viewModel.isProcessing {
+            translationItems.append(HTDHostCommandItem(
+                id: "tools.primaryAction",
+                title: "번역 중…",
+                systemImage: "camera.viewfinder",
+                isEnabled: false
+            ))
+        } else {
+            let title = (viewModel.primaryAction == .showOriginal) ? "원문보기" : "영역 선택"
+            translationItems.append(HTDHostCommandItem(
+                id: "tools.primaryAction",
+                title: title,
+                systemImage: viewModel.primaryAction.systemImage,
+                isEnabled: true,
+                perform: { [weak self] in self?.performPrimaryAction() }
+            ))
+        }
 
         if viewModel.status != .idle {
-            menu.addItem(info(viewModel.status.koreanText))
+            translationItems.append(HTDHostCommandItem(
+                id: "tools.status",
+                title: viewModel.status.koreanText,
+                isEnabled: false,
+                kind: .info
+            ))
         }
 
-        let mailItem = item("Mail에서 선택한 메일 번역", #selector(translateSelectedMail), symbol: "envelope")
-        applyKeyEquivalent(mailItem, GlobalHotKey.mailKeyEquivalent, GlobalHotKey.mailModifierMask)
-        menu.addItem(mailItem)
+        translationItems.append(HTDHostCommandItem(
+            id: "tools.translateMail",
+            title: "메일 번역",
+            systemImage: "envelope",
+            toolTip: "Mail에서 선택한 메일을 바로 번역한다",
+            shortcutHint: GlobalHotKey.mailDisplayString,
+            keyEquivalent: GlobalHotKey.mailKeyEquivalent,
+            keyEquivalentModifierMask: GlobalHotKey.mailModifierMask,
+            perform: { [weak self] in self?.translateSelectedMail() }
+        ))
 
-        let captureStudioItem = item("화면 캡처·녹화", #selector(openCaptureStudio), symbol: "camera.viewfinder")
-        captureStudioItem.toolTip = "화면 캡처 및 녹화 스튜디오 열기"
-        menu.addItem(captureStudioItem)
+        // 캡처·받아쓰기 묶음(번역 실행 묶음과 분리된 "tools" 섹션)
+        var toolItems: [HTDHostCommandItem] = []
+
+        // 스튜디오 열기(창만 열고 캡처는 바로 실행하지 않음)와 바로 실행 항목(전체 화면, 영역·창, 녹화 선택)을 한 하위 메뉴에 평탄하게 둔다.
+        var captureChildren: [HTDHostCommandItem] = [
+            HTDHostCommandItem(
+                id: "tools.captureStudio",
+                title: "스튜디오 열기",
+                systemImage: "camera.viewfinder",
+                toolTip: "화면 캡처·녹화 스튜디오 창만 연다",
+                perform: { [weak self] in self?.openCaptureStudio() }
+            ),
+            HTDHostCommandItem(id: "tools.captureStudio.separator", title: "", isEnabled: false, kind: .separator)
+        ]
+        captureChildren.append(contentsOf: buildQuickCaptureCommandItems())
+        toolItems.append(HTDHostCommandItem(
+            id: "tools.quickCapture",
+            title: "캡처·녹화",
+            systemImage: "camera.shutter.button",
+            kind: .submenu(captureChildren)
+        ))
 
         let dictation = HandyDictationController.shared
-        let dictationItem = item(dictation.menuTitle, #selector(toggleHandyDictation), symbol: "mic")
-        dictationItem.state = dictation.menuIsOn ? .on : .off
-        menu.addItem(dictationItem)
+        toolItems.append(HTDHostCommandItem(
+            id: "tools.dictation",
+            title: dictation.menuTitle,
+            systemImage: "mic",
+            isToggle: true,
+            isChecked: dictation.menuIsOn,
+            perform: { [weak self] in self?.toggleHandyDictation() }
+        ))
+
+        toolItems.append(HTDHostCommandItem(
+            id: "tools.dictationModel",
+            title: "받아쓰기 모델",
+            systemImage: "slider.horizontal.3",
+            toolTip: "인식 모델과 언어를 고른다. 모델은 용량 제한(1GB) 때문에 하나만 저장된다.",
+            kind: .submenu(buildDictationModelCommandItems())
+        ))
+
         if dictation.lastTranscript != nil {
-            menu.addItem(item("마지막 받아쓰기 복사", #selector(copyHandyDictation), symbol: "doc.on.doc"))
+            toolItems.append(HTDHostCommandItem(
+                id: "tools.copyDictation",
+                title: "마지막 받아쓰기 복사",
+                systemImage: "doc.on.doc",
+                perform: { [weak self] in self?.copyHandyDictation() }
+            ))
         }
-        menu.addItem(.separator())
 
-        // 4. 상태 / 설정 / 진단 / 경고 / 업데이트
-        let settingsItem = item("현재 메뉴 설정…", #selector(showSettings), symbol: "gearshape")
-        applyKeyEquivalent(settingsItem, ",", .command)
-        menu.addItem(settingsItem)
+        // 4. 상태 / 설정 / 진단 / 경고 / 업데이트 + 5. 종료
+        var appItems: [HTDHostCommandItem] = [
+            HTDHostCommandItem(
+                id: "app.settings",
+                title: "설정…",
+                systemImage: "gearshape",
+                toolTip: "지금 열린 메뉴의 설정을 연다",
+                shortcutHint: "⌘,",
+                keyEquivalent: ",",
+                keyEquivalentModifierMask: .command,
+                perform: { [weak self] in self?.showSettings() }
+            ),
+            HTDHostCommandItem(
+                id: "app.defaultBrowser",
+                title: "기본 브라우저 지정",
+                systemImage: "globe",
+                perform: { [weak self] in self?.setAsDefaultBrowser() }
+            ),
+            HTDHostCommandItem(
+                id: "app.diagnostics",
+                title: "권한·연결",
+                systemImage: "info.circle",
+                kind: .submenu(buildDiagnosticsCommandItems())
+            )
+        ]
 
-        menu.addItem(item("기본 브라우저로 설정…", #selector(setAsDefaultBrowser), symbol: "globe"))
-
-        let diagnostics = item("권한·연결 상태", nil, symbol: "info.circle")
-        diagnostics.submenu = statusMenu()
-        menu.addItem(diagnostics)
-
-        if let warning = actionNeededWarningItem() {
-            menu.addItem(warning)
+        if let warning = actionNeededWarningCommandItem() {
+            appItems.append(warning)
         }
-        menu.addItem(item("업데이트 확인…", #selector(checkForUpdates), symbol: "arrow.down.circle"))
-        menu.addItem(.separator())
 
-        // 5. 종료
-        menu.addItem(item("한툴 종료", #selector(terminateHanTool(_:)), symbol: "power"))
+        appItems.append(HTDHostCommandItem(
+            id: "app.checkUpdates",
+            title: "업데이트 확인…",
+            systemImage: "arrow.down.circle",
+            perform: { [weak self] in self?.checkForUpdates() }
+        ))
+
+        appItems.append(HTDHostCommandItem(
+            id: "app.quitSeparator",
+            title: "",
+            isEnabled: false,
+            kind: .separator
+        ))
+
+        appItems.append(HTDHostCommandItem(
+            id: "app.quit",
+            title: "종료",
+            systemImage: "power",
+            perform: { [weak self] in self?.terminateHanTool(nil) }
+        ))
+
+        return [
+            HTDHostCommandSection(
+                id: "translationActions",
+                title: "번역",
+                systemImage: "wand.and.stars",
+                items: translationItems
+            ),
+            HTDHostCommandSection(
+                id: "tools",
+                title: "캡처·받아쓰기",
+                systemImage: "camera.viewfinder",
+                items: toolItems
+            ),
+            HTDHostCommandSection(
+                id: "app",
+                title: "앱 설정",
+                systemImage: "gearshape",
+                items: appItems
+            )
+        ]
+    }
+
+    /// 받아쓰기 모델·언어 하위 메뉴(상태 막대 메뉴와 Hanbra 왼쪽 사이드바가 같은 항목을 쓴다). 체크 표시는 현재 선택이다.
+    private func buildDictationModelCommandItems() -> [HTDHostCommandItem] {
+        let dictation = HandyDictationController.shared
+        let selected = dictation.selectedModel
+        let selectedLanguage = dictation.selectedLanguage
+        let canChange = dictation.canChangeModel
+        var items: [HTDHostCommandItem] = [
+            HTDHostCommandItem(id: "tools.dictationModel.header", title: "인식 모델", isEnabled: false, kind: .info)
+        ]
+        for model in HandyDictationModel.allCases {
+            let installed = dictation.isModelInstalled(model)
+            items.append(HTDHostCommandItem(
+                id: "tools.dictationModel.\(model.rawValue)",
+                title: "\(model.koreanName) · \(model.sizeLabel)\(installed ? " · 설치됨" : "")",
+                toolTip: model.detail + (canChange ? "" : " (녹음·변환·내려받기 중에는 바꿀 수 없습니다)"),
+                isEnabled: canChange,
+                isChecked: model == selected,
+                perform: { HandyDictationController.shared.selectModel(model) }
+            ))
+        }
+        items.append(HTDHostCommandItem(id: "tools.dictationLanguage.separator", title: "", isEnabled: false, kind: .separator))
+        items.append(HTDHostCommandItem(id: "tools.dictationLanguage.header", title: "인식 언어", isEnabled: false, kind: .info))
+        for language in HandyDictationLanguage.allCases {
+            items.append(HTDHostCommandItem(
+                id: "tools.dictationLanguage.\(language.rawValue)",
+                title: language.koreanName,
+                isChecked: language == selectedLanguage,
+                perform: { HandyDictationController.shared.selectLanguage(language) }
+            ))
+        }
+        return items
+    }
+
+    private func populateMenu(_ menu: NSMenu, with sections: [HTDHostCommandSection]) {
+        for (index, section) in sections.enumerated() {
+            if index > 0 {
+                menu.addItem(.separator())
+            }
+            for command in section.items {
+                menu.addItem(makeMenuItem(from: command))
+            }
+        }
+    }
+
+    private func makeMenuItem(from command: HTDHostCommandItem) -> NSMenuItem {
+        switch command.kind {
+        case .separator:
+            return .separator()
+        case .info:
+            return info(command.title)
+        case .submenu(let children):
+            let menuItem = item(command.title, nil, symbol: command.systemImage)
+            let submenu = NSMenu()
+            submenu.autoenablesItems = false
+            for child in children {
+                submenu.addItem(makeMenuItem(from: child))
+            }
+            menuItem.submenu = submenu
+            return menuItem
+        case .action:
+            let menuItem: NSMenuItem
+            if let perform = command.perform {
+                let box = MenuActionBox(perform)
+                menuItem = item(command.title, #selector(MenuActionBox.invoke(_:)), target: box, symbol: command.systemImage)
+                menuItem.representedObject = box
+            } else {
+                menuItem = item(command.title, nil, symbol: command.systemImage)
+            }
+            menuItem.isEnabled = command.isEnabled
+            menuItem.state = command.isChecked ? .on : .off
+            menuItem.toolTip = command.toolTip
+            if !command.keyEquivalent.isEmpty {
+                applyKeyEquivalent(menuItem, command.keyEquivalent, command.keyEquivalentModifierMask)
+            }
+            return menuItem
+        }
     }
 
     /// 앱 아이콘·이름·버전을 보여주는 비활성 머리글 행
@@ -906,7 +1161,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// 실패·조치 필요 상태만 눈에 띄게 올린다(정상일 때는 표시하지 않는다).
-    private func actionNeededWarningItem() -> NSMenuItem? {
+    private func actionNeededWarningCommandItem() -> HTDHostCommandItem? {
         let hotKeyFailed = hotKey?.isRegistered == false || mailHotKey?.isRegistered == false || browserHotKey?.isRegistered == false
         let loginNeedsApproval = loginItem.menuStatus == .requiresApproval
         let inputNeedsAccessibility = InputMateCoordinator.shared.settings.preferences.isEnabled &&
@@ -914,43 +1169,88 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard hotKeyFailed || loginNeedsApproval || inputNeedsAccessibility else { return nil }
 
         if inputNeedsAccessibility {
-            let warning = item("입력 도우미 손쉬운 사용 권한 필요", #selector(openAccessibilitySettings), symbol: "exclamationmark.triangle")
-            warning.isEnabled = true
-            return warning
+            return HTDHostCommandItem(
+                id: "app.warning.accessibility",
+                title: "입력 도우미 손쉬운 사용 권한 필요",
+                systemImage: "exclamationmark.triangle",
+                isEnabled: true,
+                isWarning: true,
+                perform: { [weak self] in self?.openAccessibilitySettings() }
+            )
         }
 
-        let text = hotKeyFailed ? "단축키 등록 실패 — 앱 상태 확인" : "로그인 항목 승인 필요"
-        let warning = item(text, hotKeyFailed ? nil : #selector(openLoginItemsSettings), symbol: "exclamationmark.triangle")
-        warning.isEnabled = !hotKeyFailed
-        return warning
+        let text = hotKeyFailed ? "단축키 등록 실패" : "로그인 항목 승인 필요"
+        return HTDHostCommandItem(
+            id: "app.warning.status",
+            title: text,
+            systemImage: "exclamationmark.triangle",
+            isEnabled: !hotKeyFailed,
+            isWarning: true,
+            perform: hotKeyFailed ? nil : { [weak self] in self?.openLoginItemsSettings() }
+        )
     }
 
     /// 단축키 등록, 로그인 항목, 업데이트의 세부 진단 텍스트(평상시 숨겨둠)
-    private func statusMenu() -> NSMenu {
-        let submenu = NSMenu()
-        submenu.autoenablesItems = false
-        submenu.addItem(info("화면 번역 단축키: \(hotKey?.statusDescription ?? "없음")"))
-        submenu.addItem(info("메일 번역 단축키: \(mailHotKey?.statusDescription ?? "없음")"))
-        submenu.addItem(info("브라우저 열기 단축키: \(browserHotKey?.statusDescription ?? "없음")"))
-        submenu.addItem(.separator())
-        submenu.addItem(info("로그인 항목: \(loginItem.lastError ?? loginItem.menuStatusDescription)"))
+    private func buildDiagnosticsCommandItems() -> [HTDHostCommandItem] {
+        var items: [HTDHostCommandItem] = [
+            HTDHostCommandItem(id: "diag.hotKey", title: "화면 번역 단축키: \(hotKey?.statusDescription ?? "없음")", isEnabled: false, kind: .info),
+            HTDHostCommandItem(id: "diag.mailHotKey", title: "메일 번역 단축키: \(mailHotKey?.statusDescription ?? "없음")", isEnabled: false, kind: .info),
+            HTDHostCommandItem(id: "diag.browserHotKey", title: "브라우저 단축키:\(browserHotKey?.statusDescription ?? "없음")", isEnabled: false, kind: .info)
+        ]
+        for (index, captureStatus) in HanCaptureShortcuts.shared.statuses.enumerated() {
+            items.append(HTDHostCommandItem(
+                id: "diag.captureShortcut.\(index)",
+                title: "\(captureStatus.action.title) 단축키: \(captureStatus.statusDescription)",
+                isEnabled: false,
+                kind: .info
+            ))
+        }
+        items.append(HTDHostCommandItem(id: "diag.sep1", title: "", isEnabled: false, kind: .separator))
+        items.append(HTDHostCommandItem(id: "diag.loginItem", title: "로그인 항목: \(loginItem.lastError ?? loginItem.menuStatusDescription)", isEnabled: false, kind: .info))
         if loginItem.menuStatus == .requiresApproval {
-            submenu.addItem(item("로그인 항목 설정 열기…", #selector(openLoginItemsSettings), symbol: nil))
+            items.append(HTDHostCommandItem(
+                id: "diag.loginItemSettings",
+                title: "로그인 항목 열기…",
+                perform: { [weak self] in self?.openLoginItemsSettings() }
+            ))
         }
-        submenu.addItem(.separator())
-        submenu.addItem(info("입력 도우미: \(InputMateCoordinator.shared.appState.statusText)"))
+        items.append(HTDHostCommandItem(id: "diag.sep2", title: "", isEnabled: false, kind: .separator))
+        items.append(HTDHostCommandItem(
+            id: "diag.inputMate",
+            title: "입력 도우미: \(InputMateCoordinator.shared.appState.statusText)",
+            isEnabled: false,
+            kind: .info
+        ))
         if case .needsAccessibility = InputMateCoordinator.shared.appState.serviceStatus {
-            submenu.addItem(item("손쉬운 사용 권한 설정 열기…", #selector(openAccessibilitySettings), symbol: nil))
+            items.append(HTDHostCommandItem(
+                id: "diag.accessibilitySettings",
+                title: "손쉬운 사용 권한 열기…",
+                perform: { [weak self] in self?.openAccessibilitySettings() }
+            ))
         }
-        submenu.addItem(.separator())
-        submenu.addItem(info("Mac 관리: \(BTNIntegration.shared.statusSummary)"))
-        submenu.addItem(.separator())
-        submenu.addItem(info("업데이트: \(updater.lastCheckResult ?? updater.statusDescription)"))
-        let auto = item("자동 업데이트", #selector(toggleAutomaticUpdates), symbol: nil)
-        auto.isEnabled = updater.isAvailable
-        auto.state = updater.automaticallyUpdates ? .on : .off
-        submenu.addItem(auto)
-        return submenu
+        items.append(HTDHostCommandItem(id: "diag.sep3", title: "", isEnabled: false, kind: .separator))
+        items.append(HTDHostCommandItem(
+            id: "diag.macManagement",
+            title: "Mac 관리: \(BTNIntegration.shared.statusSummary)",
+            isEnabled: false,
+            kind: .info
+        ))
+        items.append(HTDHostCommandItem(id: "diag.sep4", title: "", isEnabled: false, kind: .separator))
+        items.append(HTDHostCommandItem(
+            id: "diag.updater",
+            title: "업데이트: \(updater.lastCheckResult ?? updater.statusDescription)",
+            isEnabled: false,
+            kind: .info
+        ))
+        items.append(HTDHostCommandItem(
+            id: "diag.autoUpdate",
+            title: "자동 업데이트",
+            isEnabled: updater.isAvailable,
+            isToggle: true,
+            isChecked: updater.automaticallyUpdates,
+            perform: { [weak self] in self?.toggleAutomaticUpdates() }
+        ))
+        return items
     }
 
     private func item(_ title: String, _ action: Selector?, target: AnyObject? = nil, symbol: String? = nil) -> NSMenuItem {
@@ -1228,7 +1528,89 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func openCaptureStudio() {
-        HanCaptureStudio.shared.show()
+        HanCaptureStudio.shared.showOrRecapture()
+    }
+
+    @objc private func captureWholeScreenFromMenu() {
+        HanCaptureStudio.shared.captureFromMenu(mode: .screen)
+    }
+
+    @objc private func captureRegionOrWindowFromMenu() {
+        HanCaptureStudio.shared.captureFromMenu(mode: .region)
+    }
+
+    @objc private func startRecordingPickerFromMenu() {
+        HanCaptureStudio.shared.startRecordingPicker(fromHotkey: false)
+    }
+
+    @objc private func stopRecordingFromMenu() {
+        HanCaptureStudio.shared.stopRecordingFromMenu()
+    }
+
+    @objc private func openCaptureAccessibilitySettings() {
+        HanCaptureShortcuts.shared.openAccessibilitySettings()
+    }
+
+    private func buildQuickCaptureCommandItems() -> [HTDHostCommandItem] {
+        var items: [HTDHostCommandItem] = [
+            HTDHostCommandItem(
+                id: "tools.quickCapture.screen",
+                title: "전체 화면",
+                systemImage: "macwindow.on.rectangle",
+                shortcutHint: "⇧⌘3",
+                keyEquivalent: "3",
+                keyEquivalentModifierMask: [.command, .shift],
+                perform: { [weak self] in self?.captureWholeScreenFromMenu() }
+            ),
+            HTDHostCommandItem(
+                id: "tools.quickCapture.region",
+                title: "영역·창",
+                systemImage: "crop",
+                toolTip: "영역 선택 중 Space로 창 선택과 전환",
+                shortcutHint: "⇧⌘4",
+                keyEquivalent: "4",
+                keyEquivalentModifierMask: [.command, .shift],
+                perform: { [weak self] in self?.captureRegionOrWindowFromMenu() }
+            ),
+            HTDHostCommandItem(
+                id: "tools.quickCapture.record",
+                title: "녹화 선택",
+                systemImage: "record.circle",
+                shortcutHint: "⇧⌘5",
+                keyEquivalent: "5",
+                keyEquivalentModifierMask: [.command, .shift],
+                perform: { [weak self] in self?.startRecordingPickerFromMenu() }
+            )
+        ]
+
+        if HanCaptureStudio.shared.isRecordingActive {
+            items.append(HTDHostCommandItem(id: "tools.quickCapture.recordingSep", title: "", isEnabled: false, kind: .separator))
+            items.append(HTDHostCommandItem(
+                id: "tools.quickCapture.stopRecording",
+                title: "녹화 완료",
+                systemImage: "stop.circle.fill",
+                perform: { [weak self] in self?.stopRecordingFromMenu() }
+            ))
+        }
+
+        items.append(HTDHostCommandItem(id: "tools.quickCapture.statusSep", title: "", isEnabled: false, kind: .separator))
+        for (index, status) in HanCaptureShortcuts.shared.statuses.enumerated() {
+            items.append(HTDHostCommandItem(
+                id: "tools.quickCapture.status.\(index)",
+                title: "\(status.action.keyDisplay): \(status.shortBadge)",
+                isEnabled: false,
+                kind: .info
+            ))
+        }
+        if HanCaptureShortcuts.shared.needsPermissionForFallback {
+            items.append(HTDHostCommandItem(
+                id: "tools.quickCapture.accessibilitySettings",
+                title: "손쉬운 사용 권한 열기…",
+                systemImage: "lock.shield",
+                perform: { [weak self] in self?.openCaptureAccessibilitySettings() }
+            ))
+        }
+        return items
     }
 
     @objc private func toggleInputMateEnabled() {
@@ -1446,7 +1828,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let openFile = NSMenuItem(title: "파일 열기…", action: #selector(openMailFile), keyEquivalent: "o")
         openFile.target = self
         mailMenu.addItem(openFile)
-        let translateMail = NSMenuItem(title: "Mail에서 선택한 메일 번역", action: #selector(translateSelectedMail), keyEquivalent: "t")
+        let translateMail = NSMenuItem(title: "메일 번역", action: #selector(translateSelectedMail), keyEquivalent: "t")
         translateMail.keyEquivalentModifierMask = [.command, .shift]
         translateMail.target = self
         mailMenu.addItem(translateMail)
@@ -1479,10 +1861,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 5. 윈도우: 캡처 제어, 창 닫기
         let windowMenuItem = NSMenuItem()
         let windowMenu = NSMenu(title: "윈도우")
-        let show = NSMenuItem(title: "화면 번역 캡처 시작", action: #selector(showOverlay), keyEquivalent: "0")
+        let show = NSMenuItem(title: "화면 번역", action: #selector(showOverlay), keyEquivalent: "0")
         show.target = self
         windowMenu.addItem(show)
-        let hide = NSMenuItem(title: "화면 번역 캡처 끝내기", action: #selector(hideOverlay), keyEquivalent: "")
+        let hide = NSMenuItem(title: "번역 종료", action: #selector(hideOverlay), keyEquivalent: "")
         hide.target = self
         windowMenu.addItem(hide)
         let close = NSMenuItem(title: "창 닫기", action: #selector(closeFrontWindow), keyEquivalent: "w")
@@ -1521,6 +1903,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             "hotKey=\(hotKey?.statusDescription ?? "none")",
             "mailHotKey=\(mailHotKey?.statusDescription ?? "none")",
             "browserHotKey=\(browserHotKey?.statusDescription ?? "none")",
+            "captureShortcuts=\(HanCaptureShortcuts.shared.statuses.map { $0.statusDescription }.joined(separator: "; "))",
             "mailToolbarButton=\(MailToolbarButton.shared.isEnabled)",
             "translationBackend=\(TranslationBackendStore.shared.backend.rawValue)",
             "browserBridgeEnabled=\(BrowserIntegration.shared.isEnabled) launchedByBrowser=\(BrowserIntegration.shared.launchedByBrowser)",

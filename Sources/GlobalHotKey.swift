@@ -29,6 +29,7 @@ final class GlobalHotKey {
     private var hotKeyRef: EventHotKeyRef?
     private var handlerRef: EventHandlerRef?
     private let keyCode: UInt32
+    private let modifiers: UInt32
     nonisolated private let hotKeyID: UInt32
     let display: String
     private let action: () -> Void
@@ -38,10 +39,14 @@ final class GlobalHotKey {
     private(set) var isRegistered = false
 
     /// 기본값은 기존 화면 번역 단축키(⌃⌥⇧⌘T)
-    init(keyCode: UInt32 = UInt32(kVK_ANSI_T), id: UInt32 = GlobalHotKey.screenHotKeyID,
-         display: String = GlobalHotKey.displayString, action: @escaping () -> Void) {
+    init(keyCode: UInt32 = UInt32(kVK_ANSI_T),
+         id: UInt32 = GlobalHotKey.screenHotKeyID,
+         modifiers: UInt32 = UInt32(cmdKey | controlKey | optionKey | shiftKey),
+         display: String = GlobalHotKey.displayString,
+         action: @escaping () -> Void) {
         self.keyCode = keyCode
         self.hotKeyID = id
+        self.modifiers = modifiers
         self.display = display
         self.action = action
     }
@@ -77,7 +82,6 @@ final class GlobalHotKey {
             return
         }
 
-        let modifiers = UInt32(cmdKey | controlKey | optionKey | shiftKey)
         let id = EventHotKeyID(signature: Self.signature, id: hotKeyID)
         let status = RegisterEventHotKey(keyCode, modifiers, id, GetApplicationEventTarget(), 0, &hotKeyRef)
         if status == noErr {

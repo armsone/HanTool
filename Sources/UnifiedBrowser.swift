@@ -250,6 +250,12 @@ public final class UnifiedBrowserManager {
             MailWindowCoordinator.shared.selectSectionFromModule(.serverStatusSettings)
         case "clipboardHistory":
             MailWindowCoordinator.shared.selectSectionFromModule(.clipboardHistory)
+        case "capture":
+            MailWindowCoordinator.shared.selectSectionFromModule(.capture)
+        case "dictation":
+            MailWindowCoordinator.shared.selectSectionFromModule(.dictation)
+        case "appSettings":
+            MailWindowCoordinator.shared.selectSectionFromModule(.appSettings)
         case "help":
             MailWindowCoordinator.shared.selectSectionFromModule(.help)
         case "general":
@@ -281,6 +287,9 @@ public final class UnifiedBrowserManager {
         case .serverStatus: return "serverStatus"
         case .serverStatusSettings: return "serverStatusSettings"
         case .clipboardHistory: return "clipboardHistory"
+        case .capture: return "capture"
+        case .dictation: return "dictation"
+        case .appSettings: return "appSettings"
         case .help: return "help"
         case .general: return "general"
         }

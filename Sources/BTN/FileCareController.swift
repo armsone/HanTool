@@ -26,6 +26,7 @@ final class FileCareController: ObservableObject {
         static let autoScanEnabled = "HTT.BTN.fileCare.autoScanEnabled"
         static let autoSafeCleanupEnabled = "HTT.BTN.fileCare.autoSafeCleanupEnabled"
         static let lastRunAt = "HTT.BTN.fileCare.lastRunAt"
+        static let lastAutoScanAt = "HTT.BTN.fileCare.lastAutoScanAt"
     }
 
     static let repeatInterval: TimeInterval = 6 * 60 * 60 // 6 hours
@@ -37,8 +38,10 @@ final class FileCareController: ObservableObject {
             defaults.set(isAutoScanEnabled, forKey: Keys.autoScanEnabled)
             rescheduleTimer()
             if isAutoScanEnabled, isAllowed, !isScanning,
-               lastRunAt == nil || (nextRunAt ?? .distantFuture) <= Date() {
+               lastAutoScanAt == nil || (nextRunAt ?? .distantFuture) <= Date() {
                 runScanNow(isAutomated: true)
+            } else if !isAutoScanEnabled {
+                onAutoManagementDisabled?()
             }
         }
     }
@@ -46,9 +49,15 @@ final class FileCareController: ObservableObject {
         didSet {
             guard !isApplyingInternalState, isAutoSafeCleanupEnabled != oldValue else { return }
             defaults.set(isAutoSafeCleanupEnabled, forKey: Keys.autoSafeCleanupEnabled)
+            if !isAutoSafeCleanupEnabled {
+                onAutoManagementDisabled?()
+            }
         }
     }
     var onAutomatedScanCompleted: (() -> Void)?
+    var onAutomatedDeepScanCompleted: (() -> Void)?
+    var onAutoManagementDisabled: (() -> Void)?
+    var hasCompletedInitialDeepSweep: (() -> Bool)?
     @Published private(set) var isScanning = false
     @Published private(set) var lastRunAt: Date?
     @Published private(set) var nextRunAt: Date?
@@ -57,6 +66,7 @@ final class FileCareController: ObservableObject {
     @Published var pendingTrashRequest: FileCareTrashRequest?
 
     private let defaults: UserDefaults
+    private var lastAutoScanAt: Date?
     private var isAllowed = false
     @Published private(set) var isCleanupAllowed = false
     private var isApplyingInternalState = false
@@ -79,6 +89,7 @@ final class FileCareController: ObservableObject {
             in: defaults
         )
         self.lastRunAt = defaults.object(forKey: Keys.lastRunAt) as? Date
+        self.lastAutoScanAt = defaults.object(forKey: Keys.lastAutoScanAt) as? Date
         updateNextRunAt()
     }
 
@@ -86,6 +97,7 @@ final class FileCareController: ObservableObject {
         self.isCleanupAllowed = isCleanupAllowed
         if !isCleanupAllowed {
             pendingTrashRequest = nil
+            onAutoManagementDisabled?()
         }
         guard self.isAllowed != isAllowed else { return }
         self.isAllowed = isAllowed
@@ -101,8 +113,14 @@ final class FileCareController: ObservableObject {
             report = nil
         } else {
             rescheduleTimer()
-            if isAutoScanEnabled, let next = nextRunAt, next <= Date() {
-                runScanNow(isAutomated: true)
+            let isDueNow = nextRunAt.map { $0 <= Date() } ?? true
+            let needsInitialDeepSweep = isAutoSafeCleanupEnabled && (hasCompletedInitialDeepSweep?() == false)
+            if isAutoScanEnabled {
+                if isDueNow {
+                    runScanNow(isAutomated: true)
+                } else if needsInitialDeepSweep, isCleanupAllowed {
+                    onAutomatedDeepScanCompleted?()
+                }
             }
         }
     }
@@ -165,18 +183,39 @@ final class FileCareController: ObservableObject {
                 self.report = result
                 self.lastRunAt = result.timestamp
                 self.defaults.set(result.timestamp, forKey: Keys.lastRunAt)
+                if isAutomated {
+                    self.lastAutoScanAt = result.timestamp
+                    self.defaults.set(result.timestamp, forKey: Keys.lastAutoScanAt)
+                }
                 self.rescheduleTimer()
                 if result.partial {
-                    self.statusMessage = "일부 접근 불가 항목(\(result.skippedCount)개)을 건너뛰고 부분 결과를 표시합니다."
-                } else if isAutomated,
-                          self.isAutoScanEnabled,
-                          self.isAutoSafeCleanupEnabled,
-                          self.isAllowed,
-                          self.isCleanupAllowed {
-                    self.onAutomatedScanCompleted?()
+                    let deniedCount = result.skippedCount(for: .accessDenied)
+                    if deniedCount > 0 {
+                        self.statusMessage = "일부 항목(\(result.skippedCount)개, 접근 권한 필요 \(deniedCount)개)을 건너뛰고 부분 결과를 표시합니다."
+                    } else {
+                        self.statusMessage = "일부 항목(\(result.skippedCount)개)을 건너뛰고 부분 결과를 표시합니다."
+                    }
+                }
+                if isAutomated,
+                   self.isAutoScanEnabled,
+                   self.isAutoSafeCleanupEnabled,
+                   self.isAllowed,
+                   self.isCleanupAllowed {
+                    if !result.partial {
+                        self.onAutomatedScanCompleted?()
+                    }
+                    self.onAutomatedDeepScanCompleted?()
                 }
             }
         }
+    }
+
+    func runScanAndWait() async -> FileCareReport? {
+        if !isScanning {
+            runScanNow(isAutomated: false)
+        }
+        await activeScanTask?.value
+        return report
     }
 
     func revealInFinder(path: String) {
@@ -422,7 +461,7 @@ final class FileCareController: ObservableObject {
             nextRunAt = nil
             return
         }
-        if let last = lastRunAt {
+        if let last = lastAutoScanAt {
             nextRunAt = last.addingTimeInterval(Self.repeatInterval)
         } else {
             nextRunAt = Date()

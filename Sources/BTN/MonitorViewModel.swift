@@ -83,10 +83,14 @@ final class MonitorViewModel: ObservableObject {
     private var scanGeneration: UInt64 = 0
     private var isActivelyMonitoring = false
     private var activeBatchGate: CleanupBatchGate?
+    private var refreshWaiters: [CheckedContinuation<Void, Never>] = []
+    private var autoCleanupTask: Task<Void, Never>?
 
     private let auditStore: CleanupAuditStore
     private let protectionStore: CleanupProtectionStore
     let fileCare: FileCareController
+    let oneClickCare: OneClickCareController
+    let automaticDeepCare: AutomaticDeepCareController
     static let refreshInterval: TimeInterval = 30
     static let storageRefreshInterval: TimeInterval = 10 * 60
 
@@ -117,8 +121,24 @@ final class MonitorViewModel: ObservableObject {
         self.auditStore = auditStore
         self.protectionStore = protectionStore
         self.fileCare = FileCareController()
+        self.oneClickCare = OneClickCareController()
+        self.automaticDeepCare = AutomaticDeepCareController()
+        self.fileCare.hasCompletedInitialDeepSweep = { [weak self] in
+            self?.automaticDeepCare.lastRunAt != nil
+        }
         self.fileCare.onAutomatedScanCompleted = { [weak self] in
             self?.runAutomaticCleanup()
+        }
+        self.fileCare.onAutomatedDeepScanCompleted = { [weak self] in
+            guard let self else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.awaitAutomaticCleanupIfRunning()
+                self.automaticDeepCare.runSweepIfEligible(model: self)
+            }
+        }
+        self.fileCare.onAutoManagementDisabled = { [weak self] in
+            self?.automaticDeepCare.cancel()
         }
         if loadStoresOnInit {
             cleanupHistory = auditStore.load()
@@ -165,6 +185,7 @@ final class MonitorViewModel: ObservableObject {
         let allowCleanup = allowMonitoring && isCleanupEnabled
         fileCare.updateManagementState(isAllowed: allowMonitoring, isCleanupAllowed: allowCleanup)
         if !allowCleanup {
+            automaticDeepCare.cancel()
             isShowingCleanupConfirmation = false
             activeBatchGate?.stopAfterCurrentSafeUnit()
             if !isCleaning {
@@ -174,6 +195,8 @@ final class MonitorViewModel: ObservableObject {
         }
 
         if !allowMonitoring {
+            automaticDeepCare.cancel()
+            oneClickCare.cancelIfRunning()
             timer?.invalidate()
             timer = nil
             isRefreshQueued = false
@@ -215,10 +238,22 @@ final class MonitorViewModel: ObservableObject {
         timer = nil
     }
 
+    func refreshAndWait() async {
+        refresh()
+        guard isRefreshing else { return }
+        await withCheckedContinuation { continuation in
+            refreshWaiters.append(continuation)
+        }
+    }
+
     func refresh() {
-        if evaluateConflictBeforeWork?() == true { return }
+        if evaluateConflictBeforeWork?() == true {
+            resumeRefreshWaiters()
+            return
+        }
         guard canRunMonitoring else {
             isRefreshQueued = false
+            resumeRefreshWaiters()
             return
         }
         guard !isRefreshing else {
@@ -240,10 +275,13 @@ final class MonitorViewModel: ObservableObject {
             let diagnosis = DiagnosticEngine.evaluate(metrics: metrics, processes: processes, storage: storage)
 
             await MainActor.run { [weak self] in
-                guard let self,
-                      self.canRunMonitoring,
+                guard let self else { return }
+                guard self.canRunMonitoring,
                       self.monitoringGeneration == capturedMonitoringGeneration
-                else { return }
+                else {
+                    self.resumeRefreshWaiters()
+                    return
+                }
                 self.metrics = metrics
                 self.storage = storage
                 self.diagnosis = diagnosis
@@ -257,9 +295,20 @@ final class MonitorViewModel: ObservableObject {
                     self.isRefreshQueued = false
                     if self.canRunMonitoring {
                         self.refresh()
+                        return
                     }
                 }
+                self.resumeRefreshWaiters()
             }
+        }
+    }
+
+    private func resumeRefreshWaiters() {
+        guard !refreshWaiters.isEmpty else { return }
+        let waiters = refreshWaiters
+        refreshWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume()
         }
     }
 
@@ -339,6 +388,13 @@ final class MonitorViewModel: ObservableObject {
     /// 그 후 시뮬레이터 정리 후보(데이터 초기화·사용 불가·임시 복제)가 남아 있으면
     /// 목록에 기본 미선택으로 남긴다. 확인 없이는 어떤 시뮬레이터도 지우지 않으며,
     /// 시뮬레이터·프로세스와 그 밖의 중간 위험 후보는 자동 선택하지 않는다.
+    func runAutomaticCleanupAndWait() async -> Bool {
+        runAutomaticCleanup()
+        guard let task = autoCleanupTask else { return false }
+        await task.value
+        return true
+    }
+
     func runAutomaticCleanup() {
         if evaluateConflictBeforeWork?() == true { return }
         guard canExecuteCleanup, !isClearingDerivedData, cleanupActivity == .idle else { return }
@@ -353,7 +409,7 @@ final class MonitorViewModel: ObservableObject {
         let gate = CleanupBatchGate()
         activeBatchGate = gate
 
-        Task.detached(priority: .utility) {
+        autoCleanupTask = Task.detached(priority: .utility) {
             let input = CleanupEvidenceCollector.collect()
             let proposed = CleanupPolicy.propose(input)
             let plan = AutomaticCleanupPolicy.makePlan(
@@ -438,6 +494,7 @@ final class MonitorViewModel: ObservableObject {
                 self.selectedProcessCleanupIDs.removeAll()
                 self.automaticCleanupSummary = summary
                 self.cleanupActivity = .idle
+                self.autoCleanupTask = nil
                 self.isShowingCleanupConfirmation = false
                 if cleanedCount > 0 { self.invalidateStorageScan() }
                 if self.canRunMonitoring {
@@ -445,6 +502,10 @@ final class MonitorViewModel: ObservableObject {
                 }
             }
         }
+    }
+
+    func awaitAutomaticCleanupIfRunning() async {
+        await autoCleanupTask?.value
     }
 
     /// DerivedData 안의 항목만 휴지통으로 이동한다. 폴더가 없거나 비어 있어도 완료로 처리한다.

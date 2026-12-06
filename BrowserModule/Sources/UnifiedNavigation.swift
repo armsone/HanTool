@@ -13,6 +13,10 @@ public enum MainNavDestination: String, CaseIterable, Identifiable {
     case usbDrives = "USB 드라이브"
     case server = "서버 현황"
     case clipboardHistory = "클립보드"
+    /// 호스트가 소유한 오른쪽 본문(캡처·녹화, 받아쓰기, 앱 설정·진단)으로 가는 이동 전용 목적지.
+    case capture = "캡처·녹화"
+    case dictation = "받아쓰기"
+    case appSettings = "앱 설정"
     case settings = "설정"
     case help = "사용 안내"
 
@@ -29,6 +33,9 @@ public enum MainNavDestination: String, CaseIterable, Identifiable {
         case .usbDrives: return "externaldrive"
         case .server: return "chart.bar.xaxis"
         case .clipboardHistory: return "doc.on.clipboard"
+        case .capture: return "camera.shutter.button"
+        case .dictation: return "mic"
+        case .appSettings: return "gearshape"
         case .settings: return "gearshape"
         case .help: return "questionmark.circle"
         }
@@ -406,6 +413,18 @@ public final class UnifiedNavigationModel: ObservableObject {
                 destination = .clipboardHistory
                 settingsOwner = nil
                 activeSettingsLeaf = nil
+            case "capture":
+                destination = .capture
+                settingsOwner = nil
+                activeSettingsLeaf = nil
+            case "dictation":
+                destination = .dictation
+                settingsOwner = nil
+                activeSettingsLeaf = nil
+            case "appSettings":
+                destination = .appSettings
+                settingsOwner = nil
+                activeSettingsLeaf = nil
             default:
                 destination = .browser
                 settingsOwner = nil
@@ -524,6 +543,21 @@ public final class UnifiedNavigationModel: ObservableObject {
             settingsOwner = nil
             activeSettingsLeaf = nil
             selectTool("clipboardHistory")
+
+        case .capture:
+            settingsOwner = nil
+            activeSettingsLeaf = nil
+            selectTool("capture")
+
+        case .dictation:
+            settingsOwner = nil
+            activeSettingsLeaf = nil
+            selectTool("dictation")
+
+        case .appSettings:
+            settingsOwner = nil
+            activeSettingsLeaf = nil
+            selectTool("appSettings")
 
         case .settings:
             applySettingsTab(settingsTab, appModel: appModel, selectTool: selectTool, clearTool: clearTool)
@@ -702,7 +736,7 @@ public final class UnifiedNavigationModel: ObservableObject {
             currentOwner = .server
         case .usbDrives:
             currentOwner = .macManagement
-        case .clipboardHistory:
+        case .clipboardHistory, .capture, .dictation, .appSettings:
             currentOwner = .browser
         case .settings:
             currentOwner = self.settingsOwner ?? .browser
@@ -771,6 +805,12 @@ public final class UnifiedNavigationModel: ObservableObject {
             selectTool("serverStatus")
         case .clipboardHistory:
             selectTool("clipboardHistory")
+        case .capture:
+            selectTool("capture")
+        case .dictation:
+            selectTool("dictation")
+        case .appSettings:
+            selectTool("appSettings")
         case .help:
             selectTool("help")
         case .settings:
