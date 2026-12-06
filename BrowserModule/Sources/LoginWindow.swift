@@ -3181,6 +3181,23 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         }
     }
 
+    func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) {
+        guard webView === self.webView, isCurrentActiveBrowser,
+              let window = webView.window, window.isVisible else {
+            completionHandler(nil)
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = parameters.allowsDirectories
+        panel.allowsMultipleSelection = parameters.allowsMultipleSelection
+        panel.resolvesAliases = true
+        panel.beginSheetModal(for: window) { response in
+            completionHandler(response == .OK ? panel.urls : nil)
+        }
+    }
+
     /// Pop-up / target=_blank requests open in a NEW tab of this browser (http/https or an about:blank placeholder
     /// only). WebKit performs the original request (method and body included) in the returned view.
     /// The checks below add the app-level limits.

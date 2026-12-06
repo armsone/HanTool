@@ -15,6 +15,8 @@ final class EventTapController {
     private var keyboardEventTap: CFMachPort?
     private var keyboardRunLoopSource: CFRunLoopSource?
     private var buttonBlockStates: [Int64: Bool] = [:]
+    private var lastCallbackEndNanos: UInt64 = 0
+    private var lastCallbackDurationMs: UInt64 = 0
 
     var isRunning: Bool { eventTap != nil && keyboardEventTap != nil }
 
@@ -93,8 +95,23 @@ final class EventTapController {
     }
 
     fileprivate func handle(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        let nowNanos = DispatchTime.now().uptimeNanoseconds
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            eventTapLogger.warning("Event tap disabled by system (type: \(type.rawValue, privacy: .public)), re-enabling")
+            let pointerDisabled = eventTap.map { !CGEvent.tapIsEnabled(tap: $0) } ?? false
+            let keyboardDisabled = keyboardEventTap.map { !CGEvent.tapIsEnabled(tap: $0) } ?? false
+            let tapKind: String
+            switch (pointerDisabled, keyboardDisabled) {
+            case (true, true): tapKind = "both"
+            case (true, false): tapKind = "pointer"
+            case (false, true): tapKind = "keyboard"
+            case (false, false): tapKind = "unknown"
+            }
+            let sinceLastEndMs = lastCallbackEndNanos > 0 && nowNanos >= lastCallbackEndNanos
+                ? (nowNanos - lastCallbackEndNanos) / 1_000_000
+                : 0
+            eventTapLogger.warning(
+                "Event tap disabled by system (type: \(type.rawValue, privacy: .public), tap: \(tapKind, privacy: .public), lastCallbackMs: \(self.lastCallbackDurationMs, privacy: .public), sinceLastEndMs: \(sinceLastEndMs, privacy: .public)), re-enabling"
+            )
             buttonBlockStates.removeAll()
             if let eventTap {
                 CGEvent.tapEnable(tap: eventTap, enable: true)
@@ -103,6 +120,12 @@ final class EventTapController {
                 CGEvent.tapEnable(tap: keyboardEventTap, enable: true)
             }
             return Unmanaged.passUnretained(event)
+        }
+
+        defer {
+            let endNanos = DispatchTime.now().uptimeNanoseconds
+            lastCallbackDurationMs = endNanos >= nowNanos ? (endNanos - nowNanos) / 1_000_000 : 0
+            lastCallbackEndNanos = endNanos
         }
 
         if type == .keyDown {

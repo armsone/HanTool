@@ -994,31 +994,39 @@ final class KoreanTypoCorrector {
             logger.info("Correction skipped: secure event input")
             return false
         }
-        guard !focusedElementIsSecureTextField else {
+        guard let element = currentFocusedElement(), !isSecureTextField(element) else {
             logger.info("Correction skipped: secure text field")
             return false
         }
         // 입력기 이름만으로 판단하면 앱 안에서 영문을 입력하는 경우도 막힌다.
         // 한글 입력기에서는 커서 앞에 실제로 영문 후보가 있는 경우에만 교정한다.
-        guard !isKoreanInputSourceActive || focusedTextMatchesBuffer else {
+        guard !isKoreanInputSourceActive || textMatchesBuffer(in: element) else {
             logger.info("Correction skipped: Korean input source active without matching visible text")
             return false
         }
         return true
     }
 
-    private var focusedTextMatchesBuffer: Bool {
-        guard pendingApostrophe else { return focusedTextMatches(buffer) }
-        return ["'", "\u{2019}", "\u{2018}"].contains { focusedTextMatches(buffer + $0) }
+    private func textMatchesBuffer(in element: AXUIElement) -> Bool {
+        guard pendingApostrophe else { return textMatches(buffer, in: element) }
+        let length = buffer.utf16.count + 1
+        guard let caret = collapsedCaret(of: element), caret >= length,
+              let text = precedingText(of: element, caret: caret, length: length) else { return false }
+        return ["'", "\u{2019}", "\u{2018}"].contains { text == buffer + $0 }
     }
 
     private func currentFocusedElement() -> AXUIElement? {
+        guard let pid = frontmostPID() else { return nil }
+        let application = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(application, Self.liveAXTimeout)
         var focused: CFTypeRef?
         guard AXUIElementCopyAttributeValue(
-            AXUIElementCreateSystemWide(), kAXFocusedUIElementAttribute as CFString, &focused
+            application, kAXFocusedUIElementAttribute as CFString, &focused
         ) == .success,
               let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return nil }
-        return focused as! AXUIElement
+        let element = focused as! AXUIElement
+        AXUIElementSetMessagingTimeout(element, Self.liveAXTimeout)
+        return element
     }
 
     private func hasSameFocus(as element: AXUIElement) -> Bool {
@@ -1027,7 +1035,12 @@ final class KoreanTypoCorrector {
     }
 
     private func focusedTextMatches(_ candidate: String) -> Bool {
-        guard let element = currentFocusedElement(), let caret = collapsedCaret(of: element) else { return false }
+        guard let element = currentFocusedElement() else { return false }
+        return textMatches(candidate, in: element)
+    }
+
+    private func textMatches(_ candidate: String, in element: AXUIElement) -> Bool {
+        guard let caret = collapsedCaret(of: element) else { return false }
         let length = candidate.utf16.count
         guard length > 0, caret >= length else { return false }
         return precedingText(of: element, caret: caret, length: length) == candidate
@@ -1083,7 +1096,7 @@ final class KoreanTypoCorrector {
         var subrole: CFTypeRef?
         switch AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subrole) {
         case .success:
-            if (subrole as? String) == "AXSecureTextField" { return false }
+            guard let subroleName = subrole as? String, subroleName != "AXSecureTextField" else { return false }
         case .noValue, .attributeUnsupported:
             // 웹 편집창은 하위 역할이 없을 수 있다. 값이 없다는 응답만 허용한다.
             break
@@ -1147,19 +1160,21 @@ final class KoreanTypoCorrector {
     }
 
     private var focusedElementIsSecureTextField: Bool {
-        var focused: CFTypeRef?
-        let result = AXUIElementCopyAttributeValue(
-            AXUIElementCreateSystemWide(),
-            kAXFocusedUIElementAttribute as CFString,
-            &focused
-        )
-        guard result == .success, let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return false }
-        let element = focused as! AXUIElement
+        guard let element = currentFocusedElement() else { return true }
+        return isSecureTextField(element)
+    }
+
+    private func isSecureTextField(_ element: AXUIElement) -> Bool {
         var subrole: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subrole) == .success else {
+        switch AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subrole) {
+        case .success:
+            guard let subroleName = subrole as? String else { return true }
+            return subroleName == "AXSecureTextField"
+        case .noValue, .attributeUnsupported:
             return false
+        default:
+            return true
         }
-        return (subrole as? String) == "AXSecureTextField"
     }
 
     // MARK: - 교정 적용

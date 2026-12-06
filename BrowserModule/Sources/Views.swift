@@ -756,6 +756,7 @@ public struct MainView: View {
                     let isBrowserActive = navModel.destination == .browser && hostedToolID == nil
                     BrowserView(appModel: appModel)
                         .frame(width: max(proxy.size.width, 1), alignment: .topLeading)
+                        .zIndex(isBrowserActive ? 10 : 0)
                         .opacity(isBrowserActive ? 1 : 0)
                         .allowsHitTesting(isBrowserActive)
                         .accessibilityHidden(!isBrowserActive)
