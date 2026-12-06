@@ -423,7 +423,14 @@ public final class SiteAutofill {
                     var formMethod = (rawMethodAttr || form.method || 'get').trim().toLowerCase();
                     if (formMethod !== 'post' && !isImplicitFallback) return null;
 
-                    // Validate form target: must not target non-self (e.g. _blank, _parent, _top, external frame)
+                    function isAllowedTopTarget(actionOrigin) {
+                        return window === window.top &&
+                            location.origin === 'https://nid.naver.com' &&
+                            actionOrigin === location.origin;
+                    }
+
+                    // Validate form target: must not target non-self (e.g. _blank, _parent, external frame),
+                    // except _top on the top-level https://nid.naver.com document submitting to the same origin.
                     // Also check document <base target="..."> if form does not specify target
                     var formTargetAttr = form.getAttribute('target');
                     var effectiveTarget = '';
@@ -438,7 +445,7 @@ public final class SiteAutofill {
                             }
                         }
                     }
-                    if (effectiveTarget !== '' && effectiveTarget !== '_self') return null;
+                    if (effectiveTarget !== '' && effectiveTarget !== '_self' && effectiveTarget !== '_top') return null;
 
                     // Validate form action: must resolve to valid HTTP or HTTPS on an allowed origin (the page's own, or its
                     // one trusted apex counterpart: see allowedActionOrigins)
@@ -459,6 +466,9 @@ public final class SiteAutofill {
                             return null;
                         }
                     }
+                    if (effectiveTarget === '_top' && !isAllowedTopTarget(resolvedActionUrl.origin)) {
+                        return null;
+                    }
 
                     // Refuse forms with unsafe submit button formAction/formTarget/formMethod overrides
                     var submitButtons = document.querySelectorAll('button, input[type=submit], input[type=image]');
@@ -469,10 +479,7 @@ public final class SiteAutofill {
                             var bMethod = (btn.getAttribute('formmethod') || '').trim().toLowerCase();
                             if (bMethod !== 'post') return null;
                         }
-                        if (btn.hasAttribute('formtarget')) {
-                            var bTarget = (btn.getAttribute('formtarget') || '').trim().toLowerCase();
-                            if (bTarget !== '' && bTarget !== '_self') return null;
-                        }
+                        var btnActionOrigin = resolvedActionUrl.origin;
                         if (btn.hasAttribute('formaction')) {
                             var bAction = btn.getAttribute('formaction');
                             try {
@@ -483,7 +490,16 @@ public final class SiteAutofill {
                                 if (isImplicitFallback && (resolvedBtnAction.origin !== location.origin || resolvedBtnAction.protocol !== 'https:')) {
                                     return null;
                                 }
+                                btnActionOrigin = resolvedBtnAction.origin;
                             } catch(e) {
+                                return null;
+                            }
+                        }
+                        if (btn.hasAttribute('formtarget')) {
+                            var bTarget = (btn.getAttribute('formtarget') || '').trim().toLowerCase();
+                            if (bTarget === '_top') {
+                                if (!isAllowedTopTarget(btnActionOrigin)) return null;
+                            } else if (bTarget !== '' && bTarget !== '_self') {
                                 return null;
                             }
                         }

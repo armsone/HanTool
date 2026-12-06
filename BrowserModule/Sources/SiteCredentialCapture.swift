@@ -64,8 +64,8 @@ final class SiteCredentialCapture: NSObject, WKScriptMessageHandler {
                 const override = (attribute, fallback) =>
                     submitter && submitter.hasAttribute(attribute) ? submitter.getAttribute(attribute) : fallback;
                 const base = document.querySelector('base[target]');
-                const target = (override('formtarget', form.getAttribute('target')) || base?.target || '_self').trim();
-                if (target.toLowerCase() !== '_self') return null;
+                const target = (override('formtarget', form.getAttribute('target')) || base?.target || '_self').trim().toLowerCase();
+                if (target !== '_self' && target !== '_top') return null;
 
                 const rawMethodAttr = form.getAttribute('method');
                 const rawActionAttr = form.getAttribute('action');
@@ -87,6 +87,10 @@ final class SiteCredentialCapture: NSObject, WKScriptMessageHandler {
                     if (!isAllowedActionOrigin(destination.origin) || (destination.protocol !== 'https:' && destination.protocol !== 'http:')) return null;
                     if (fallbackCandidate) {
                         if (destination.origin !== location.origin || destination.protocol !== 'https:') return null;
+                    }
+                    if (target === '_top') {
+                        const isNaverTop = window === window.top && location.origin === 'https://nid.naver.com';
+                        if (!isNaverTop || destination.origin !== location.origin) return null;
                     }
                     destinationOrigin = destination.origin;
                 } catch (_) { return null; }
