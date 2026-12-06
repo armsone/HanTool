@@ -254,6 +254,24 @@ xcrun swiftc \
   "$BROWSER_DIR/NativeHost/main.swift" \
   "$ROOT_DIR/Sources/BrowserProtocol.swift"
 
+echo "==> 받아쓰기 도우미 복사 (whisper-cli)"
+HANDY_DIR="$ROOT_DIR/ThirdParty/HandyDictation"
+for f in whisper-cli LICENSE NOTICE; do
+  if [ ! -f "$HANDY_DIR/$f" ]; then
+    echo "오류: $HANDY_DIR/$f 가 없습니다. 받아쓰기 도우미를 준비하세요." >&2
+    exit 1
+  fi
+done
+# 정적 연결 확인: 시스템 라이브러리 외 동적 의존성이 있으면 중단
+if otool -L "$HANDY_DIR/whisper-cli" | awk '/^[[:space:]]/{print $1}' | grep -v -E '^(/usr/lib/|/System/Library/)' | grep -q .; then
+  echo "오류: whisper-cli가 시스템 외 동적 라이브러리에 의존합니다(정적 연결 필요)." >&2
+  exit 1
+fi
+cp "$HANDY_DIR/whisper-cli" "$APP_BUNDLE/Contents/Helpers/whisper-cli"
+chmod 755 "$APP_BUNDLE/Contents/Helpers/whisper-cli"
+mkdir -p "$APP_BUNDLE/Contents/Resources/Licenses/HandyDictation"
+cp "$HANDY_DIR/LICENSE" "$HANDY_DIR/NOTICE" "$APP_BUNDLE/Contents/Resources/Licenses/HandyDictation/"
+
 echo "==> 토렌트 도우미 빌드 (HTTTorrentHelper)"
 TORRENT_ENGINE_DIR="$ROOT_DIR/BrowserModule/TorrentPeerEngine"
 GO_CMD="${GO_BINARY:-go}"
@@ -480,6 +498,7 @@ if [ -d "$OVERLAY_RUNTIME" ]; then
   done < <(find "$OVERLAY_RUNTIME" -type f \( -name '*.so' -o -name '*.dylib' \) -print0)
   codesign "${SIGN_ARGS[@]}" --identifier "com.local.screentranslator.volunteer-overlay" "$OVERLAY_RUNTIME/HanToolOverlay"
 fi
+codesign "${SIGN_ARGS[@]}" --identifier "com.local.screentranslator.whisper-cli" "$APP_BUNDLE/Contents/Helpers/whisper-cli"
 TORRENT_HELPER_ID="com.local.screentranslator.torrent-helper"
 if [ -f "$APP_BUNDLE/Contents/Helpers/HTTTorrentHelper" ]; then
   codesign "${SIGN_ARGS[@]}" --identifier "$TORRENT_HELPER_ID" "$APP_BUNDLE/Contents/Helpers/HTTTorrentHelper"

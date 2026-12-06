@@ -7,24 +7,38 @@ struct DetailView: View {
     @ObservedObject var model: MonitorViewModel
     @State private var isShowingAllHistory = false
     @State private var isShowingProtectedList = false
+    @State private var isShowingAdditionalTools = false
+    @State private var isShowingDeveloperDiagnostics = false
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                header
                 statusBanner
-                if model.hasMemoryPressure { memoryPressureAction }
-                metricsSection
-                storageSection
                 FileCareView(controller: model.fileCare, isManagementAllowed: model.canRunMonitoring)
-                MoleManagementView(
-                    isManagementAllowed: model.canRunMonitoring,
-                    isCleanupAllowed: model.canExecuteCleanup
-                )
-                derivedDataSection
-                cleanupSection
-                explanationSection
-                processSection
+                DisclosureGroup("추가 관리 도구", isExpanded: $isShowingAdditionalTools) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        header
+                        if model.hasMemoryPressure { memoryPressureAction }
+                        metricsSection
+                        explanationSection
+                        MoleManagementView(
+                            isManagementAllowed: model.canRunMonitoring,
+                            isCleanupAllowed: model.canExecuteCleanup
+                        )
+                    }
+                    .padding(.top, 8)
+                }
+                .accessibilityLabel("추가 관리 도구")
+                DisclosureGroup("개발자 진단", isExpanded: $isShowingDeveloperDiagnostics) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        storageSection
+                        derivedDataSection
+                        cleanupSection
+                        processSection
+                    }
+                    .padding(.top, 8)
+                }
+                .accessibilityLabel("개발자 진단")
             }
             .padding(16)
         }

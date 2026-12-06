@@ -353,6 +353,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 클립보드 히스토리 및 단축키(Shift 유지 + Command 2회 탭) 감시 시작
         ClipboardHistoryStore.shared.start()
         ClipboardHistoryShortcut.shared.start()
+        // 오프라인 받아쓰기(선택 기능, 기본 꺼짐): 켜져 있을 때만 🌐/Fn 두 번 탭 감시를 등록
+        HandyDictationController.shared.start()
 
         // 메일 번역: Mail › 서비스 메뉴, Mail 위 번역 버튼(기본 켜짐)
         MailWindowCoordinator.shared.start()
@@ -386,14 +388,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         let explicit = explicitAppTerminationRequested
         explicitAppTerminationRequested = false
-        if isSystemTerminationRequest() { return .terminateNow }
+        if isSystemTerminationRequest() { return HanCaptureStudio.shared.applicationShouldTerminate() }
         guard explicit else {
             // 업데이트 '설치 후 재실행' 요청으로 닫히는 창은 사용자가 닫은 것이 아니므로 탭을 보관한다.
             if updater.consumeRelaunchRequest() { UnifiedBrowserManager.shared.holdBrowserSession() }
             closeBrowserWindows()
             return .terminateCancel
         }
-        guard updater.hasPendingInstall, EmbeddedBrowser.isEmbeddedRunning() else { return .terminateNow }
+        guard updater.hasPendingInstall, EmbeddedBrowser.isEmbeddedRunning() else {
+            return HanCaptureStudio.shared.applicationShouldTerminate()
+        }
         let alert = NSAlert()
         alert.messageText = "한툴 브라우저 작업을 먼저 완료해 주세요"
         alert.informativeText = "업데이트 설치가 예약되어 있어, 한툴을 종료하면 실행 중인 브라우저 다운로드나 작업이 중단될 수 있습니다. 진행 중인 작업이 끝나면 한툴을 다시 종료해 주세요. 브라우저는 자동으로 종료하지 않습니다."
@@ -470,6 +474,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        HanCaptureStudio.shared.applicationWillTerminate()
         if duplicateLaunchTarget != nil {
             duplicateLaunchExit?.cancel()
             return
@@ -478,6 +483,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         UnifiedBrowserManager.shared.saveBrowserSession()
         BrowserDoubleTapShortcut.shared.stop()
         ClipboardHistoryShortcut.shared.stop()
+        HandyDictationController.shared.stop()
         ClipboardHistoryStore.shared.stop()
         MailWindowCoordinator.shared.prepareForTermination()
         InputMateCoordinator.shared.stop()
@@ -845,6 +851,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let mailItem = item("Mail에서 선택한 메일 번역", #selector(translateSelectedMail), symbol: "envelope")
         applyKeyEquivalent(mailItem, GlobalHotKey.mailKeyEquivalent, GlobalHotKey.mailModifierMask)
         menu.addItem(mailItem)
+
+        let captureStudioItem = item("화면 캡처·녹화", #selector(openCaptureStudio), symbol: "camera.viewfinder")
+        captureStudioItem.toolTip = "화면 캡처 및 녹화 스튜디오 열기"
+        menu.addItem(captureStudioItem)
+
+        let dictation = HandyDictationController.shared
+        let dictationItem = item(dictation.menuTitle, #selector(toggleHandyDictation), symbol: "mic")
+        dictationItem.state = dictation.menuIsOn ? .on : .off
+        menu.addItem(dictationItem)
+        if dictation.lastTranscript != nil {
+            menu.addItem(item("마지막 받아쓰기 복사", #selector(copyHandyDictation), symbol: "doc.on.doc"))
+        }
         menu.addItem(.separator())
 
         // 4. 상태 / 설정 / 진단 / 경고 / 업데이트
@@ -1195,10 +1213,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
     }
 
+    @objc private func toggleHandyDictation() {
+        HandyDictationController.shared.toggleEnabled()
+    }
+
+    @objc private func copyHandyDictation() {
+        HandyDictationController.shared.copyLastTranscript()
+    }
+
     @objc func showClipboardHistory() {
         // 상태 메뉴 클릭은 앱을 활성화하지 않으므로 패널 활성화 전에 원래 앱·창·입력위치를 캡처 (메뉴 열림 시점에는 AX 질의 없음)
         ClipboardPasteCoordinator.shared.captureOriginTarget()
         ClipboardHistoryPanelController.shared.toggle()
+    }
+
+    @objc private func openCaptureStudio() {
+        HanCaptureStudio.shared.show()
     }
 
     @objc private func toggleInputMateEnabled() {

@@ -145,6 +145,11 @@ private func runCLI(arguments: [String]) -> Int32? {
     return 0
 }
 
+let cliArgs = CommandLine.arguments
+if cliArgs.count >= 2 && cliArgs[1] == "capture" {
+    exit(HanCaptureStudio.runCLI(cliArgs))
+}
+
 if let exitCode = runCLI(arguments: Array(CommandLine.arguments.dropFirst())) {
     exit(exitCode)
 }
