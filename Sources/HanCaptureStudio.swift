@@ -936,6 +936,10 @@ final class HanCaptureStudioViewModel: ObservableObject {
     @Published var screenshotPermissionMissing: Bool = false
     @Published var isCapturingScreenshot: Bool = false
     @Published var screenshotBannerMessage: String?
+    /// 촬영 중 스튜디오 창을 임시로 숨길지 여부. 기본 꺼짐(보이던 창 그대로 유지).
+    @Published var hideStudioDuringCapture: Bool = UserDefaults.standard.bool(forKey: "HanCaptureStudio.hideDuringCapture") {
+        didSet { UserDefaults.standard.set(hideStudioDuringCapture, forKey: "HanCaptureStudio.hideDuringCapture") }
+    }
 
     let clipboardStore: ClipboardHistoryStore
     let editorState: CaptureEditorState
@@ -1020,7 +1024,7 @@ final class HanCaptureStudioViewModel: ObservableObject {
         // 진행 중인 녹화/내보내기/영역 선택은 건드리지 않는다(중단·취소 없음). 안내만 하고 창을 앞에 둔다.
         if isScreenshotBlockedByActiveWork {
             screenshotBannerMessage = "녹화 또는 영역 선택이 진행 중이라 지금은 새 스크린샷을 찍지 않았습니다. 끝난 뒤 다시 시도해 주세요."
-            onRestoreWindowAfterCapture?()
+            if !(isStudioWindowVisible?() ?? false) { onRestoreWindowAfterCapture?() }
             return
         }
         HanCaptureStudio.shared.dismissRecordingPicker()
@@ -1031,7 +1035,7 @@ final class HanCaptureStudioViewModel: ObservableObject {
             screenshotPermissionMissing = true
             screenshotBannerMessage = "화면 녹화 권한이 필요합니다. 시스템 설정 > 개인정보 보호 및 보안 > 화면 및 시스템 오디오 녹음에서 HanTool을 허용한 뒤 다시 시도해 주세요."
             selectedTab = .screenshot
-            onRestoreWindowAfterCapture?()
+            if !(isStudioWindowVisible?() ?? false) { onRestoreWindowAfterCapture?() }
             return
         }
 
@@ -1044,7 +1048,10 @@ final class HanCaptureStudioViewModel: ObservableObject {
         let tempURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("hantool-shot-\(UUID().uuidString).png")
 
-        let currentlyVisible = isStudioWindowVisible?() ?? false
+        // 숨김 옵션이 켜져 있고 창이 떠 있을 때만 임시로 숨기고 끝나면 복원한다.
+        // 꺼져 있으면(기본) 떠 있던 창은 건드리지 않고, 닫혀 있던 경우만 기존처럼 결과를 보여준다.
+        let currentlyVisible = (isStudioWindowVisible?() ?? false) && hideStudioDuringCapture
+        let wasClosed = !(isStudioWindowVisible?() ?? false)
         if currentlyVisible {
             onHideWindowForCapture?()
         }
@@ -1150,7 +1157,9 @@ final class HanCaptureStudioViewModel: ObservableObject {
                     )
                     self.editorState.copyOriginalPixelsToClipboard(image: image, pngURL: tempURL)
                     self.selectedTab = .screenshot
-                    self.onRestoreWindowAfterCapture?()
+                    if currentlyVisible || wasClosed {
+                        self.onRestoreWindowAfterCapture?()
+                    }
                 }
             }
         }
@@ -1438,6 +1447,7 @@ struct HanCaptureStudioView: View {
     @ObservedObject var viewModel: HanCaptureStudioViewModel
     @ObservedObject private var recorder: HanScreenRecorder
     @ObservedObject private var shortcuts = HanCaptureShortcuts.shared
+    @State private var showCaptureSettings = false
 
     init(viewModel: HanCaptureStudioViewModel) {
         self.viewModel = viewModel
@@ -1448,8 +1458,10 @@ struct HanCaptureStudioView: View {
         VStack(spacing: 0) {
             topHeader
             Divider()
-            shortcutStatusStrip
-            Divider()
+            if shortcuts.hasUnavailableShortcuts {
+                shortcutProblemStrip
+                Divider()
+            }
 
             switch viewModel.selectedTab {
             case .screenshot:
@@ -1460,37 +1472,33 @@ struct HanCaptureStudioView: View {
         }
     }
 
+    private var isRecordingBusy: Bool {
+        recorder.phase == .recording || recorder.phase == .pausing || recorder.phase == .finalizing
+    }
+
     private var topHeader: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 12) {
             Picker("작업 모드", selection: $viewModel.selectedTab) {
                 ForEach(HanCaptureStudioTab.allCases) { tab in
                     Label(tab.title, systemImage: tab.systemImage).tag(tab)
                 }
             }
+            .labelsHidden()
             .pickerStyle(.segmented)
-            .frame(width: 240)
-            .disabled(recorder.phase == .recording || recorder.phase == .pausing || recorder.phase == .finalizing)
+            .frame(width: 200)
+            .disabled(isRecordingBusy)
 
-            if viewModel.displays.count > 1 {
-                Picker("대상 화면", selection: $viewModel.selectedDisplayIndex) {
-                    ForEach(Array(viewModel.displays.enumerated()), id: \.offset) { idx, item in
-                        Text(item.label).tag(idx)
-                    }
-                }
-                .frame(maxWidth: 260)
-                .disabled(recorder.phase == .recording || recorder.phase == .pausing || recorder.phase == .finalizing)
-            }
-
-            Spacer()
+            Spacer(minLength: 8)
 
             if viewModel.selectedTab == .screenshot {
                 HStack(spacing: 8) {
                     Button {
                         viewModel.captureScreenshot(mode: .screen)
                     } label: {
-                        Label("전체 화면 (⇧⌘3)", systemImage: "macwindow.on.rectangle")
+                        Label("전체 화면", systemImage: "macwindow.on.rectangle")
                     }
                     .disabled(viewModel.isCapturingScreenshot)
+                    .help("전체 화면 캡처 (⇧⌘3)")
 
                     Button {
                         viewModel.captureScreenshot(mode: .window)
@@ -1498,80 +1506,142 @@ struct HanCaptureStudioView: View {
                         Label("창 선택", systemImage: "macwindow")
                     }
                     .disabled(viewModel.isCapturingScreenshot)
+                    .help("캡처할 창 선택")
 
                     Button {
                         viewModel.captureScreenshot(mode: .region)
                     } label: {
-                        Label("영역·창 (⇧⌘4)", systemImage: "crop")
+                        Label("영역 선택", systemImage: "crop")
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(viewModel.isCapturingScreenshot)
-                    .help("드래그로 영역 선택, Space 키로 창 선택 전환, Esc 취소")
+                    .help("영역 선택 캡처 (⇧⌘4). 드래그로 영역 선택, Space 키로 창 선택 전환, Esc 취소")
                 }
             } else {
                 Button {
                     HanCaptureStudio.shared.startRecordingPicker(fromHotkey: false)
                 } label: {
-                    Label("녹화 선택 (⇧⌘5)", systemImage: "record.circle")
+                    Label("녹화 선택", systemImage: "record.circle")
                 }
                 .disabled(recorder.isSessionActive || recorder.activeDraft?.isExporting == true)
+                .help("녹화 선택 (⇧⌘5)")
+            }
+
+            Button {
+                showCaptureSettings.toggle()
+            } label: {
+                Label("촬영 설정", systemImage: "gearshape")
+                    .labelStyle(.iconOnly)
+                    .overlay(alignment: .topTrailing) {
+                        if shortcuts.hasUnavailableShortcuts {
+                            Circle().fill(Color.orange).frame(width: 7, height: 7)
+                                .offset(x: 3, y: -3)
+                        }
+                    }
+            }
+            .help(shortcuts.hasUnavailableShortcuts ? "촬영 설정 · 일부 단축키를 쓸 수 없습니다" : "촬영 설정: 디스플레이, 창 숨기기, 단축키")
+            .accessibilityLabel("촬영 설정")
+            .popover(isPresented: $showCaptureSettings, arrowEdge: .bottom) {
+                captureSettingsPopover
             }
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.vertical, 10)
         .background(.bar)
     }
 
-    private var shortcutStatusStrip: some View {
-        HStack(spacing: 10) {
-            ForEach(shortcuts.statuses) { item in
-                Button {
-                    shortcuts.trigger(item.action)
-                } label: {
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(item.isAvailable ? Color.green : Color.orange)
-                            .frame(width: 6, height: 6)
-                        Text("\(item.action.keyDisplay) \(item.action.title)")
-                            .font(.caption2)
+    private var captureSettingsPopover: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if viewModel.displays.count > 1 {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("디스플레이").font(.caption).foregroundStyle(.secondary)
+                    Picker("디스플레이", selection: $viewModel.selectedDisplayIndex) {
+                        ForEach(Array(viewModel.displays.enumerated()), id: \.offset) { idx, item in
+                            Text(item.label).tag(idx)
+                        }
                     }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(Capsule().fill(Color.primary.opacity(0.06)))
+                    .labelsHidden()
+                    .disabled(isRecordingBusy)
                 }
-                .buttonStyle(.plain)
-                .help(item.statusDescription)
             }
 
-            Spacer()
+            Toggle("촬영 중 창 숨기기", isOn: $viewModel.hideStudioDuringCapture)
+                .toggleStyle(.checkbox)
+                .help("끄면 촬영 중에도 스튜디오 창이 그대로 보입니다(기본). 켜면 촬영하는 동안만 숨겼다가 복원합니다.")
 
-            if let summary = shortcuts.statusSummaryBanner {
-                Text(summary)
-                    .font(.caption2)
-                    .foregroundStyle(shortcuts.hasUnavailableShortcuts ? .orange : .secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("단축키").font(.caption).foregroundStyle(.secondary)
+                ForEach(shortcuts.statuses) { item in
+                    Button {
+                        showCaptureSettings = false
+                        shortcuts.trigger(item.action)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(item.isAvailable ? Color.green : Color.orange)
+                                .frame(width: 7, height: 7)
+                            Text("\(item.action.keyDisplay) \(item.action.title)")
+                            Spacer(minLength: 8)
+                            Text(item.isAvailable ? "사용 가능" : "사용 불가")
+                                .font(.caption)
+                                .foregroundStyle(item.isAvailable ? Color.secondary : Color.orange)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(item.statusDescription)
+                }
+
+                if let summary = shortcuts.statusSummaryBanner {
+                    Text(summary)
+                        .font(.caption)
+                        .foregroundStyle(shortcuts.hasUnavailableShortcuts ? .orange : .secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                HStack(spacing: 8) {
+                    Button("다시 확인") {
+                        shortcuts.refreshRegistration()
+                    }
+                    if shortcuts.needsPermissionForFallback {
+                        Button("손쉬운 사용 설정") {
+                            shortcuts.openAccessibilitySettings()
+                        }
+                    }
+                }
+                .controlSize(.small)
             }
+        }
+        .padding(14)
+        .frame(width: 320)
+    }
 
+    /// 단축키가 실제로 등록되지 않았을 때만 나타나는 안내. 평소에는 촬영 설정 팝오버에서 확인한다.
+    private var shortcutProblemStrip: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "keyboard")
+                .foregroundStyle(.orange)
+            Text(shortcuts.statusSummaryBanner ?? "일부 단축키를 쓸 수 없습니다. 촬영 버튼으로 바로 실행할 수 있습니다.")
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
             if shortcuts.needsPermissionForFallback {
                 Button("손쉬운 사용 설정") {
                     shortcuts.openAccessibilitySettings()
                 }
-                .font(.caption2)
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
+                .controlSize(.small)
             }
-
             Button("다시 확인") {
                 shortcuts.refreshRegistration()
             }
-            .font(.caption2)
-            .buttonStyle(.borderless)
-            .foregroundStyle(.secondary)
+            .controlSize(.small)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 6)
-        .background(shortcuts.hasUnavailableShortcuts ? Color.orange.opacity(0.08) : Color.clear)
+        .background(Color.orange.opacity(0.08))
     }
 
     private var screenshotTabContent: some View {

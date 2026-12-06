@@ -5,11 +5,10 @@ import WebKit
 /// Horizontal browser tab row hosted in the window title bar toolbar (beside the traffic lights).
 /// The address/navigation toolbar stays in BrowserView directly below.
 public struct BrowserTabStrip: View {
-    public static let tabStripHeight: CGFloat = 30
-    /// 타이틀바(툴바) 전체 높이와 탭 상단 여백: 탭 상단 y는 유지하고 하단만 아래 주소줄까지 늘린다.
-    public static let titlebarHeight: CGFloat = 52
-    public static let tabTopInset: CGFloat = 12
-    static let tabBottomExtension: CGFloat = titlebarHeight - tabTopInset - tabStripHeight
+    public static let tabStripHeight: CGFloat = 28
+    /// 툴바 항목 공통 높이(좌 탭 줄·우 컨트롤 줄 동일). 항목이 툴바 행보다 커지면 AppKit이 아래로 밀어
+    /// 주소줄과 겹치므로, 52pt 고정 높이/하단 연장 대신 행 안에 들어가는 높이로 중앙 정렬한다.
+    public static let titlebarHeight: CGFloat = 34
     @ObservedObject var appModel: AppModel
     /// 창 좌표 기준: 사이드바 오른쪽 경계(탭 시작 x)와 우측 기존 컨트롤 시작 x(탭 끝 한계)
     let sidebarEdgeX: CGFloat
@@ -34,16 +33,13 @@ public struct BrowserTabStrip: View {
     }
 
     public var body: some View {
-        HStack(alignment: .bottom, spacing: 4) {
+        HStack(alignment: .center, spacing: 4) {
             Color.clear.frame(width: leadingInset, height: 1)
             if appModel.lounge != nil {
                 loungeButton
-                    .padding(.bottom, Self.tabBottomExtension + 3)
             }
             tabOverviewButton
-                .padding(.bottom, Self.tabBottomExtension + 3)
             newTabButton
-                .padding(.bottom, Self.tabBottomExtension + 3)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 2) {
                     ForEach(appModel.pageTabs, id: \.tabID) { tab in
@@ -61,7 +57,7 @@ public struct BrowserTabStrip: View {
         // 남은 폭 안에서만 스크롤/축소해 우측 기존 컨트롤이 » 오버플로로 밀리지 않게 한다.
         .frame(width: stripWidth)
         .frame(minWidth: stripWidth == nil ? 240 : nil, idealWidth: stripWidth == nil ? 720 : nil, maxWidth: stripWidth == nil ? .infinity : nil)
-        .frame(height: Self.titlebarHeight, alignment: .bottom)
+        .frame(height: Self.titlebarHeight, alignment: .center)
         .background(WindowMinXReader(minX: $itemMinX).allowsHitTesting(false))
     }
 
@@ -174,7 +170,7 @@ private struct BrowserTabItem: View {
     }
 
     private var tabShape: UnevenRoundedRectangle {
-        UnevenRoundedRectangle(topLeadingRadius: 8, bottomLeadingRadius: 0, bottomTrailingRadius: 0, topTrailingRadius: 8)
+        UnevenRoundedRectangle(topLeadingRadius: 8, bottomLeadingRadius: 8, bottomTrailingRadius: 8, topTrailingRadius: 8)
     }
 
     var body: some View {
@@ -228,7 +224,6 @@ private struct BrowserTabItem: View {
             }
             .padding(.horizontal, 10)
             .frame(height: BrowserTabStrip.tabStripHeight)
-            .padding(.bottom, BrowserTabStrip.tabBottomExtension)
             .frame(minWidth: 90, idealWidth: 160, maxWidth: 220)
             .contentShape(tabShape)
         }

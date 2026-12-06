@@ -280,6 +280,8 @@ final class CaptureEditorState: ObservableObject {
     @Published var metadata: CaptureImageMetadata?
 
     @Published var selectedTool: CaptureAnnotationTool = .arrow
+    /// 편집 도구 펼침 여부. 접혀 있으면(기본) 캔버스 드래그로 주석이 그려지지 않는다. 기존 주석은 그대로 보존된다.
+    @Published var isEditingEnabled: Bool = false
     @Published var selectedColor: CaptureColorPreset = CaptureColorPreset.presets[0]
     @Published var strokeWidth: CGFloat = 4.0
     @Published var fontSize: CGFloat = 24.0
@@ -1691,6 +1693,9 @@ final class HanCaptureCanvasNSView: NSView {
             return
         }
 
+        // 편집이 접혀 있으면 의도치 않은 그리기·텍스트·자르기 입력을 막는다(이동·확대는 그대로).
+        guard state.isEditingEnabled else { return }
+
         if state.selectedTool == .text {
             guard let norm = normalizedPoint(for: event, clamp: false) else { return }
             state.pendingTextNormalizedPoint = norm
@@ -2403,85 +2408,102 @@ struct HanCaptureEditorView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             Divider()
-            if state.baseImage != nil {
-                zoomBar
-                Divider()
-            }
             footerBar
         }
     }
 
+    private func selectTool(_ tool: CaptureAnnotationTool) {
+        state.selectedTool = tool
+        if tool != .text {
+            state.cancelPendingText()
+        }
+        if tool != .crop {
+            state.cancelPendingCrop()
+        }
+    }
+
+    private func setEditing(_ enabled: Bool) {
+        state.isEditingEnabled = enabled
+        if !enabled {
+            state.cancelPendingText()
+            state.cancelPendingCrop()
+        }
+    }
+
     private var toolbar: some View {
-        HStack(spacing: 12) {
-            HStack(spacing: 4) {
-                ForEach(CaptureAnnotationTool.allCases) { tool in
-                    Button {
-                        state.selectedTool = tool
-                        if tool != .text {
-                            state.cancelPendingText()
-                        }
-                        if tool != .crop {
-                            state.cancelPendingCrop()
-                        }
-                    } label: {
-                        Label(tool.title, systemImage: tool.systemImage)
-                            .labelStyle(.titleAndIcon)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(state.selectedTool == tool ? .accentColor : .secondary)
-                    .accessibilityLabel("\(tool.title) 도구")
-                }
+        HStack(spacing: 10) {
+            Button {
+                setEditing(!state.isEditingEnabled)
+            } label: {
+                Label("편집", systemImage: "pencil.and.outline")
             }
+            .buttonStyle(.bordered)
+            .tint(state.isEditingEnabled ? .accentColor : .secondary)
+            .disabled(state.baseImage == nil)
+            .accessibilityValue(state.isEditingEnabled ? "펼침" : "접힘")
+            .help(state.isEditingEnabled ? "편집 도구 접기" : "자르기·화살표·도형·측정·펜·텍스트 도구 펼치기")
 
-            Divider().frame(height: 20)
+            if state.isEditingEnabled {
+                HStack(spacing: 2) {
+                    ForEach(CaptureAnnotationTool.allCases) { tool in
+                        Button {
+                            selectTool(tool)
+                        } label: {
+                            Image(systemName: tool.systemImage)
+                                .frame(width: 22, height: 18)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(state.selectedTool == tool ? .accentColor : .secondary)
+                        .accessibilityLabel("\(tool.title) 도구")
+                        .accessibilityAddTraits(state.selectedTool == tool ? .isSelected : [])
+                        .help(tool.title)
+                    }
+                }
 
-            HStack(spacing: 6) {
-                ForEach(CaptureColorPreset.presets) { preset in
-                    Button {
-                        state.selectedColor = preset
-                    } label: {
+                Menu {
+                    ForEach(CaptureColorPreset.presets) { preset in
+                        Button {
+                            state.selectedColor = preset
+                        } label: {
+                            Label(preset.name, systemImage: state.selectedColor == preset ? "checkmark.circle.fill" : "circle.fill")
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
                         Circle()
-                            .fill(preset.swiftUIColor)
-                            .frame(width: 16, height: 16)
-                            .overlay(
-                                Circle()
-                                    .strokeBorder(
-                                        state.selectedColor == preset ? Color.accentColor : Color.primary.opacity(0.25),
-                                        lineWidth: state.selectedColor == preset ? 2.5 : 1
-                                    )
-                            )
+                            .fill(state.selectedColor.swiftUIColor)
+                            .frame(width: 14, height: 14)
+                            .overlay(Circle().strokeBorder(Color.primary.opacity(0.35), lineWidth: 1))
+                        Text(state.selectedColor.name)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("색상 \(preset.name)")
                 }
-            }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .accessibilityLabel("색상 \(state.selectedColor.name)")
+                .help("주석 색상")
 
-            Divider().frame(height: 20)
-
-            HStack(spacing: 6) {
-                Text("굵기")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
                 Picker("굵기", selection: $state.strokeWidth) {
                     Text("얇게").tag(CGFloat(2.5))
                     Text("보통").tag(CGFloat(4.0))
                     Text("굵게").tag(CGFloat(7.0))
                 }
                 .labelsHidden()
-                .frame(width: 78)
+                .pickerStyle(.segmented)
+                .frame(width: 138)
+                .accessibilityLabel("굵기")
+                .help("주석 굵기")
             }
 
-            Spacer()
+            Spacer(minLength: 8)
 
-            Button {
-                state.undo()
-            } label: {
-                Label("실행 취소", systemImage: "arrow.uturn.backward")
+            if state.isEditingEnabled {
+                Button {
+                    state.clearAll()
+                } label: {
+                    Label("모두 지우기", systemImage: "trash")
+                }
+                .disabled(state.annotations.isEmpty)
             }
-            .disabled(!state.canUndo)
-            .keyboardShortcut("z", modifiers: .command)
 
             if state.isCropped {
                 Button {
@@ -2493,14 +2515,18 @@ struct HanCaptureEditorView: View {
             }
 
             Button {
-                state.clearAll()
+                state.undo()
             } label: {
-                Label("모두 지우기", systemImage: "trash")
+                Label("실행 취소", systemImage: "arrow.uturn.backward")
+                    .labelStyle(.iconOnly)
             }
-            .disabled(state.annotations.isEmpty)
+            .disabled(!state.canUndo)
+            .keyboardShortcut("z", modifiers: .command)
+            .accessibilityLabel("실행 취소")
+            .help("실행 취소 (⌘Z)")
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.vertical, 8)
         .background(.bar)
     }
 
@@ -2574,77 +2600,54 @@ struct HanCaptureEditorView: View {
         .background(Color(nsColor: .windowBackgroundColor))
     }
 
-    private var zoomBar: some View {
-        HStack(spacing: 10) {
-            Text("트랙패드 핀치 확대 · 스크롤 이동")
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
-                .lineLimit(1)
-                .truncationMode(.tail)
-
-            Spacer(minLength: 8)
-
-            HStack(spacing: 6) {
-                Button {
-                    state.requestZoom(.stepOut)
-                } label: {
-                    Image(systemName: "minus")
-                        .frame(width: 14, height: 14)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(state.zoomScale <= state.minZoomScale + 0.001)
-                .keyboardShortcut("-", modifiers: .command)
-                .accessibilityLabel("축소")
-                .help("축소 (⌘-)")
-
-                Text("\(state.zoomPercentage)%")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.primary)
-                    .frame(minWidth: 44, alignment: .center)
-                    .accessibilityLabel("현재 확대 비율")
-                    .accessibilityValue("\(state.zoomPercentage)%")
-
-                Button {
-                    state.requestZoom(.stepIn)
-                } label: {
-                    Image(systemName: "plus")
-                        .frame(width: 14, height: 14)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+    /// 확대·축소·100%·맞춤을 하나의 배율 메뉴로 통합한다. 단축키(⌘+ ⌘- ⌘1 ⌘0)는 보이지 않는 버튼이 그대로 유지한다.
+    private var zoomMenu: some View {
+        Menu {
+            Button("확대 (⌘+)") { state.requestZoom(.stepIn) }
                 .disabled(state.zoomScale >= HanCaptureZoomMath.maxZoom - 0.001)
-                .keyboardShortcut("=", modifiers: .command)
-                .accessibilityLabel("확대")
-                .help("확대 (⌘+)")
-
-                Divider().frame(height: 16)
-
-                Button("100%") {
-                    state.requestZoom(.actualPixels)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .tint(state.isActualPixelsZoom ? .accentColor : .secondary)
-                .keyboardShortcut("1", modifiers: .command)
-                .accessibilityLabel("실제 픽셀 크기 100%")
-                .help("실제 픽셀 크기 100% (⌘1)")
-
-                Button("맞춤") {
-                    state.requestZoom(.fit)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .tint(state.isFitToWindow ? .accentColor : .secondary)
-                .keyboardShortcut("0", modifiers: .command)
-                .accessibilityLabel("창에 맞춤")
-                .help("창에 맞춤 (⌘0)")
+            Button("축소 (⌘-)") { state.requestZoom(.stepOut) }
+                .disabled(state.zoomScale <= state.minZoomScale + 0.001)
+            Divider()
+            Button {
+                state.requestZoom(.actualPixels)
+            } label: {
+                Text(state.isActualPixelsZoom ? "✓ 실제 크기 100% (⌘1)" : "실제 크기 100% (⌘1)")
             }
-            .fixedSize()
+            Button {
+                state.requestZoom(.fit)
+            } label: {
+                Text(state.isFitToWindow ? "✓ 창에 맞춤 (⌘0)" : "창에 맞춤 (⌘0)")
+            }
+        } label: {
+            Label("\(state.zoomPercentage)%", systemImage: "magnifyingglass")
+                .monospacedDigit()
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 6)
-        .background(.bar)
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .disabled(state.baseImage == nil)
+        .accessibilityLabel("확대 비율")
+        .accessibilityValue("\(state.zoomPercentage)%")
+        .help("확대·축소·맞춤. 트랙패드 핀치로 확대, 스크롤로 이동합니다.")
+        .background(zoomShortcutButtons)
+    }
+
+    private var zoomShortcutButtons: some View {
+        Group {
+            Button("") { state.requestZoom(.stepOut) }
+                .keyboardShortcut("-", modifiers: .command)
+                .disabled(state.zoomScale <= state.minZoomScale + 0.001)
+            Button("") { state.requestZoom(.stepIn) }
+                .keyboardShortcut("=", modifiers: .command)
+                .disabled(state.zoomScale >= HanCaptureZoomMath.maxZoom - 0.001)
+            Button("") { state.requestZoom(.actualPixels) }
+                .keyboardShortcut("1", modifiers: .command)
+            Button("") { state.requestZoom(.fit) }
+                .keyboardShortcut("0", modifiers: .command)
+        }
+        .frame(width: 0, height: 0)
+        .opacity(0)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 
     private var footerBar: some View {
@@ -2666,38 +2669,48 @@ struct HanCaptureEditorView: View {
 
                 if let meta = state.metadata {
                     let cropSuffix = state.isCropped ? " · 잘림" : ""
-                    Text("\(meta.sourceLabel) · \(Int(meta.pixelSize.width))×\(Int(meta.pixelSize.height))px (\(String(format: "%.0fx", meta.backingScale)))\(cropSuffix) · Esc: 복사 후 닫기")
+                    Text("\(meta.sourceLabel) · \(Int(meta.pixelSize.width))×\(Int(meta.pixelSize.height))px (\(String(format: "%.0fx", meta.backingScale)))\(cropSuffix)")
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
                 }
             }
+            .fixedSize(horizontal: false, vertical: true)
 
-            Spacer()
+            Spacer(minLength: 8)
 
-            Button("다시 캡처") {
-                onRecapture()
+            if state.baseImage != nil {
+                zoomMenu
             }
+
+            Menu("다른 작업") {
+                Button("다시 캡처") {
+                    onRecapture()
+                }
+                if let onClose {
+                    Button("닫기 (Esc: 복사 후 닫기)") {
+                        onClose()
+                    }
+                }
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
 
             Button {
                 state.copyToClipboard()
             } label: {
-                Label("클립보드 복사", systemImage: "doc.on.doc")
+                Label("복사", systemImage: "doc.on.doc")
             }
             .disabled(state.baseImage == nil)
+            .help("클립보드에 복사")
 
             Button {
                 state.saveWithPanel()
             } label: {
-                Label("PNG 저장", systemImage: "square.and.arrow.down")
+                Label("저장", systemImage: "square.and.arrow.down")
             }
             .buttonStyle(.borderedProminent)
             .disabled(state.baseImage == nil)
-
-            if let onClose {
-                Button("닫기") {
-                    onClose()
-                }
-            }
+            .help("PNG로 저장")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)

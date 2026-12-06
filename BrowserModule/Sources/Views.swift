@@ -1059,6 +1059,8 @@ public struct MainView: View {
         .padding(.horizontal, 2)
         .modifier(BrowserControlBarBackground())
         .fixedSize()
+        // 좌측 탭 줄과 같은 높이·중앙선을 쓴다(둘 다 툴바 행 안에 들어가 주소줄과 겹치지 않게).
+        .frame(height: BrowserTabStrip.titlebarHeight, alignment: .center)
         .background(
             GeometryReader { geo in
                 Color.clear
