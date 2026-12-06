@@ -30,7 +30,7 @@ public enum BrowserDataMigration {
     public static func showLegacyRunningAlert() {
         let alert = NSAlert()
         alert.messageText = "이전 브라우저(HttpsDown)가 실행 중입니다"
-        alert.informativeText = "기존 HttpsDown 브라우저가 실행 중인 상태에서는 브라우저 작업 공간을 시작할 수 없습니다. 진행 중인 다운로드나 작업을 완료한 뒤 HttpsDown을 먼저 종료해 주세요. 실행 중인 앱을 자동으로 종료하지 않습니다."
+        alert.informativeText = "HttpsDown이 켜져 있어 한툴 브라우저를 시작할 수 없습니다. 진행 중인 다운로드나 작업을 마친 뒤 HttpsDown을 종료해 주세요. 한툴이 대신 종료하지는 않습니다."
         alert.alertStyle = .warning
         alert.addButton(withTitle: "확인")
         alert.runModal()

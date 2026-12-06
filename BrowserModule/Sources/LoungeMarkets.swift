@@ -260,6 +260,9 @@ final class LoungeFXStore: ObservableObject {
 /// 모아보기 바로 위의 시세. 선택한 통화·지수와 카드 순서를 로컬 설정에 저장한다.
 struct LoungeMarketPanel: View {
     let appModel: AppModel
+    /// 한통 매출을 보여도 되는지 판단할 때 라운지의 현재 로그인 계정을 함께 본다.
+    @ObservedObject var lounge: LoungeStore
+    @ObservedObject private var playground = HanstreePlaygroundStore.shared
     @ObservedObject private var fx = LoungeFXStore.shared
     @AppStorage("lounge.market.period", store: HTDBrowserDefaults.standard)
     private var period = LoungeFXPeriod.month
@@ -299,8 +302,22 @@ struct LoungeMarketPanel: View {
         orderRaw = updated.joined(separator: ",")
     }
 
+    /// 한통 매출은 놀이터 서버가 현재 세션을 확인하고 라운지가 같은 계정으로 로그인했을 때만 나온다(그 밖의 시세는 그대로).
+    /// 저장된 선택값은 건드리지 않고 보이는 것만 거른다.
+    private var salesAllowed: Bool {
+        LoungeSalesAccess.isAllowed(playground: playground, lounge: lounge)
+    }
+
+    private func isAvailable(_ id: String) -> Bool {
+        id != "sales" || salesAllowed
+    }
+
+    private var visibleOrder: [String] {
+        order.filter { selected.contains($0) && isAvailable($0) }
+    }
+
     private func moveVisible(_ id: String, by offset: Int) {
-        let visible = order.filter(selected.contains)
+        let visible = visibleOrder
         guard let index = visible.firstIndex(of: id), visible.indices.contains(index + offset) else { return }
         move(id, to: visible[index + offset])
     }
@@ -318,7 +335,7 @@ struct LoungeMarketPanel: View {
             LoungeMarketBenchmarkCard(kind: .kospi, period: period)
         } else if id == "kosdaq" {
             LoungeMarketBenchmarkCard(kind: .kosdaq, period: period)
-        } else if id == "sales" {
+        } else if id == "sales", salesAllowed {
             LoungePrivateSalesCard(period: period, appModel: appModel)
         }
     }
@@ -337,7 +354,7 @@ struct LoungeMarketPanel: View {
                 .popover(isPresented: $showingSettings, arrowEdge: .bottom) {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("표시할 시세").font(.headline)
-                        ForEach(choices, id: \.0) { id, title in
+                        ForEach(choices.filter { isAvailable($0.0) }, id: \.0) { id, title in
                             Toggle(title, isOn: Binding(
                                 get: { selected.contains(id) },
                                 set: { enabled in
@@ -361,7 +378,7 @@ struct LoungeMarketPanel: View {
                     .help("시세 그래프 기간")
             }
             LoungeMarketRowLayout {
-                ForEach(order.filter(selected.contains), id: \.self) { id in
+                ForEach(visibleOrder, id: \.self) { id in
                     card(id).modifier(LoungeMarketReorder(
                         id: id, title: title(for: id), controller: reorder,
                         move: { move(id, to: $0) },

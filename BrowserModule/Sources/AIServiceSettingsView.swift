@@ -137,7 +137,7 @@ public struct AIServiceSettingsView: View {
                 }
                 Text(playgroundStore.isConnected
                      ? "하나, 라운지, 계정 동기화, 놀이터 서버 현황을 사용할 수 있습니다."
-                     : "한 번 연결하면 하나, 라운지, 계정 동기화, 놀이터 서버 현황이 활성화됩니다.")
+                     : "로그인은 앱 설정의 ‘놀이터’에서 한 번만 합니다. 로그인하면 하나, 라운지, 계정 동기화, 놀이터 서버 현황이 활성화됩니다.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -146,10 +146,11 @@ public struct AIServiceSettingsView: View {
                 ProgressView()
                     .controlSize(.small)
             }
-            Button(playgroundStore.isConnected ? "다시 연결" : "놀이터 연결") {
-                playgroundStore.connect()
+            // 로그인은 여기서 시작하지 않는다. 중앙 설정으로 안내만 한다.
+            Button("앱 설정 열기") {
+                HTDHostExport.shared.openPlaygroundSettings()
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.bordered)
             .controlSize(.small)
         }
         .padding(12)

@@ -954,7 +954,7 @@ struct HierarchicalSidebarView: View {
     private var hostCommandSectionsView: some View {
         // 왼쪽은 이동 목적지만: 모두 펼침 없는 한 줄이다. 상태·설정·실행은 오른쪽 본문에서 한다.
         hostDestinationRow(.capture, title: MainNavDestination.capture.rawValue, icon: MainNavDestination.capture.iconName)
-        hostDestinationRow(.appSettings, title: "권한·연결", icon: MainNavDestination.appSettings.iconName)
+        hostDestinationRow(.appSettings, title: "앱 설정", icon: MainNavDestination.appSettings.iconName)
     }
 
     private func toggleCommandSection(_ id: String) {

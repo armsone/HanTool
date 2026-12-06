@@ -33,7 +33,7 @@ final class WakeLaunchManager {
 
     var statusDescription: String {
         if !isInstalledInApplications {
-            return "/Applications에 설치된 앱에서만 사용할 수 있습니다"
+            return "한툴을 응용 프로그램 폴더로 옮겨 주세요"
         }
         switch service.status {
         case .enabled: return "켜짐"
@@ -79,7 +79,7 @@ final class WakeLaunchManager {
             try service.register()
             lastError = nil
         } catch {
-            lastError = "잠자기 깨어남 헬퍼 등록 실패: \(error.localizedDescription)"
+            lastError = "Mac이 잠자기에서 깨어날 때 한툴을 열도록 설정하지 못했습니다: \(error.localizedDescription)"
         }
     }
 
@@ -88,7 +88,7 @@ final class WakeLaunchManager {
             try service.unregister()
             lastError = nil
         } catch {
-            lastError = "잠자기 깨어남 헬퍼 해제 실패: \(error.localizedDescription)"
+            lastError = "Mac이 잠자기에서 깨어날 때 한툴을 열지 않도록 바꾸지 못했습니다: \(error.localizedDescription)"
         }
     }
 }

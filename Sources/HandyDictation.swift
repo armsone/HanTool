@@ -540,7 +540,7 @@ final class HandyDictationController: NSObject {
             let names = deleting.map { "'\($0.shortName)'" }.joined(separator: ", ")
             a.alertStyle = .warning
             a.messageText = "\(names)을(를) 지우고 '\(target.shortName)'(으)로 바꿀까요?"
-            a.informativeText = "모델 저장 공간은 합쳐서 1GB로 제한되어 두 모델을 함께 둘 수 없습니다. 확인하면 먼저 \(names) 파일(크기·SHA-256 검증을 마친 한툴 모델)을 삭제한 뒤 '\(target.shortName)' \(target.sizeLabel)을 내려받습니다. 내려받는 동안과, 실패·취소·중단되면 새 모델이 준비될 때까지 오프라인 받아쓰기를 쓸 수 없습니다(다시 시도하거나 이전 모델을 다시 받을 수 있습니다). 현재 선택은 새 모델 검증이 끝난 뒤에만 바뀝니다."
+            a.informativeText = "저장 공간이 제한되어 두 모델을 함께 둘 수 없습니다. 먼저 기존 \(names) 파일을 지운 뒤 '\(target.shortName)'(\(target.sizeLabel))을 내려받습니다.\n\n내려받는 동안이나 취소·실패 시에는 새 모델이 준비될 때까지 오프라인 받아쓰기를 쓸 수 없습니다. 선택은 새 모델을 다 받은 뒤에 바뀌며, 실패하면 다시 시도하거나 이전 모델을 다시 받을 수 있습니다."
             a.addButton(withTitle: "삭제하고 내려받기")
         }
         a.addButton(withTitle: "취소")

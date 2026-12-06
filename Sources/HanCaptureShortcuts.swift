@@ -84,16 +84,31 @@ struct HanCaptureShortcutStatus: Identifiable, Equatable, Sendable {
 
     var shortBadge: String {
         switch method {
-        case .carbonExclusive:
-            return "활성 (Carbon)"
-        case .hidHeadTap:
-            return "활성 (HID 탭)"
-        case .sessionHeadTap:
-            return "활성 (세션 탭)"
+        case .carbonExclusive, .hidHeadTap, .sessionHeadTap:
+            return "사용 가능"
         case .unregistered:
             return "대기"
         case .unavailable:
             return "사용 불가"
+        }
+    }
+
+    /// 사용자 설정 화면용 쉬운 한국어 상태 문구 (내부 기술 용어·키 중복 제외)
+    var userStatusDescription: String {
+        switch method {
+        case .carbonExclusive, .hidHeadTap, .sessionHeadTap:
+            switch action {
+            case .screenshotScreen:
+                return "⇧⌘3을 누르면 전체 화면을 바로 캡처합니다."
+            case .screenshotRegion:
+                return "⇧⌘4를 누르면 원하는 영역이나 창을 캡처합니다."
+            case .screenRecording:
+                return "⇧⌘5를 누르면 녹화할 화면을 선택할 수 있습니다."
+            }
+        case .unregistered:
+            return "아직 준비 중입니다."
+        case .unavailable(let reason):
+            return reason
         }
     }
 
@@ -243,7 +258,7 @@ final class HanCaptureShortcuts: ObservableObject {
     private init() {}
 
     var diagnosticItems: [(keys: String, title: String, status: String)] {
-        statuses.map { ($0.action.keyDisplay, $0.action.title, $0.statusDescription) }
+        statuses.map { ($0.action.keyDisplay, $0.action.title, $0.userStatusDescription) }
     }
 
     func status(for action: HanCaptureShortcutAction) -> HanCaptureShortcutStatus? {
@@ -359,16 +374,16 @@ final class HanCaptureShortcuts: ObservableObject {
                     let denialReason: String
                     if symbolicEnabled {
                         denialReason = missingPermission
-                            ? "macOS 시스템 단축키(ID \(entry.action.symbolicHotKeyID)) 활성 + 손쉬운 사용/입력 모니터링 권한 없음"
-                            : "macOS 시스템 단축키(ID \(entry.action.symbolicHotKeyID))가 소유권을 점유함"
+                            ? "macOS 기본 단축키가 켜져 있고 손쉬운 사용 권한이 없어 사용할 수 없습니다."
+                            : "macOS 기본 단축키가 사용 중이라 한툴 단축키를 쓸 수 없습니다."
                     } else if shottrActive {
                         denialReason = missingPermission
-                            ? "Shottr와 키 충돌 + 손쉬운 사용/입력 모니터링 권한 없음"
-                            : "Shottr가 해당 단축키를 점유하고 이벤트 탭 생성이 차단됨"
+                            ? "Shottr와 겹치고 손쉬운 사용 권한이 없어 사용할 수 없습니다."
+                            : "Shottr가 사용 중이라 한툴 단축키를 쓸 수 없습니다."
                     } else {
                         denialReason = missingPermission
-                            ? "다른 앱과 키 충돌 + 손쉬운 사용/입력 모니터링 권한 없음"
-                            : "다른 앱과 키 충돌 및 이벤트 탭 생성 불가"
+                            ? "다른 앱과 겹치고 손쉬운 사용 권한이 없어 사용할 수 없습니다."
+                            : "다른 앱과 겹쳐 사용할 수 없습니다."
                     }
                     resolved[entry.action] = HanCaptureShortcutStatus(
                         action: entry.action,
@@ -389,20 +404,12 @@ final class HanCaptureShortcuts: ObservableObject {
         if !unavailable.isEmpty {
             let keysList = unavailable.map { $0.action.keyDisplay }.joined(separator: ", ")
             if missingPermission {
-                self.statusSummaryBanner = "단축키 \(keysList)은(는) 시스템/다른 앱과 겹쳐 전역 등록되지 않았습니다(손쉬운 사용 권한 필요). 스튜디오 버튼과 메뉴 막대에서 바로 실행할 수 있습니다."
+                self.statusSummaryBanner = "단축키 \(keysList)은(는) 다른 앱이나 macOS 설정과 겹쳐 바로 쓸 수 없습니다. 손쉬운 사용 권한을 허용하거나 스튜디오·메뉴 막대에서 실행해 주세요."
             } else {
-                self.statusSummaryBanner = "단축키 \(keysList)은(는) macOS 또는 다른 앱이 점유해 전역 등록되지 않았습니다. 스튜디오 버튼과 메뉴 막대에서 바로 실행할 수 있습니다."
+                self.statusSummaryBanner = "단축키 \(keysList)은(는) macOS 또는 다른 앱이 사용 중입니다. 스튜디오 버튼과 메뉴 막대에서 바로 실행할 수 있습니다."
             }
         } else {
-            let tapped = orderedStatuses.filter {
-                $0.method == .hidHeadTap || $0.method == .sessionHeadTap
-            }
-            if !tapped.isEmpty {
-                let keysList = tapped.map { $0.action.keyDisplay }.joined(separator: ", ")
-                self.statusSummaryBanner = "전역 단축키 활성: \(keysList)은(는) 시스템/다른 앱과 공존을 위해 제한된 이벤트 탭으로 동작합니다."
-            } else {
-                self.statusSummaryBanner = nil
-            }
+            self.statusSummaryBanner = nil
         }
     }
 

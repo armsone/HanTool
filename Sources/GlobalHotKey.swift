@@ -35,7 +35,8 @@ final class GlobalHotKey {
     private let action: () -> Void
 
     /// 등록 결과를 메뉴/진단에 표시하기 위한 상태 문구
-    private(set) var statusDescription = "등록 전"
+    private(set) var statusDescription = "아직 켜지지 않음"
+    private(set) var lastOSStatus: OSStatus?
     private(set) var isRegistered = false
 
     /// 기본값은 기존 화면 번역 단축키(⌃⌥⇧⌘T)
@@ -78,23 +79,26 @@ final class GlobalHotKey {
         }, 1, &eventType, userData, &handlerRef)
 
         guard installStatus == noErr else {
-            statusDescription = "\(display) 처리기 설치 실패 (OSStatus \(installStatus))"
+            lastOSStatus = installStatus
+            statusDescription = "\(display) 단축키를 켜지 못했습니다"
             return
         }
 
         let id = EventHotKeyID(signature: Self.signature, id: hotKeyID)
         let status = RegisterEventHotKey(keyCode, modifiers, id, GetApplicationEventTarget(), 0, &hotKeyRef)
         if status == noErr {
+            lastOSStatus = nil
             isRegistered = true
-            statusDescription = "\(display) 등록됨"
+            statusDescription = "\(display) 사용 중"
         } else {
             if let handlerRef { RemoveEventHandler(handlerRef) }
             handlerRef = nil
             hotKeyRef = nil
+            lastOSStatus = status
             if status == OSStatus(eventHotKeyExistsErr) {
-                statusDescription = "\(display) 사용 불가: 다른 앱이 이미 사용 중입니다. 해당 앱의 단축키를 바꾼 뒤 앱을 다시 실행하세요."
+                statusDescription = "\(display) 다른 앱에서 이미 쓰고 있습니다. 그 앱의 단축키를 바꾼 뒤 한툴을 다시 열어 주세요."
             } else {
-                statusDescription = "\(display) 등록 실패 (OSStatus \(status))"
+                statusDescription = "\(display) 단축키를 켜지 못했습니다"
             }
         }
     }
@@ -105,6 +109,6 @@ final class GlobalHotKey {
         hotKeyRef = nil
         handlerRef = nil
         isRegistered = false
-        statusDescription = "해제됨"
+        statusDescription = "꺼짐"
     }
 }

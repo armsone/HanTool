@@ -441,7 +441,8 @@ public final class NASLoginWindowController: NSObject, NSWindowDelegate, WKNavig
             backing: .buffered,
             defer: false
         )
-        self.window.title = "놀이터 로그인"
+        // 놀이터 로그인은 앱 설정에서만 한다. 이 창은 별도로 지정한 사용자 지정 NAS 전용이다.
+        self.window.title = "NAS 로그인"
         self.window.appearance = CCMBTheme.appearance
         self.window.center()
         self.window.contentView = webView

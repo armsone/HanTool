@@ -16,8 +16,8 @@ final class MailToolbarButton: NSObject, NSWindowDelegate {
 
     func enable() {
         let alert = NSAlert()
-        alert.messageText = "메일 상단에 번역 버튼 붙이기"
-        alert.informativeText = "Mail을 볼 때 표시되는 별도 번역 버튼입니다. 버튼이나 왼쪽 손잡이를 끌어 위치를 정하면 Mail 창과의 간격을 기억해 함께 이동합니다. 창 가장자리에 표시하기 어려우면 Mail이 있는 모니터 안에 표시됩니다. 손쉬운 사용 권한 없이도 창 위치를 따라가며, 이 버튼은 권한 요청이나 시스템 설정 변경을 하지 않습니다. Mail의 정식 도구막대 항목은 아닙니다."
+        alert.messageText = "Mail 창 위에 번역 버튼 표시"
+        alert.informativeText = "Mail을 볼 때 화면에 뜨는 별도 번역 버튼입니다. 버튼이나 왼쪽 손잡이를 끌어 위치를 정하면 Mail 창을 따라 함께 움직입니다. Mail의 기본 도구 막대를 바꾸거나 손쉬운 사용 권한을 요청하지 않습니다."
         alert.addButton(withTitle: "버튼 켜기")
         alert.addButton(withTitle: "취소")
         guard alert.runModal() == .alertFirstButtonReturn else { return }

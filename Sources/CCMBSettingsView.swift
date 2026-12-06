@@ -68,17 +68,25 @@ public struct CCMBSettingsView: View {
 
                     Text(integration.dataSource == CCMBIntegration.sourceNAS
                          ? "놀이터 서버의 웹 연결을 통해 AI 사용량과 작업 상태를 수집합니다."
-                         : "현재 실행 중인 로컬 Mac의 지원 항목을 직접 수집합니다. Gemini·Grok은 별도 CLI 설치 없이 앱 내 제공사 화면에서 확인할 수 있습니다.")
+                         : "이 Mac에서 사용 중인 AI 도구의 상태를 직접 확인합니다. Gemini·Grok은 별도 도구를 설치하지 않아도 앱 안 제공사 화면에서 볼 수 있습니다.")
                         .font(.caption2)
                         .foregroundStyle(palette.muted)
                 }
             } else {
-                Text("현재 실행 중인 로컬 Mac의 지원 항목을 직접 수집합니다. 놀이터 서버 연동은 브라우저 ‘비서’ 설정에서 연결할 수 있습니다.")
-                    .font(.caption2)
-                    .foregroundStyle(palette.muted)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("이 Mac에서 사용 중인 AI 도구의 상태를 직접 확인합니다. 놀이터 서버 연동은 앱 설정의 ‘놀이터’에서 로그인하면 사용할 수 있습니다.")
+                        .font(.caption2)
+                        .foregroundStyle(palette.muted)
+                    Button("놀이터 설정 열기") {
+                        HTDHostExport.shared.openPlaygroundSettings()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
             }
 
-            if integration.isNASAvailable && integration.dataSource == CCMBIntegration.sourceNAS {
+            // 별도 NAS 지정은 놀이터 로그인과 무관하게 쓸 수 있다.
+            if integration.dataSource == CCMBIntegration.sourceNAS || !integration.isNASAvailable {
                 Divider()
 
                 if playgroundStore.isConnected && !integration.hasCustomTarget {
@@ -93,7 +101,7 @@ public struct CCMBSettingsView: View {
 
                 DisclosureGroup("고급 설정: 사용자 지정 NAS 주소", isExpanded: $showCustomNASAdvanced) {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("기본 놀이터 외에 별도 NAS 주소를 직접 지정할 때만 사용합니다.")
+                        Text("놀이터와는 별개인 NAS 주소를 직접 지정할 때만 사용합니다. 놀이터 로그인은 앱 설정에서 합니다.")
                             .font(.caption2)
                             .foregroundStyle(palette.muted)
 
@@ -118,7 +126,7 @@ public struct CCMBSettingsView: View {
                             .controlSize(.small)
                             .disabled(!targetValidation.isValid)
 
-                            Button("로그인") {
+                            Button("NAS 로그인") {
                                 integration.openLoginWindow()
                             }
                             .buttonStyle(.borderedProminent)
@@ -281,7 +289,7 @@ public struct CCMBSettingsView: View {
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.httSuccess)
                 } else {
-                    Text("연결 성공 · 로그인이 필요합니다. '로그인' 버튼을 눌러 로그인해 주세요.")
+                    Text("연결 성공 · 로그인이 필요합니다. 'NAS 로그인' 버튼을 눌러 로그인해 주세요.")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.httWarn)
                 }
@@ -360,12 +368,20 @@ public struct CCMBInlineOptionsView: View {
                     .pickerStyle(.segmented)
                 }
             } else {
-                Text("현재 실행 중인 로컬 Mac의 지원 항목을 직접 수집합니다. 놀이터 서버 연동은 브라우저 ‘비서’ 설정에서 연결할 수 있습니다.")
-                    .font(.caption2)
-                    .foregroundStyle(palette.muted)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("이 Mac에서 사용 중인 AI 도구의 상태를 직접 확인합니다. 놀이터 서버 연동은 앱 설정의 ‘놀이터’에서 로그인하면 사용할 수 있습니다.")
+                        .font(.caption2)
+                        .foregroundStyle(palette.muted)
+                    Button("놀이터 설정 열기") {
+                        HTDHostExport.shared.openPlaygroundSettings()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
             }
 
-            if integration.isNASAvailable && integration.dataSource == CCMBIntegration.sourceNAS {
+            // 별도 NAS 지정은 놀이터 로그인과 무관하게 쓸 수 있다.
+            if integration.dataSource == CCMBIntegration.sourceNAS || !integration.isNASAvailable {
                 Divider()
 
                 if playgroundStore.isConnected && !integration.hasCustomTarget {
@@ -380,7 +396,7 @@ public struct CCMBInlineOptionsView: View {
 
                 DisclosureGroup("고급 설정: 사용자 지정 NAS 주소", isExpanded: $showCustomNASAdvanced) {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("기본 놀이터 외에 별도 NAS 주소를 직접 지정할 때만 사용합니다.")
+                        Text("놀이터와는 별개인 NAS 주소를 직접 지정할 때만 사용합니다. 놀이터 로그인은 앱 설정에서 합니다.")
                             .font(.caption2)
                             .foregroundStyle(palette.muted)
 
@@ -403,7 +419,7 @@ public struct CCMBInlineOptionsView: View {
                             .controlSize(.regular)
                             .disabled(!targetValidation.isValid)
 
-                            Button("로그인") {
+                            Button("NAS 로그인") {
                                 integration.openLoginWindow()
                             }
                             .buttonStyle(.borderedProminent)
@@ -505,7 +521,7 @@ public struct CCMBInlineOptionsView: View {
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.httSuccess)
                 } else {
-                    Text("연결 성공 · 로그인이 필요합니다. '로그인' 버튼을 눌러 로그인해 주세요.")
+                    Text("연결 성공 · 로그인이 필요합니다. 'NAS 로그인' 버튼을 눌러 로그인해 주세요.")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.httWarn)
                 }

@@ -310,8 +310,11 @@ final class LoungeStore: NSObject, ObservableObject, WKHTTPCookieStoreObserver {
         case .signedOut:
             switchAccount(nil)
             session = .signedOut
+            // 로그인 상태의 기준은 중앙 놀이터 세션 하나다: 라운지가 로그아웃으로 보면 서버에 다시 확인해 모두 함께 맞춘다.
+            HanstreePlaygroundStore.shared.requestReverification()
         case .accountChanged:
             refreshAgain = true
+            HanstreePlaygroundStore.shared.requestReverification(minimumSpacing: 5)
         case .unavailable, .unsupported, .rejected:
             if account == nil {
                 session = .unreachable

@@ -1,5 +1,6 @@
 import AppKit
 import HTTCCMB
+import HTTHTDCore
 import SwiftUI
 import HTTThemeCore
 
@@ -98,11 +99,20 @@ public struct CCMBStatusView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "lock.trianglebadge.exclamationmark.fill")
                         .foregroundStyle(.httWarn)
-                    Text("인증이 필요합니다. 아래 옵션에서 세션 로그인을 확인하세요.")
+                    Text(integration.hasCustomTarget
+                         ? "인증이 필요합니다. 아래 옵션에서 NAS 로그인을 확인하세요."
+                         : "인증이 필요합니다. 앱 설정의 ‘놀이터’에서 로그인하세요.")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.httWarn)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 0)
+                    if !integration.hasCustomTarget {
+                        Button("앱 설정 열기") {
+                            HTDHostExport.shared.openPlaygroundSettings()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
                 }
                 .padding(10)
                 .background(.httCard)
@@ -162,9 +172,14 @@ public struct CCMBStatusView: View {
                 Image(systemName: "network.slash")
                     .font(.system(size: 28))
                     .foregroundStyle(.httMuted)
-                Text("놀이터(NAS) 대상 서버 주소가 설정되지 않았습니다. 아래에서 주소를 입력하세요.")
+                Text("놀이터에 로그인하지 않았습니다. 앱 설정의 ‘놀이터’에서 로그인하거나, 아래에서 별도 NAS 주소를 지정하세요.")
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(.httMuted)
+                Button("놀이터 설정 열기") {
+                    HTDHostExport.shared.openPlaygroundSettings()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
             .frame(maxWidth: .infinity)
             .padding(24)

@@ -50,12 +50,12 @@ struct AISettingsView: View {
         .formStyle(.grouped)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .aibiHiddenSurface()
-        .confirmationDialog("외부 AI·웹 번역 세션을 모두 지울까요?", isPresented: $confirmClear) {
+        .confirmationDialog("외부 AI·웹 번역 로그인을 모두 지울까요?", isPresented: $confirmClear) {
             Button("모두 지우기", role: .destructive) {
                 Task { await accounts.clearAllSessions() }
             }
         } message: {
-            Text("ChatGPT·Claude·Gemini 모두 다시 로그인해야 합니다. 진행 중인 외부 AI 번역과 웹 번역(DeepL·Google 번역·Papago)이 모두 취소됩니다.")
+            Text("ChatGPT·Claude·Gemini에 다시 로그인해야 합니다. 지금 진행 중인 외부 AI 번역과 웹 번역(DeepL·Google 번역·Papago)도 모두 취소됩니다.")
         }
         .alert(webConsentRequest.map { "\($0.title) 전송에 동의할까요?" } ?? "",
                isPresented: Binding(get: { webConsentRequest != nil }, set: { if !$0 { webConsentRequest = nil } }),
@@ -118,7 +118,7 @@ struct AISettingsView: View {
         } header: {
             Text("한브라·비서 호출 단축키")
         } footer: {
-            Text("기존 조합 단축키(⇧⌃⌥⌘B)는 그대로 유지됩니다. 한브라와 비서에 각각 Shift 두 번 또는 Command 두 번을 지정할 수 있으며, 같은 키로 지정하면 주소줄(열려 있으면 닫힘)과 비서가 번갈아 열립니다. 비서 키를 다시 누르면 열린 비서 패널이 닫힙니다.")
+            Text("기존 단축키(⇧⌃⌥⌘B)는 그대로 쓸 수 있습니다. 한브라와 비서에 각각 Shift 두 번 또는 Command 두 번을 정해 두면, 키를 두 번 누를 때마다 바로 열립니다. 둘 다 같은 키로 정하면 누를 때마다 한브라 주소창과 비서 패널이 번갈아 열리고, 비서 키를 한 번 더 누르면 열린 비서 패널이 닫힙니다.")
         }
     }
 
@@ -155,9 +155,9 @@ struct AISettingsView: View {
                 }
             }
         } header: {
-            Text("현재 페이지 외부 번역 전송 동의")
+            Text("열려 있는 페이지 번역 전송 동의")
         } footer: {
-            Text("브라우저 확장의 '구글'·'DeepL' 버튼을 쓸 때만 필요하며, 서비스마다 따로 동의하고 철회합니다. 동의하면 그 버튼을 누른 탭의 현재 페이지 일반 글자와 이미지에서 이 Mac이 인식한 글자만 고른 서비스의 공식 웹페이지로 보냅니다. 스크린샷·이미지·페이지 HTML·주소는 이 Mac에만 남습니다. 동의해도 전역 자동 번역은 바뀌지 않으며, 다른 외부 AI에는 영향이 없습니다.")
+            Text("브라우저 확장의 '구글'·'DeepL' 버튼을 누를 때만 필요하며, 서비스마다 따로 동의하고 언제든 철회할 수 있습니다. 동의하면 보고 있는 페이지의 글자와 이미지에서 이 Mac이 읽은 글자만 고른 서비스의 공식 웹페이지로 보냅니다. 화면 캡처·이미지·페이지 주소는 이 Mac 밖으로 나가지 않습니다. 동의해도 자동 번역이나 다른 외부 AI 설정은 바뀌지 않습니다.")
         }
 
         if TranslationBackend.externalOptionsVisible {
@@ -230,12 +230,12 @@ struct AISettingsView: View {
             }
 
             Section {
-                Button("외부 AI·웹 번역 세션 모두 지우기…", role: .destructive) { confirmClear = true }
+                Button("모든 외부 AI·웹 번역 로그인 지우기…", role: .destructive) { confirmClear = true }
                     .disabled(accounts.isClearing)
             } header: {
-                Text("세션")
+                Text("로그인 정보 지우기")
             } footer: {
-                Text("이 앱의 로그인 정보를 지우고 진행 중인 번역을 취소합니다.")
+                Text("ChatGPT·Claude·Gemini와 웹 번역 로그인 정보를 이 앱에서 지우고, 지금 진행 중인 번역도 모두 멈춥니다.")
             }
 
             Section {

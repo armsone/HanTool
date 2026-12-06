@@ -941,6 +941,8 @@ struct BookmarkTileView: View {
     var loungeActions: [LoungeMenuAction] = []
     /// 라운지에서 회원이 나눈 사이트: 같은 카드에 열기만 둔다(내 즐겨찾기가 아니므로 편집·이동·삭제 없음).
     var isReadOnly = false
+    var subtitle: String? = nil
+    var icon: NSImage? = nil
 
     @Environment(\.bkPalette) private var palette
     @ObservedObject private var appearanceManager = BookmarkAppearanceManager.shared
@@ -984,13 +986,15 @@ struct BookmarkTileView: View {
     }
 
     var body: some View {
-        let appearance = appearanceManager.appearance(for: item.url)
+        let appearance = icon == nil ? appearanceManager.appearance(for: item.url) : nil
         let siteColor = appearance?.siteColor
+        let displaySubtitle = subtitle ?? item.host
+        let displayIcon = icon ?? appearance?.favicon
 
         ZStack(alignment: .topTrailing) {
             Button(action: onOpen) {
                 HStack(alignment: .top, spacing: 10) {
-                    if let fav = appearance?.favicon {
+                    if let fav = displayIcon {
                         Image(nsImage: fav)
                             .resizable()
                             .scaledToFit()
@@ -1013,7 +1017,7 @@ struct BookmarkTileView: View {
                             .lineLimit(1)
                             .truncationMode(.tail)
 
-                        Text(item.host)
+                        Text(displaySubtitle)
                             .font(.caption2)
                             .foregroundColor(palette.mutedColor)
                             .lineLimit(1)
@@ -1027,7 +1031,7 @@ struct BookmarkTileView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("\(isReadOnly ? "공유 사이트" : "즐겨찾기"): \(item.title), \(item.host)")
+            .accessibilityLabel("\(isReadOnly ? "공유 사이트" : "즐겨찾기"): \(item.title), \(displaySubtitle)")
             .accessibilityAction(named: "열기", onOpen)
 
             if !isReadOnly {
@@ -1115,7 +1119,9 @@ struct BookmarkTileView: View {
             }
         }
         .task(id: item.url) {
-            appearanceManager.loadIfNeeded(for: item.url)
+            if icon == nil {
+                appearanceManager.loadIfNeeded(for: item.url)
+            }
         }
     }
 }

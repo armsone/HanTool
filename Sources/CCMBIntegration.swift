@@ -274,20 +274,15 @@ public final class CCMBIntegration: ObservableObject {
             && Self.normalizedTarget(serverTarget) == Self.normalizedTarget(target)
     }
 
-    /// 내장 브라우저 창을 띄워 사용자가 놀이터 웹 화면에서 직접 로그인하도록 합니다.
+    /// 사용자 지정 NAS 로그인 창. 놀이터 로그인은 앱 설정(권한·연결)의 놀이터 카드에서만 시작하므로,
+    /// 놀이터 호스트를 가리키는 대상이면 여기서 로그인을 열지 않고 그 설정 화면으로 안내만 한다.
     public func openLoginWindow() {
         let raw = (targetDraft.isEmpty ? effectiveServerTarget : targetDraft).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty, dataSource == Self.sourceNAS,
               case .valid(let target) = Self.validateTarget(raw) else { return }
 
-        if Self.normalizedTarget(target) == Self.normalizedTarget(HanstreePlaygroundStore.canonicalOriginString) {
-            HanstreePlaygroundStore.shared.connect { [weak self] in
-                guard let self else { return }
-                self.connectionState = .connected(authenticated: true, role: HanstreePlaygroundStore.shared.role)
-                if self.isAppliedNASTarget(target) {
-                    HTTCCMBRuntime.triggerNASRefresh()
-                }
-            }
+        if HanstreePlaygroundStore.isPlaygroundHost(URL(string: target)?.host) {
+            HTDHostExport.shared.openPlaygroundSettings()
             return
         }
 
@@ -379,10 +374,15 @@ public final class CCMBIntegration: ObservableObject {
         if dataSource == Self.sourceLocalMac {
             return isRunning ? "실행 중 (이 Mac)" : "대기 중 (이 Mac)"
         }
-        if serverTarget.isEmpty {
-            return "놀이터 주소 미설정"
+        // 기본 놀이터는 앱 설정의 중앙 로그인 세션을 쓴다. 별도로 지정한 NAS가 있을 때만 그 주소를 보여 준다.
+        if effectiveServerTarget.isEmpty {
+            return "놀이터 로그인 필요"
         }
-        return isRunning ? "실행 중 (\(serverTarget))" : "대기 중 (\(serverTarget))"
+        return isRunning ? "실행 중 (\(statusTargetName))" : "대기 중 (\(statusTargetName))"
+    }
+
+    private var statusTargetName: String {
+        hasCustomTarget ? serverTarget : "놀이터"
     }
 
     public var statusDescription: String {
@@ -392,10 +392,10 @@ public final class CCMBIntegration: ObservableObject {
         if dataSource == Self.sourceLocalMac {
             return isRunning ? "이 Mac의 AI 사용량을 확인하고 있습니다." : "이 Mac의 AI 사용량 조회 준비 중입니다."
         }
-        if serverTarget.isEmpty {
-            return "놀이터 서버 주소가 설정되지 않았습니다. HTTPS 주소를 입력해 주세요."
+        if effectiveServerTarget.isEmpty {
+            return "놀이터에 로그인하지 않았습니다. 앱 설정의 ‘놀이터’에서 로그인하거나, 아래에서 별도 NAS를 지정하세요."
         }
-        return isRunning ? "놀이터 서버(\(serverTarget))로부터 서버 상태를 수집하고 있습니다." : "놀이터 서버(\(serverTarget)) 연결 준비 중입니다."
+        return isRunning ? "놀이터 서버(\(statusTargetName))로부터 서버 상태를 수집하고 있습니다." : "놀이터 서버(\(statusTargetName)) 연결 준비 중입니다."
     }
 
     // MARK: - 대상 서버 입력 검증

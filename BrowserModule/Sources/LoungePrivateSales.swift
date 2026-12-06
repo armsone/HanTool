@@ -10,8 +10,27 @@ private struct LoungeSalesPoint: Identifiable {
     var id: Date { date }
 }
 
+/// 한통 매출을 보이거나 요청해도 되는 조건의 단일 판단.
+/// 저장된 연결 값이 아니라, 이번 실행에서 놀이터 서버가 확인한 현재 세션(계정 식별값 포함)과
+/// 라운지가 같은 계정으로 읽은 로그인(기존 라운지 계정 확인)이 모두 맞을 때만 true 이다.
+/// 한통(HTOMS) 로그인과 그쪽 권한·자료 출처는 이 판단과 별개이며 그대로 둔다.
+@MainActor
+enum LoungeSalesAccess {
+    static func isAllowed(playground: HanstreePlaygroundStore, lounge: LoungeStore?) -> Bool {
+        guard playground.isConnected, let key = playground.accountKey,
+              let lounge, lounge.session == .signedIn, lounge.account?.key == key else { return false }
+        return true
+    }
+
+    static func isAllowed(appModel: AppModel) -> Bool {
+        isAllowed(playground: HanstreePlaygroundStore.shared, lounge: appModel.lounge)
+    }
+}
+
 /// Reads only daily and monthly totals from the owner's authenticated HTOMS session.
 /// Sales data stays in this Mac app and is never sent to another service.
+/// 요청과 결과(캐시 포함)는 `LoungeSalesAccess` 가 허용하는 동안, 그리고 요청 직전에 놀이터 서버가 현재 세션을
+/// 다시 확인해 준 뒤에만 존재한다. 만료·재로그인·계정 변경이 확인되면 즉시 비운다.
 @MainActor
 private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDelegate {
     static let shared = LoungeSalesStore()
@@ -35,15 +54,110 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
     private var sessionClearingCancellable: AnyCancellable?
     private let salesURL = URL(string: "https://htoms.cafe24.com/data-calendar")!
 
+    // 놀이터 세션 확인에 묶는 상태
+    private weak var gateAppModel: AppModel?
+    private var playgroundCancellable: AnyCancellable?
+    private var loungeCancellable: AnyCancellable?
+    private var observedLoungeID: ObjectIdentifier?
+    private var confirmTask: Task<Void, Never>?
+    /// 지금 보이는 결과를 읽을 때의 놀이터 세션 번호. 달라지면(만료·재로그인·계정 변경) 결과를 버린다.
+    private var dataSessionRevision: Int?
+
     private override init() { super.init() }
+
+    private var accessAllowed: Bool {
+        guard let appModel = gateAppModel else { return false }
+        return LoungeSalesAccess.isAllowed(appModel: appModel)
+    }
 
     func connect(appModel: AppModel, presentLogin: Bool = false) {
         observeSessionClearing(appModel)
+        observeAccess(appModel)
+        // 놀이터 세션이 확인되어 있지 않으면 한통 매출 요청도, 남은 결과도 없다.
+        guard LoungeSalesAccess.isAllowed(appModel: appModel) else {
+            revoke()
+            return
+        }
         if appModel.session.isClearing {
             sessionClearingChanged(true, appModel: appModel)
             return
         }
         guard !loading || presentLogin else { return }
+        // 요청 직전에 놀이터 서버가 지금 이 계정의 세션을 확인해 줄 때만 시작한다(저장값·이전 결과는 쓰지 않는다).
+        confirmTask?.cancel()
+        loading = true
+        confirmTask = Task { @MainActor [weak self, weak appModel] in
+            let confirmedKey = await HanstreePlaygroundStore.shared.confirmCurrentSession()
+            guard let self, !Task.isCancelled else { return }
+            self.confirmTask = nil
+            guard let appModel, let confirmedKey,
+                  LoungeSalesAccess.isAllowed(appModel: appModel),
+                  HanstreePlaygroundStore.shared.accountKey == confirmedKey else {
+                // 서버가 현재 세션을 확인해 주지 않았다: 요청 없이 비우고, 보이는 동안에는 읽지 못했다고만 알린다.
+                self.revoke()
+                self.failed = true
+                return
+            }
+            self.performConnect(appModel: appModel, presentLogin: presentLogin)
+        }
+    }
+
+    /// 놀이터 세션 또는 라운지 계정이 달라지는 즉시 한통 매출을 숨기고 결과를 비운다.
+    private func observeAccess(_ appModel: AppModel) {
+        gateAppModel = appModel
+        if playgroundCancellable == nil {
+            let playground = HanstreePlaygroundStore.shared
+            playgroundCancellable = Publishers.CombineLatest3(playground.$isConnected, playground.$accountKey, playground.$sessionRevision)
+                .dropFirst()
+                .receive(on: RunLoop.main)
+                .sink { [weak self] _, _, _ in
+                    MainActor.assumeIsolated { self?.accessMayHaveChanged() }
+                }
+        }
+        if let lounge = appModel.lounge, observedLoungeID != ObjectIdentifier(lounge) {
+            observedLoungeID = ObjectIdentifier(lounge)
+            loungeCancellable = lounge.$session.combineLatest(lounge.$account)
+                .dropFirst()
+                .receive(on: RunLoop.main)
+                .sink { [weak self] _, _ in
+                    MainActor.assumeIsolated { self?.accessMayHaveChanged() }
+                }
+        }
+    }
+
+    private func accessMayHaveChanged() {
+        guard accessAllowed else {
+            revoke()
+            return
+        }
+        // 계속 허용되더라도 다른 세션·계정으로 바뀌었다면 이전 결과는 버리고 새로 확인한 뒤 다시 읽는다.
+        if let read = dataSessionRevision, read != HanstreePlaygroundStore.shared.sessionRevision, let appModel = gateAppModel {
+            revoke()
+            connect(appModel: appModel)
+        }
+    }
+
+    /// 요청을 멈추고 화면·메모리의 한통 매출 결과를 모두 비운다. 한통(HTOMS) 로그인 자체는 건드리지 않는다.
+    private func revoke() {
+        confirmTask?.cancel()
+        confirmTask = nil
+        scrapeGeneration += 1
+        dataSessionRevision = nil
+        webView?.stopLoading()
+        webView = nil
+        clearDisplayedSales()
+        month = nil
+        loading = false
+        needsLogin = false
+        failed = false
+    }
+
+    private func performConnect(appModel: AppModel, presentLogin: Bool) {
+        guard !appModel.session.isClearing else {
+            loading = false
+            return
+        }
+        dataSessionRevision = HanstreePlaygroundStore.shared.sessionRevision
         guard let dataStore = salesDataStore(appModel: appModel) else {
             loading = false
             failed = true
@@ -198,7 +312,8 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        guard !sessionIsClearing, isCurrentSessionStore(webView.configuration.websiteDataStore),
+        guard accessAllowed, dataSessionRevision == HanstreePlaygroundStore.shared.sessionRevision,
+              !sessionIsClearing, isCurrentSessionStore(webView.configuration.websiteDataStore),
               webView.url?.host == salesURL.host else { return }
         loading = true
         failed = false
@@ -208,7 +323,8 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
 
     /// Fetches Cafe24's own per-day and per-month summaries with the account already logged in to this WebView.
     private func readSales(in source: WKWebView, generation: Int, attempt: Int) {
-        guard !sessionIsClearing, generation == scrapeGeneration,
+        guard accessAllowed, dataSessionRevision == HanstreePlaygroundStore.shared.sessionRevision,
+              !sessionIsClearing, generation == scrapeGeneration,
               isCurrentSessionStore(source.configuration.websiteDataStore),
               source.url?.host == salesURL.host else { return }
         let now = Date()
@@ -243,9 +359,13 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
         """
         source.callAsyncJavaScript(script, arguments: [:], in: nil, in: .page) { [weak self] result in
             Task { @MainActor in
-                guard let self, !self.sessionIsClearing, generation == self.scrapeGeneration,
+                // 응답이 돌아온 시점에도 놀이터 세션이 같은 계정으로 확인되어 있을 때만 결과를 받아들인다.
+                guard let self, self.accessAllowed,
+                      self.dataSessionRevision == HanstreePlaygroundStore.shared.sessionRevision,
+                      !self.sessionIsClearing, generation == self.scrapeGeneration,
                       self.isCurrentSessionStore(source.configuration.websiteDataStore) else { return }
                 guard let payload = (try? result.get()) as? [String: Any] else {
+                    self.clearDisplayedSales()
                     self.loading = false
                     self.failed = true
                     return
@@ -264,6 +384,7 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
                     || currentStatus == 401 || currentStatus == 403
                     || (path.localizedCaseInsensitiveContains("login") && allDailyPoints == nil)
                 guard !self.needsLogin else {
+                    self.clearDisplayedSales()
                     self.loading = false
                     return
                 }
@@ -275,6 +396,7 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
                         }
                         return
                     }
+                    self.clearDisplayedSales()
                     self.loading = false
                     self.failed = true
                     return
@@ -310,13 +432,17 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        guard webView === self.webView, accessAllowed else { return }
         scrapeGeneration += 1
+        clearDisplayedSales()
         loading = false
         failed = true
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        guard webView === self.webView, accessAllowed else { return }
         scrapeGeneration += 1
+        clearDisplayedSales()
         loading = false
         failed = true
     }

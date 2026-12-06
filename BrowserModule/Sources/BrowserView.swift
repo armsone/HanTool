@@ -836,7 +836,8 @@ struct BrowserPane: View {
             model.address = model.isShowingHome ? "" : (model.currentURL?.absoluteString ?? "")
             finishAddressEntry()
             guard HanstreePlaygroundStore.shared.isConnected else {
-                model.notice = "비서 > 설정에서 Hanstree-AI 놀이터를 먼저 연결해 주세요."
+                model.notice = "앱 설정의 ‘놀이터’에서 먼저 로그인해 주세요."
+                HTDHostExport.shared.openPlaygroundSettings()
                 return
             }
             appModel.temporaryShowHanaPanel = true

@@ -20,6 +20,41 @@ private final class LoungeReaderWebView: WKWebView {
         hideInnerScrollChrome()
     }
 
+    override func didAddSubview(_ subview: NSView) {
+        super.didAddSubview(subview)
+        hideInnerScrollChrome()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        applyLayerBackground()
+        hideInnerScrollChrome()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyLayerBackground()
+    }
+
+    override func layout() {
+        super.layout()
+        applyLayerBackground()
+    }
+
+    func applyBackingColor(_ color: NSColor) {
+        underPageBackgroundColor = color
+        applyLayerBackground(color)
+        hideInnerScrollChrome()
+    }
+
+    private func applyLayerBackground(_ color: NSColor? = nil) {
+        let resolved = color ?? underPageBackgroundColor ?? .clear
+        wantsLayer = true
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = resolved.cgColor
+        }
+    }
+
     private func hideInnerScrollChrome() {
         func hide(in view: NSView) {
             if let scrollView = view as? NSScrollView {
@@ -27,6 +62,9 @@ private final class LoungeReaderWebView: WKWebView {
                 scrollView.hasHorizontalScroller = false
                 scrollView.borderType = .noBorder
                 scrollView.drawsBackground = false
+                scrollView.backgroundColor = .clear
+                scrollView.contentView.drawsBackground = false
+                scrollView.contentView.backgroundColor = .clear
             }
             view.subviews.forEach(hide(in:))
         }
@@ -73,6 +111,7 @@ final class LoungeReaderHost: NSObject, ObservableObject {
     private let document: () -> String?
     private var account: String?
     private var theme = "light"
+    private var backgroundColor = LoungeReaderHost.fallbackBackgroundColor(for: "light")
     private var bulkKey = ""
     private var pending: [URL]?
     private var awaitingDocument = false
@@ -83,7 +122,7 @@ final class LoungeReaderHost: NSObject, ObservableObject {
          document: @escaping () -> String? = LoungeReaderHost.bundledDocument) {
         self.origin = origin
         self.document = document
-        let wv = Self.makeWebView(dataStore: dataStore, heightHandler: heightHandler)
+        let wv = Self.makeWebView(dataStore: dataStore, heightHandler: heightHandler, backgroundColor: backgroundColor)
         self.webView = wv
         super.init()
         heightHandler.host = self
@@ -97,7 +136,8 @@ final class LoungeReaderHost: NSObject, ObservableObject {
             }
     }
 
-    private static func makeWebView(dataStore: WKWebsiteDataStore, heightHandler: LoungeReaderHeightHandler) -> WKWebView {
+    private static func makeWebView(dataStore: WKWebsiteDataStore, heightHandler: LoungeReaderHeightHandler,
+                                    backgroundColor: NSColor) -> WKWebView {
         let configuration = WKWebViewConfiguration()
         // 하나 화면과 같은 저장소: 그 로그인과 모아보기 설정(정렬 등)을 그대로 쓴다.
         configuration.websiteDataStore = dataStore
@@ -105,6 +145,7 @@ final class LoungeReaderHost: NSObject, ObservableObject {
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
         ScrollGestureWeb.prepare(configuration)
         let wv = LoungeReaderWebView(frame: .zero, configuration: configuration)
+        wv.applyBackingColor(backgroundColor)
         configuration.userContentController.add(heightHandler, contentWorld: Self.world, name: "loungeReaderHeight")
         return wv
     }
@@ -115,7 +156,7 @@ final class LoungeReaderHost: NSObject, ObservableObject {
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "loungeReaderHeight", contentWorld: Self.world)
-        let newWebView = Self.makeWebView(dataStore: store, heightHandler: heightHandler)
+        let newWebView = Self.makeWebView(dataStore: store, heightHandler: heightHandler, backgroundColor: backgroundColor)
         newWebView.navigationDelegate = self
         newWebView.uiDelegate = self
         webView = newWebView
@@ -157,6 +198,7 @@ final class LoungeReaderHost: NSObject, ObservableObject {
         errorMessage = nil
         awaitingDocument = false
         webView.stopLoading()
+        (webView as? LoungeReaderWebView)?.applyBackingColor(backgroundColor)
         webView.loadHTMLString("", baseURL: nil)
     }
 
@@ -178,13 +220,23 @@ final class LoungeReaderHost: NSObject, ObservableObject {
 
     // MARK: - 테마
 
-    func apply(theme id: String) {
+    func apply(theme id: String, backgroundColor: NSColor? = nil) {
         let mapped = id == "night" ? "jarvis" : id
+        let resolvedColor = backgroundColor ?? Self.fallbackBackgroundColor(for: mapped)
+        self.backgroundColor = resolvedColor
+        (webView as? LoungeReaderWebView)?.applyBackingColor(resolvedColor)
         guard ["light", "friday", "jarvis", "ultron"].contains(mapped), mapped != theme else { return }
         theme = mapped
         guard account != nil else { return }
         installScripts()
         webView.evaluateJavaScript(Self.themeScript(mapped), completionHandler: nil)
+    }
+
+    private static func fallbackBackgroundColor(for id: String) -> NSColor {
+        if id == "jarvis" || id == "ultron" || id == "night" {
+            return NSColor(srgbRed: 0x1a / 255.0, green: 0x18 / 255.0, blue: 0x16 / 255.0, alpha: 1)
+        }
+        return NSColor(srgbRed: 0xf7 / 255.0, green: 0xf3 / 255.0, blue: 0xeb / 255.0, alpha: 1)
     }
 
     private static func themeScript(_ id: String) -> String {
@@ -205,7 +257,7 @@ final class LoungeReaderHost: NSObject, ObservableObject {
             \(Self.themeScript(theme))
             """
         controller.addUserScript(WKUserScript(source: marker, injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        for source in [Self.imageScript, Self.loungeScript, Self.heightScript] {
+        for source in [Self.imageScript, Self.loungeScript, Self.promoBannerScript, Self.heightScript] {
             controller.addUserScript(WKUserScript(source: source, injectionTime: .atDocumentEnd,
                                                   forMainFrameOnly: true, in: Self.world))
         }
@@ -510,6 +562,152 @@ final class LoungeReaderHost: NSObject, ObservableObject {
         })();
         """
 
+    private static let bannerPhotoDataURL = promoDataURL(resource: "banner-photo", extension: "png", mimeType: "image/png")
+    private static let logoPromoDataURL = promoDataURL(resource: "logo", extension: "png", mimeType: "image/png")
+
+    private static func promoDataURL(resource: String, extension ext: String, mimeType: String) -> String? {
+        guard let url = Bundle.main.url(forResource: resource, withExtension: ext, subdirectory: "LoungePromo"),
+              let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
+        return "data:\(mimeType);base64,\(data.base64EncodedString())"
+    }
+
+    private static let promoBannerScript: String = {
+        let photoSrc = bannerPhotoDataURL ?? ""
+        let logoSrc = logoPromoDataURL ?? ""
+        return """
+        (() => {
+            if (document.getElementById('hanbraLoungePromoBanner')) return;
+            const mainView = document.getElementById('readerMainView');
+            if (!mainView) return;
+            const digestPanel = document.getElementById('readerDigestPanel');
+            const toolbar = mainView.querySelector('.reader-toolbar-bar');
+
+            const chevron = 'url("data:image/svg+xml,' + encodeURIComponent(
+                '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12" fill="none" stroke="black" '
+                + 'stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9L9 3M4.5 3H9v4.5"/></svg>')
+                + '")';
+            const style = document.createElement('style');
+            style.id = 'hanbraLoungePromoStyle';
+            style.textContent = '#hanbraLoungePromoBanner{display:flex;align-items:center;gap:14px;box-sizing:border-box;'
+                + 'width:100%;height:94px;margin:4px 0;padding:8px;overflow:hidden;'
+                + 'border:1px solid var(--line);border-radius:10px;'
+                + 'background:var(--card);color:var(--ink);'
+                + 'text-decoration:none;cursor:pointer;transition:border-color .15s ease,background-color .15s ease}'
+                + '#hanbraLoungePromoBanner:hover{border-color:var(--line-2,var(--line))}'
+                + '#hanbraLoungePromoBanner:focus-visible{outline:2px solid var(--ink);outline-offset:2px}'
+                + '#hanbraLoungePromoPhoto{flex:0 0 auto;height:76px;width:auto;max-width:100%;aspect-ratio:750/660;'
+                + 'border-radius:6px;overflow:hidden}'
+                + '#hanbraLoungePromoPhotoMain{display:block;width:100%;height:100%;object-fit:contain;object-position:center}'
+                + '#hanbraLoungePromoBody{flex:1 1 0;min-width:0;display:flex;flex-direction:column;'
+                + 'justify-content:center;align-items:flex-start;gap:4px}'
+                + '#hanbraLoungePromoLogoWrap{display:inline-flex;align-items:center;max-width:100%}'
+                + 'html[data-theme="jarvis"] #hanbraLoungePromoLogoWrap,'
+                + 'html[data-theme="ultron"] #hanbraLoungePromoLogoWrap{background:rgba(255,255,255,.92);padding:2px 7px;border-radius:6px}'
+                + '#hanbraLoungePromoLogo{display:block;width:88px;height:34px;max-width:100%;'
+                + 'object-fit:contain;object-position:left center;mix-blend-mode:multiply}'
+                + '#hanbraLoungePromoFallbackBrand{font-size:16px;font-weight:700;line-height:1.2;color:var(--ink)}'
+                + '#hanbraLoungePromoSubtitle{font-size:13px;font-weight:600;line-height:1.3;'
+                + 'color:var(--ink);word-break:keep-all}'
+                + '#hanbraLoungePromoCta{flex:0 0 auto;display:inline-flex;align-items:center;gap:5px;'
+                + 'margin-right:19px;color:#4a3728;font-size:13px;font-weight:500;letter-spacing:-0.01em;'
+                + 'line-height:1.2;white-space:nowrap;transition:color .15s ease}'
+                + '#hanbraLoungePromoCta>span{text-decoration:underline;text-decoration-thickness:1px;'
+                + 'text-underline-offset:3px;text-decoration-color:transparent;transition:text-decoration-color .15s ease}'
+                + '#hanbraLoungePromoCta::after{content:"";display:inline-block;width:11px;height:11px;flex:0 0 auto;'
+                + 'background:#6f5643;-webkit-mask:' + chevron + ' center/contain no-repeat;'
+                + 'transition:background-color .15s ease}'
+                + '#hanbraLoungePromoBanner:is(:hover,:focus-visible) #hanbraLoungePromoCta{color:#2f2116}'
+                + '#hanbraLoungePromoBanner:is(:hover,:focus-visible) #hanbraLoungePromoCta>span{'
+                + 'text-decoration-color:color-mix(in srgb,currentColor 55%,transparent)}'
+                + '#hanbraLoungePromoBanner:is(:hover,:focus-visible) #hanbraLoungePromoCta::after{background:#4a3728}'
+                + 'html[data-theme="jarvis"] #hanbraLoungePromoCta,'
+                + 'html[data-theme="ultron"] #hanbraLoungePromoCta{color:var(--ink)}'
+                + 'html[data-theme="jarvis"] #hanbraLoungePromoCta::after,'
+                + 'html[data-theme="ultron"] #hanbraLoungePromoCta::after{'
+                + 'background:var(--muted,color-mix(in srgb,var(--ink) 72%,transparent))}'
+                + 'html[data-theme="jarvis"] #hanbraLoungePromoBanner:is(:hover,:focus-visible) #hanbraLoungePromoCta,'
+                + 'html[data-theme="ultron"] #hanbraLoungePromoBanner:is(:hover,:focus-visible) #hanbraLoungePromoCta{'
+                + 'color:color-mix(in srgb,var(--ink) 88%,#fff)}'
+                + 'html[data-theme="jarvis"] #hanbraLoungePromoBanner:is(:hover,:focus-visible) #hanbraLoungePromoCta::after,'
+                + 'html[data-theme="ultron"] #hanbraLoungePromoBanner:is(:hover,:focus-visible) #hanbraLoungePromoCta::after{'
+                + 'background:var(--ink)}'
+                + '@media (prefers-reduced-motion:reduce){'
+                + '#hanbraLoungePromoBanner,#hanbraLoungePromoCta,#hanbraLoungePromoCta::after,'
+                + '#hanbraLoungePromoCta>span{transition:none}}'
+                + '@media (max-width:400px){'
+                + '#hanbraLoungePromoBanner{height:auto;min-height:94px;flex-wrap:wrap;gap:8px 10px;padding:8px}'
+                + '#hanbraLoungePromoBody{flex:1 1 110px}'
+                + '#hanbraLoungePromoLogo{width:78px;height:30px}'
+                + '#hanbraLoungePromoCta{align-self:auto;margin-left:auto}}';
+            if (!document.getElementById('hanbraLoungePromoStyle')) document.head.appendChild(style);
+
+            const banner = document.createElement('a');
+            banner.id = 'hanbraLoungePromoBanner';
+            banner.href = 'https://smartstore.naver.com/hantongbox';
+            banner.target = '_blank';
+            banner.rel = 'noopener noreferrer';
+            banner.dataset.hanbraTitle = '한통도시락 · 배달전용 보온식판';
+            banner.setAttribute('aria-label', '한통도시락 배달전용 보온식판 스토어 보기');
+
+            const photoSrc = '\(photoSrc)';
+            if (photoSrc) {
+                const photoBox = document.createElement('span');
+                photoBox.id = 'hanbraLoungePromoPhoto';
+                photoBox.setAttribute('aria-hidden', 'true');
+                const photo = document.createElement('img');
+                photo.id = 'hanbraLoungePromoPhotoMain';
+                photo.src = photoSrc;
+                photo.alt = '';
+                photoBox.appendChild(photo);
+                banner.appendChild(photoBox);
+            }
+
+            const body = document.createElement('span');
+            body.id = 'hanbraLoungePromoBody';
+            body.setAttribute('aria-hidden', 'true');
+
+            const logoWrap = document.createElement('span');
+            logoWrap.id = 'hanbraLoungePromoLogoWrap';
+            const logoSrc = '\(logoSrc)';
+            if (logoSrc) {
+                const logo = document.createElement('img');
+                logo.id = 'hanbraLoungePromoLogo';
+                logo.src = logoSrc;
+                logo.alt = '';
+                logoWrap.appendChild(logo);
+            } else {
+                const fallback = document.createElement('span');
+                fallback.id = 'hanbraLoungePromoFallbackBrand';
+                fallback.textContent = '한통도시락';
+                logoWrap.appendChild(fallback);
+            }
+            body.appendChild(logoWrap);
+
+            const subtitle = document.createElement('span');
+            subtitle.id = 'hanbraLoungePromoSubtitle';
+            subtitle.textContent = '배달전용 보온식판';
+            body.appendChild(subtitle);
+            banner.appendChild(body);
+
+            const cta = document.createElement('span');
+            cta.id = 'hanbraLoungePromoCta';
+            cta.setAttribute('aria-hidden', 'true');
+            const ctaText = document.createElement('span');
+            ctaText.textContent = '스토어 보기';
+            cta.appendChild(ctaText);
+            banner.appendChild(cta);
+
+            if (toolbar) {
+                mainView.insertBefore(banner, toolbar);
+            } else if (digestPanel && digestPanel.parentNode === mainView) {
+                digestPanel.after(banner);
+            } else {
+                mainView.insertBefore(banner, mainView.firstChild);
+            }
+        })();
+        """
+    }()
+
     // MARK: - 기사 열기
 
     private func isTrusted(_ url: URL?) -> Bool {
@@ -538,11 +736,11 @@ final class LoungeReaderHost: NSObject, ObservableObject {
         // 탭 이름으로 쓸 제목만 화면에서 읽는다.
         let titles = """
             const found = {};
-            for (const link of document.querySelectorAll('a.reader-row-main, a.reader-related-link')) {
+            for (const link of document.querySelectorAll('a.reader-row-main, a.reader-related-link, a#hanbraLoungePromoBanner')) {
                 const address = link.getAttribute('href');
                 if (!addresses.includes(address)) continue;
                 const title = link.querySelector('.row-title-text');
-                found[address] = ((title || link).textContent || '').trim().slice(0, 300);
+                found[address] = (link.getAttribute('data-hanbra-title') || (title || link).textContent || '').trim().slice(0, 300);
             }
             return found;
             """
@@ -679,12 +877,18 @@ struct LoungeReaderPane: View {
                 .background(palette.cardColor)
             }
         }
+        .background(palette.bgColor)
         .frame(height: host.documentHeight)
         .onAppear {
-            host.apply(theme: appearance.palette.id)
+            host.apply(theme: appearance.palette.id, backgroundColor: NSColor(palette.bgColor))
             host.show(account: account)
         }
         .onChange(of: account) { _, next in host.show(account: next) }
-        .onChange(of: appearance.palette.id) { _, id in host.apply(theme: id) }
+        .onChange(of: appearance.palette.id) { _, id in
+            host.apply(theme: id, backgroundColor: NSColor(palette.bgColor))
+        }
+        .onChange(of: palette.bgColor) { _, next in
+            host.apply(theme: appearance.palette.id, backgroundColor: NSColor(next))
+        }
     }
 }

@@ -28,77 +28,21 @@ private enum HostPaneTheme {
     static func secondary(_ scheme: ColorScheme) -> Color {
         HTTAppearanceStore.shared.palette(for: scheme).text2
     }
-}
 
-/// 호스트 명령 한 줄을 본문의 기본 컨트롤(버튼·토글·글자)로 그린다. 실행은 사용자가 컨트롤을 직접 누를 때만 일어난다.
-private struct HostCommandRows: View {
-    let items: [HTDHostCommandItem]
-    @Environment(\.colorScheme) private var colorScheme
-
-    private var flattened: [HTDHostCommandItem] {
-        var result: [HTDHostCommandItem] = []
-        for item in items {
-            if case .submenu(let children) = item.kind {
-                result.append(contentsOf: children)
-            } else {
-                result.append(item)
-            }
-        }
-        return result
+    static func settingsTokens(envPalette: HTTPaletteTokens?) -> HTTPaletteTokens {
+        envPalette ?? HTTThemeCenter.shared.paletteID.tokens
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(flattened) { item in
-                row(item)
-            }
-        }
+    static func settingsPalette(envPalette: HTTPaletteTokens?) -> HTTThemePalette {
+        HTTThemePalette(tokens: settingsTokens(envPalette: envPalette))
     }
 
-    @ViewBuilder
-    private func row(_ item: HTDHostCommandItem) -> some View {
-        switch item.kind {
-        case .separator:
-            Divider()
-        case .info:
-            Text(item.title)
-                .font(.callout)
-                .foregroundStyle(HostPaneTheme.secondary(colorScheme))
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        case .submenu:
-            EmptyView()
-        case .action:
-            if item.isToggle {
-                Toggle(item.title, isOn: Binding(
-                    get: { item.isChecked },
-                    set: { _ in
-                        item.perform?()
-                        HTDHostExport.shared.refreshHostCommands()
-                    }
-                ))
-                .toggleStyle(.switch)
-                .disabled(!item.isEnabled)
-            } else {
-                HStack(spacing: 10) {
-                    Button {
-                        item.perform?()
-                        HTDHostExport.shared.refreshHostCommands()
-                    } label: {
-                        Label(item.title, systemImage: item.systemImage ?? "chevron.right.circle")
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(!item.isEnabled || item.perform == nil)
-                    if let hint = item.shortcutHint, !hint.isEmpty {
-                        Text(hint)
-                            .font(.caption)
-                            .foregroundStyle(HostPaneTheme.secondary(colorScheme))
-                    }
-                    Spacer(minLength: 0)
-                }
-                .help(item.toolTip ?? item.title)
-            }
-        }
+    static func warmControlFill(_ palette: HTTThemePalette, hovered: Bool) -> Color {
+        hovered ? palette.accentSoft : palette.surface
+    }
+
+    static func warmControlBorder(_ palette: HTTThemePalette, hovered: Bool) -> Color {
+        hovered ? palette.accent.opacity(0.45) : palette.border2
     }
 }
 
@@ -543,22 +487,192 @@ struct DictationToolPane: View {
 
 // MARK: - 앱 설정·진단
 
+private struct DiagnosticsWidthPreferenceKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 0 {
+            value = next
+        }
+    }
+}
+
+private enum DiagnosticBadgeTone {
+    case positive
+    case warning
+    case neutral
+
+    func foreground(in tokens: HTTPaletteTokens) -> Color {
+        switch self {
+        case .positive: return .htt(tokens.olive)
+        case .warning: return .htt(tokens.warnInk)
+        case .neutral: return .htt(tokens.ink2)
+        }
+    }
+
+    func background(in tokens: HTTPaletteTokens) -> Color {
+        switch self {
+        case .positive: return .htt(tokens.oliveSoft)
+        case .warning: return .htt(tokens.orangeSoft)
+        case .neutral: return .htt(tokens.surface2)
+        }
+    }
+
+    func border(in tokens: HTTPaletteTokens) -> Color {
+        switch self {
+        case .positive: return .htt(tokens.olive).opacity(0.30)
+        case .warning: return .htt(tokens.warnLine)
+        case .neutral: return .htt(tokens.line2)
+        }
+    }
+}
+
+private struct DiagnosticRowEntry: Identifiable {
+    let id: String
+    let label: String
+    let badge: String
+    let tone: DiagnosticBadgeTone
+    let detail: String
+    let actionTitle: String?
+    let actionEnabled: Bool
+    let performAction: (() -> Void)?
+}
+
+private struct DiagnosticStatusBadge: View {
+    let text: String
+    let tone: DiagnosticBadgeTone
+
+    @ObservedObject private var appearance = HTTAppearanceStore.shared
+    @Environment(\.httPalette) private var envPalette
+
+    private var tokens: HTTPaletteTokens {
+        HostPaneTheme.settingsTokens(envPalette: envPalette)
+    }
+
+    var body: some View {
+        Text(text)
+            .font(.caption.weight(.medium))
+            .foregroundStyle(tone.foreground(in: tokens))
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+            .frame(width: 78, height: 22)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(tone.background(in: tokens))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(tone.border(in: tokens), lineWidth: 0.75)
+            )
+            .accessibilityLabel(text)
+    }
+}
+
+private struct SquareIconControlButton: View {
+    let accessibilityName: String
+    let systemImage: String
+    let helpText: String
+    let isEnabled: Bool
+    let action: () -> Void
+
+    @ObservedObject private var appearance = HTTAppearanceStore.shared
+    @Environment(\.httPalette) private var envPalette
+    @State private var isHovered = false
+
+    private var palette: HTTThemePalette {
+        HostPaneTheme.settingsPalette(envPalette: envPalette)
+    }
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(isEnabled ? palette.text : palette.muted)
+                .frame(width: 28, height: 28)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(HostPaneTheme.warmControlFill(palette, hovered: isEnabled && isHovered))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(HostPaneTheme.warmControlBorder(palette, hovered: isEnabled && isHovered), lineWidth: 0.85)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .opacity(isEnabled ? 1 : 0.45)
+        .disabled(!isEnabled)
+        .onHover { isHovered = $0 }
+        .accessibilityLabel(accessibilityName)
+        .help(helpText)
+    }
+}
+
+private struct WarmSettingsCard<Content: View>: View {
+    let title: String
+    let systemImage: String
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label(title, systemImage: systemImage)
+                .font(.headline)
+                .foregroundStyle(HTTStyle(.ink))
+
+            VStack(alignment: .leading, spacing: 0) {
+                content
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(HTTStyle(.card))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(HTTStyle(.line), lineWidth: 1)
+            )
+        }
+    }
+}
+
 struct AppSettingsToolPane: View {
     @ObservedObject private var hostExport = HTDHostExport.shared
+    @ObservedObject private var shortcuts = HanCaptureShortcuts.shared
+    @ObservedObject private var appearance = HTTAppearanceStore.shared
     @State private var confirmQuit = false
-    @State private var showsDiagnosticDetails = false
-    @Environment(\.colorScheme) private var colorScheme
+    @State private var confirmRestart = false
+    @State private var diagnosticsWidth: CGFloat = 0
+    @Environment(\.httPalette) private var envPalette
 
-    private var secondary: Color { HostPaneTheme.secondary(colorScheme) }
+    private var currentTokens: HTTPaletteTokens {
+        HostPaneTheme.settingsTokens(envPalette: envPalette)
+    }
+
+    private var palette: HTTThemePalette {
+        HTTThemePalette(tokens: currentTokens)
+    }
+
+    private var secondary: Color { palette.text2 }
 
     private var appItems: [HTDHostCommandItem] {
         hostExport.hostCommandSections.first { $0.id == "app" }?.items ?? []
     }
 
-    private var generalIDs: [String] { ["app.settings", "app.defaultBrowser", "app.checkUpdates"] }
+    private var settingsItem: HTDHostCommandItem? {
+        appItems.first { $0.id == "app.settings" }
+    }
 
-    private var generalItems: [HTDHostCommandItem] {
-        generalIDs.compactMap { id in appItems.first { $0.id == id } }
+    private var defaultBrowserItem: HTDHostCommandItem? {
+        appItems.first { $0.id == "app.defaultBrowser" }
+    }
+
+    private var checkUpdatesItem: HTDHostCommandItem? {
+        appItems.first { $0.id == "app.checkUpdates" }
+    }
+
+    private var autoUpdateItem: HTDHostCommandItem? {
+        appItems.first { $0.id == "app.autoUpdate" }
+            ?? diagnosticsChildren.first { $0.id == "diag.autoUpdate" }
     }
 
     private var warningItems: [HTDHostCommandItem] {
@@ -576,97 +690,532 @@ struct AppSettingsToolPane: View {
         appItems.first { $0.id == "app.quit" }
     }
 
+    private var restartItem: HTDHostCommandItem? {
+        appItems.first { $0.id == "app.restart" }
+    }
+
+    private var diagnosticEntries: [DiagnosticRowEntry] {
+        let loginAction = diagnosticsChildren.first { $0.id == "diag.loginItemSettings" }
+        let accessibilityAction = diagnosticsChildren.first { $0.id == "diag.accessibilitySettings" }
+
+        return diagnosticsChildren.compactMap { item -> DiagnosticRowEntry? in
+            guard case .info = item.kind else { return nil }
+            let parsed = splitDiagnosticTitle(item.title)
+
+            if item.id.hasPrefix("diag.captureShortcut."),
+               let indexString = item.id.split(separator: ".").last,
+               let index = Int(indexString),
+               index >= 0, index < shortcuts.statuses.count {
+                let status = shortcuts.statuses[index]
+                let needsFallbackPermission = !status.isAvailable && shortcuts.needsPermissionForFallback
+                let badge: String
+                let tone: DiagnosticBadgeTone
+                let detail: String
+                switch status.method {
+                case .carbonExclusive, .hidHeadTap, .sessionHeadTap:
+                    badge = "등록됨"
+                    tone = .positive
+                    detail = "\(status.action.keyDisplay) 등록됨 · \(status.userStatusDescription)"
+                case .unregistered:
+                    badge = status.shortBadge
+                    tone = .neutral
+                    detail = "\(status.action.keyDisplay) · \(status.userStatusDescription)"
+                case .unavailable:
+                    badge = status.shortBadge
+                    tone = .warning
+                    detail = "\(status.action.keyDisplay) · \(status.userStatusDescription)"
+                }
+                return DiagnosticRowEntry(
+                    id: item.id,
+                    label: "\(status.action.title) 단축키",
+                    badge: badge,
+                    tone: tone,
+                    detail: detail,
+                    actionTitle: needsFallbackPermission ? "손쉬운 사용 권한 열기" : nil,
+                    actionEnabled: needsFallbackPermission,
+                    performAction: needsFallbackPermission ? { shortcuts.openAccessibilitySettings() } : nil
+                )
+            }
+
+            let attachedAction: HTDHostCommandItem? = {
+                switch item.id {
+                case "diag.loginItem": return loginAction
+                case "diag.inputMate": return accessibilityAction
+                default: return nil
+                }
+            }()
+
+            let badgeInfo = diagnosticBadge(for: item, hasAttachedAction: attachedAction != nil)
+
+            return DiagnosticRowEntry(
+                id: item.id,
+                label: parsed.label,
+                badge: badgeInfo.badge,
+                tone: badgeInfo.tone,
+                detail: parsed.detail,
+                actionTitle: attachedAction.map { cleanActionTitle($0.title) },
+                actionEnabled: attachedAction?.isEnabled ?? false,
+                performAction: attachedAction?.perform.map { perform in
+                    {
+                        perform()
+                        hostExport.refreshHostCommands()
+                    }
+                }
+            )
+        }
+    }
+
+    private var extraDiagnosticActions: [HTDHostCommandItem] {
+        let handledIDs: Set<String> = [
+            "diag.autoUpdate",
+            "diag.loginItemSettings",
+            "diag.accessibilitySettings"
+        ]
+        return diagnosticsChildren.filter { item in
+            if case .action = item.kind, !handledIDs.contains(item.id) {
+                return true
+            }
+            return false
+        }
+    }
+
     var body: some View {
         HostPaneScaffold {
-            if !warningItems.isEmpty {
-                GroupBox {
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach(warningItems) { item in
-                            HStack(spacing: 10) {
-                                Label(item.title, systemImage: item.systemImage ?? "exclamationmark.triangle")
-                                    .foregroundStyle(Color.orange)
-                                Spacer()
-                                if item.perform != nil {
-                                    Button("열기…") {
-                                        item.perform?()
-                                        hostExport.refreshHostCommands()
-                                    }
-                                    .disabled(!item.isEnabled)
-                                }
-                            }
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(8)
-                } label: {
-                    Label("조치 필요", systemImage: "exclamationmark.triangle").font(.headline)
-                }
+            // 1. 일반
+            WarmSettingsCard(title: "일반", systemImage: "gearshape") {
+                actionRow(
+                    title: "설정",
+                    systemImage: settingsItem?.systemImage ?? "gearshape",
+                    buttonTitle: "열기",
+                    shortcutHint: settingsItem?.shortcutHint,
+                    helpText: settingsItem?.toolTip ?? "지금 열린 메뉴의 설정을 엽니다",
+                    item: settingsItem
+                )
+                rowDivider
+                actionRow(
+                    title: "기본 브라우저",
+                    systemImage: defaultBrowserItem?.systemImage ?? "globe",
+                    buttonTitle: "지정",
+                    shortcutHint: nil,
+                    helpText: defaultBrowserItem?.toolTip ?? "한툴을 기본 브라우저로 지정합니다",
+                    item: defaultBrowserItem
+                )
+                rowDivider
+                actionRow(
+                    title: "업데이트",
+                    systemImage: checkUpdatesItem?.systemImage ?? "arrow.down.circle",
+                    buttonTitle: "확인",
+                    shortcutHint: nil,
+                    helpText: checkUpdatesItem?.toolTip ?? "새 업데이트가 있는지 확인합니다",
+                    item: checkUpdatesItem
+                )
+                rowDivider
+                autoUpdateRow
             }
 
-            GroupBox {
-                HostCommandRows(items: generalItems)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(8)
-            } label: {
-                Label("앱", systemImage: "gearshape").font(.headline)
-            }
+            // 2. 권한·연결 (상시 펼침: 경고 요약 + 진단 상세)
+            WarmSettingsCard(title: "권한·연결", systemImage: "checkmark.shield") {
+                warningSummarySection
 
-            GroupBox {
-                VStack(alignment: .leading, spacing: 10) {
-                    Label(
-                        warningItems.isEmpty ? (appItems.isEmpty ? "진단 정보가 아직 없습니다." : "표시할 경고가 없습니다.") : "확인이 필요한 항목이 \(warningItems.count)개 있습니다.",
-                        systemImage: warningItems.isEmpty ? "checkmark.circle" : "exclamationmark.triangle"
-                    )
-                    .font(.callout)
-                    .foregroundStyle(warningItems.isEmpty ? secondary : Color.orange)
+                rowDivider
 
-                    // 단축키 등록·이벤트 탭 같은 긴 기술 내역은 기본으로 접어 둔다.
-                    DisclosureGroup("진단 상세", isExpanded: $showsDiagnosticDetails) {
-                        VStack(alignment: .leading, spacing: 8) {
-                            if diagnosticsChildren.isEmpty {
-                                Text("진단 정보를 불러오는 중입니다.")
-                                    .font(.callout)
-                                    .foregroundStyle(secondary)
-                            } else {
-                                HostCommandRows(items: diagnosticsChildren)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.top, 6)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(8)
-            } label: {
-                Label("권한·연결", systemImage: "info.circle").font(.headline)
-            }
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("진단 상세")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(secondary)
 
-            if let quit = quitItem {
-                GroupBox {
-                    HStack(spacing: 12) {
-                        Text("한툴을 완전히 종료합니다. 누르면 한 번 더 확인합니다.")
+                    if diagnosticEntries.isEmpty {
+                        Text("진단 정보를 불러오는 중입니다.")
                             .font(.callout)
                             .foregroundStyle(secondary)
-                        Spacer()
-                        Button(role: .destructive) {
-                            confirmQuit = true
-                        } label: {
-                            Label(quit.title, systemImage: quit.systemImage ?? "power")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        let columns = diagnosticsWidth >= 500
+                            ? [
+                                GridItem(.flexible(), spacing: 8, alignment: .top),
+                                GridItem(.flexible(), spacing: 8, alignment: .top)
+                              ]
+                            : [
+                                GridItem(.flexible(), spacing: 8, alignment: .top)
+                              ]
+
+                        LazyVGrid(columns: columns, alignment: .leading, spacing: 8) {
+                            ForEach(diagnosticEntries) { entry in
+                                diagnosticCell(entry)
+                            }
                         }
-                        .buttonStyle(.bordered)
-                        .disabled(!quit.isEnabled || quit.perform == nil)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(8)
-                } label: {
-                    Label("종료", systemImage: "power").font(.headline)
+
+                    if !extraDiagnosticActions.isEmpty {
+                        HStack(spacing: 8) {
+                            ForEach(extraDiagnosticActions) { action in
+                                Button(cleanActionTitle(action.title)) {
+                                    action.perform?()
+                                    hostExport.refreshHostCommands()
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(!action.isEnabled || action.perform == nil)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                    }
                 }
-                .confirmationDialog("한툴을 종료할까요?", isPresented: $confirmQuit, titleVisibility: .visible) {
-                    Button("종료", role: .destructive) { quit.perform?() }
-                    Button("취소", role: .cancel) {}
+                .padding(10)
+                .background(
+                    GeometryReader { proxy in
+                        Color.clear.preference(key: DiagnosticsWidthPreferenceKey.self, value: proxy.size.width)
+                    }
+                )
+                .onPreferenceChange(DiagnosticsWidthPreferenceKey.self) { width in
+                    if abs(diagnosticsWidth - width) > 1 {
+                        diagnosticsWidth = width
+                    }
+                }
+            }
+
+            PlaygroundLoginSettingsCard()
+
+
+            // 3. 앱 실행
+            WarmSettingsCard(title: "앱 실행", systemImage: "power") {
+                HStack(spacing: 12) {
+                    Text("종료")
+                        .font(.body)
+                        .foregroundStyle(palette.text)
+                    Spacer(minLength: 12)
+                    SquareIconControlButton(
+                        accessibilityName: "종료",
+                        systemImage: quitItem?.systemImage ?? "power",
+                        helpText: "한툴 종료",
+                        isEnabled: (quitItem?.isEnabled ?? false) && quitItem?.perform != nil
+                    ) {
+                        confirmQuit = true
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+
+                rowDivider
+
+                HStack(spacing: 12) {
+                    Text("다시 시작")
+                        .font(.body)
+                        .foregroundStyle(palette.text)
+                    Spacer(minLength: 12)
+                    SquareIconControlButton(
+                        accessibilityName: "다시 시작",
+                        systemImage: restartItem?.systemImage ?? "arrow.clockwise",
+                        helpText: "한툴 다시 시작",
+                        isEnabled: (restartItem?.isEnabled ?? false) && restartItem?.perform != nil
+                    ) {
+                        confirmRestart = true
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+            }
+            .confirmationDialog("한툴을 종료할까요?", isPresented: $confirmQuit, titleVisibility: .visible) {
+                Button("종료", role: .destructive) { quitItem?.perform?() }
+                Button("취소", role: .cancel) {}
+            }
+            .confirmationDialog("한툴을 다시 시작할까요?", isPresented: $confirmRestart, titleVisibility: .visible) {
+                Button("다시 시작") { restartItem?.perform?() }
+                Button("취소", role: .cancel) {}
+            }
+        }
+        .environment(\.httPalette, currentTokens)
+        .tint(palette.accent)
+        .onAppear { hostExport.refreshHostCommands() }
+    }
+
+    private var rowDivider: some View {
+        Rectangle()
+            .fill(HTTStyle(.line))
+            .frame(height: 1)
+            .padding(.leading, 12)
+    }
+
+    private func actionRow(
+        title: String,
+        systemImage: String,
+        buttonTitle: String,
+        shortcutHint: String?,
+        helpText: String,
+        item: HTDHostCommandItem?
+    ) -> some View {
+        let enabled = (item?.isEnabled ?? false) && item?.perform != nil
+        return HStack(spacing: 10) {
+            Label(title, systemImage: systemImage)
+                .font(.body)
+                .foregroundStyle(palette.text)
+            Spacer(minLength: 12)
+            if let hint = shortcutHint, !hint.isEmpty {
+                Text(hint)
+                    .font(.caption)
+                    .foregroundStyle(secondary)
+            }
+            Button(buttonTitle) {
+                item?.perform?()
+                hostExport.refreshHostCommands()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(!enabled)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .help(helpText)
+    }
+
+    private var autoUpdateRow: some View {
+        let item = autoUpdateItem
+        let enabled = (item?.isEnabled ?? false) && item?.perform != nil
+        return HStack(spacing: 10) {
+            Label("자동 업데이트", systemImage: "arrow.triangle.2.circlepath")
+                .font(.body)
+                .foregroundStyle(palette.text)
+            if item?.isEnabled == false {
+                Text("사용 불가")
+                    .font(.caption)
+                    .foregroundStyle(secondary)
+            }
+            Spacer(minLength: 12)
+            Toggle("자동 업데이트", isOn: Binding(
+                get: { item?.isChecked ?? false },
+                set: { _ in
+                    item?.perform?()
+                    hostExport.refreshHostCommands()
+                }
+            ))
+            .labelsHidden()
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .disabled(!enabled)
+            .accessibilityLabel("자동 업데이트")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .help(item?.toolTip ?? "업데이트를 자동으로 확인합니다")
+    }
+
+    private var warningSummarySection: some View {
+        let captureBanner = shortcuts.statusSummaryBanner.flatMap { $0.isEmpty ? nil : $0 }
+        let hasDiagnosticWarnings = diagnosticEntries.contains { $0.tone == .warning }
+        let hasWarnings = !warningItems.isEmpty || captureBanner != nil || hasDiagnosticWarnings
+
+        return VStack(alignment: .leading, spacing: 8) {
+            if hasWarnings {
+                ForEach(warningItems) { item in
+                    HStack(spacing: 10) {
+                        Label(item.title, systemImage: item.systemImage ?? "exclamationmark.triangle")
+                            .font(.callout)
+                            .foregroundStyle(HTTStyle(.warn))
+                        Spacer(minLength: 12)
+                        if let perform = item.perform {
+                            Button(item.id == "app.warning.accessibility" ? "손쉬운 사용 설정 열기" : "로그인 항목 설정 열기") {
+                                perform()
+                                hostExport.refreshHostCommands()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(!item.isEnabled)
+                        }
+                    }
+                }
+
+                if let captureBanner {
+                    HStack(spacing: 10) {
+                        Label(captureBanner, systemImage: "exclamationmark.triangle")
+                            .font(.callout)
+                            .foregroundStyle(HTTStyle(.warn))
+                        Spacer(minLength: 12)
+                        if shortcuts.needsPermissionForFallback {
+                            Button("손쉬운 사용 권한 열기") {
+                                shortcuts.openAccessibilitySettings()
+                                hostExport.refreshHostCommands()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                } else if warningItems.isEmpty {
+                    Label("확인이 필요한 진단 항목이 있습니다.", systemImage: "exclamationmark.triangle")
+                        .font(.callout)
+                        .foregroundStyle(HTTStyle(.warn))
+                }
+            } else {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle")
+                        .foregroundStyle(HTTStyle(.accent))
+                    Text("조치 필요한 항목이 없습니다.")
+                        .font(.callout)
+                        .foregroundStyle(secondary)
+                    Spacer(minLength: 0)
                 }
             }
         }
-        .onAppear { hostExport.refreshHostCommands() }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+    }
+
+    private func diagnosticCell(_ entry: DiagnosticRowEntry) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .center, spacing: 8) {
+                Text(entry.label)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(palette.text)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 6)
+                DiagnosticStatusBadge(text: entry.badge, tone: entry.tone)
+            }
+
+            Text(entry.detail)
+                .font(.caption)
+                .foregroundStyle(entry.tone == .warning ? palette.warn : secondary)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            if let actionTitle = entry.actionTitle, let performAction = entry.performAction {
+                Button(actionTitle, action: performAction)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(!entry.actionEnabled)
+                    .padding(.top, 2)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(HTTStyle(.surface))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(HTTStyle(.line), lineWidth: 0.75)
+        )
+        .help(entry.detail)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(entry.label)
+        .accessibilityValue("\(entry.badge), \(entry.detail)")
+    }
+
+    private func cleanActionTitle(_ title: String) -> String {
+        title.replacingOccurrences(of: "…", with: "")
+    }
+
+    private func splitDiagnosticTitle(_ title: String) -> (label: String, detail: String) {
+        guard let colon = title.firstIndex(of: ":") else {
+            return (title, title)
+        }
+        let label = String(title[..<colon]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let detail = String(title[title.index(after: colon)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return (label.isEmpty ? title : label, detail.isEmpty ? title : detail)
+    }
+
+    private func diagnosticBadge(
+        for item: HTDHostCommandItem,
+        hasAttachedAction: Bool
+    ) -> (badge: String, tone: DiagnosticBadgeTone) {
+        if item.isWarning || hasAttachedAction {
+            let fallback: String
+            switch item.id {
+            case "diag.hotKey", "diag.mailHotKey", "diag.browserHotKey":
+                fallback = "등록 실패"
+            case "diag.loginItem":
+                fallback = hasAttachedAction ? "승인 필요" : "오류"
+            case "diag.inputMate":
+                fallback = "권한 필요"
+            default:
+                fallback = "확인 필요"
+            }
+            return (item.shortcutHint ?? fallback, .warning)
+        }
+        if item.isChecked {
+            let fallback: String
+            switch item.id {
+            case "diag.hotKey", "diag.mailHotKey", "diag.browserHotKey":
+                fallback = "등록됨"
+            case "diag.loginItem", "diag.inputMate":
+                fallback = "켜짐"
+            case "diag.updater":
+                fallback = "준비됨"
+            default:
+                fallback = "정상"
+            }
+            return (item.shortcutHint ?? fallback, .positive)
+        }
+        let fallback: String
+        switch item.id {
+        case "diag.hotKey", "diag.mailHotKey", "diag.browserHotKey":
+            fallback = "등록 전"
+        case "diag.loginItem", "diag.inputMate":
+            fallback = "꺼짐"
+        case "diag.updater":
+            fallback = "사용 불가"
+        default:
+            fallback = "확인됨"
+        }
+        return (item.shortcutHint ?? fallback, .neutral)
+    }
+}
+
+private struct PlaygroundLoginSettingsCard: View {
+    @ObservedObject private var playground = HanstreePlaygroundStore.shared
+    @ObservedObject private var appearance = HTTAppearanceStore.shared
+    @State private var address = ""
+    @State private var validationMessage: String?
+    @Environment(\.httPalette) private var envPalette
+
+    private var palette: HTTThemePalette {
+        HostPaneTheme.settingsPalette(envPalette: envPalette)
+    }
+
+    private var status: String {
+        if playground.isConnected { return "연결됨" }
+        return playground.isChecking ? "확인 중" : "연결 안 됨"
+    }
+
+    var body: some View {
+        let canSignIn = !address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        WarmSettingsCard(title: "놀이터 연결", systemImage: "square.3.layers.3d") {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(status)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(palette.text2)
+                HStack(spacing: 10) {
+                    TextField("서버 주소 입력", text: $address)
+                        .textFieldStyle(.roundedBorder)
+                        .accessibilityLabel("놀이터 서버 주소")
+                        .autocorrectionDisabled()
+                        .onSubmit(signIn)
+                        .onChange(of: address) { _, _ in validationMessage = nil }
+                    Button(action: signIn) {
+                        Text(playground.isConnected ? "다시 로그인" : "하나 로그인")
+                            .foregroundStyle(canSignIn ? palette.onAccent : palette.muted)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!canSignIn)
+                }
+                if let validationMessage {
+                    Label(validationMessage, systemImage: "exclamationmark.triangle")
+                        .font(.callout)
+                        .foregroundStyle(HTTStyle(.warn))
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func signIn() {
+        switch playground.beginLogin(host: address, onSuccess: { address = "" }) {
+        case .empty: validationMessage = "서버 주소를 입력해 주세요."
+        case .invalid(let message): validationMessage = message
+        case .valid: validationMessage = nil
+        }
     }
 }

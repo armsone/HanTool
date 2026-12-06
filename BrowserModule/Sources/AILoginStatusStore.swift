@@ -75,7 +75,16 @@ public final class AILoginStatusStore: ObservableObject {
     }
 
     /// Opens dedicated login window for the service using the EXACT specified store and supplied OAuth child windows.
+    /// The Hana playground is never opened from here: its sign-in starts only from app settings through
+    /// `HanstreePlaygroundStore.beginLogin(host:)`.
     public func openLoginWindow(for service: AIService, store: WKWebsiteDataStore, onAuthSuccess: (() -> Void)? = nil) {
+        guard !service.isHana else { return }
+        presentLoginWindow(for: service, store: store, homeURL: nil, onAuthSuccess: onAuthSuccess)
+    }
+
+    /// Shared window implementation. `homeURL` overrides the service address; the playground passes the address it
+    /// validated itself. Only code in this file (the playground store) can reach it for the Hana service.
+    fileprivate func presentLoginWindow(for service: AIService, store: WKWebsiteDataStore, homeURL: URL?, onAuthSuccess: (() -> Void)? = nil) {
         if let existing = openLoginWindows[service.id] {
             existing.makeKeyAndOrderFront(nil)
             return
@@ -125,7 +134,7 @@ public final class AILoginStatusStore: ObservableObject {
         webView.navigationDelegate = coordinator
         webView.uiDelegate = coordinator
 
-        guard let url = URL(string: service.homeURL) else { return }
+        guard let url = homeURL ?? URL(string: service.homeURL) else { return }
         webView.load(URLRequest(url: url))
         window.makeKeyAndOrderFront(nil)
         PageAudioController.shared.register(webView: webView, kind: .aiLoginWindow(window: window, serviceName: service.name))
@@ -677,6 +686,18 @@ final class AILoginWindowCoordinator: NSObject, WKNavigationDelegate, WKUIDelega
         }
     }
 
+    /// The playground sign-in window stays on the trusted playground origin: any move elsewhere (including a
+    /// redirect or a new window) is refused, so the sign-in can never be carried to another site.
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        if service.isHana, navigationAction.targetFrame?.isMainFrame != false,
+           !HanstreePlaygroundStore.isCanonicalOrigin(navigationAction.request.url) {
+            decisionHandler(.cancel)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         // Child OAuth views only trigger scheduleCheck on MAIN webView, never evaluate DOM in child
         scheduleCheck()
@@ -859,7 +880,7 @@ final class AILoginWindowCoordinator: NSObject, WKNavigationDelegate, WKUIDelega
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        guard childPopups.count < 4 else { return nil }
+        guard childPopups.count < 4, !service.isHana else { return nil }
         PageAudioController.shared.prepareConfiguration(configuration)
         ScrollGestureWeb.prepare(configuration)
         let child = WKWebView(frame: NSRect(x: 0, y: 0, width: 800, height: 680), configuration: configuration)
@@ -911,12 +932,24 @@ public final class HanstreePlaygroundStore: NSObject, ObservableObject, WKHTTPCo
     static let probeWorld = WKContentWorld.world(name: "HanstreePlaygroundProbe")
     private static let canonicalHost = "hanstree.synology.me"
     private static let canonicalPort = 5443
+    /// Only a hint that this Mac signed in before. It is never read as authorization: `isConnected` starts false on
+    /// every launch and turns true only after the canonical server confirms the session (`/api/session`).
     private static let persistedConnectedKey = "hanstreePlaygroundConnected"
+    private static let periodicVerificationInterval: TimeInterval = 5 * 60
+    private static let activationVerificationSpacing: TimeInterval = 60
 
-    @Published public private(set) var isConnected: Bool
+    /// True only while the canonical server has confirmed the current session in this launch (and not since refuted it).
+    @Published public private(set) var isConnected: Bool = false
     @Published public private(set) var isChecking: Bool = false
     @Published public private(set) var role: String? = nil
+    /// Server-confirmed account identity (`master` or the 16-hex account id); nil when unconfirmed or not reported.
+    @Published public private(set) var accountKey: String? = nil
+    /// Increases whenever the confirmed session starts, ends or changes account. Cached per-account data must not
+    /// outlive the revision it was read under.
+    @Published public private(set) var sessionRevision: Int = 0
     @Published public private(set) var activeStore: WKWebsiteDataStore = .default()
+    /// When the canonical server last confirmed a signed-in session (nil until it does in this launch).
+    public private(set) var lastConfirmedAt: Date?
 
     private var probeGeneration: UInt64 = 0
     private var cookieDebounceTask: Task<Void, Never>?
@@ -924,24 +957,62 @@ public final class HanstreePlaygroundStore: NSObject, ObservableObject, WKHTTPCo
     private var lastProbeFinishedAt: Date = .distantPast
     private var pendingCookieRecheck = false
     private var observedStoreIDs: Set<ObjectIdentifier> = []
+    private var verificationTimer: Timer?
+    private var activationObserver: NSObjectProtocol?
 
     private override init() {
-        let persisted = UserDefaults.standard.bool(forKey: Self.persistedConnectedKey)
-        self.isConnected = persisted
         super.init()
         observeCandidateCookieStores()
-        if persisted {
-            Task { @MainActor [weak self] in
-                await self?.refreshEligibility()
-            }
-        } else {
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if await self.hasAnyCanonicalCookie() {
-                    await self.refreshEligibility()
-                }
+        // A stored "connected" flag or a leftover cookie only starts a server check; an existing valid sign-in migrates
+        // solely by the canonical server confirming it.
+        let hadPriorSignIn = UserDefaults.standard.bool(forKey: Self.persistedConnectedKey)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if hadPriorSignIn {
+                await self.refreshEligibility()
+            } else if await self.hasAnyCanonicalCookie() {
+                await self.refreshEligibility()
             }
         }
+        startPeriodicVerification()
+    }
+
+    /// An expired or revoked session must not stay "connected" until the next cookie event: re-ask the server on a slow
+    /// timer and when the app becomes active again.
+    private func startPeriodicVerification() {
+        verificationTimer = Timer.scheduledTimer(withTimeInterval: Self.periodicVerificationInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.requestReverification(minimumSpacing: Self.periodicVerificationInterval / 2) }
+        }
+        verificationTimer?.tolerance = 30
+        activationObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.requestReverification(minimumSpacing: Self.activationVerificationSpacing) }
+        }
+    }
+
+    /// Asks the server again, but only while connected and not more often than `minimumSpacing`.
+    public func requestReverification(minimumSpacing: TimeInterval = 30) {
+        guard isConnected, !isChecking,
+              Date().timeIntervalSince(lastProbeFinishedAt) >= minimumSpacing else { return }
+        Task { @MainActor [weak self] in
+            await self?.refreshEligibility()
+        }
+    }
+
+    /// Asks the canonical server right now and returns the confirmed account identity, or nil when the server did not
+    /// confirm a signed-in session. Stored flags, cookies and earlier results are never used as the answer.
+    public func confirmCurrentSession() async -> String? {
+        let started = Date()
+        await refreshEligibility()
+        // This call may have been superseded by a newer check; wait for the latest one to finish.
+        var waits = 0
+        while isChecking && waits < 60 {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            waits += 1
+        }
+        guard isConnected, let confirmed = lastConfirmedAt, confirmed >= started else { return nil }
+        return accountKey
     }
 
     private func candidateStores() -> [WKWebsiteDataStore] {
@@ -1021,24 +1092,82 @@ public final class HanstreePlaygroundStore: NSObject, ObservableObject, WKHTTPCo
         }
     }
 
-    private func markConnected(role: String? = nil) {
+    /// Records a session the canonical server just confirmed.
+    private func markConnected(role: String?, accountKey key: String?) {
+        let changedIdentity = !isConnected || accountKey != key
+        self.role = role
+        self.accountKey = key
+        self.lastConfirmedAt = Date()
+        if changedIdentity { sessionRevision &+= 1 }
         self.isConnected = true
-        if let role {
-            self.role = role
-        }
         UserDefaults.standard.set(true, forKey: Self.persistedConnectedKey)
     }
 
+    /// Records that the canonical server no longer confirms a signed-in session.
     private func markDisconnected() {
-        self.isConnected = false
+        let wasConfirmed = isConnected || accountKey != nil
         self.role = nil
+        self.accountKey = nil
+        self.lastConfirmedAt = nil
+        if wasConfirmed { sessionRevision &+= 1 }
+        self.isConnected = false
         UserDefaults.standard.set(false, forKey: Self.persistedConnectedKey)
     }
 
-    public func connect(onSuccess: (() -> Void)? = nil) {
-        guard let hana = CuratedAIServices.all.first(where: { $0.isHana }) else { return }
+    // MARK: - Sign-in (started only from app settings → 놀이터)
+
+    public enum LoginHostValidation: Equatable {
+        case empty
+        case valid(URL)
+        case invalid(String)
+
+        public var errorMessage: String? {
+            if case .invalid(let message) = self { return message }
+            return nil
+        }
+    }
+
+    /// Checks a host name the user typed by hand against the trusted Hana host. Only a bare host name is accepted (no
+    /// scheme, port, path or account part). A match yields the app's own fixed address; the typed text itself is never
+    /// used to build a request, so a login can only ever go to the trusted origin.
+    public static func validateLoginHost(_ input: String) -> LoginHostValidation {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .empty }
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-")
+        guard trimmed.count <= 253, trimmed.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
+            return .invalid("호스트 이름만 입력해 주세요.")
+        }
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = trimmed.lowercased()
+        components.port = HanaPanelHost.trustedPort
+        components.path = HanaPanelHost.trustedPath
+        guard let candidate = components.url,
+              HanaPanelHost.isTrustedAlfredURL(candidate),
+              HanaPanelHost.isSameOrigin(candidate),
+              isCanonicalOrigin(candidate) else {
+            return .invalid("신뢰하는 놀이터 호스트가 아닙니다.")
+        }
+        return .valid(HanaPanelHost.trustedURL)
+    }
+
+    /// True when `host` is the trusted playground host (any port). Used to keep other features from treating it as a
+    /// separate custom server.
+    public static func isPlaygroundHost(_ host: String?) -> Bool {
+        host?.lowercased() == canonicalHost
+    }
+
+    /// The only way to start the built-in playground sign-in. Called from app settings → 놀이터 only; every other
+    /// screen just points there. The login window opens the app's fixed trusted address, never the typed text.
+    @discardableResult
+    public func beginLogin(host: String, onSuccess: (() -> Void)? = nil) -> LoginHostValidation {
+        let validation = Self.validateLoginHost(host)
+        guard case .valid(let url) = validation else { return validation }
+        guard let hana = CuratedAIServices.all.first(where: { $0.isHana }) else {
+            return .invalid("놀이터 로그인을 열 수 없습니다.")
+        }
         let targetStore = isConnected ? activeStore : .default()
-        AILoginStatusStore.shared.openLoginWindow(for: hana, store: targetStore) { [weak self] in
+        AILoginStatusStore.shared.presentLoginWindow(for: hana, store: targetStore, homeURL: url) { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 await self.revalidateStore(targetStore)
@@ -1047,6 +1176,7 @@ public final class HanstreePlaygroundStore: NSObject, ObservableObject, WKHTTPCo
                 }
             }
         }
+        return validation
     }
 
     private func revalidateStore(_ store: WKWebsiteDataStore) async {
@@ -1069,11 +1199,11 @@ public final class HanstreePlaygroundStore: NSObject, ObservableObject, WKHTTPCo
         let outcome = await probeViaDedicatedWebView(store: store)
         guard gen == self.probeGeneration else { return }
         switch outcome {
-        case .authenticated(let role):
+        case .authenticated(let role, let key):
             if activeStore !== store {
                 activeStore = store
             }
-            markConnected(role: role)
+            markConnected(role: role, accountKey: key)
         case .unauthenticated:
             if activeStore !== store {
                 activeStore = store
@@ -1121,12 +1251,12 @@ public final class HanstreePlaygroundStore: NSObject, ObservableObject, WKHTTPCo
         if Self.isCanonicalOrigin(hanaWebView.url) {
             let hanaOutcome = await probeViaHanaWebView(hanaWebView)
             guard gen == self.probeGeneration else { return }
-            if case .authenticated(let role) = hanaOutcome {
+            if case .authenticated(let role, let key) = hanaOutcome {
                 let currentStore = hanaWebView.configuration.websiteDataStore
                 if activeStore !== currentStore {
                     activeStore = currentStore
                 }
-                markConnected(role: role)
+                markConnected(role: role, accountKey: key)
                 return
             }
         }
@@ -1142,11 +1272,11 @@ public final class HanstreePlaygroundStore: NSObject, ObservableObject, WKHTTPCo
             let outcome = await probeViaDedicatedWebView(store: store)
             guard gen == self.probeGeneration else { return }
             switch outcome {
-            case .authenticated(let role):
+            case .authenticated(let role, let key):
                 if activeStore !== store {
                     activeStore = store
                 }
-                markConnected(role: role)
+                markConnected(role: role, accountKey: key)
                 return
             case .unauthenticated:
                 continue
@@ -1175,7 +1305,11 @@ public final class HanstreePlaygroundStore: NSObject, ObservableObject, WKHTTPCo
           const data = await res.json();
           if (!data || typeof data.authenticated !== "boolean") return { ok: false };
           if (!data.authenticated || data.supportVerification === true) return { ok: true, authenticated: false };
-          return { ok: true, authenticated: true, role: (typeof data.role === "string") ? data.role : null };
+          // Same account identity rule the lounge uses: `master`, or the server's 16-hex account id.
+          let key = null;
+          if (data.role === "master") key = "master";
+          else if (typeof data.accountId === "string" && /^[a-f0-9]{16}$/.test(data.accountId)) key = data.accountId;
+          return { ok: true, authenticated: true, role: (typeof data.role === "string") ? data.role : null, accountKey: key };
         })();
         """
         do {
@@ -1187,7 +1321,7 @@ public final class HanstreePlaygroundStore: NSObject, ObservableObject, WKHTTPCo
                 return .transientFailure
             }
             if authenticated {
-                return .authenticated(role: dict["role"] as? String)
+                return .authenticated(role: dict["role"] as? String, accountKey: dict["accountKey"] as? String)
             } else {
                 return .unauthenticated
             }
@@ -1213,7 +1347,7 @@ public final class HanstreePlaygroundStore: NSObject, ObservableObject, WKHTTPCo
 }
 
 private enum PlaygroundProbeOutcome {
-    case authenticated(role: String?)
+    case authenticated(role: String?, accountKey: String?)
     case unauthenticated
     case transientFailure
 }

@@ -95,10 +95,10 @@ struct InputMateSettingsView: View {
                         .disabled(!settings.preferences.correctKoreanTypos)
                     Toggle("입력 중 실시간 한영 자동 전환", isOn: preferenceBinding(\.continuousLanguageSwitching))
                         .disabled(!settings.preferences.correctKoreanTypos)
-                    Toggle("영문+한글 혼용 보정 및 한글 자판 영문 복원", isOn: preferenceBinding(\.correctMixedAndRestoreEnglish))
+                    Toggle("한글·영문 섞여 입력된 글자 바로잡기", isOn: preferenceBinding(\.correctMixedAndRestoreEnglish))
                         .disabled(!settings.preferences.correctKoreanTypos)
 
-                    Text("영문 자판으로 친 한글(dkssud → 안녕)을 공백이나 문장 부호 입력 시점에 자동 교정하며, 단어 뒤에 ''(따옴표 두 번)를 입력하면 오타 복원(tjqltm'' → 서비스), 한영·영한 번역(사과'' → apple, conversion'' → 변환), 월 표기(5월'' → May), 인명 로마자 표기(한병기'' → Han byoungki)를 수행합니다. 문장 끝에 \\\\(역슬래시 두 번)를 입력하면 그 줄의 문장 전체를 번역합니다. 내장 어휘와 발음 사전에 있는 단어(레스토랑'' → restaurant, 색보정'' → color grading)는 오프라인에서 바로 바뀝니다. 사전에 없는 단어의 번역과 문장 번역은 macOS 시스템 번역을 쓰며, macOS 26 이상에서 한국어-영어 모델을 미리 준비해야 합니다. 학습된 개인 사전은 단어에만 적용됩니다.")
+                    Text("영문 자판으로 잘못 친 한글(dkssud → 안녕)은 띄어쓰기나 문장 부호를 입력할 때 자동으로 고칩니다. 단어 끝에 ''(따옴표 두 번)를 붙이면 오타 복원(tjqltm'' → 서비스), 한영·영한 번역(사과'' → apple, conversion'' → 변환), 월 표기(5월'' → May), 이름 로마자 표기(한병기'' → Han byoungki)로 바뀝니다. 문장 끝에 \\\\(역슬래시 두 번)를 붙이면 그 줄 전체를 번역합니다. 내장 사전에 있는 단어(레스토랑'' → restaurant, 색보정'' → color grading)는 인터넷 없이 바로 바뀌며, 사전에 없는 단어와 문장 번역은 macOS 26 이상에서 한국어-영어 번역 모델을 내려받아 둡니다. 학습된 개인 사전은 단어 변환에만 쓰입니다.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -112,8 +112,8 @@ struct InputMateSettingsView: View {
                 }
 
                 Section("첫 단어 입력 복구") {
-                    Toggle("선택한 앱에서 빈 입력창 첫 단어 복구", isOn: preferenceBinding(\.firstWordRecoveryEnabled))
-                    Text("선택한 앱의 빈 입력창에서 첫 단어를 입력할 때 실시간 입력 화면을 그대로 유지하며, 공백이나 문장 부호 입력 시점에 조합 의도와 실제 입력 결과를 비교해 안전한 경우에만 자동으로 교정합니다. 지원되지 않거나 불확실한 입력창은 건너뜁니다.")
+                    Toggle("선택한 앱에서 빈 입력창 첫 단어 바로잡기", isOn: preferenceBinding(\.firstWordRecoveryEnabled))
+                    Text("선택한 앱의 빈 입력창에 첫 단어를 칠 때 입력 화면은 그대로 두고, 띄어쓰기나 문장 부호를 입력할 때 실제 입력 결과와 비교해 확실한 경우에만 고칩니다. 지원하지 않거나 불확실한 입력창에서는 건너뜁니다.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
@@ -154,7 +154,7 @@ struct InputMateSettingsView: View {
                             Text("• 접근성으로 입력창을 읽을 수 없는 앱(예: Sublime Text의 편집 영역)에서는 '' 와 \\\\ 모두 동작하지 않습니다.")
                             Text("• 전환 직후 Delete는 되돌리기이며, 실시간 전환 중에도 '' 강제 변환을 지원합니다.")
                             Text("• git(햣)·did(양)처럼 완성된 한글로도 조합되는 단어는 한글로 남으니 직접 입력 소스를 바꿔 주세요.")
-                            Text("• 글자 교체 결과를 즉시 확인할 수 없는 앱(일부 브라우저·Electron 앱), 터미널, ABC·US·한글 2벌식 외 자판에서는 구분자 기반 교정만 쓰고, 암호·보안 입력 중에는 아무것도 하지 않습니다.")
+                            Text("• 글자 교체 결과를 바로 확인할 수 없는 앱(일부 브라우저·Electron 앱), 터미널, ABC·US·한글 2벌식 외 자판에서는 띄어쓰기나 문장 부호를 입력할 때만 교정하며, 암호·보안 입력 중에는 동작하지 않습니다.")
                             Text("• 교체 중 커서를 되돌렸는지 확인하지 못하면 원문이 지워지지 않도록 그 키를 입력하지 않고 안내합니다.")
                             Text("• 기본 모드는 영어일 가능성이 낮은 두 단어 이상의 문장만 자동 변환합니다. 한글 우선 변환을 켜면 영문 자판으로 조합 가능한 두 단어 이상을 대부분 한글로 바꿉니다. 한 단어나 자동 교정되지 않는 글은 끝에 ''를 입력하면 강제로 바꾸고, 문장 전체는 끝에 \\\\를 입력해 번역합니다.")
                         }

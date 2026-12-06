@@ -29,11 +29,11 @@ final class UpdaterManager: NSObject, SPUUpdaterDelegate {
         let feed = (info["SUFeedURL"] as? String) ?? ""
 
         guard !publicKey.isEmpty else {
-            statusDescription = "비활성: 업데이트 서명 공개키가 빌드에 포함되지 않았습니다"
+            statusDescription = "이 버전에서는 업데이트를 확인할 수 없습니다 (보안 키 없음)"
             return
         }
         guard let url = URL(string: feed), url.scheme == "https" else {
-            statusDescription = "비활성: HTTPS 업데이트 피드 주소가 없습니다"
+            statusDescription = "이 버전에서는 업데이트를 확인할 수 없습니다 (서버 주소 없음)"
             return
         }
 

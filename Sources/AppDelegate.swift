@@ -208,6 +208,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var trackpadLockCancellable: AnyCancellable?
     private var isStatusMenuOpen = false
     private var explicitAppTerminationRequested = false
+    private var relaunchAfterQuitRequested = false
 
     private var duplicateLaunchTarget: NSRunningApplication?
     private var duplicateLaunchExit: DispatchWorkItem?
@@ -229,6 +230,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     private func finishDuplicateLaunch() {
         duplicateLaunchExit?.cancel()
+        relaunchAfterQuitRequested = false
         explicitAppTerminationRequested = true
         NSApp.terminate(nil)
     }
@@ -407,16 +409,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         let explicit = explicitAppTerminationRequested
         explicitAppTerminationRequested = false
-        if isSystemTerminationRequest() { return HanCaptureStudio.shared.applicationShouldTerminate() }
+        if isSystemTerminationRequest() {
+            relaunchAfterQuitRequested = false
+            return HanCaptureStudio.shared.applicationShouldTerminate()
+        }
         guard explicit else {
+            relaunchAfterQuitRequested = false
             // 업데이트 '설치 후 재실행' 요청으로 닫히는 창은 사용자가 닫은 것이 아니므로 탭을 보관한다.
             if updater.consumeRelaunchRequest() { UnifiedBrowserManager.shared.holdBrowserSession() }
             closeBrowserWindows()
             return .terminateCancel
         }
         guard updater.hasPendingInstall, EmbeddedBrowser.isEmbeddedRunning() else {
-            return HanCaptureStudio.shared.applicationShouldTerminate()
+            let reply = HanCaptureStudio.shared.applicationShouldTerminate()
+            if reply == .terminateCancel {
+                relaunchAfterQuitRequested = false
+            }
+            return reply
         }
+        relaunchAfterQuitRequested = false
         let alert = NSAlert()
         alert.messageText = "한툴 브라우저 작업을 먼저 완료해 주세요"
         alert.informativeText = "업데이트 설치가 예약되어 있어, 한툴을 종료하면 실행 중인 브라우저 다운로드나 작업이 중단될 수 있습니다. 진행 중인 작업이 끝나면 한툴을 다시 종료해 주세요. 브라우저는 자동으로 종료하지 않습니다."
@@ -493,6 +504,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        let shouldRelaunch = relaunchAfterQuitRequested
+        relaunchAfterQuitRequested = false
         HanCaptureStudio.shared.applicationWillTerminate()
         if duplicateLaunchTarget != nil {
             duplicateLaunchExit?.cancel()
@@ -518,6 +531,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         HanCaptureShortcuts.shared.stop()
         overlay.stopMonitoring()
         overlay.hide()
+        if shouldRelaunch {
+            launchCurrentBundleAfterExit()
+        }
     }
 
     // MARK: - 아이콘
@@ -977,7 +993,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             id: "tools.dictationModel",
             title: "받아쓰기 모델",
             systemImage: "slider.horizontal.3",
-            toolTip: "인식 모델과 언어를 고른다. 모델은 용량 제한(1GB) 때문에 하나만 저장된다.",
+            toolTip: "음성 받아쓰기에 쓸 모델과 언어를 고릅니다. 용량 제한(1GB) 때문에 모델은 한 번에 하나만 저장됩니다.",
             kind: .submenu(buildDictationModelCommandItems())
         ))
 
@@ -1004,7 +1020,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ),
             HTDHostCommandItem(
                 id: "app.defaultBrowser",
-                title: "기본 브라우저 지정",
+                title: "한툴을 기본 브라우저로 설정",
                 systemImage: "globe",
                 perform: { [weak self] in self?.setAsDefaultBrowser() }
             ),
@@ -1041,6 +1057,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             perform: { [weak self] in self?.terminateHanTool(nil) }
         ))
 
+        appItems.append(HTDHostCommandItem(
+            id: "app.restart",
+            title: "다시 시작",
+            systemImage: "arrow.clockwise",
+            perform: { [weak self] in self?.restartHanTool(nil) }
+        ))
+
         return [
             HTDHostCommandSection(
                 id: "translationActions",
@@ -1070,7 +1093,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let selectedLanguage = dictation.selectedLanguage
         let canChange = dictation.canChangeModel
         var items: [HTDHostCommandItem] = [
-            HTDHostCommandItem(id: "tools.dictationModel.header", title: "인식 모델", isEnabled: false, kind: .info)
+            HTDHostCommandItem(id: "tools.dictationModel.header", title: "음성 인식 모델", isEnabled: false, kind: .info)
         ]
         for model in HandyDictationModel.allCases {
             let installed = dictation.isModelInstalled(model)
@@ -1084,7 +1107,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ))
         }
         items.append(HTDHostCommandItem(id: "tools.dictationLanguage.separator", title: "", isEnabled: false, kind: .separator))
-        items.append(HTDHostCommandItem(id: "tools.dictationLanguage.header", title: "인식 언어", isEnabled: false, kind: .info))
+        items.append(HTDHostCommandItem(id: "tools.dictationLanguage.header", title: "음성 인식 언어", isEnabled: false, kind: .info))
         for language in HandyDictationLanguage.allCases {
             items.append(HTDHostCommandItem(
                 id: "tools.dictationLanguage.\(language.rawValue)",
@@ -1171,7 +1194,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if inputNeedsAccessibility {
             return HTDHostCommandItem(
                 id: "app.warning.accessibility",
-                title: "입력 도우미 손쉬운 사용 권한 필요",
+                title: "입력 도우미를 쓰려면 손쉬운 사용 권한이 필요합니다",
                 systemImage: "exclamationmark.triangle",
                 isEnabled: true,
                 isWarning: true,
@@ -1179,7 +1202,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             )
         }
 
-        let text = hotKeyFailed ? "단축키 등록 실패" : "로그인 항목 승인 필요"
+        let text = hotKeyFailed
+            ? "일부 단축키를 켜지 못했습니다. 기능별 상태 보기에서 확인해 주세요"
+            : "로그인 항목을 쓰려면 시스템 설정에서 허용해 주세요"
         return HTDHostCommandItem(
             id: "app.warning.status",
             title: text,
@@ -1190,23 +1215,65 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
     }
 
+    private func hotKeyDiagnosticItem(id: String, titlePrefix: String, hotKey: GlobalHotKey?) -> HTDHostCommandItem {
+        let isRegistered = hotKey?.isRegistered == true
+        let isFailed = hotKey?.isRegistered == false && hotKey?.lastOSStatus != nil
+        let badge = isRegistered ? "등록됨" : (isFailed ? "등록 실패" : "등록 전")
+        return HTDHostCommandItem(
+            id: id,
+            title: "\(titlePrefix): \(hotKey?.statusDescription ?? "없음")",
+            shortcutHint: badge,
+            isEnabled: false,
+            isChecked: isRegistered,
+            isWarning: isFailed,
+            kind: .info
+        )
+    }
+
     /// 단축키 등록, 로그인 항목, 업데이트의 세부 진단 텍스트(평상시 숨겨둠)
     private func buildDiagnosticsCommandItems() -> [HTDHostCommandItem] {
         var items: [HTDHostCommandItem] = [
-            HTDHostCommandItem(id: "diag.hotKey", title: "화면 번역 단축키: \(hotKey?.statusDescription ?? "없음")", isEnabled: false, kind: .info),
-            HTDHostCommandItem(id: "diag.mailHotKey", title: "메일 번역 단축키: \(mailHotKey?.statusDescription ?? "없음")", isEnabled: false, kind: .info),
-            HTDHostCommandItem(id: "diag.browserHotKey", title: "브라우저 단축키:\(browserHotKey?.statusDescription ?? "없음")", isEnabled: false, kind: .info)
+            hotKeyDiagnosticItem(id: "diag.hotKey", titlePrefix: "화면 번역 단축키", hotKey: hotKey),
+            hotKeyDiagnosticItem(id: "diag.mailHotKey", titlePrefix: "메일 번역 단축키", hotKey: mailHotKey),
+            hotKeyDiagnosticItem(id: "diag.browserHotKey", titlePrefix: "브라우저 단축키", hotKey: browserHotKey)
         ]
         for (index, captureStatus) in HanCaptureShortcuts.shared.statuses.enumerated() {
+            let title = captureStatus.isAvailable
+                ? captureStatus.userStatusDescription
+                : "\(captureStatus.action.title) 단축키(\(captureStatus.action.keyDisplay)): \(captureStatus.userStatusDescription)"
             items.append(HTDHostCommandItem(
                 id: "diag.captureShortcut.\(index)",
-                title: "\(captureStatus.action.title) 단축키: \(captureStatus.statusDescription)",
+                title: title,
                 isEnabled: false,
+                isChecked: captureStatus.isAvailable,
+                isWarning: !captureStatus.isAvailable,
                 kind: .info
             ))
         }
         items.append(HTDHostCommandItem(id: "diag.sep1", title: "", isEnabled: false, kind: .separator))
-        items.append(HTDHostCommandItem(id: "diag.loginItem", title: "로그인 항목: \(loginItem.lastError ?? loginItem.menuStatusDescription)", isEnabled: false, kind: .info))
+        let loginRequiresApproval = loginItem.menuStatus == .requiresApproval
+        let loginHasError = loginItem.lastError != nil
+        let loginBadge: String
+        if loginRequiresApproval {
+            loginBadge = "승인 필요"
+        } else if loginHasError {
+            loginBadge = "오류"
+        } else if loginItem.menuStatus == .enabled {
+            loginBadge = "켜짐"
+        } else if loginItem.menuStatus == .notRegistered {
+            loginBadge = "꺼짐"
+        } else {
+            loginBadge = "확인됨"
+        }
+        items.append(HTDHostCommandItem(
+            id: "diag.loginItem",
+            title: "로그인 항목: \(loginItem.lastError ?? loginItem.menuStatusDescription)",
+            shortcutHint: loginBadge,
+            isEnabled: false,
+            isChecked: !loginRequiresApproval && !loginHasError && loginItem.menuStatus == .enabled,
+            isWarning: loginRequiresApproval || loginHasError,
+            kind: .info
+        ))
         if loginItem.menuStatus == .requiresApproval {
             items.append(HTDHostCommandItem(
                 id: "diag.loginItemSettings",
@@ -1215,10 +1282,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ))
         }
         items.append(HTDHostCommandItem(id: "diag.sep2", title: "", isEnabled: false, kind: .separator))
+        let inputNeedsAccessibility = InputMateCoordinator.shared.appState.serviceStatus == .needsAccessibility
+        let inputStatus = InputMateCoordinator.shared.appState.serviceStatus
+        let inputBadge: String
+        switch inputStatus {
+        case .off: inputBadge = "꺼짐"
+        case .ready: inputBadge = "준비됨"
+        case .needsAccessibility: inputBadge = "권한 필요"
+        case .unavailable: inputBadge = "사용 불가"
+        }
         items.append(HTDHostCommandItem(
             id: "diag.inputMate",
             title: "입력 도우미: \(InputMateCoordinator.shared.appState.statusText)",
+            shortcutHint: inputBadge,
             isEnabled: false,
+            isChecked: inputStatus == .ready,
+            isWarning: inputNeedsAccessibility,
             kind: .info
         ))
         if case .needsAccessibility = InputMateCoordinator.shared.appState.serviceStatus {
@@ -1232,14 +1311,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         items.append(HTDHostCommandItem(
             id: "diag.macManagement",
             title: "Mac 관리: \(BTNIntegration.shared.statusSummary)",
+            shortcutHint: String(BTNIntegration.shared.statusSummary.components(separatedBy: " · ").first ?? "확인 중"),
             isEnabled: false,
+            isChecked: BTNIntegration.shared.isRuntimeActive,
+            isWarning: BTNIntegration.shared.hasMigrationError,
             kind: .info
         ))
         items.append(HTDHostCommandItem(id: "diag.sep4", title: "", isEnabled: false, kind: .separator))
         items.append(HTDHostCommandItem(
             id: "diag.updater",
             title: "업데이트: \(updater.lastCheckResult ?? updater.statusDescription)",
-            isEnabled: false,
+            shortcutHint: updater.isAvailable ? "사용 가능" : "사용 불가",
+            isEnabled: updater.isAvailable,
+            isChecked: updater.isAvailable,
+            isWarning: false,
             kind: .info
         ))
         items.append(HTDHostCommandItem(
@@ -1657,8 +1742,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Only the explicit status-menu action requests a full application quit.
     @objc private func terminateHanTool(_ sender: Any?) {
+        relaunchAfterQuitRequested = false
         explicitAppTerminationRequested = true
         NSApp.terminate(sender)
+    }
+
+    /// Normal approved quit followed by launching the current installed bundle once.
+    @objc private func restartHanTool(_ sender: Any?) {
+        relaunchAfterQuitRequested = true
+        explicitAppTerminationRequested = true
+        NSApp.terminate(sender)
+    }
+
+    private func launchCurrentBundleAfterExit() {
+        let bundleURL = Bundle.main.bundleURL.standardizedFileURL.resolvingSymlinksInPath()
+        guard FileManager.default.fileExists(atPath: bundleURL.path) else { return }
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = [
+            "-c",
+            "pid=\"$1\"; app=\"$2\"; i=0; while kill -0 \"$pid\" 2>/dev/null && [ \"$i\" -lt 200 ]; do /bin/sleep 0.05; i=$((i + 1)); done; if ! kill -0 \"$pid\" 2>/dev/null; then exec /usr/bin/open \"$app\"; fi",
+            "hantool-relaunch",
+            String(pid),
+            bundleURL.path
+        ]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try? process.run()
     }
 
     private func isSystemTerminationRequest() -> Bool {
@@ -1722,7 +1834,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         appMenu.addItem(item("한툴 정보", #selector(showAbout)))
         appMenu.addItem(item("업데이트 확인…", #selector(checkForUpdates)))
         appMenu.addItem(.separator())
-        let settings = NSMenuItem(title: "환경설정…", action: #selector(showSettings), keyEquivalent: ",")
+        let settings = NSMenuItem(title: "설정…", action: #selector(showSettings), keyEquivalent: ",")
         settings.target = self
         appMenu.addItem(settings)
         let dockItem = NSMenuItem(title: "Dock 아이콘 표시", action: #selector(toggleDockIcon(_:)), keyEquivalent: "")
@@ -1847,7 +1959,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let editMenuItem = NSMenuItem()
         let editMenu = NSMenu(title: "편집")
         editMenu.addItem(NSMenuItem(title: "실행 취소", action: Selector(("undo:")), keyEquivalent: "z"))
-        let redo = NSMenuItem(title: "실행 복귀", action: Selector(("redo:")), keyEquivalent: "z")
+        let redo = NSMenuItem(title: "다시 실행", action: Selector(("redo:")), keyEquivalent: "z")
         redo.keyEquivalentModifierMask = [.command, .shift]
         editMenu.addItem(redo)
         editMenu.addItem(.separator())

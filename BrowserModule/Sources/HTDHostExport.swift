@@ -393,6 +393,17 @@ public final class HTDHostExport: ObservableObject {
         self.onToolSelected?(id)
     }
 
+    /// 놀이터 로그인은 앱 설정(권한·연결)의 놀이터 카드에서만 시작합니다. 다른 화면은 로그인을 직접 열지 않고
+    /// 이 함수로 그 설정 화면으로 안내만 합니다.
+    public func openPlaygroundSettings() {
+        UnifiedNavigationModel.shared.navigateTo(
+            destination: .appSettings,
+            appModel: appModel,
+            selectTool: { [weak self] id in self?.selectToolFromSidebar(id) },
+            clearTool: { [weak self] in self?.clearHostedTool() }
+        )
+    }
+
     /// 브라우저 툴바 등에서 현재 보고 있는 페이지 위에 바로 화면 번역 캡처 창을 띄우도록 요청합니다.
     public func startScreenCapture() {
         if let onScreenCaptureRequested {

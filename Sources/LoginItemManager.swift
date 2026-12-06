@@ -48,7 +48,7 @@ final class LoginItemManager {
 
     private func statusDescription(for status: SMAppService.Status) -> String {
         if !isInstalledInApplications {
-            return "/Applications에 설치된 앱에서만 사용할 수 있습니다"
+            return "한툴을 응용 프로그램 폴더로 옮겨 주세요"
         }
         switch status {
         case .enabled: return "켜짐"

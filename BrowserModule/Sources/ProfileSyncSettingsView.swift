@@ -44,7 +44,10 @@ struct ProfileSyncSettingsSection: View {
                     if coordinator.status == .recordDamaged {
                         Button("기록 보관 후 다시 맞추기") { Task { await coordinator.repairRecord() } }
                     }
-                    Button("하나 로그인 열기") { openHana() }
+                    // 로그인은 앱 설정의 놀이터에서만 시작한다. 로그아웃으로 확인될 때만 그곳으로 안내한다.
+                    if coordinator.status == .signedOut {
+                        Button("놀이터 설정 열기") { HTDHostExport.shared.openPlaygroundSettings() }
+                    }
                 }
 
                 Text("방문 기록은 이 Mac에만 저장됩니다.")
@@ -87,11 +90,5 @@ struct ProfileSyncSettingsSection: View {
             }
             working = false
         }
-    }
-
-    private func openHana() {
-        UnifiedNavigationModel.shared.navigateTo(destination: .browser, appModel: appModel, selectTool: { _ in }, clearTool: {})
-        appModel.temporaryShowHanaPanel = true
-        appModel.setAIPanelOpen(true)
     }
 }

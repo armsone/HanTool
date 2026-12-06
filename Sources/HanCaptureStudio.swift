@@ -1591,7 +1591,7 @@ struct HanCaptureStudioView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help(item.statusDescription)
+                    .help(item.userStatusDescription)
                 }
 
                 if let summary = shortcuts.statusSummaryBanner {

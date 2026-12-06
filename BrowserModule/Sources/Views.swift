@@ -2901,7 +2901,7 @@ struct CacheSettingsSection: View {
                         .accessibilityLabel("캐시 정리")
                 }
                 HStack(spacing: 6) {
-                    Text("정리 가능한 앱 생성 캐시(미리보기 이미지·즐겨찾기 아이콘)")
+                    Text("정리할 수 있는 임시 파일(미리보기 이미지·즐겨찾기 아이콘)")
                     if appModel.isMeasuringCache {
                         ProgressView().controlSize(.small)
                     } else if let bytes = appModel.measuredCacheBytes {
@@ -2911,7 +2911,7 @@ struct CacheSettingsSection: View {
                     }
                 }
                 .font(.caption)
-                Text("브라우저(WebKit) HTTP 캐시도 함께 정리되지만, 크기를 확인할 공개 방법이 없어 위 용량에는 포함되지 않습니다. 진행 중이거나 다시 시도할 수 있는 작업의 미리보기는 계산과 정리에서 제외됩니다.")
+                Text("브라우저가 웹페이지를 빨리 열려고 저장해 둔 임시 파일도 함께 지워지지만, 시스템 제한으로 위 용량에는 잡히지 않습니다. 진행 중이거나 다시 시도할 수 있는 작업의 미리보기는 지우지 않습니다.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -2921,7 +2921,7 @@ struct CacheSettingsSection: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                Text("앱 안 브라우저가 저장한 임시 웹 캐시, 목록의 미리보기 이미지, 시작 화면 즐겨찾기의 저장된 아이콘·대표 색상만 지웁니다. 로그인·쿠키·사이트 저장 데이터, 다운로드한 파일, 기록, 작업 폴더는 지우지 않으며 진행 중이거나 다시 시도할 수 있는 작업의 미리보기도 남겨 둡니다. 사이트는 다음에 열 때 필요한 것만 다시 받습니다.")
+                Text("브라우저의 임시 웹 파일, 목록 미리보기 이미지, 시작 화면 즐겨찾기 아이콘과 대표 색상만 지웁니다. 로그인·쿠키·사이트 저장 데이터, 내려받은 파일, 기록, 작업 폴더는 그대로 남으며, 진행 중이거나 다시 시도할 수 있는 작업의 미리보기도 건드리지 않습니다. 사이트는 다음에 열 때 필요한 것만 다시 받습니다.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -2966,11 +2966,11 @@ struct ConnectionSettingsSection: View {
                 }
                 .font(.caption)
 
-                Text("켜면 이 앱의 분석·다운로드·녹화와 앱 안 브라우저의 연결이 앱 안에서만 동작하는 전용 연결 경로를 거치고, 각 HTTPS 연결의 첫 TLS 메시지(ClientHello)를 두 조각으로 나눠 보냅니다. 다른 앱이나 시스템 네트워크 설정은 바꾸지 않습니다. 사용자가 연 사이트와 그 사이트가 쓰는 알려진 주소만 연결합니다. 다운로드 작업과 브라우저에서 필요한 공개 추가 서버가 막히면 그 정확한 주소만 자동으로 허용하고 다시 시도합니다(시도당 최대 \(AppModel.autoRecoveryMaxRounds)회·서버 \(AppModel.autoRecoveryMaxHosts)개). 자동 복구가 불가능한 경우 그 이유를 명확히 표시합니다.")
+                Text("켜면 한툴 안의 분석·다운로드·녹화와 브라우저 연결만 앱 전용 경로로 보냅니다. 다른 앱이나 Mac 전체 네트워크 설정은 바꾸지 않습니다. 사용자가 연 사이트와 그 사이트에 꼭 필요한 주소만 연결하며, 다운로드나 브라우저에서 추가 서버가 막히면 그 주소만 자동으로 허용해 다시 시도합니다(한 번에 최대 \(AppModel.autoRecoveryMaxRounds)회·서버 \(AppModel.autoRecoveryMaxHosts)개). 자동으로 풀 수 없으면 이유를 화면에 보여 줍니다.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                Text("일부 네트워크에서 접속이 나아질 수 있지만 모든 사이트의 접속을 보장하지는 않습니다. 인증서 확인 등 보안 검사는 그대로입니다. 앱 안 브라우저는 http:// 페이지도 같은 연결 경로로 열 수 있지만 암호화되지 않으므로 중요한 정보는 입력하지 마세요. 분석·다운로드·녹화에는 http:// 주소를 쓸 수 없습니다(자동으로 https로 바꾸지 않음). 진행 중인 작업이 있으면 바꿀 수 없습니다.")
+                Text("일부 네트워크에서 접속이 나아질 수 있지만 모든 사이트의 접속을 보장하지는 않습니다. 인증서 확인 등 보안 검사는 그대로 유지됩니다. 앱 안 브라우저는 암호화되지 않은 http:// 페이지도 열 수 있으나 중요한 정보는 입력하지 마세요. 분석·다운로드·녹화에는 http:// 주소를 쓸 수 없으며(자동으로 https로 바꾸지 않음), 진행 중인 작업이 있으면 이 설정을 바꿀 수 없습니다.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -3038,25 +3038,25 @@ struct LoginSettingsSection: View {
         GroupBox("전용 로그인") {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Label(session.isAlive ? "로그인 세션 열림" : "로그인 세션 없음",
+                    Label(session.isAlive ? "로그인 창 열림" : "로그인 창 닫힘",
                           systemImage: session.isAlive ? "person.crop.circle.badge.checkmark" : "person.crop.circle")
                         .font(.subheadline.bold())
                     Spacer()
                     Button("브라우저 열기") { appModel.openLoginWindow() }
                         .accessibilityLabel("앱 안 브라우저 열기")
-                    Button("세션 지우기", role: .destructive) { appModel.clearLoginSession() }
-                        .accessibilityLabel("로그인 세션 지우기")
+                    Button("로그인 정보 지우기", role: .destructive) { appModel.clearLoginSession() }
+                        .accessibilityLabel("로그인 정보 지우기")
                 }
                 if session.isAlive && !session.visitedSites.isEmpty {
-                    Text("이번 세션에서 연 사이트: \(session.visitedSites.joined(separator: ", "))")
+                    Text("이번에 로그인 창에서 연 사이트: \(session.visitedSites.joined(separator: ", "))")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                Text("로그인은 앱 안 '브라우저'에서 직접 합니다. 사파리·크롬 등 브라우저의 쿠키나 키체인은 읽지 않으며, 로그인은 이 앱 전용 저장소에 남아 앱을 종료해도 유지되며 '세션 지우기'로만 지워집니다. 작업에는 그 작업 주소의 사이트 로그인 정보만 전달됩니다.")
+                Text("로그인은 앱 안 '브라우저'에서 직접 합니다. 사파리·크롬 등 브라우저의 쿠키나 키체인은 읽지 않으며, 로그인은 이 앱 전용 저장소에 남아 앱을 종료해도 유지되며 '로그인 정보 지우기'로만 지워집니다. 작업에는 그 작업 주소의 사이트 로그인 정보만 전달됩니다.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                Text("'세션 열림'은 로그인 창이 열렸다는 뜻일 뿐, 사이트에 로그인되었다는 확인은 아닙니다. 로그인 여부는 사이트 화면에서 확인해 주세요.")
+                Text("'로그인 창 열림'은 창이 열렸다는 뜻일 뿐, 사이트에 로그인되었다는 확인은 아닙니다. 로그인 여부는 사이트 화면에서 확인해 주세요.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -3082,7 +3082,7 @@ struct PopupSitePermissionsSection: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
 
-                Text("안내: 일반 HTTP(S) 리디렉션은 기존 HTTPS 연결 정책을 그대로 따르며 우회되지 않습니다. 팝업 창이 열리더라도 HTTPS 연결 도움 등 네트워크 보안 검사는 동일하게 적용됩니다.")
+                Text("안내: 다른 주소로 자동 이동하더라도 기존 HTTPS 연결 규칙과 보안 검사는 그대로 적용됩니다. 팝업 창이 열릴 때도 'HTTPS 연결 도움' 등 보안 검사는 똑같이 동작합니다.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

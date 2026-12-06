@@ -107,11 +107,18 @@ struct LoungeWorkspaceView: View {
         .onExitCommand { if isEditing { isEditingWidgets = false } else { store.onUserClose?() } }
         .onChange(of: canEditWidgets) { _, can in if !can { isEditingWidgets = false } }
         .onAppear {
+            reader.apply(theme: appearance.palette.id, backgroundColor: NSColor(palette.bgColor))
             reader.openArticles = openLinks
             reader.onSessionExpired = { [weak store] in
                 guard let store else { return }
                 Task { await store.refresh(force: true) }
             }
+        }
+        .onChange(of: appearance.palette.id) { _, id in
+            reader.apply(theme: id, backgroundColor: NSColor(palette.bgColor))
+        }
+        .onChange(of: palette.bgColor) { _, next in
+            reader.apply(theme: appearance.palette.id, backgroundColor: NSColor(next))
         }
     }
 
@@ -224,10 +231,10 @@ struct LoungeWorkspaceView: View {
             }
         case .signedOut:
             statusContent(docking, width: width) {
-                Text("하나에 로그인하면 라운지를 볼 수 있습니다.").font(LoungeType.serif(17))
-                Text("로그인은 하나 화면에서 직접 합니다.").font(.caption).foregroundColor(palette.mutedColor)
+                Text("놀이터에 로그인하면 라운지를 볼 수 있습니다.").font(LoungeType.serif(17))
+                Text("로그인은 앱 설정의 ‘놀이터’에서 합니다.").font(.caption).foregroundColor(palette.mutedColor)
                 HStack {
-                    Button("하나 열기", action: openHana).buttonStyle(.bkProminent)
+                    Button("앱 설정 열기") { HTDHostExport.shared.openPlaygroundSettings() }.buttonStyle(.bkProminent)
                     Button("다시 확인") { Task { await store.refresh(force: true) } }
                 }
             }
@@ -281,7 +288,7 @@ struct LoungeWorkspaceView: View {
     }
 
     private static func readerWidth(_ wanted: CGFloat, total: CGFloat) -> CGFloat {
-        (max(minReaderWidth, min(total - minSideWidth - handleWidth, wanted)) * 2).rounded() / 2
+        max(minReaderWidth, min(total - minSideWidth - handleWidth, wanted)).rounded()
     }
 
     private func splitHandle(width: CGFloat, total: CGFloat) -> some View {
@@ -317,7 +324,7 @@ struct LoungeWorkspaceView: View {
             LiveWidgetDockView(slot: .readerTop, columnWidth: innerWidth, docking: docking)
                 .padding(.leading, leadingPadding)
                 .padding(.trailing, trailingPadding)
-            LoungeMarketPanel(appModel: appModel)
+            LoungeMarketPanel(appModel: appModel, lounge: store)
                 .padding(.leading, leadingPadding)
                 .padding(.trailing, trailingPadding)
             LiveWidgetDockView(slot: .readerBottom, columnWidth: innerWidth, docking: docking)
@@ -583,6 +590,7 @@ private struct LoungeCommunityColumn: View {
     @State private var pendingRemoval: LoungeThread?
     @State private var handledCompose = 0
     @State private var memoFocus = 0
+    @State private var isPromoCategoryExpanded = true
     @StateObject private var reorder = LoungeCollectionDragController()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -687,6 +695,7 @@ private struct LoungeCommunityColumn: View {
                 .overlay(alignment: .bottomTrailing) { recommendControls }
             if store.recommendation != nil { recommendationComposer }
             shelf
+            promoCategory
             if list.isEmpty {
                 Text("아직 나눈 즐겨찾기가 없습니다. 보던 페이지나 내 분류를 올리면 이름과 함께 보입니다.")
                     .font(.callout).foregroundColor(palette.mutedColor).fixedSize(horizontal: false, vertical: true)
@@ -846,6 +855,10 @@ private struct LoungeCommunityColumn: View {
         }
     }
 
+    private static let sharedCollectionColumns = [
+        GridItem(.adaptive(minimum: 190, maximum: 260), spacing: 10, alignment: .top)
+    ]
+
     /// 모음 하나: DisclosureGroup 화살표 다음에 손잡이와 제목을 두고, 사이트마다 즐겨찾기와 같은 카드를 둔다.
     private func collection(_ thread: LoungeThread, visible: [String]) -> some View {
         let links = LoungeLinkPolicy.openable(thread.links)
@@ -855,7 +868,7 @@ private struct LoungeCommunityColumn: View {
         return DisclosureGroup(isExpanded: open) {
             VStack(alignment: .leading, spacing: 8) {
                 // 올린 사람이 정한 순서가 읽는 순서다.
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 190, maximum: 260), spacing: 10, alignment: .top)],
+                LazyVGrid(columns: Self.sharedCollectionColumns,
                           alignment: .leading, spacing: 10) {
                     ForEach(Array(links.enumerated()), id: \.offset) { _, link in
                         siteCard(link)
@@ -976,10 +989,57 @@ private struct LoungeCommunityColumn: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 
-    private func siteCard(_ link: LoungeLink) -> some View {
+    private var promoCategory: some View {
+        let items = LoungePromoAssets.items
+        let links = items.map(\.link)
+        return DisclosureGroup(isExpanded: $isPromoCategoryExpanded) {
+            LazyVGrid(columns: Self.sharedCollectionColumns, alignment: .leading, spacing: 10) {
+                ForEach(items) { item in
+                    siteCard(item.link, subtitle: item.subtitle, icon: LoungePromoAssets.image(for: item))
+                }
+            }
+            .padding(.top, 8)
+        } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                // 고정 분류도 일반 모음의 15pt 손잡이 자리 뒤에서 제목을 시작한다.
+                Color.clear.frame(width: 15, height: 18).accessibilityHidden(true)
+                Button { isPromoCategoryExpanded.toggle() } label: {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text("한통도시락")
+                            .font(LoungeType.serif(13.5).weight(.bold))
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text("\(items.count)곳")
+                            .font(.caption2.bold())
+                            .foregroundColor(palette.mutedColor)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(palette.surfaceColor))
+                            .fixedSize()
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("한통도시락, 사이트 \(items.count)곳")
+                .accessibilityValue(isPromoCategoryExpanded ? "펼침" : "접힘")
+
+                Button("한 번에 열기") { openLinks(links) }
+                    .buttonStyle(.link)
+                    .font(.caption)
+                    .fixedSize()
+                    .help("이 모음을 올린 순서대로 새 탭에 열고 첫 글을 보입니다")
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.bottom, 4)
+    }
+
+    private func siteCard(_ link: LoungeLink, subtitle: String? = nil, icon: NSImage? = nil) -> some View {
         BookmarkTileView(item: BookmarkItem(title: link.title, url: link.url, categoryID: nil), categories: [],
                          onOpen: { openLinks([link]) }, onEdit: {}, onDelete: {}, canMoveUp: false, canMoveDown: false,
-                         onMoveUp: {}, onMoveDown: {}, onAssignCategory: { _ in }, isReadOnly: true)
+                         onMoveUp: {}, onMoveDown: {}, onAssignCategory: { _ in }, isReadOnly: true,
+                         subtitle: subtitle, icon: icon)
             .help(link.url)
     }
 
@@ -1316,6 +1376,70 @@ private struct LoungeCommunityColumn: View {
         .overlay(alignment: .leading) {
             Rectangle().fill(palette.borderColor).frame(width: 2)
         }
+    }
+}
+
+private struct LoungePromoCardItem: Identifiable {
+    let id: String
+    let title: String
+    let subtitle: String
+    let url: String
+    let resource: String
+    let ext: String
+
+    var link: LoungeLink { LoungeLink(title: title, url: url) }
+}
+
+@MainActor
+private enum LoungePromoAssets {
+    static let items: [LoungePromoCardItem] = [
+        LoungePromoCardItem(
+            id: "hantong-store",
+            title: "한통스토어",
+            subtitle: "5찬 보온식판 보기",
+            url: "https://smartstore.naver.com/hantongbox/products/11618736725",
+            resource: "tray",
+            ext: "jpg"
+        ),
+        LoungePromoCardItem(
+            id: "nasfinder",
+            title: "나스파인더",
+            subtitle: "NAS 파일 관리 기능 보기",
+            url: "https://hanstree.com/apps/nasfinder",
+            resource: "nasfinder",
+            ext: "png"
+        ),
+        LoungePromoCardItem(
+            id: "armsone-github",
+            title: "GitHub · armsone",
+            subtitle: "공개 프로젝트 둘러보기",
+            url: "https://github.com/armsone",
+            resource: "armsone",
+            ext: "png"
+        ),
+        LoungePromoCardItem(
+            id: "hantong-ttukbaegi",
+            title: "한통뚝배기",
+            subtitle: "20세트 · 1박스",
+            url: "https://smartstore.naver.com/hantongbox/products/4934557164",
+            resource: "ttukbaegi",
+            ext: "png"
+        )
+    ]
+
+    private static let cachedImages: [String: NSImage] = {
+        var loaded: [String: NSImage] = [:]
+        for item in items {
+            if let url = Bundle.main.url(forResource: item.resource, withExtension: item.ext, subdirectory: "LoungePromo"),
+               let image = NSImage(contentsOf: url) {
+                loaded[item.id] = image
+            }
+        }
+        return loaded
+    }()
+
+    static func image(for item: LoungePromoCardItem) -> NSImage? {
+        cachedImages[item.id]
     }
 }
 

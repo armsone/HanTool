@@ -276,11 +276,11 @@ final class AutomaticDeepCareController: ObservableObject {
         let title: String
         let body: String
         if appNames.count == 1 {
-            title = "\(firstApp)에 \(categoryText)가 남아 있습니다"
-            body = "\(firstApp)에 \(categoryText)가 남아 있습니다. 보관할까요?"
+            title = "\(firstApp) 남은 자료 확인 필요"
+            body = "\(categoryText)가 남아 있습니다. 한툴에서 그대로 둘지 휴지통으로 옮길지 선택해 주세요."
         } else {
-            title = "남은 앱 개인 자료 \(appNames.count)개 확인 필요"
-            body = "\(firstApp) 외 \(appNames.count - 1)개 앱에 \(categoryText)가 남아 있습니다. 보관할까요?"
+            title = "앱 \(appNames.count)개의 남은 자료 확인 필요"
+            body = "\(firstApp) 외 \(appNames.count - 1)개 앱에 \(categoryText)가 남아 있습니다. 한툴에서 그대로 둘지 휴지통으로 옮길지 선택해 주세요."
         }
         let center = UNUserNotificationCenter.current()
         let deliver = {
