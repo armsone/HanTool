@@ -1,0 +1,46 @@
+--- a/BrowserModule/Sources/MouseGestureSettingsView.swift
++++ b/BrowserModule/Sources/MouseGestureSettingsView.swift
+@@ -16,13 +16,16 @@
+     let appModel: AppModel
+     /// The page shown when there is room for only one; kept while both are shown.
+     @State var page: Page = .mouse
++    @State private var mouseRatio: CGFloat = 0.55
++    @State private var dragStartMouseWidth: CGFloat?
+     @Environment(\.bkPalette) private var palette
+ 
+     var body: some View {
+         GeometryReader { proxy in
+             let width = proxy.size.width
+             let wide = width >= Self.twoColumnMinWidth
+-            let mouseWidth = wide ? max(Self.mouseColumnMinWidth, ((width - 1) * 0.55).rounded(.down)) : width
++            let maxMouse = max(Self.mouseColumnMinWidth, width - 1 - Self.keyboardColumnMinWidth)
++            let mouseWidth = wide ? min(maxMouse, max(Self.mouseColumnMinWidth, ((width - 1) * mouseRatio).rounded(.down))) : width
+             let keyboardWidth = wide ? width - 1 - mouseWidth : width
+             VStack(spacing: 0) {
+                 if !wide {
+@@ -49,7 +52,24 @@
+                 .overlay(alignment: .leading) {
+                     // A Divider in a ZStack would lie flat, so the column separator is drawn directly.
+                     if wide {
+-                        Color(nsColor: .separatorColor).frame(width: 1).offset(x: mouseWidth).allowsHitTesting(false)
++                        Color.clear
++                            .frame(width: 9)
++                            .overlay(Color(nsColor: .separatorColor).frame(width: 1))
++                            .contentShape(Rectangle())
++                            .onHover { hovering in
++                                if hovering { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
++                            }
++                            .gesture(
++                                DragGesture(minimumDistance: 1, coordinateSpace: .global)
++                                    .onChanged { value in
++                                        let base = dragStartMouseWidth ?? mouseWidth
++                                        if dragStartMouseWidth == nil { dragStartMouseWidth = mouseWidth }
++                                        let clamped = min(maxMouse, max(Self.mouseColumnMinWidth, base + value.translation.width))
++                                        if width > 1 { mouseRatio = clamped / (width - 1) }
++                                    }
++                                    .onEnded { _ in dragStartMouseWidth = nil }
++                            )
++                            .offset(x: mouseWidth - 4)
+                     }
+                 }
+             }

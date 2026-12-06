@@ -701,9 +701,10 @@ final class KoreanTypoCorrector {
                 word: snapshot.word, finalText: replacement, element: element, pid: pid, sourceID: sourceID,
                 expectedCaret: snapshot.caret, expectedText: tail, requestID: requestID
             )
-        case .needsAsyncTranslation(let koreanWord):
+        case .needsAsyncTranslation(let sourceWord, let direction):
             await runManualTranslation(
-                word: snapshot.word, koreanWord: koreanWord, element: element, pid: pid, sourceID: sourceID,
+                word: snapshot.word, sourceWord: sourceWord, direction: direction,
+                element: element, pid: pid, sourceID: sourceID,
                 expectedCaret: snapshot.caret, expectedText: tail, requestID: requestID
             )
         }
@@ -765,7 +766,7 @@ final class KoreanTypoCorrector {
         }
     }
 
-    // 공백을 뺀 문장을 온디바이스 번역에 넘기고, 결과가 유효할 때만 원문(공백·트리거 포함)을 번역문으로 바꾼다.
+    // 현재 줄의 앞뒤 공백만 다듬은 원문(단어 사이 공백 유지)을 온디바이스 번역에 넘기고, 결과가 유효할 때만 원문(공백·트리거 포함)을 번역문으로 바꾼다.
     // 사전·월·인명·발음 표기는 쓰지 않으며, 실패하면 원문과 트리거를 그대로 둔다.
     private func runLineTranslation(
         line: String, request: ManualTextConversion.LineRequest, element: AXUIElement, pid: pid_t, sourceID: String,
@@ -779,7 +780,7 @@ final class KoreanTypoCorrector {
         if #available(macOS 26.0, *) {
             let (source, target) = request.direction == .koreanToEnglish ? ("ko", "en") : ("en", "ko")
             if await TranslationEngine.isInstalled(source: source, target: target),
-               let translated = try? await TranslationEngine.translate(text: request.compact, source: source, target: target) {
+               let translated = try? await TranslationEngine.translate(text: request.text, source: source, target: target) {
                 accepted = ManualTextConversion.acceptedLineTranslation(translated, for: request, originalLine: line)
             }
         }
@@ -836,7 +837,8 @@ final class KoreanTypoCorrector {
     }
 
     private func runManualTranslation(
-        word: String, koreanWord: String, element: AXUIElement, pid: pid_t, sourceID: String,
+        word: String, sourceWord: String, direction: ManualTextConversion.LineDirection,
+        element: AXUIElement, pid: pid_t, sourceID: String,
         expectedCaret: Int, expectedText: String, requestID: Int
     ) async {
         // 두 번째 키가 입력창에 반영될 때까지 잠시 기다린 뒤 번역을 시작한다.
@@ -855,9 +857,14 @@ final class KoreanTypoCorrector {
         var failed = false
         #if canImport(Translation)
         if #available(macOS 26.0, *) {
-            do {
-                translated = try await TranslationEngine.translate(text: koreanWord)
-            } catch {
+            let (source, target) = direction == .koreanToEnglish ? ("ko", "en") : ("en", "ko")
+            if await TranslationEngine.isInstalled(source: source, target: target) {
+                do {
+                    translated = try await TranslationEngine.translate(text: sourceWord, source: source, target: target)
+                } catch {
+                    failed = true
+                }
+            } else {
                 failed = true
             }
         } else {
@@ -868,17 +875,24 @@ final class KoreanTypoCorrector {
         #endif
         guard !Task.isCancelled, requestID == manualRequestID else { return }
 
-        // 번역 결과가 비었거나 한글 그대로면 발음 기반 로마자 표기로 대신한다.
+        // 한→영 번역 결과가 비었거나 한글 그대로면 발음 기반 로마자 표기로 대신한다. 영→한은 유효한 한글 결과만 허용한다.
         var finalText: String?
         if !failed {
             let trimmed = (translated ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let hasHangul = trimmed.unicodeScalars.contains { (0xAC00...0xD7A3).contains($0.value) }
-            if !trimmed.isEmpty, !hasHangul, trimmed != koreanWord, !trimmed.contains("\n") {
-                finalText = trimmed
-            } else {
-                let romanized = ManualTextConversion.romanizeGeneral(koreanWord)
-                if !romanized.isEmpty, !romanized.unicodeScalars.contains(where: { (0xAC00...0xD7A3).contains($0.value) }) {
-                    finalText = romanized
+            switch direction {
+            case .koreanToEnglish:
+                if !trimmed.isEmpty, !hasHangul, trimmed != sourceWord, !trimmed.contains("\n"), !trimmed.contains("\r") {
+                    finalText = trimmed
+                } else {
+                    let romanized = ManualTextConversion.romanizeGeneral(sourceWord)
+                    if !romanized.isEmpty, !romanized.unicodeScalars.contains(where: { (0xAC00...0xD7A3).contains($0.value) }) {
+                        finalText = romanized
+                    }
+                }
+            case .englishToKorean:
+                if !trimmed.isEmpty, hasHangul, trimmed != sourceWord, !trimmed.contains("\n"), !trimmed.contains("\r") {
+                    finalText = trimmed
                 }
             }
         }
