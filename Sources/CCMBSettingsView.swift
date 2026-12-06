@@ -298,3 +298,182 @@ public struct CCMBSettingsView: View {
         .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 }
+
+/// 서버 현황 화면 내부의 접이식 '연결 및 표시 옵션' 패널.
+/// 중첩 스크롤과 중복 대시보드/안내 블록 없이 핵심 연결·모니터링·메뉴막대 제어만 제공한다.
+public struct CCMBInlineOptionsView: View {
+    @ObservedObject private var integration = CCMBIntegration.shared
+    @ObservedObject private var appearance = HTTAppearanceStore.shared
+    @Environment(\.colorScheme) private var systemColorScheme
+
+    public init() {}
+
+    private var palette: HTTThemePalette {
+        appearance.palette(for: systemColorScheme)
+    }
+
+    private var targetValidation: CCMBIntegration.TargetValidationResult {
+        CCMBIntegration.validateTarget(integration.targetDraft)
+    }
+
+    private var isApplyDisabled: Bool {
+        !targetValidation.isValid || integration.targetDraft == integration.serverTarget
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("데이터 소스")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(palette.muted)
+
+                Picker("데이터 소스", selection: Binding(
+                    get: { integration.dataSource },
+                    set: { integration.setDataSource($0) }
+                )) {
+                    Text("놀이터 서버").tag(CCMBIntegration.sourceNAS)
+                    Text("이 Mac (로컬 수집)").tag(CCMBIntegration.sourceLocalMac)
+                }
+                .pickerStyle(.segmented)
+            }
+
+            if integration.dataSource == CCMBIntegration.sourceNAS {
+                Divider()
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("놀이터 주소")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(palette.muted)
+
+                    HStack(spacing: 8) {
+                        TextField("https://nas.example.com:8443 또는 https://host/alfred", text: $integration.targetDraft)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.body)
+
+                        Button("적용") {
+                            integration.applyTargetDraft()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.regular)
+                        .disabled(isApplyDisabled)
+
+                        Button("연결 확인") {
+                            integration.checkConnection()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.regular)
+                        .disabled(!targetValidation.isValid)
+
+                        Button("로그인") {
+                            integration.openLoginWindow()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.regular)
+                        .disabled(!targetValidation.isValid)
+                    }
+
+                    if case .invalid(let message) = targetValidation {
+                        HStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.httDanger)
+                            Text(message)
+                                .font(.caption)
+                                .foregroundStyle(.httDanger)
+                        }
+                    } else if integration.targetDraft.isEmpty {
+                        Text("주소가 비어 있으면 연결을 시도하지 않는 안전한 미설정 상태가 유지됩니다.")
+                            .font(.caption2)
+                            .foregroundStyle(palette.muted)
+                    } else if integration.targetDraft != integration.serverTarget {
+                        Text("수정된 주소가 아직 적용되지 않았습니다. '적용' 버튼을 눌러주세요.")
+                            .font(.caption2)
+                            .foregroundStyle(.httWarn)
+                    } else {
+                        Text("현재 적용된 주소: \(integration.serverTarget)")
+                            .font(.caption2)
+                            .foregroundStyle(palette.muted)
+                    }
+
+                    inlineConnectionStatusView
+                }
+            }
+
+            Divider()
+
+            HStack(spacing: 16) {
+                Toggle("서버 현황 모니터링 켜기", isOn: Binding(
+                    get: { integration.isEnabled },
+                    set: { integration.setEnabled($0) }
+                ))
+                .toggleStyle(.checkbox)
+
+                Toggle("메뉴 막대에 상태 아이콘 표시", isOn: Binding(
+                    get: { integration.showMenuBar },
+                    set: { integration.setShowMenuBar($0) }
+                ))
+                .toggleStyle(.checkbox)
+
+                Spacer(minLength: 8)
+
+                if integration.dataSource != CCMBIntegration.sourceNAS {
+                    Button {
+                        integration.restartRuntime()
+                    } label: {
+                        Label("상태 새로고침", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                    .disabled(!integration.isEnabled)
+                }
+
+                Button {
+                    integration.showDashboard()
+                } label: {
+                    Label("대시보드 패널", systemImage: "macwindow.on.rectangle")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.regular)
+                .disabled(!integration.isEnabled)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var inlineConnectionStatusView: some View {
+        switch integration.connectionState {
+        case .idle:
+            EmptyView()
+        case .checking:
+            HStack(spacing: 6) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("놀이터 서버 연결 확인 중...")
+                    .font(.caption)
+                    .foregroundStyle(palette.muted)
+            }
+        case .connected(let authenticated, let role):
+            HStack(spacing: 6) {
+                Image(systemName: authenticated ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                    .foregroundStyle(authenticated ? HTTStyle(.success) : HTTStyle(.warn))
+                if authenticated {
+                    let roleSuffix = role.map { " (역할: \($0))" } ?? ""
+                    Text("연결 성공 · 로그인 완료\(roleSuffix)")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.httSuccess)
+                } else {
+                    Text("연결 성공 · 로그인이 필요합니다. '로그인' 버튼을 눌러 로그인해 주세요.")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.httWarn)
+                }
+            }
+        case .failed(let message):
+            HStack(spacing: 6) {
+                Image(systemName: "xmark.circle.fill")
+                    .foregroundStyle(.httDanger)
+                Text("연결 실패: \(message)")
+                    .font(.caption)
+                    .foregroundStyle(.httDanger)
+            }
+        }
+    }
+}

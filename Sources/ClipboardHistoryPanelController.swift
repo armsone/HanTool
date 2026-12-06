@@ -48,10 +48,10 @@ public final class ClipboardPanelPreferences: ObservableObject {
         return baseColor.opacity(clampedOpacity)
     }
 
-    /// 사용자 지정 배경색이 테마 팔레트와 명암이 반대일 때 글자 가독성을 위해 기존 light/jarvis 팔레트로 대체한다.
+    /// 사용자 지정 배경색이 테마 팔레트와 명암이 반대일 때 글자 가독성을 위해 기존 light/night 팔레트로 대체한다.
     public func readablePalette(_ palette: HTTThemePalette, themeIsDark: Bool) -> HTTThemePalette {
         guard useCustomColor, let dark = Color.isDarkHex(customColorHex), dark != themeIsDark else { return palette }
-        return dark ? .jarvis : .light
+        return dark ? .night : .light
     }
 }
 

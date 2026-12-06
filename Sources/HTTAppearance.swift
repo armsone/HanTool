@@ -5,33 +5,27 @@ import SwiftUI
 
 // MARK: - 병기스타일 테마 (Byungki-Style Themes)
 
-/// 병기스타일 공통 5개 테마 선택지 ID (고정 순서: auto -> light -> friday -> jarvis -> ultron -> auto)
+/// 병기스타일 공통 3개 테마 선택지 ID (auto, light, night)
 public enum HTTTheme: String, CaseIterable, Identifiable {
     case auto = "auto"
     case light = "light"
-    case friday = "friday"
-    case jarvis = "jarvis"
-    case ultron = "ultron"
+    case night = "night"
 
     public var id: String { rawValue }
 
     public var displayName: String {
         switch self {
-        case .auto: return "자동 (시스템 설정)"
+        case .auto: return "자동 (시간)"
         case .light: return "라이트"
-        case .friday: return "프라이데이"
-        case .jarvis: return "자비스"
-        case .ultron: return "울트론"
+        case .night: return "나이트"
         }
     }
 
     public var next: HTTTheme {
         switch self {
         case .auto: return .light
-        case .light: return .friday
-        case .friday: return .jarvis
-        case .jarvis: return .ultron
-        case .ultron: return .light
+        case .light: return .night
+        case .night: return .light
         }
     }
 
@@ -40,9 +34,11 @@ public enum HTTTheme: String, CaseIterable, Identifiable {
         guard let stored = storedString?.trimmingCharacters(in: .whitespacesAndNewlines), !stored.isEmpty else {
             return .auto
         }
-        if stored == "medium" { return .light }
-        if stored == "dark" { return .jarvis }
-        return HTTTheme(rawValue: stored) ?? .auto
+        switch stored {
+        case "friday", "medium": return .light
+        case "jarvis", "dark", "ultron": return .night
+        default: return HTTTheme(rawValue: stored) ?? .auto
+        }
     }
 }
 
@@ -70,9 +66,7 @@ public struct HTTThemePalette {
 
     /// 색 값은 HTTThemeCore의 공용 팔레트 하나에서만 온다.
     public static let light = HTTThemePalette(tokens: .light)
-    public static let friday = HTTThemePalette(tokens: .friday)
-    public static let jarvis = HTTThemePalette(tokens: .jarvis)
-    public static let ultron = HTTThemePalette(tokens: .ultron)
+    public static let night = HTTThemePalette(tokens: .night)
 }
 
 extension HTTThemePalette {
@@ -149,8 +143,7 @@ public final class HTTAppearanceStore: ObservableObject {
     }
 
     public func effectiveColorScheme(for systemColorScheme: ColorScheme) -> ColorScheme? {
-        // `auto`도 공용 원본이 시스템 외형을 따라 팔레트를 고르므로 창은 시스템 설정에 맡긴다.
-        theme == .auto ? nil : (center.paletteID.isDark ? .dark : .light)
+        center.paletteID.isDark ? .dark : .light
     }
 
     public func cycleTheme() {
@@ -276,21 +269,6 @@ public struct HTTThemeIconView: View {
                 context.fill(halfCircle, with: .color(.primary))
 
             case .light:
-                let center = CGPoint(x: 12 * scale, y: 12 * scale)
-                let r = 3.8 * scale
-                path.addEllipse(in: CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2))
-                // Rays
-                let rays: [(CGFloat, CGFloat, CGFloat, CGFloat)] = [
-                    (12, 3.5, 12, 5.7), (12, 18.3, 12, 20.5), (3.5, 12, 5.7, 12), (18.3, 12, 20.5, 12),
-                    (6, 6, 7.6, 7.6), (16.4, 16.4, 18, 18), (6, 18, 7.6, 16.4), (16.4, 7.6, 18, 6)
-                ]
-                for ray in rays {
-                    path.move(to: CGPoint(x: ray.0 * scale, y: ray.1 * scale))
-                    path.addLine(to: CGPoint(x: ray.2 * scale, y: ray.3 * scale))
-                }
-                context.stroke(path, with: .color(.primary), lineWidth: 1.7 * scale)
-
-            case .friday:
                 path.move(to: CGPoint(x: 12 * scale, y: 3 * scale))
                 path.addLine(to: CGPoint(x: 19.8 * scale, y: 7.5 * scale))
                 path.addLine(to: CGPoint(x: 19.8 * scale, y: 16.5 * scale))
@@ -305,7 +283,17 @@ public struct HTTThemeIconView: View {
                 innerCircle.addEllipse(in: CGRect(x: center.x - 3 * scale, y: center.y - 3 * scale, width: 6 * scale, height: 6 * scale))
                 context.fill(innerCircle, with: .color(.primary))
 
-            case .jarvis:
+                var rays = Path()
+                let rayCoords: [(CGFloat, CGFloat, CGFloat, CGFloat)] = [
+                    (12, 9, 12, 6.5), (12, 17.5, 12, 15), (9, 12, 6.5, 12), (17.5, 12, 15, 12)
+                ]
+                for ray in rayCoords {
+                    rays.move(to: CGPoint(x: ray.0 * scale, y: ray.1 * scale))
+                    rays.addLine(to: CGPoint(x: ray.2 * scale, y: ray.3 * scale))
+                }
+                context.stroke(rays, with: .color(.primary), lineWidth: 1.4 * scale)
+
+            case .night:
                 let center = CGPoint(x: 12 * scale, y: 12 * scale)
                 let r1 = 9 * scale
                 path.addEllipse(in: CGRect(x: center.x - r1, y: center.y - r1, width: r1 * 2, height: r1 * 2))
@@ -320,23 +308,6 @@ public struct HTTThemeIconView: View {
                 let r3 = 1.7 * scale
                 dot.addEllipse(in: CGRect(x: center.x - r3, y: center.y - r3, width: r3 * 2, height: r3 * 2))
                 context.fill(dot, with: .color(.primary))
-
-            case .ultron:
-                path.move(to: CGPoint(x: 6 * scale, y: 4 * scale))
-                path.addLine(to: CGPoint(x: 18 * scale, y: 4 * scale))
-                path.addLine(to: CGPoint(x: 20.5 * scale, y: 9 * scale))
-                path.addLine(to: CGPoint(x: 20.5 * scale, y: 15 * scale))
-                path.addLine(to: CGPoint(x: 16.5 * scale, y: 20 * scale))
-                path.addLine(to: CGPoint(x: 7.5 * scale, y: 20 * scale))
-                path.addLine(to: CGPoint(x: 3.5 * scale, y: 15 * scale))
-                path.addLine(to: CGPoint(x: 3.5 * scale, y: 9 * scale))
-                path.closeSubpath()
-                context.stroke(path, with: .color(.primary), lineWidth: 1.7 * scale)
-
-                var mouth = Path()
-                mouth.move(to: CGPoint(x: 9.5 * scale, y: 16.5 * scale))
-                mouth.addLine(to: CGPoint(x: 14.5 * scale, y: 16.5 * scale))
-                context.stroke(mouth, with: .color(.primary), lineWidth: 1.4 * scale)
             }
         }
         .frame(width: size, height: size)
@@ -365,8 +336,8 @@ public struct HTTThemeButton: View {
                     .font(.caption)
                     .lineLimit(1)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
+            .padding(.horizontal, 10)
+            .frame(height: 32)
             .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
         }
         .buttonStyle(.plain)
@@ -428,6 +399,17 @@ public struct HTTThemeButton: View {
                 }
             }
         }
-        .accessibilityLabel("병기스타일 테마: \(store.theme.displayName) (누르면 \(store.theme.next.displayName), 길게 누르면 목록)")
+        .accessibilityLabel(accessibilityText)
+    }
+
+    private var accessibilityText: String {
+        let currentDesc: String
+        if store.theme == .auto {
+            let activeName = HTTThemeCenter.shared.paletteID == .light ? "라이트" : "나이트"
+            currentDesc = "자동, 지금 \(activeName)"
+        } else {
+            currentDesc = store.theme.displayName
+        }
+        return "병기스타일 테마: \(currentDesc) (누르면 \(store.theme.next.displayName), 길게 누르면 목록)"
     }
 }

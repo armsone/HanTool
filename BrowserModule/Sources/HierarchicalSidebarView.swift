@@ -201,7 +201,9 @@ struct HierarchicalSidebarView: View {
                 .padding(.leading, SidebarMetrics.menuIconColumnCenter - headerButtonSize * 1.5)
                 .padding(.trailing, 8)
                 .frame(height: BrowserView.headerHeight)
-                Divider()
+                Rectangle()
+                    .fill(palette.borderColor)
+                    .frame(height: 1)
             }
             fullTreeBody
         }
@@ -502,7 +504,7 @@ struct HierarchicalSidebarView: View {
                         Text(dest.rawValue)
                             .font(.system(size: 13, weight: isDestSelected ? .semibold : .regular))
                             .foregroundColor(isDestSelected ? palette.accentColor : palette.textColor)
-                            .lineLimit(1)
+                            .fixedSize(horizontal: false, vertical: true)
                             .opacity(isCompact ? 0 : 1)
 
                         Spacer()
@@ -604,7 +606,7 @@ struct HierarchicalSidebarView: View {
                 Text(label)
                     .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
                     .foregroundColor(isSelected ? palette.accentColor : palette.textColor)
-                    .lineLimit(1)
+                    .fixedSize(horizontal: false, vertical: true)
                     .opacity(isCompact ? 0 : 1)
                 Spacer()
             }

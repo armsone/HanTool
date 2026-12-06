@@ -2805,6 +2805,7 @@ private struct AddressSlashPicker: View {
                 VStack(spacing: 0) {
                     ForEach(Array(choices.enumerated()), id: \.element.id) { index, choice in
                         HStack(spacing: 8) {
+                            iconView(for: choice.icon)
                             Text(choice.name)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
@@ -2842,5 +2843,43 @@ private struct AddressSlashPicker: View {
         .overlay(RoundedRectangle(cornerRadius: 6).stroke(palette.border2Color, lineWidth: 0.5))
         .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
         .onHover(perform: onHover)
+    }
+
+    @ViewBuilder
+    private func iconView(for icon: SlashChoiceIcon) -> some View {
+        switch icon {
+        case .site(let homeURL):
+            SiteFaviconView(homeURL: homeURL, size: 16)
+        case .app(let appPath, let bundleIdentifier):
+            if let nsImage = Self.resolvedAppIcon(appPath: appPath, bundleIdentifier: bundleIdentifier) {
+                Image(nsImage: nsImage)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
+                    .frame(width: 16, height: 16)
+                    .accessibilityHidden(true)
+            } else {
+                Image(systemName: "app")
+                    .foregroundStyle(.secondary)
+                    .frame(width: 16, height: 16)
+                    .accessibilityHidden(true)
+            }
+        case .symbol(let name):
+            Image(systemName: name)
+                .foregroundStyle(.secondary)
+                .frame(width: 16, height: 16)
+                .accessibilityHidden(true)
+        }
+    }
+
+    private static func resolvedAppIcon(appPath: String, bundleIdentifier: String) -> NSImage? {
+        if !appPath.isEmpty, FileManager.default.fileExists(atPath: appPath) {
+            return NSWorkspace.shared.icon(forFile: appPath)
+        }
+        if !bundleIdentifier.isEmpty,
+           let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier) {
+            return NSWorkspace.shared.icon(forFile: url.path)
+        }
+        return nil
     }
 }

@@ -179,7 +179,7 @@ final class HanaThemeSync: NSObject, HTTAccountThemeTransport, WKScriptMessageHa
             webView.load(URLRequest(url: HanaPanelHost.trustedURL))
         }
         guard !webView.isLoading, HanaPanelHost.isTrustedAlfredURL(webView.url) else { return .unavailable }
-        let arguments: [String: Any] = ["theme": theme?.rawValue ?? "", "expected": expected ?? ""]
+        let arguments: [String: Any] = ["theme": theme.map(Self.serverTheme(for:)) ?? "", "expected": expected ?? ""]
         let value: [String: Any]? = await withCheckedContinuation { continuation in
             var finished = false
             func finish(_ value: [String: Any]?) {
@@ -200,10 +200,25 @@ final class HanaThemeSync: NSObject, HTTAccountThemeTransport, WKScriptMessageHa
             guard let account = value["account"] as? String, !account.isEmpty,
                   let supported = value["supported"] as? Bool else { return .unavailable }
             return .signedIn(account: account, supportsTheme: supported,
-                             theme: HTTPaletteID(rawValue: value["theme"] as? String ?? ""))
+                             theme: Self.paletteID(fromServer: value["theme"] as? String))
         case "signedOut": return .signedOut
         case "changed": return .accountChanged
         default: return .unavailable
+        }
+    }
+
+    private static func serverTheme(for palette: HTTPaletteID) -> String {
+        switch palette {
+        case .light: return "light"
+        case .night: return "jarvis"
+        }
+    }
+
+    private static func paletteID(fromServer raw: String?) -> HTTPaletteID? {
+        switch raw?.trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "light", "friday", "medium": return .light
+        case "night", "jarvis", "dark", "ultron": return .night
+        default: return nil
         }
     }
 
@@ -229,10 +244,10 @@ final class HanaThemeSync: NSObject, HTTAccountThemeTransport, WKScriptMessageHa
         const root = document.documentElement;
         root.dataset.theme = theme;
         root.dataset.afAppearance = theme;
-        root.style.colorScheme = theme === 'jarvis' || theme === 'ultron' ? 'dark' : 'light';
+        root.style.colorScheme = theme === 'night' || theme === 'jarvis' || theme === 'ultron' || theme === 'dark' ? 'dark' : 'light';
         return true;
         """
-        webView.callAsyncJavaScript(script, arguments: ["theme": palette.rawValue], in: nil, in: .page, completionHandler: nil)
+        webView.callAsyncJavaScript(script, arguments: ["theme": Self.serverTheme(for: palette)], in: nil, in: .page, completionHandler: nil)
     }
 
     /// 계정 저장이 확인된 뒤 하나 웹 화면이 서버 값을 다시 읽도록 알린다.

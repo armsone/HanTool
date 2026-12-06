@@ -28,12 +28,6 @@ enum HanaAddressCommand {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
-        // Exact match for standalone "브리핑" (equivalent to "하나 브리핑")
-        let normalizedTrimmed = trimmed.precomposedStringWithCanonicalMapping
-        if normalizedTrimmed == "브리핑" {
-            return (question: "브리핑", fresh: false)
-        }
-
         // Find the first token (whitespace-delimited)
         let words = AddressText.words(trimmed)
         guard let firstWord = words.first else { return nil }

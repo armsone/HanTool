@@ -5,50 +5,46 @@ import HTTThemeCore
 
 // MARK: - 병기스타일 테마 (byungki-style-theme)
 
-/// The persisted choice. Fixed order; the last one cycles back to the first. `auto` is not a palette: it follows
-/// the system (light → `light`, dark → `jarvis`).
+/// The persisted choice. `auto` follows local time (06:00~18:00 -> `light`, else `night`).
 enum ThemeChoice: String, CaseIterable {
-    case auto, light, friday, jarvis, ultron
+    case auto, light, night
 
     var label: String {
         switch self {
         case .auto: return "자동"
         case .light: return "라이트"
-        case .friday: return "프라이데이"
-        case .jarvis: return "자비스"
-        case .ultron: return "울트론"
+        case .night: return "나이트"
         }
     }
 
-    var menuTitle: String { self == .auto ? "자동 (시스템 설정)" : label }
+    var menuTitle: String { self == .auto ? "자동 (시간)" : label }
 
     var next: ThemeChoice {
         switch self {
-        case .auto, .ultron: return .light
-        case .light: return .friday
-        case .friday: return .jarvis
-        case .jarvis: return .ultron
+        case .auto: return .light
+        case .light: return .night
+        case .night: return .light
         }
     }
 
-    func resolved(systemIsDark: Bool) -> Palette {
+    func resolved(systemIsDark: Bool = false) -> Palette {
         switch self {
-        case .auto: return systemIsDark ? .jarvis : .light
+        case .auto:
+            let hour = Calendar.current.component(.hour, from: Date())
+            return (hour >= 6 && hour < 18) ? .light : .night
         case .light: return .light
-        case .friday: return .friday
-        case .jarvis: return .jarvis
-        case .ultron: return .ultron
+        case .night: return .night
         }
     }
 
-    /// Stored value → choice. Legacy `medium`/`dark` migrate; anything else unknown is `auto`.
+    /// Stored value → choice. Legacy `friday`/`medium` → `light`, `jarvis`/`dark`/`ultron` → `night`; unknown → `auto`.
     static func fromStored(_ raw: String?) -> (choice: ThemeChoice, migrated: Bool) {
         guard let raw = raw else { return (.auto, false) }
         if let c = ThemeChoice(rawValue: raw) { return (c, false) }
         switch raw {
-        case "medium": return (.light, true)
-        case "dark": return (.jarvis, true)
-        default: return (.auto, true)   // includes the old "default" name of 자동
+        case "friday", "medium": return (.light, true)
+        case "jarvis", "dark", "ultron": return (.night, true)
+        default: return (.auto, true)
         }
     }
 }
@@ -71,9 +67,7 @@ struct Palette: Equatable {
 
     // 색 값은 HTTThemeCore의 공용 팔레트 하나에서만 온다.
     static let light = Palette(HTTPaletteTokens.light)
-    static let friday = Palette(HTTPaletteTokens.friday)
-    static let jarvis = Palette(HTTPaletteTokens.jarvis)
-    static let ultron = Palette(HTTPaletteTokens.ultron)
+    static let night = Palette(HTTPaletteTokens.night)
 }
 extension Palette {
     static func color(_ hex: UInt32) -> Color {
@@ -125,14 +119,16 @@ final class AppearanceStore: ObservableObject {
     static let defaultsKey = "byungkiTheme"
 
     @Published private(set) var choice: ThemeChoice = .auto
-    @Published private(set) var systemIsDark: Bool = false
     @Published private(set) var sharedPaletteID: HTTPaletteID = .light
+    /// System appearance for external third-party WKWebView only; never drives app theme.
+    @Published private(set) var systemIsDark: Bool = false
     private let center: HTTThemeCenter?
-    private var observation: NSKeyValueObservation?
     private var centerObservation: AnyCancellable?
+    private var standaloneObserver: AnyCancellable?
+    private var systemAppearanceObserver: AnyCancellable?
 
     var palette: Palette {
-        center == nil ? choice.resolved(systemIsDark: systemIsDark) : Palette(sharedPaletteID.tokens)
+        center == nil ? choice.resolved() : Palette(sharedPaletteID.tokens)
     }
 
     /// 로그인한 계정 상태 안내(메뉴 표시용). 격리 실행에서는 없다.
@@ -140,9 +136,6 @@ final class AppearanceStore: ObservableObject {
 
     init(persists: Bool = AppConfiguration.production().usesUserDefaults) {
         center = persists ? HTTThemeCenter.shared : nil
-        if let app = NSApp as NSApplication? {
-            systemIsDark = Self.isDark(app.effectiveAppearance)
-        }
         syncFromCenter()
         centerObservation = NotificationCenter.default.publisher(for: HTTThemeCenter.didChangeNotification)
             .sink { [weak self] _ in MainActor.assumeIsolated { self?.syncFromCenter() } }
@@ -156,20 +149,37 @@ final class AppearanceStore: ObservableObject {
         if sharedPaletteID != center.paletteID { sharedPaletteID = center.paletteID }
     }
 
-    /// Follows the system light/dark setting live (the app never sets NSApp.appearance, only window appearance).
+    /// Refreshes time-based auto palette on foreground/clock changes and tracks system appearance for external webviews.
     func startObservingSystem() {
-        center?.observeSystemAppearance()
-        guard observation == nil, let app = NSApp as NSApplication? else { return }
-        systemIsDark = Self.isDark(app.effectiveAppearance)
-        observation = app.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
-            Task { @MainActor [weak self] in self?.refreshSystem() }
+        center?.refreshAutoPalette()
+        refreshSystemIsDark()
+        if systemAppearanceObserver == nil {
+            systemAppearanceObserver = DistributedNotificationCenter.default()
+                .publisher(for: Notification.Name("AppleInterfaceThemeChangedNotification"))
+                .receive(on: RunLoop.main)
+                .sink { [weak self] _ in
+                    MainActor.assumeIsolated { self?.refreshSystemIsDark() }
+                }
         }
+        guard center == nil, standaloneObserver == nil else { return }
+        standaloneObserver = NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.refreshSystemIsDark()
+                    if self.choice == .auto { self.objectWillChange.send() }
+                }
+            }
     }
 
-    private func refreshSystem() {
-        guard let app = NSApp as NSApplication? else { return }
-        let dark = Self.isDark(app.effectiveAppearance)
-        if systemIsDark != dark { systemIsDark = dark }
+    private func refreshSystemIsDark() {
+        let isDark = Self.currentSystemIsDark()
+        if systemIsDark != isDark { systemIsDark = isDark }
+    }
+
+    private static func currentSystemIsDark() -> Bool {
+        let appearance = NSApp?.effectiveAppearance ?? NSAppearance.currentDrawing()
+        return appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
     }
 
     /// 사용자가 직접 고른 경우에만 호출한다(로그인 상태면 계정에 저장한다).
@@ -179,10 +189,6 @@ final class AppearanceStore: ObservableObject {
     }
 
     func cycle() { select(choice.next) }
-
-    static func isDark(_ appearance: NSAppearance) -> Bool {
-        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-    }
 }
 
 // MARK: - Applying the palette
@@ -544,7 +550,7 @@ enum ThemeGlyph {
             ctx.strokeEllipse(in: circle(3.8))
             lines([(12, 3.5, 12, 5.7), (12, 18.3, 12, 20.5), (3.5, 12, 5.7, 12), (18.3, 12, 20.5, 12),
                    (6, 6, 7.6, 7.6), (16.4, 16.4, 18, 18), (6, 18, 7.6, 16.4), (16.4, 7.6, 18, 6)])
-        case .jarvis:
+        case .night:
             // r=9, dasharray 15.4 3.45, rotate(-80): three arcs starting at -80°, clockwise on screen.
             ctx.saveGState()
             let start = -80 * CGFloat.pi / 180
@@ -555,18 +561,6 @@ enum ThemeGlyph {
             ctx.setLineWidth(1.4)
             ctx.strokeEllipse(in: circle(5))
             ctx.fillEllipse(in: circle(1.7))
-        case .friday:
-            polygon([(12, 3), (19.8, 7.5), (19.8, 16.5), (12, 21), (4.2, 16.5), (4.2, 7.5)])
-            ctx.strokePath()
-            ctx.fillEllipse(in: circle(3))
-            lines([(12, 9, 12, 6.5), (12, 17.5, 12, 15), (9, 12, 6.5, 12), (17.5, 12, 15, 12)], width: 1.4)
-        case .ultron:
-            polygon([(6, 4), (18, 4), (20.5, 9), (20.5, 15), (16.5, 20), (7.5, 20), (3.5, 15), (3.5, 9)])
-            ctx.strokePath()
-            polygon([(7.4, 10.4), (11, 11.7), (10.7, 13.1), (7.4, 12.2)])
-            polygon([(16.6, 10.4), (13, 11.7), (13.3, 13.1), (16.6, 12.2)])
-            ctx.fillPath()
-            lines([(9.5, 16.5, 14.5, 16.5)], width: 1.4)
         }
     }
 }

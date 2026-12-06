@@ -1,5 +1,6 @@
 import AppKit
 import HTTThemeCore
+import SwiftUI
 import Darwin
 import Foundation
 import Network
@@ -1587,6 +1588,10 @@ final class AppDelegate: NSObject, NSMenuDelegate {
     private var lastWakeRecoveryStartedAt: Date?
     private var isOffline = false
     private let diagnosticLog = DiagnosticLog.shared
+    private struct WeakInlineState {
+        weak var value: InlineUsagePanelState?
+    }
+    private var inlineStates: [WeakInlineState] = []
     private var appVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "development"
     }
@@ -1708,6 +1713,10 @@ final class AppDelegate: NSObject, NSMenuDelegate {
             Darwin.close(instanceLockFileDescriptor)
             instanceLockFileDescriptor = -1
         }
+        for observer in inlineStates {
+            observer.value?.model = nil
+        }
+        inlineStates.removeAll()
         diagnosticLog.flush()
     }
 
@@ -1799,6 +1808,10 @@ final class AppDelegate: NSObject, NSMenuDelegate {
             Darwin.close(instanceLockFileDescriptor)
             instanceLockFileDescriptor = -1
         }
+        for observer in inlineStates {
+            observer.value?.model = nil
+        }
+        inlineStates.removeAll()
         diagnosticLog.flush()
     }
 
@@ -3719,6 +3732,10 @@ final class AppDelegate: NSObject, NSMenuDelegate {
             loginInProgress: claudeLoginInProgress
         )
         let panelModel = makePanelModel()
+        inlineStates.removeAll { $0.value == nil }
+        for observer in inlineStates {
+            observer.value?.model = panelModel
+        }
         inlineStatusViews.removeAll { $0.value == nil }
         for observer in inlineStatusViews {
             observer.value?.apply(panelModel)
@@ -5660,6 +5677,14 @@ final class AppDelegate: NSObject, NSMenuDelegate {
         writePrivateLog("app \(message)")
     }
 
+    func attachInlineState(_ state: InlineUsagePanelState) {
+        inlineStates.removeAll { $0.value == nil }
+        if !inlineStates.contains(where: { $0.value === state }) {
+            inlineStates.append(WeakInlineState(value: state))
+        }
+        state.model = makePanelModel()
+    }
+
     func createInlineStatusView() -> NSView {
         inlineStatusViews.removeAll { $0.value == nil }
         let container = CCMBInlineStatusContainerView()
@@ -5670,7 +5695,6 @@ final class AppDelegate: NSObject, NSMenuDelegate {
     }
 }
 
-@MainActor
 final class CCMBInlineStatusContainerView: NSView, CCMBThemeRefreshing {
     private let splitPanelView = SplitUsagePanelView()
     private let unavailableLabel: NSTextField = {
@@ -5779,6 +5803,14 @@ public enum HTTCCMBRuntime {
 
     public static var isRunning: Bool {
         sharedController != nil
+    }
+
+    static func attachInlineState(_ state: InlineUsagePanelState) {
+        guard let controller = sharedController, !controller.isStopped else {
+            state.model = nil
+            return
+        }
+        controller.attachInlineState(state)
     }
 
     public static func makeInlineStatusView() -> NSView? {

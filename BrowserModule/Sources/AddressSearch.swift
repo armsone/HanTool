@@ -354,7 +354,7 @@ final class AddressSearchStore: ObservableObject {
         if a.split(separator: " ").first.map({ String($0) }) == AddressText.fold(AddressText.reservedDirections) {
             return "'\(AddressText.reservedDirections)'는 길찾기 전용입니다."
         }
-        let reserved = ["인공지능", "ai", "하나", "하나야", "하나씨", "하나 새창", "새대화", "새하나", "브리핑"]
+        let reserved = ["인공지능", "ai", "하나", "하나야", "하나씨", "하나 새창", "새대화", "새하나"]
         if reserved.contains(a) {
             return "'\(alias)'는 예약된 명령어입니다."
         }
@@ -790,10 +790,17 @@ final class AddressSearchStore: ObservableObject {
 // MARK: - Address command
 
 /// One row of the `/` list: choosing it only writes `name ` into the address field.
+enum SlashChoiceIcon: Equatable {
+    case site(homeURL: String)
+    case app(appPath: String, bundleIdentifier: String)
+    case symbol(String)
+}
+
 struct SlashChoice: Identifiable, Equatable {
     let id: String
     let name: String
     let hint: String
+    let icon: SlashChoiceIcon
     var insertion: String { name + " " }
 }
 
@@ -938,34 +945,31 @@ enum AddressCommandResolver {
         var out: [SlashChoice] = []
         // Group 1: Enabled services with search support (hint: "검색어")
         for s in store.services where s.enabled && s.supportsSearch && matches(s.allNames) {
-            out.append(SlashChoice(id: s.id, name: s.name, hint: "검색어"))
+            out.append(SlashChoice(id: s.id, name: s.name, hint: "검색어", icon: .site(homeURL: s.homeURL)))
         }
         // Group 2: Enabled site rows without search (hint: "홈 열기") followed by enabled 길찾기
         for s in store.services where s.enabled && !s.supportsSearch && matches(s.allNames) {
-            out.append(SlashChoice(id: s.id, name: s.name, hint: "홈 열기"))
+            out.append(SlashChoice(id: s.id, name: s.name, hint: "홈 열기", icon: .site(homeURL: s.homeURL)))
         }
         if store.directionsEnabled, matches([AddressText.reservedDirections]) {
-            out.append(SlashChoice(id: "directions", name: AddressText.reservedDirections, hint: "출발지, 도착지"))
+            out.append(SlashChoice(id: "directions", name: AddressText.reservedDirections, hint: "출발지, 도착지", icon: .symbol("map")))
         }
         // Group 3: Hana companion rows and generic AI
         if matches(["하나", "하나야", "하나씨"]) {
-            out.append(SlashChoice(id: "hana-chat", name: "하나", hint: "대화"))
+            out.append(SlashChoice(id: "hana-chat", name: "하나", hint: "대화", icon: .symbol("bubble.left.and.bubble.right")))
         }
         if matches(["하나 새창"]) {
-            out.append(SlashChoice(id: "hana-window", name: "하나 새창", hint: "별도 창"))
+            out.append(SlashChoice(id: "hana-window", name: "하나 새창", hint: "별도 창", icon: .symbol("macwindow.badge.plus")))
         }
         if matches(["새대화", "새하나"]) {
-            out.append(SlashChoice(id: "hana-fresh", name: "새대화", hint: "새 대화"))
-        }
-        if matches(["브리핑"]) {
-            out.append(SlashChoice(id: "hana-briefing", name: "브리핑", hint: "브리핑"))
+            out.append(SlashChoice(id: "hana-fresh", name: "새대화", hint: "새 대화", icon: .symbol("plus.bubble")))
         }
         if matches(["ai", "인공지능"]) {
-            out.append(SlashChoice(id: "ai-panel", name: "AI", hint: "AI 대화창 열기"))
+            out.append(SlashChoice(id: "ai-panel", name: "AI", hint: "AI 대화창 열기", icon: .symbol("sparkles")))
         }
         // Group 4: Registered app shortcuts
         for app in store.appShortcuts where matches([app.alias]) {
-            out.append(SlashChoice(id: "app-\(app.id)", name: app.alias, hint: "앱 실행"))
+            out.append(SlashChoice(id: "app-\(app.id)", name: app.alias, hint: "앱 실행", icon: .app(appPath: app.appPath, bundleIdentifier: app.bundleIdentifier)))
         }
         return out
     }
@@ -1446,6 +1450,7 @@ private extension AddressRouteFlow.Phase {
 /// The site's own favicon from the shared bookmark icon cache; a neutral globe until (or unless) there is one.
 struct SiteFaviconView: View {
     let homeURL: String
+    var size: CGFloat = 20
     @ObservedObject private var appearanceManager = BookmarkAppearanceManager.shared
 
     var body: some View {
@@ -1456,7 +1461,7 @@ struct SiteFaviconView: View {
                 Image(systemName: "globe").foregroundStyle(.secondary)
             }
         }
-        .frame(width: 20, height: 20)
+        .frame(width: size, height: size)
         .task(id: homeURL) { appearanceManager.loadIfNeeded(for: homeURL) }
         .accessibilityHidden(true)
     }
@@ -1712,7 +1717,7 @@ struct AddressSearchSettingsView: View {
             // 4. 입력 예시
             GroupBox("입력 예시") {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("AI · 인공지능 · 하나 · 새대화 · 하나 새창 · 브리핑")
+                    Text("AI · 인공지능 · 하나 · 새대화 · 하나 새창")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)

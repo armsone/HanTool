@@ -125,9 +125,10 @@ struct LoungeWorkspaceView: View {
             HStack(alignment: .lastTextBaseline, spacing: 12) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Image(systemName: "sofa")
-                        .font(LoungeType.serif(18).weight(.bold))
+                        .font(LoungeType.serif(20).weight(.bold))
+                        .offset(y: -1)
                         .accessibilityHidden(true)
-                    Text("한브라 라운지")
+                    Text("라운지")
                         .font(LoungeType.serif(22).weight(.bold))
                         .accessibilityAddTraits(.isHeader)
                 }
@@ -174,11 +175,10 @@ struct LoungeWorkspaceView: View {
             .padding(.horizontal, Self.sidePadding)
             .frame(height: 44)
             .background(palette.cardColor)
-            VStack(spacing: 2) {
-                Rectangle().fill(palette.textColor.opacity(0.75)).frame(height: 2)
-                Rectangle().fill(palette.textColor.opacity(0.4)).frame(height: 0.5)
-            }
-            .padding(.horizontal, Self.sidePadding)
+            Rectangle()
+                .fill(palette.borderColor)
+                .frame(height: 1)
+                .padding(.horizontal, Self.sidePadding)
         }
     }
 
@@ -440,7 +440,7 @@ private struct LoungeWeatherCard: View {
         let fresh = store.weatherMessage.isEmpty && now.timeIntervalSince(weather.checkedAt) < 3600
         return HStack(alignment: .top, spacing: 8) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(weather.place).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                Text(weather.place).font(.system(size: 12, weight: .semibold)).fixedSize(horizontal: false, vertical: true)
                 HStack(alignment: .center, spacing: 8) {
                     Text(LoungeWeather.emoji(weather.code, isDay: weather.isDay)).font(.system(size: 24)).accessibilityHidden(true)
                     Text(LoungeWeather.degrees(weather.temperature)).font(.system(size: 24, weight: .semibold)).monospacedDigit()
@@ -668,7 +668,7 @@ private struct LoungeCommunityColumn: View {
         let refs = list.map(\.ref)
         return VStack(alignment: .leading, spacing: 10) {
             LoungeSectionTitle(title: "즐겨찾기 공유", symbol: "bookmark")
-            recommendControls
+                .overlay(alignment: .bottomTrailing) { recommendControls }
             if store.recommendation != nil { recommendationComposer }
             shelf
             if list.isEmpty {
@@ -731,7 +731,7 @@ private struct LoungeCommunityColumn: View {
                 Text(current.title).font(LoungeType.serif(14).weight(.semibold))
                 Text(current.categoryID == nil ? (current.links.first?.url ?? "")
                      : "링크 \(current.links.count)개를 지금 순서 그대로 올립니다.\(current.skipped > 0 ? " 공개할 수 없는 \(current.skipped)개는 뺐습니다." : "")")
-                    .font(.caption).foregroundColor(palette.mutedColor).lineLimit(2)
+                    .font(.caption).foregroundColor(palette.mutedColor).fixedSize(horizontal: false, vertical: true)
                 if current.categoryID != nil {
                     Text("올린 뒤에도 이 분류의 이름·순서·사이트 변경과 이 Mac에서 직접 넣고 뺀 것이 라운지에 반영됩니다. 동기화로 들어온 항목은 ‘공개’를 눌러야 올라갑니다. ‘공유 해제’로 끝냅니다.")
                         .font(.caption).foregroundColor(palette.mutedColor).fixedSize(horizontal: false, vertical: true)
@@ -774,14 +774,14 @@ private struct LoungeCommunityColumn: View {
                         .font(.caption).foregroundColor(palette.mutedColor).fixedSize(horizontal: false, vertical: true)
                     ForEach(status.shared) { item in
                         HStack {
-                            Text(item.title).font(.caption).lineLimit(1)
+                            Text(item.title).font(.caption).fixedSize(horizontal: false, vertical: true)
                             Spacer()
                             Button("빼기") { store.removeFromShelf(bookmarkID: item.id) }.controlSize(.mini)
                         }
                     }
                     ForEach(status.waiting) { item in
                         HStack {
-                            Text("\(item.title) · 이 Mac에서 공개 확인 필요").font(.caption).foregroundColor(palette.mutedColor).lineLimit(1)
+                            Text("\(item.title) · 이 Mac에서 공개 확인 필요").font(.caption).foregroundColor(palette.mutedColor).fixedSize(horizontal: false, vertical: true)
                             Spacer()
                             Button("공개") { Task { await store.approve(status.binding, bookmarkID: item.id) } }.controlSize(.mini)
                         }
@@ -927,7 +927,7 @@ private struct LoungeCommunityColumn: View {
                 Text("내 분류 ‘\(status.categoryName ?? "삭제됨")’와 연결됨 · 바꾸면 반영됩니다.\(status.pending ? " (반영 대기)" : "")")
                 ForEach(status.waiting) { item in
                     HStack {
-                        Text("\(item.title) · 이 Mac에서 공개 확인 필요").lineLimit(1)
+                        Text("\(item.title) · 이 Mac에서 공개 확인 필요").fixedSize(horizontal: false, vertical: true)
                         Spacer()
                         Button("공개") { Task { await store.approve(status.binding, bookmarkID: item.id) } }.controlSize(.mini)
                     }
@@ -962,7 +962,7 @@ private struct LoungeCommunityColumn: View {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Image(systemName: "link").font(.caption2).foregroundColor(palette.mutedColor)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(link.title).font(.system(size: 12)).lineLimit(2).multilineTextAlignment(.leading)
+                    Text(link.title).font(.system(size: 12)).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
                     if link.title != link.host {
                         Text(link.host).font(.caption2).foregroundColor(palette.mutedColor)
                     }
@@ -1050,7 +1050,7 @@ private struct LoungeCommunityColumn: View {
                     .accessibilityLabel("출처 주소 빼기")
                 }
                 if !draft.wrappedValue.linkTitle.isEmpty {
-                    Text(draft.wrappedValue.linkTitle).font(.caption).foregroundColor(palette.mutedColor).lineLimit(1)
+                    Text(draft.wrappedValue.linkTitle).font(.caption).foregroundColor(palette.mutedColor).fixedSize(horizontal: false, vertical: true)
                 }
             }
             // 칸이 좁으면 붙이기 단추를 아이콘만 보인다(이름은 도움말·접근성에 남는다).
@@ -1198,7 +1198,7 @@ private struct LoungeCommunityColumn: View {
         Text(thread.authorName)
             .font(.system(size: 12.5, weight: .semibold))
             .foregroundColor(thread.mine ? palette.accentColor : palette.textColor)
-            .lineLimit(1)
+            .fixedSize(horizontal: false, vertical: true)
         if thread.kind == .question {
             Label("질문", systemImage: "questionmark.circle.fill")
                 .labelStyle(LoungeInlineLabelStyle())
@@ -1635,15 +1635,16 @@ private struct LoungePpabangPlayerCard: View {
                     Text(controller.currentFeedLabel.flatMap { $0.isEmpty ? nil : $0 } ?? "카테고리")
                         .font(.caption)
                         .foregroundColor(palette.textColor)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 0)
                     Image(systemName: "chevron.down")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundColor(palette.mutedColor)
                 }
                 .padding(.horizontal, 8)
-                .frame(maxWidth: .infinity, minHeight: Self.controlHeight, maxHeight: Self.controlHeight)
+                .padding(.vertical, 4)
+                .frame(maxWidth: .infinity, minHeight: Self.controlHeight)
                 .background(RoundedRectangle(cornerRadius: Self.controlCornerRadius).fill(palette.surfaceColor))
                 .overlay(RoundedRectangle(cornerRadius: Self.controlCornerRadius).strokeBorder(palette.borderColor, lineWidth: 1))
                 .contentShape(RoundedRectangle(cornerRadius: Self.controlCornerRadius))
@@ -1658,7 +1659,7 @@ private struct LoungePpabangPlayerCard: View {
                         }
                     )
                 }
-                .frame(maxWidth: .infinity, minHeight: Self.controlHeight, maxHeight: Self.controlHeight)
+                .frame(maxWidth: .infinity, minHeight: Self.controlHeight)
             }
             .frame(maxWidth: .infinity)
         }

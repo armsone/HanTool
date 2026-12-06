@@ -23,19 +23,21 @@ public struct HTTHomeView: View {
 
     public var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: 24) {
                 glanceHeroBanner
-                Button {
-                    settingsStore.section = .cleanUSB
-                } label: {
-                    Label("USB 정리·추출", systemImage: "externaldrive")
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.vertical, 8)
-                }
-                .buttonStyle(.bordered)
 
-                serviceStatusGrid
-                quickAccessSection
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .top, spacing: 24) {
+                        quickAccessSection
+                            .frame(minWidth: 280, maxWidth: 360, alignment: .leading)
+                        serviceStatusGrid
+                            .frame(minWidth: 520, maxWidth: .infinity, alignment: .leading)
+                    }
+                    VStack(alignment: .leading, spacing: 24) {
+                        quickAccessSection
+                        serviceStatusGrid
+                    }
+                }
             }
             .padding(24)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -82,7 +84,7 @@ public struct HTTHomeView: View {
 
                     Spacer()
 
-                    Button("권한 설정 열기…") {
+                    Button("권한 설정 열기") {
                         inputState.requestAccessibilityAndRetry()
                     }
                     .buttonStyle(.borderedProminent)
@@ -147,9 +149,7 @@ public struct HTTHomeView: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("필요한 기능을 선택하세요")
                             .font(.headline)
-                        Text("모든 기능이 이 창 하나에서 열립니다. 왼쪽 사이드바나 아래 카드에서 상태를 확인하고 바로 실행하세요.")
-                            .font(.callout)
-                            .foregroundStyle(palette.text2)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer()
                 }
@@ -302,7 +302,7 @@ public struct HTTHomeView: View {
                         Button {
                             inputState.requestAccessibilityAndRetry()
                         } label: {
-                            Label("손쉬운 사용 권한 열기…", systemImage: "exclamationmark.triangle")
+                            Label("손쉬운 사용 권한 열기", systemImage: "exclamationmark.triangle")
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
@@ -391,30 +391,41 @@ public struct HTTHomeView: View {
     // MARK: - 빠른 바로가기 (Quick Access)
 
     private var quickAccessSection: some View {
-        HStack(spacing: 14) {
+        VStack(spacing: 10) {
             Button {
-                settingsStore.section = .help
+                settingsStore.section = .cleanUSB
             } label: {
-                HStack {
-                    HTTIconView(id: "help", size: 18)
-                    Text("사용 방법")
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 8)
+                Label("USB 정리·추출", systemImage: "externaldrive")
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
             }
             .buttonStyle(.bordered)
 
-            Button {
-                settingsStore.section = .general
-            } label: {
-                HStack {
-                    HTTIconView(id: "settings", size: 18)
-                    Text("앱 설정 (한툴 정보·테마·Dock·시작)")
+            HStack(spacing: 14) {
+                Button {
+                    settingsStore.section = .help
+                } label: {
+                    HStack {
+                        HTTIconView(id: "help", size: 18)
+                        Text("사용 방법")
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 8)
+                .buttonStyle(.bordered)
+
+                Button {
+                    settingsStore.section = .general
+                } label: {
+                    HStack {
+                        HTTIconView(id: "settings", size: 18)
+                        Text("앱 설정 (한툴 정보·테마·Dock·시작)")
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                }
+                .buttonStyle(.bordered)
             }
-            .buttonStyle(.bordered)
         }
     }
 

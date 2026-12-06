@@ -20,7 +20,7 @@ enum CCMBDashPalette {
     static let geminiMain = UsageBrandColors.geminiMainAccount
     static let geminiSecond = UsageBrandColors.geminiSecondAccount
     static let geminiThird = UsageBrandColors.geminiThirdAccount
-    static let cardRadius: CGFloat = 16.0
+    static let cardRadius: CGFloat = 8.0
 }
 /// Thin horizontal remaining fill bar (height 7pt, rounded capsule).
 @MainActor

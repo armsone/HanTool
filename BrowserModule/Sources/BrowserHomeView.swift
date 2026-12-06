@@ -229,8 +229,8 @@ struct BrowserHomeView: View {
                         .frame(height: 0)
                         .id(Self.bottomAnchorID)
                 }
-                .padding(.horizontal, 28)
-                .padding(.vertical, 32)
+                .padding(.horizontal, 24)
+                .padding(.vertical, 24)
                 .frame(maxWidth: 1040)
                 .frame(maxWidth: .infinity)
             }
@@ -395,7 +395,7 @@ struct BrowserHomeView: View {
             Text(item.title)
                 .font(.caption.bold())
                 .foregroundColor(palette.textColor)
-                .lineLimit(1)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -420,7 +420,7 @@ struct BrowserHomeView: View {
             Text(name)
                 .font(.caption.bold())
                 .foregroundColor(palette.textColor)
-                .lineLimit(1)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -608,7 +608,7 @@ struct BrowserHomeView: View {
                     Text("라운지 공유 · 넣은 항목이 회원에게 보입니다")
                         .font(.caption2)
                         .foregroundColor(palette.accentColor)
-                        .lineLimit(1)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 Spacer()
@@ -662,7 +662,7 @@ struct BrowserHomeView: View {
                         }
                         if let lounge = appModel.lounge, let categoryID, lounge.shelf.binding(categoryID: categoryID) == nil {
                             Divider()
-                            Button("라운지에 모음 올리기…") { lounge.recommendCategory(categoryID: categoryID) }
+                            Button("라운지에 모음 올리기") { lounge.recommendCategory(categoryID: categoryID) }
                                 .disabled(items.isEmpty)
                         }
                         if let onDelete = onDelete {
@@ -670,12 +670,16 @@ struct BrowserHomeView: View {
                             Button("카테고리 삭제", role: .destructive, action: onDelete)
                         }
                     } label: {
-                        Image(systemName: "ellipsis")
+                        Image(systemName: "slider.horizontal.3")
                             .font(.caption)
                             .foregroundColor(palette.mutedColor)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
                     }
                     .menuStyle(.borderlessButton)
                     .fixedSize(horizontal: true, vertical: false)
+                    .help("\(title) 모음 메뉴")
+                    .accessibilityLabel("\(title) 모음 메뉴")
                 }
             }
             .padding(.horizontal, 4)
@@ -818,10 +822,10 @@ struct BrowserHomeView: View {
                 Text(startPageSummary)
                     .font(.caption2)
                     .foregroundColor(palette.mutedColor)
-                    .lineLimit(1)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Spacer()
-            Button("시작 페이지 설정...") {
+            Button("시작 페이지 설정") {
                 showingSettingsSheet = true
             }
             .buttonStyle(.bordered)
@@ -1015,11 +1019,13 @@ struct BookmarkTileView: View {
                             .font(.caption.bold())
                             .foregroundColor(palette.textColor)
                             .lineLimit(1)
+                            .truncationMode(.tail)
 
                         Text(item.host)
                             .font(.caption2)
                             .foregroundColor(palette.mutedColor)
                             .lineLimit(1)
+                            .truncationMode(.tail)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -1068,10 +1074,10 @@ struct BookmarkTileView: View {
                     Divider()
                     Button("삭제", role: .destructive, action: onDelete)
                 } label: {
-                    Image(systemName: "ellipsis")
+                    Image(systemName: "slider.horizontal.3")
                         .font(.caption)
                         .foregroundColor(palette.mutedColor)
-                        .frame(width: 20, height: 22)
+                        .frame(width: 24, height: 24)
                         .contentShape(Rectangle())
                 }
                 .menuStyle(.borderlessButton)

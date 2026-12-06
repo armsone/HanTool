@@ -213,7 +213,6 @@ public struct SettingsView: View {
                     sidebarRow(.macManagementSettings)
                     sidebarRow(.cleanUSB)
                     sidebarRow(.serverStatus)
-                    sidebarRow(.serverStatusSettings)
                     sidebarRow(.clipboardHistory)
                 }
                 Section("지원 및 설정") {
@@ -222,7 +221,9 @@ public struct SettingsView: View {
             }
             .listStyle(.sidebar)
 
-            Divider()
+            Rectangle()
+                .fill(palette.border)
+                .frame(height: 1)
 
             HStack {
                 HTTThemeButton()
@@ -349,39 +350,9 @@ public struct SettingsView: View {
             CleanUSBPane()
                 .environmentObject(store.cleanUSBState)
         case .serverStatus:
-            CCMBStatusView(onOpenSettings: { store.section = .serverStatusSettings })
+            CCMBStatusView(initiallyExpandedOptions: false)
         case .serverStatusSettings:
-            VStack(spacing: 0) {
-                HStack(spacing: 8) {
-                    Button {
-                        store.section = .serverStatus
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "chevron.backward")
-                            Text("서버 현황")
-                        }
-                        .font(.caption)
-                        .padding(.horizontal, 8)
-                        .frame(height: 24)
-                        .background(Capsule().fill(palette.card))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("서버 현황으로 돌아가기")
-
-                    Text("서버 현황 설정")
-                        .font(.subheadline.bold())
-                        .foregroundColor(palette.text)
-
-                    Spacer()
-                }
-                .padding(.horizontal, 16)
-                .frame(height: 44)
-                .background(palette.card)
-
-                Divider()
-
-                CCMBSettingsView()
-            }
+            CCMBStatusView(initiallyExpandedOptions: true)
         case .clipboardHistory:
             ClipboardHistoryBrowserPane()
         case .help:

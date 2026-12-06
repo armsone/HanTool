@@ -1,18 +1,16 @@
 import AppKit
 import SwiftUI
 
-/// 놀이터 계정·하나·웹·HanTool이 함께 쓰는 네 가지 테마 ID. 서버 `/api/ui-preferences`의 `theme` 값과 같다.
+/// 병기스타일 테마 팔레트 ID (`light`, `night`).
 public enum HTTPaletteID: String, CaseIterable, Sendable {
-    case light, friday, jarvis, ultron
+    case light, night
 
-    public var isDark: Bool { self == .jarvis || self == .ultron }
+    public var isDark: Bool { self == .night }
 
     public var tokens: HTTPaletteTokens {
         switch self {
         case .light: return .light
-        case .friday: return .friday
-        case .jarvis: return .jarvis
-        case .ultron: return .ultron
+        case .night: return .night
         }
     }
 }
@@ -36,28 +34,17 @@ public struct HTTPaletteTokens: Equatable, Sendable {
 
     public static let light = HTTPaletteTokens(
         id: .light,
-        paper: 0xf5f4f0, card: 0xfbfaf7, surface: 0xffffff, surface2: 0xecebe4,
-        ink: 0x1f211c, ink2: 0x4a4c44, muted: 0x666860,
-        line: 0xe2dfd5, line2: 0xd0cdc0,
-        olive: 0x5c6b3c, oliveDeep: 0x46532c, oliveSoft: 0xe8ebdb, onAccent: 0xffffff,
-        orange: 0x9c5415, orangeSoft: 0xf7e9d8, warnInk: 0x6d3c10, warnLine: 0xe6c49c,
-        red: 0x9c3b2a, redSoft: 0xf6e3de,
-        codeBg: 0xf0eee7, approvalBg: 0xfffaf3, ringTrack: 0xc4bdad,
+        paper: 0xf7efe3, card: 0xfffaf1, surface: 0xfffdf8, surface2: 0xf0e2cc,
+        ink: 0x2a1f16, ink2: 0x55422f, muted: 0x725b45,
+        line: 0xe8d8c0, line2: 0xd3bb98,
+        olive: 0x9a4a12, oliveDeep: 0x743508, oliveSoft: 0xf6dfc0, onAccent: 0xffffff,
+        orange: 0x8a5a00, orangeSoft: 0xf8e6b8, warnInk: 0x6d3c10, warnLine: 0xe6c49c,
+        red: 0xa3204a, redSoft: 0xf8dce4,
+        codeBg: 0xf0e2cc, approvalBg: 0xfffaf1, ringTrack: 0xd3bb98,
         barEdgeAlpha: 0.35)
 
-    public static let friday = HTTPaletteTokens(
-        id: .friday,
-        paper: 0xd9d3c7, card: 0xe6e1d6, surface: 0xece8df, surface2: 0xcfc8ba,
-        ink: 0x1f211c, ink2: 0x3a3a34, muted: 0x4f4d46,
-        line: 0xbdb6a7, line2: 0xa9a292,
-        olive: 0x46532c, oliveDeep: 0x38431f, oliveSoft: 0xcdd0b8, onAccent: 0xffffff,
-        orange: 0x7d420f, orangeSoft: 0xe3cfae, warnInk: 0x6d3c10, warnLine: 0xb8975f,
-        red: 0x8a2f1f, redSoft: 0xe6cfc6,
-        codeBg: 0xcdc6b8, approvalBg: 0xe6dcc6, ringTrack: 0x8f8878,
-        barEdgeAlpha: 0.35)
-
-    public static let jarvis = HTTPaletteTokens(
-        id: .jarvis,
+    public static let night = HTTPaletteTokens(
+        id: .night,
         paper: 0x0c1420, card: 0x121c2b, surface: 0x162337, surface2: 0x1c2d44,
         ink: 0xe3edf7, ink2: 0xb3c4d6, muted: 0x8da2b8,
         line: 0x20324a, line2: 0x2d4663,
@@ -65,17 +52,6 @@ public struct HTTPaletteTokens: Equatable, Sendable {
         orange: 0xf0b45c, orangeSoft: 0x3a2d16, warnInk: 0xf4cf94, warnLine: 0x6b5127,
         red: 0xf28b82, redSoft: 0x3d2126,
         codeBg: 0x0f1a29, approvalBg: 0x1d2a3b, ringTrack: 0x3a5778,
-        barEdgeAlpha: 0)
-
-    public static let ultron = HTTPaletteTokens(
-        id: .ultron,
-        paper: 0x121316, card: 0x1a1c20, surface: 0x202328, surface2: 0x272a30,
-        ink: 0xe6e7ea, ink2: 0xb8bbc2, muted: 0x8e929b,
-        line: 0x2b2e34, line2: 0x3b3f47,
-        olive: 0xf2566a, oliveDeep: 0xff8a95, oliveSoft: 0x3a1a20, onAccent: 0x1a0508,
-        orange: 0xe8a24f, orangeSoft: 0x36291a, warnInk: 0xf2c27f, warnLine: 0x6b5127,
-        red: 0xff9a9a, redSoft: 0x3e1f22,
-        codeBg: 0x16181b, approvalBg: 0x241d1f, ringTrack: 0x4a4f59,
         barEdgeAlpha: 0)
 }
 
@@ -108,8 +84,8 @@ public extension Color {
 }
 
 public extension HTTPaletteTokens {
-    /// 정상·성공 표시. CSS에 없는 값이라 공급자 초록 계열을 밝기에 맞춰 쓴다(강조색이 빨강인 테마에서도 구분된다).
-    var success: UInt32 { isDark ? 0x6fd3b4 : (id == .friday ? 0x1e5c3c : 0x27754c) }
+    /// 정상·성공 표시. CSS에 없는 값이라 공급자 초록 계열을 밝기에 맞춰 쓴다.
+    var success: UInt32 { isDark ? 0x6fd3b4 : 0x27754c }
 }
 
 /// SwiftUI 화면이 쓰는 색 이름.

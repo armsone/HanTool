@@ -123,14 +123,47 @@
   <link rel="stylesheet" href="/styles.css">
   <link rel="stylesheet" href="/reader.css">
   <style>
-    :root {
-      --reader-bg: var(--paper, #ffffff);
-      --reader-text: var(--ink, #1a1a1a);
-      --reader-card: var(--card, #ffffff);
-      --reader-line: var(--line, #e2e8f0);
-      --reader-warn-text: var(--warn-ink, #92400e);
-      --reader-warn-line: var(--warn-line, #fef3c7);
-      --reader-warn-bg: var(--approval-bg, #fffbeb);
+    html:root,
+    html:root[data-theme="light"],
+    html:root[data-theme="friday"] {
+      --paper: #f7efe3;
+      --card: #fffaf1;
+      --surface: #fffdf8;
+      --surface-2: #f0e2cc;
+      --ink: #2a1f16;
+      --ink-2: #55422f;
+      --muted: #725b45;
+      --line: #e8d8c0;
+      --line-2: #d3bb98;
+      --olive: #9a4a12;
+      --olive-deep: #743508;
+      --olive-soft: #f6dfc0;
+      --on-accent: #ffffff;
+      --reader-bg: var(--paper, #f7efe3);
+      --reader-text: var(--ink, #2a1f16);
+      --reader-card: var(--card, #fffaf1);
+      --reader-line: var(--line, #e8d8c0);
+      --reader-warn-text: var(--warn-ink, #6d3c10);
+      --reader-warn-line: var(--warn-line, #e6c49c);
+      --reader-warn-bg: var(--approval-bg, #fffaf1);
+    }
+
+    html:root[data-theme="jarvis"],
+    html:root[data-theme="night"],
+    html:root[data-theme="ultron"] {
+      --paper: #0c1420;
+      --card: #121c2b;
+      --surface: #162337;
+      --surface-2: #1c2d44;
+      --ink: #e3edf7;
+      --ink-2: #b3c4d6;
+      --muted: #8da2b8;
+      --line: #20324a;
+      --line-2: #2d4663;
+      --olive: #4cc2e6;
+      --olive-deep: #8fdcf3;
+      --olive-soft: #12324a;
+      --on-accent: #04202b;
     }
 
     html, body {
@@ -234,9 +267,9 @@
     .reader-row-main.app-adapted > .row-title {
       grid-area: title;
       min-width: 0;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
+      white-space: normal;
+      overflow-wrap: anywhere;
+      word-break: keep-all;
       display: flex;
       align-items: center;
       gap: 6px;
@@ -244,17 +277,19 @@
 
     .reader-row-main.app-adapted > .row-title > .row-title-link {
       min-width: 0;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
+      white-space: normal;
+      overflow-wrap: anywhere;
+      word-break: keep-all;
       display: inline-block;
     }
 
     .reader-row-main.app-adapted > .row-title > .row-title-link > .row-title-text {
       display: inline !important;
-      white-space: nowrap !important;
-      overflow: hidden !important;
-      text-overflow: ellipsis !important;
+      white-space: normal !important;
+      overflow: visible !important;
+      text-overflow: clip !important;
+      overflow-wrap: anywhere !important;
+      word-break: keep-all !important;
       -webkit-line-clamp: unset !important;
       -webkit-box-orient: unset !important;
     }

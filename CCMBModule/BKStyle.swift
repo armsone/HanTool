@@ -2,27 +2,20 @@ import AppKit
 import HTTThemeCore
 
 /// Selectable visual theme for the usage panel based on Byungki-style themes.
-/// Requested themes and order: light, friday, jarvis, ultron.
+/// Requested themes and order: light, night.
 enum UsagePanelTheme: String, CaseIterable {
     case light = "light"
-    case friday = "friday"
-    case jarvis = "jarvis"
-    case ultron = "ultron"
+    case night = "night"
 
     var displayName: String {
         switch self {
         case .light: return "라이트"
-        case .friday: return "프라이데이"
-        case .jarvis: return "자비스"
-        case .ultron: return "울트론"
+        case .night: return "나이트"
         }
     }
 
     var isDark: Bool {
-        switch self {
-        case .light, .friday: return false
-        case .jarvis, .ultron: return true
-        }
+        self == .night
     }
 
     var paletteID: HTTPaletteID { HTTPaletteID(rawValue: rawValue) ?? .light }
@@ -30,12 +23,7 @@ enum UsagePanelTheme: String, CaseIterable {
     init(_ id: HTTPaletteID) { self = UsagePanelTheme(rawValue: id.rawValue) ?? .light }
 
     var nextTheme: UsagePanelTheme {
-        switch self {
-        case .light: return .friday
-        case .friday: return .jarvis
-        case .jarvis: return .ultron
-        case .ultron: return .light
-        }
+        self == .light ? .night : .light
     }
 
     var palette: BKThemePalette { BKThemePalette(paletteID.tokens) }
@@ -89,20 +77,10 @@ enum UsagePanelThemeStore {
             return .light
         }
         switch raw {
-        case "light", "라이트", "밝은":
+        case "light", "라이트", "밝은", "friday", "프라이데이", "classic", "daytime", "기본", "casual", "medium", "중간":
             return .light
-        case "friday", "프라이데이":
-            return .friday
-        case "jarvis", "자비스":
-            return .jarvis
-        case "ultron", "울트론":
-            return .ultron
-        case "classic", "daytime", "기본":
-            return .light
-        case "bk", "bk style", "night", "dark", "어두운", "중간", "medium":
-            return .jarvis
-        case "casual":
-            return .friday
+        case "night", "나이트", "jarvis", "자비스", "ultron", "울트론", "bk", "bk style", "dark", "어두운":
+            return .night
         default:
             return .light
         }
@@ -324,7 +302,7 @@ enum CCMBColors {
     /// 밝은 바탕에서는 공급자 색을 먹색 쪽으로 눌러 글자·선이 읽히게 하되 색상 차이는 유지한다.
     static func series(_ color: NSColor) -> NSColor {
         guard !tokens.isDark else { return color }
-        return color.blended(withFraction: tokens.id == .friday ? 0.45 : 0.28, of: ink) ?? color
+        return color.blended(withFraction: 0.45, of: ink) ?? color
     }
 
     /// 밝은 테마의 막대 가장자리(--bar-edge).

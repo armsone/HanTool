@@ -149,16 +149,17 @@ final class LoungeReaderHost: NSObject, ObservableObject {
     // MARK: - 테마
 
     func apply(theme id: String) {
-        guard ["light", "friday", "jarvis", "ultron"].contains(id), id != theme else { return }
-        theme = id
+        let mapped = id == "night" ? "jarvis" : id
+        guard ["light", "friday", "jarvis", "ultron"].contains(mapped), mapped != theme else { return }
+        theme = mapped
         guard account != nil else { return }
         installScripts()
-        webView.evaluateJavaScript(Self.themeScript(id), completionHandler: nil)
+        webView.evaluateJavaScript(Self.themeScript(mapped), completionHandler: nil)
     }
 
     private static func themeScript(_ id: String) -> String {
         "document.documentElement.dataset.theme = '\(id)';"
-            + "document.documentElement.style.colorScheme = '\(id == "jarvis" || id == "ultron" ? "dark" : "light")';"
+            + "document.documentElement.style.colorScheme = '\(id == "jarvis" || id == "ultron" || id == "night" ? "dark" : "light")';"
     }
 
     private func installScripts() {
@@ -238,7 +239,7 @@ final class LoungeReaderHost: NSObject, ObservableObject {
               if (!node) continue;
               node.style.setProperty('height', 'auto', 'important');
               node.style.setProperty('max-height', 'none', 'important');
-              node.style.setProperty('overflow', 'visible', 'important');
+              node.style.setProperty('overflow', node === list ? 'clip' : 'visible', 'important');
               node.style.setProperty('flex', '0 0 auto', 'important');
             }
             if (list) {
@@ -418,7 +419,9 @@ final class LoungeReaderHost: NSObject, ObservableObject {
                 + '#readerList>*{box-sizing:border-box!important;width:100%!important;margin-left:0!important;margin-right:0!important}'
                 // 원본 목록의 높이 제한·내부 스크롤을 풀어 목록 전체 높이가 라운지 페이지에 포함되게 한다.
                 + '#readerContainer,#readerMainView,#readerList{height:auto !important;max-height:none !important;'
-                + 'overflow:visible !important;flex:0 0 auto !important}'
+                + 'flex:0 0 auto !important}'
+                + '#readerContainer,#readerMainView{overflow:visible !important}'
+                + '#readerList{overflow:clip !important}'
                 + 'html,body{scrollbar-width:none !important}'
                 + 'html::-webkit-scrollbar,body::-webkit-scrollbar{display:none !important;width:0 !important;height:0 !important}'
                 // 원본 문서가 바꿔 둔 글꼴을 공개 모아보기의 글꼴로.

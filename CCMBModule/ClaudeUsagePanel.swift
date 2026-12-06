@@ -1,6 +1,7 @@
 import AppKit
 import HTTThemeCore
 import Foundation
+import SwiftUI
 
 /// Reads Claude Code's non-secret cached account metadata only. The OAuth
 /// credential file and Keychain token are intentionally outside this path.
@@ -4408,5 +4409,563 @@ enum ClaudeOAuthUsageClient {
         // usage observation. Treat it as a decode failure so it cannot close
         // an open 429 circuit or make an older value look freshly verified.
         return snapshot.hasRateLimitUsage ? snapshot : nil
+    }
+}
+
+// MARK: - Inline Responsive SwiftUI Renderer
+
+@MainActor
+final class InlineUsagePanelState: ObservableObject {
+    @Published var model: UsagePanelModel?
+}
+
+public struct HTTCCMBInlineDashboard: View {
+    @StateObject private var state = InlineUsagePanelState()
+    private let width: CGFloat
+
+    public init(width: CGFloat) {
+        self.width = width
+    }
+
+    public var body: some View {
+        InlineUsagePanelView(state: state, availableWidth: width)
+            .onAppear {
+                HTTCCMBRuntime.attachInlineState(state)
+            }
+    }
+}
+
+struct InlineUsagePanelView: View {
+    @ObservedObject var state: InlineUsagePanelState
+    let availableWidth: CGFloat
+
+    private var columnCount: Int {
+        if availableWidth >= 1300 { return 3 }
+        if availableWidth >= 980 { return 2 }
+        return 1
+    }
+
+    var body: some View {
+        let gap: CGFloat = 12
+        let cardWidth = max(240, (availableWidth - gap * CGFloat(max(0, columnCount - 1))) / CGFloat(columnCount))
+        Group {
+            if let model = state.model {
+                let columns = visibleColumns(from: model)
+                let rows = chunked(columns, size: columnCount)
+                VStack(alignment: .leading, spacing: gap) {
+                    ForEach(Array(rows.enumerated()), id: \.offset) { _, rowColumns in
+                        HStack(alignment: .top, spacing: gap) {
+                            ForEach(Array(rowColumns.enumerated()), id: \.offset) { _, column in
+                                InlineServiceCard(column: column)
+                                    .frame(width: cardWidth, alignment: .topLeading)
+                            }
+                            if rowColumns.count < columnCount {
+                                ForEach(0..<(columnCount - rowColumns.count), id: \.self) { _ in
+                                    Spacer(minLength: 0)
+                                        .frame(width: cardWidth)
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                Text("아직 확인되지 않음/갱신 중")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.httMuted)
+                    .frame(maxWidth: .infinity, minHeight: 80, alignment: .center)
+            }
+        }
+        .frame(width: availableWidth, alignment: .topLeading)
+    }
+
+    private func chunked<T>(_ items: [T], size: Int) -> [[T]] {
+        guard size > 0, !items.isEmpty else { return [] }
+        return stride(from: 0, to: items.count, by: size).map {
+            Array(items[$0..<min($0 + size, items.count)])
+        }
+    }
+
+    private func visibleColumns(from model: UsagePanelModel) -> [UsagePanelColumn] {
+        [model.codex, model.claude, model.gemini]
+    }
+}
+
+private struct InlineServiceCard: View {
+    let column: UsagePanelColumn
+    @State private var isDetailsExpanded = false
+
+    private var allQuotas: [UsagePanelQuota] {
+        var items: [UsagePanelQuota] = []
+        if let q = column.quota { items.append(q) }
+        if let q = column.secondaryQuota {
+            let isDuplicateCodexWeekly = column.title.contains("Codex")
+                && column.quota?.displayStyle == .ring
+                && q.displayStyle == .ring
+                && column.quota?.caption == q.caption
+                && q.caption.contains("주간")
+            if !isDuplicateCodexWeekly {
+                items.append(q)
+            }
+        }
+        if let q = column.tertiaryQuota { items.append(q) }
+        if let q = column.quaternaryQuota { items.append(q) }
+        items.append(contentsOf: column.supplementalQuotas)
+        return items
+    }
+
+    private var isNasGemini: Bool {
+        column.allRows.contains(where: { $0.label.contains("본 세션 초기화") })
+    }
+
+    private func resetValue(_ keys: [String]) -> String? {
+        let value = column.allRows.first(where: { row in keys.contains(where: { row.label.contains($0) }) })?.value
+        guard let value, !value.isEmpty else { return nil }
+        return value
+    }
+
+    private var nasGeminiGroups: [UsagePanelQuotaGroup] {
+        var groups: [UsagePanelQuotaGroup] = [
+            UsagePanelQuotaGroup(
+                title: "본계정",
+                quotas: [column.quota, column.secondaryQuota].compactMap { $0 },
+                detailLines: [resetValue(["본 세션 초기화"]) ?? "", resetValue(["본 주간 초기화"]) ?? ""]
+            ),
+            UsagePanelQuotaGroup(
+                title: "제2계정",
+                quotas: [column.tertiaryQuota, column.quaternaryQuota].compactMap { $0 },
+                detailLines: [resetValue(["부 세션 초기화"]) ?? "", resetValue(["부 주간 초기화"]) ?? ""]
+            )
+        ]
+        if !column.supplementalQuotas.isEmpty {
+            groups.append(
+                UsagePanelQuotaGroup(
+                    title: "제3계정",
+                    quotas: column.supplementalQuotas,
+                    detailLines: [resetValue(["3 세션 초기화"]) ?? "", resetValue(["3 주간 초기화"]) ?? ""]
+                )
+            )
+        }
+        return groups
+    }
+
+    private func resetHint(for quota: UsagePanelQuota, at index: Int) -> String? {
+        if column.title.contains("Claude") {
+            switch index {
+            case 0: return resetValue(["세션 초기화"])
+            case 1: return column.tertiaryQuota != nil ? resetValue(["Fable 초기화"]) : resetValue(["주간 초기화"])
+            case 2: return resetValue(["주간 초기화"])
+            default: return nil
+            }
+        }
+        if column.title.contains("Codex") && quota.displayStyle == .ring {
+            return resetValue(["주간 초기화"])
+        }
+        return nil
+    }
+
+    private func formattedCreditValue(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let number = Double(trimmed) else { return raw }
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        formatter.usesGroupingSeparator = true
+        formatter.maximumFractionDigits = 2
+        return formatter.string(from: NSNumber(value: number)) ?? raw
+    }
+
+    private var alwaysShowsDetails: Bool {
+        column.title.contains("Codex") || column.title.contains("Claude")
+    }
+
+    private var hasErrorStatus: Bool {
+        column.statusColor == CCMBColors.danger || column.statusColor == CCMBColors.warn
+    }
+
+    private var shownResetLabels: Set<String> {
+        var labels = Set<String>()
+        let ringQuotas = allQuotas.filter { $0.displayStyle == .ring }
+        for (idx, quota) in ringQuotas.enumerated() {
+            let keys: [String]
+            if column.title.contains("Claude") {
+                switch idx {
+                case 0: keys = ["세션 초기화"]
+                case 1: keys = column.tertiaryQuota != nil ? ["Fable 초기화"] : ["주간 초기화"]
+                case 2: keys = ["주간 초기화"]
+                default: keys = []
+                }
+            } else if column.title.contains("Codex") && quota.displayStyle == .ring {
+                keys = ["주간 초기화"]
+            } else {
+                keys = []
+            }
+            if let row = column.allRows.first(where: { row in keys.contains(where: { row.label.contains($0) }) }),
+               !row.value.isEmpty {
+                labels.insert(row.label)
+            }
+        }
+        return labels
+    }
+
+    private func isShownInTopSummary(_ row: UsagePanelRow) -> Bool {
+        guard row.action == nil else { return false }
+        if shownResetLabels.contains(row.label) {
+            return true
+        }
+        let ringQuotas = allQuotas.filter { $0.displayStyle == .ring }
+        if ringQuotas.contains(where: { ($0.caption == row.label || row.label == "\($0.caption) 잔여율") && $0.percentText == row.value }) {
+            return true
+        }
+        let prominentQuotas = allQuotas.filter { $0.displayStyle == .prominentValue }
+        if prominentQuotas.contains(where: { $0.caption == row.label && $0.percentText == row.value }) {
+            return true
+        }
+        if column.title.contains("Codex") && prominentQuotas.isEmpty && row.label.contains("남은 크레딧") {
+            return true
+        }
+        return false
+    }
+
+    private var filteredRowGroups: [UsagePanelRowGroup] {
+        column.rowGroups.compactMap { group in
+            let rows = group.rows.filter { !isShownInTopSummary($0) }
+            guard !rows.isEmpty else { return nil }
+            return UsagePanelRowGroup(title: group.title, rows: rows)
+        }
+    }
+
+    private var hasDetails: Bool {
+        !column.accountLines.isEmpty
+            || !filteredRowGroups.isEmpty
+            || (!column.statusLines.isEmpty && !hasErrorStatus)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            // Card Header
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Circle()
+                    .fill(Color(nsColor: column.accentColor))
+                    .frame(width: 8, height: 8)
+                Text(column.title)
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundColor(.primary)
+                Text("남은 한도")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.httMuted)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(.httSurface2)
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                Spacer(minLength: 8)
+                if let refreshLine = column.refreshLine, !refreshLine.isEmpty {
+                    Text(refreshLine)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.httMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            // Real errors stay expanded at the top of the card
+            if hasErrorStatus && !column.statusLines.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(Array(column.statusLines.enumerated()), id: \.offset) { _, line in
+                        Text(line)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(Color(nsColor: column.statusColor))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.httSurface)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+            }
+
+            // Quotas: either grouped (Gemini 본계정/제2계정/제3계정) or flat list
+            let displayGroups = !column.quotaGroups.isEmpty ? column.quotaGroups : (isNasGemini ? nasGeminiGroups : [])
+            if !displayGroups.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(Array(displayGroups.enumerated()), id: \.offset) { _, group in
+                        InlineQuotaGroupView(group: group)
+                    }
+                }
+            } else if !allQuotas.isEmpty {
+                let ringQuotas = allQuotas.filter { $0.displayStyle == .ring }
+                let prominentQuotas = allQuotas.filter { $0.displayStyle == .prominentValue }
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(Array(ringQuotas.enumerated()), id: \.offset) { idx, quota in
+                        InlineQuotaBarRow(quota: quota, resetHint: resetHint(for: quota, at: idx))
+                    }
+                    ForEach(Array(prominentQuotas.enumerated()), id: \.offset) { _, quota in
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(quota.caption)
+                                .font(.system(size: 12))
+                                .foregroundStyle(.httMuted)
+                            Spacer(minLength: 8)
+                            Text(quota.percentText)
+                                .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                                .foregroundColor(.primary)
+                        }
+                    }
+                    if column.title.contains("Codex"),
+                       let creditRow = column.allRows.first(where: { $0.label.contains("남은 크레딧") }),
+                       prominentQuotas.isEmpty {
+                        InlineMetricRowView(row: creditRow, valueOverride: formattedCreditValue(creditRow.value))
+                    }
+                }
+            }
+
+            // Account email/plan, long model details, and non-error debug lines
+            if hasDetails {
+                if alwaysShowsDetails {
+                    Divider()
+                    detailsContent
+                } else {
+                    DisclosureGroup("상세 정보", isExpanded: $isDetailsExpanded) {
+                        detailsContent
+                            .padding(.top, 6)
+                    }
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.httMuted)
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .background(.httCard)
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private var detailsContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !column.accountLines.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(Array(column.accountLines.enumerated()), id: \.offset) { _, line in
+                        Text(line)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.httMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+
+            if !filteredRowGroups.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(filteredRowGroups.enumerated()), id: \.offset) { _, group in
+                        VStack(alignment: .leading, spacing: 4) {
+                            if let title = group.title, !title.isEmpty {
+                                Text(title)
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(.httMuted)
+                            }
+                            ForEach(Array(group.rows.enumerated()), id: \.offset) { _, row in
+                                InlineMetricRowView(row: row)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !hasErrorStatus && !column.statusLines.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(Array(column.statusLines.enumerated()), id: \.offset) { _, line in
+                        Text(line)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.httMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct InlineQuotaGroupView: View {
+    let group: UsagePanelQuotaGroup
+
+    private func displayCaption(for quota: UsagePanelQuota) -> String {
+        guard group.title == "제3계정" else { return quota.caption }
+        switch quota.caption {
+        case "3 세션": return "세션"
+        case "3 주간": return "주간"
+        default: return quota.caption
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text(group.title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.primary)
+                if let context = group.contextLabel, !context.isEmpty {
+                    Text(context)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.httMuted)
+                }
+                if let badge = group.badgeText, !badge.isEmpty {
+                    Text(badge)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.httSuccess)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(.httSurface2)
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                }
+                Spacer(minLength: 4)
+                if let action = group.action {
+                    Button(action.title) { action.handler() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .accessibilityLabel(action.accessibilityLabel)
+                }
+            }
+
+            if group.quotas.count == 2 {
+                HStack(alignment: .top, spacing: 10) {
+                    ForEach(Array(group.quotas.enumerated()), id: \.offset) { idx, quota in
+                        let hint = idx < group.detailLines.count ? group.detailLines[idx] : nil
+                        InlineQuotaBarRow(quota: quota, resetHint: hint, captionOverride: displayCaption(for: quota))
+                            .frame(maxWidth: .infinity, alignment: .topLeading)
+                    }
+                }
+                if group.detailLines.count > group.quotas.count {
+                    ForEach(Array(group.detailLines.dropFirst(group.quotas.count).enumerated()), id: \.offset) { _, detail in
+                        Text(detail)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.httMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            } else {
+                ForEach(Array(group.quotas.enumerated()), id: \.offset) { idx, quota in
+                    let hint = idx < group.detailLines.count ? group.detailLines[idx] : nil
+                    InlineQuotaBarRow(quota: quota, resetHint: hint, captionOverride: displayCaption(for: quota))
+                }
+                if group.detailLines.count > group.quotas.count {
+                    ForEach(Array(group.detailLines.dropFirst(group.quotas.count).enumerated()), id: \.offset) { _, detail in
+                        Text(detail)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.httMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+
+            if let statusLine = group.statusLine, !statusLine.isEmpty {
+                Text(statusLine)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(Color(nsColor: group.statusColor))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(10)
+        .background(.httSurface)
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+private struct InlineQuotaBarRow: View {
+    let quota: UsagePanelQuota
+    let resetHint: String?
+    var captionOverride: String? = nil
+
+    private var displayCaption: String {
+        captionOverride ?? quota.caption
+    }
+
+    private var formattedResetHint: String? {
+        guard let resetHint else { return nil }
+        let trimmed = resetHint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return trimmed.hasPrefix("초기화") ? trimmed : "초기화 \(trimmed)"
+    }
+
+    private var isUnknown: Bool {
+        let trimmed = quota.percentText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty || trimmed == "?" || trimmed == "-" || trimmed == "—" || trimmed == "미확인" || trimmed == "알 수 없음"
+    }
+
+    private var clampedFraction: Double {
+        min(max(quota.fraction, 0), 1)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(displayCaption)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.httMuted)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(isUnknown ? "미확인" : quota.percentText)
+                    .font(.system(size: 22, weight: .bold).monospacedDigit())
+                    .foregroundColor(isUnknown ? .secondary : Color(nsColor: quota.color))
+                Spacer(minLength: 0)
+            }
+
+            if quota.displayStyle == .ring && !isUnknown {
+                GeometryReader { proxy in
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(Color.primary.opacity(0.1))
+                        Capsule()
+                            .fill(Color(nsColor: quota.color))
+                            .frame(width: max(0, proxy.size.width * clampedFraction))
+                    }
+                }
+                .frame(height: 5)
+            }
+
+            if let formattedResetHint {
+                Text(formattedResetHint)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.httMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(displayCaption)
+        .accessibilityValue(isUnknown ? "미확인" : quota.accessibilityValue)
+    }
+}
+
+private struct InlineMetricRowView: View {
+    let row: UsagePanelRow
+    var valueOverride: String? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(row.label)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.httMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                Text(valueOverride ?? row.value)
+                    .font(.system(size: 12, weight: row.isEmphasized ? .semibold : .medium).monospacedDigit())
+                    .foregroundColor(row.valueColor.map { Color(nsColor: $0) } ?? .primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let action = row.action {
+                    Button(action.title) { action.handler() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .accessibilityLabel(action.accessibilityLabel)
+                }
+            }
+            if let detail = row.detail, !detail.isEmpty {
+                Text(detail)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.httMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(row.accessibilityLabel)
     }
 }
