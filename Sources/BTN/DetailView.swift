@@ -16,6 +16,11 @@ struct DetailView: View {
                 if model.hasMemoryPressure { memoryPressureAction }
                 metricsSection
                 storageSection
+                FileCareView(controller: model.fileCare, isManagementAllowed: model.canRunMonitoring)
+                MoleManagementView(
+                    isManagementAllowed: model.canRunMonitoring,
+                    isCleanupAllowed: model.canExecuteCleanup
+                )
                 derivedDataSection
                 cleanupSection
                 explanationSection

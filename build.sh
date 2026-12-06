@@ -393,6 +393,17 @@ fi
 if [ -f "$ROOT_DIR/Resources/GeminiLogo.png" ]; then
   cp "$ROOT_DIR/Resources/GeminiLogo.png" "$APP_BUNDLE/Contents/Resources/GeminiLogo.png"
 fi
+if [ -f "$ROOT_DIR/Resources/HanToolMacCare-SKILL.md" ]; then
+  cp "$ROOT_DIR/Resources/HanToolMacCare-SKILL.md" "$APP_BUNDLE/Contents/Resources/HanToolMacCare-SKILL.md"
+fi
+if [ -d "$ROOT_DIR/ThirdParty/Mole" ]; then
+  echo "==> Mole 번들 리소스 복사"
+  ditto "$ROOT_DIR/ThirdParty/Mole" "$APP_BUNDLE/Contents/Resources/Mole"
+fi
+if [ -d "$ROOT_DIR/ThirdParty/Xterm" ]; then
+  echo "==> Xterm 번들 리소스 복사"
+  ditto "$ROOT_DIR/ThirdParty/Xterm" "$APP_BUNDLE/Contents/Resources/Xterm"
+fi
 # InputMate 수동 변환용 발음 사전과 고지(앱 Resources에만, 브라우저 확장에는 넣지 않는다).
 HANEUL_DIR="$ROOT_DIR/ThirdParty/HaneulKeyboard"
 cp "$HANEUL_DIR/phonetic_dictionary.json" "$APP_BUNDLE/Contents/Resources/phonetic_dictionary.json"
@@ -487,6 +498,13 @@ cp "$ROOT_DIR/WakeHelper/Info.plist" "$WAKE_HELPER_DIR/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$WAKE_HELPER_DIR/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_BUILD" "$WAKE_HELPER_DIR/Contents/Info.plist"
 codesign "${SIGN_ARGS[@]}" --identifier "com.local.screentranslator.wake-helper" "$WAKE_HELPER_DIR"
+
+echo "==> Mole 내장 Mach-O 도우미 서명"
+for mole_bin in "$APP_BUNDLE/Contents/Resources/Mole/bin/analyze-go" "$APP_BUNDLE/Contents/Resources/Mole/bin/status-go"; do
+  if [ -f "$mole_bin" ]; then
+    codesign "${SIGN_ARGS[@]}" "$mole_bin"
+  fi
+done
 
 echo "==> 앱 서명 (identity: $SIGN_IDENTITY, identifier: $BUNDLE_ID, entitlements: Apple Events)"
 plutil -lint "$ENTITLEMENTS" >/dev/null

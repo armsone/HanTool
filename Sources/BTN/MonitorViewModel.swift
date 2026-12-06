@@ -86,6 +86,7 @@ final class MonitorViewModel: ObservableObject {
 
     private let auditStore: CleanupAuditStore
     private let protectionStore: CleanupProtectionStore
+    let fileCare: FileCareController
     static let refreshInterval: TimeInterval = 30
     static let storageRefreshInterval: TimeInterval = 10 * 60
 
@@ -115,6 +116,10 @@ final class MonitorViewModel: ObservableObject {
     ) {
         self.auditStore = auditStore
         self.protectionStore = protectionStore
+        self.fileCare = FileCareController()
+        self.fileCare.onAutomatedScanCompleted = { [weak self] in
+            self?.runAutomaticCleanup()
+        }
         if loadStoresOnInit {
             cleanupHistory = auditStore.load()
             protectedCleanupIDs = protectionStore.load()
@@ -122,6 +127,7 @@ final class MonitorViewModel: ObservableObject {
         if startsImmediately {
             isManagementEnabled = true
             isActivelyMonitoring = true
+            fileCare.updateManagementState(isAllowed: true, isCleanupAllowed: isCleanupEnabled)
             if isAutoRefreshEnabled {
                 startAutoRefresh()
             }
@@ -156,8 +162,8 @@ final class MonitorViewModel: ObservableObject {
             && !isStandaloneConflictActive
             && (migrationFailureMessage == nil)
         self.isActivelyMonitoring = allowMonitoring
-
         let allowCleanup = allowMonitoring && isCleanupEnabled
+        fileCare.updateManagementState(isAllowed: allowMonitoring, isCleanupAllowed: allowCleanup)
         if !allowCleanup {
             isShowingCleanupConfirmation = false
             activeBatchGate?.stopAfterCurrentSafeUnit()
