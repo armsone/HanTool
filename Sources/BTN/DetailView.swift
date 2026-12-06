@@ -469,11 +469,16 @@ struct DetailView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(4)
             } else {
-                List(model.diagnosis.devProcesses) { process in
-                    ProcessRow(process: process)
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(model.diagnosis.devProcesses) { process in
+                        ProcessRow(process: process)
+                        if process.id != model.diagnosis.devProcesses.last?.id {
+                            Divider()
+                        }
+                    }
                 }
-                .listStyle(.inset)
-                .frame(minHeight: 160)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(4)
             }
         }
     }

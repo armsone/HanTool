@@ -2447,6 +2447,8 @@ struct SAWNativeTextEditor: NSViewRepresentable {
     var textColor: NSColor
     var isActive: Bool
     var canSubmit: Bool
+    var maxHeight: CGFloat? = 160
+    var allowsInnerScroll: Bool = true
     var onSubmit: () -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -2457,9 +2459,12 @@ struct SAWNativeTextEditor: NSViewRepresentable {
         let scrollView = SAWAutoHeightScrollView()
         scrollView.drawsBackground = false
         scrollView.borderType = .noBorder
-        scrollView.hasVerticalScroller = true
+        scrollView.hasVerticalScroller = allowsInnerScroll
         scrollView.hasHorizontalScroller = false
         scrollView.autohidesScrollers = true
+        scrollView.verticalScrollElasticity = allowsInnerScroll ? .automatic : .none
+        scrollView.horizontalScrollElasticity = .none
+        scrollView.forwardsScrollWheel = !allowsInnerScroll
 
         let contentSize = scrollView.contentSize
         let textContainer = NSTextContainer(containerSize: NSSize(width: contentSize.width, height: .greatestFiniteMagnitude))
@@ -2506,6 +2511,11 @@ struct SAWNativeTextEditor: NSViewRepresentable {
     func updateNSView(_ nsView: NSScrollView, context: Context) {
         let coordinator = context.coordinator
         coordinator.parent = self
+        if let autoScroll = nsView as? SAWAutoHeightScrollView {
+            autoScroll.hasVerticalScroller = allowsInnerScroll
+            autoScroll.verticalScrollElasticity = allowsInnerScroll ? .automatic : .none
+            autoScroll.forwardsScrollWheel = !allowsInnerScroll
+        }
         guard let textView = coordinator.textView else { return }
         textView.onSubmit = onSubmit
         textView.textColor = textColor
@@ -2581,8 +2591,9 @@ struct SAWNativeTextEditor: NSViewRepresentable {
             }
             layoutManager.ensureLayout(for: textContainer)
             let usedRect = layoutManager.usedRect(for: textContainer)
-            let newHeight = ceil(usedRect.height + textView.textContainerInset.height * 2)
-            let clamped = max(32, min(newHeight, 160))
+            let contentHeight = max(usedRect.height, layoutManager.extraLineFragmentRect.maxY)
+            let newHeight = ceil(contentHeight + textView.textContainerInset.height * 2)
+            let clamped = parent.maxHeight.map { max(32, min(newHeight, $0)) } ?? max(32, newHeight)
             if abs(parent.calculatedHeight - clamped) >= 1.0 {
                 DispatchQueue.main.async { [weak self] in
                     guard let self = self else { return }
@@ -2598,7 +2609,16 @@ struct SAWNativeTextEditor: NSViewRepresentable {
 @MainActor
 final class SAWAutoHeightScrollView: NSScrollView {
     var onWidthChange: (() -> Void)?
+    var forwardsScrollWheel = false
     private var lastObservedWidth: CGFloat = 0
+
+    override func scrollWheel(with event: NSEvent) {
+        if forwardsScrollWheel {
+            nextResponder?.scrollWheel(with: event)
+            return
+        }
+        super.scrollWheel(with: event)
+    }
 
     override func layout() {
         super.layout()

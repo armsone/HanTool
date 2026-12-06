@@ -757,7 +757,6 @@ private struct LoungeCommunityColumn: View {
                 TextField("추천하는 이유 (선택)", text: Binding(get: { store.recommendation?.note ?? "" },
                                                           set: { store.recommendation?.note = $0 }), axis: .vertical)
                     .textFieldStyle(.roundedBorder)
-                    .lineLimit(1...5)
                     .focused($focus, equals: .reason)
                 HStack {
                     Button("라운지에 올리기") { Task { await store.submitRecommendation() } }
@@ -1558,8 +1557,9 @@ private struct LoungeComposeField: View {
             }
             SAWNativeTextEditor(text: $text, isFocused: $isFocused, calculatedHeight: $height,
                                 textColor: NSColor(palette.textColor), isActive: true,
-                                canSubmit: canSubmit, onSubmit: onSubmit)
-                .frame(height: max(minHeight, min(height, 160)))
+                                canSubmit: canSubmit, maxHeight: nil, allowsInnerScroll: false,
+                                onSubmit: onSubmit)
+                .frame(height: max(minHeight, height))
                 .accessibilityLabel(placeholder)
         }
         .padding(.horizontal, 6).padding(.vertical, 3)

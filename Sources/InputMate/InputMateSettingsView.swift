@@ -82,9 +82,8 @@ struct InputMateSettingsView: View {
     // MARK: - Tab 1: 한글 교정 및 번역
 
     private var koreanTypoSettings: some View {
-        ScrollView {
-            Form {
-                Section("한글 자동 교정") {
+        Form {
+            Section("한글 자동 교정") {
                     Toggle("입력 도우미 전체 활성화", isOn: Binding(
                         get: { settings.preferences.isEnabled },
                         set: { enabled in
@@ -165,9 +164,9 @@ struct InputMateSettingsView: View {
                     }
                 }
             }
-            .formStyle(.grouped)
-            .padding(.horizontal, 4)
         }
+        .formStyle(.grouped)
+        .padding(.horizontal, 4)
     }
 
     // MARK: - Tab: 개인 사전
@@ -219,8 +218,8 @@ struct InputMateSettingsView: View {
                 .padding(12)
                 .background(.httCard, in: RoundedRectangle(cornerRadius: 8))
 
-                Form {
-                    Section("트랙패드 잠금 보호") {
+                GroupBox("트랙패드 잠금 보호") {
+                    VStack(alignment: .leading, spacing: 10) {
                         Toggle("키보드 입력 시 트랙패드 잠그기", isOn: preferenceBinding(\.trackpadProtectionEnabled))
                         Toggle("커서 이동 차단", isOn: preferenceBinding(\.blockPointerMovement))
                             .disabled(!settings.preferences.trackpadProtectionEnabled)
@@ -232,15 +231,20 @@ struct InputMateSettingsView: View {
                             Button("지금 트랙패드 다시 켜기") { appState.unlockManually() }
                         }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(4)
+                }
 
-                    Section("긴급 해제") {
+                GroupBox("긴급 해제") {
+                    VStack(alignment: .leading, spacing: 8) {
                         LabeledContent("단축키", value: "⌃⌥⌘ Esc")
                         Text("위 단축키를 누르면 즉시 잠금이 해제됩니다. 클릭 차단을 켜면 잠금 중에는 외장 마우스 클릭도 차단됩니다.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(4)
                 }
-                .formStyle(.grouped)
 
                 VStack(alignment: .leading, spacing: 10) {
                     Text("트랙패드를 다시 켤 작동 영역")
@@ -271,14 +275,15 @@ struct InputMateSettingsView: View {
     private var generalAndAboutSettings: some View {
         ScrollView {
             VStack(spacing: 16) {
-                Form {
-                    Section("복구 및 안전") {
+                GroupBox("복구 및 안전") {
+                    VStack(alignment: .leading, spacing: 10) {
                         Toggle("잠자기에서 깨어날 때 보호 기능 다시 시작", isOn: preferenceBinding(\.restartProtectionAfterWake))
                         Toggle("응답이 멈추면 입력 도우미 자동 복구", isOn: preferenceBinding(\.automaticallyRecoverFromHighLoad))
                         Button("입력 도우미 기능 다시 시작") { appState.retry() }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(4)
                 }
-                .formStyle(.grouped)
 
                 VStack(spacing: 12) {
                     Image(systemName: "keyboard.badge.ellipsis")

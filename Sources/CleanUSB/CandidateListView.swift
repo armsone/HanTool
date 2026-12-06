@@ -81,45 +81,69 @@ struct CandidateListView: View {
                     Spacer()
                 }
             } else {
-                Table(visible) {
-                    TableColumn("") { candidate in
-                        Toggle("", isOn: binding(for: candidate))
-                            .labelsHidden()
-                            .toggleStyle(.checkbox)
-                            .disabled(state.isBusy)
+                VStack(spacing: 0) {
+                    HStack(spacing: 8) {
+                        Color.clear
+                            .frame(width: 28, height: 1)
+                        Text("경로")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Text("종류")
+                            .frame(width: 110, alignment: .leading)
+                        Text("크기")
+                            .frame(width: 90, alignment: .trailing)
                     }
-                    .width(28)
-                    TableColumn("경로") { candidate in
-                        Text(candidate.relativePath)
-                            .font(.body.monospaced())
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .help(candidate.relativePath)
-                            .contextMenu {
-                                Button("Finder에서 보기") { state.revealInFinder(candidate, volume: volume) }
-                            }
-                    }
-                    TableColumn("종류") { candidate in
-                        Text(candidate.kind.label)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(Color.primary.opacity(0.03))
+
+                    Divider()
+
+                    if visible.isEmpty {
+                        Text("검색어와 일치하는 항목이 없습니다.")
+                            .font(.caption)
                             .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .padding(.vertical, 24)
+                    } else {
+                        LazyVStack(spacing: 0) {
+                            ForEach(Array(visible.enumerated()), id: \.element.id) { index, candidate in
+                                HStack(spacing: 8) {
+                                    Toggle("", isOn: binding(for: candidate))
+                                        .labelsHidden()
+                                        .toggleStyle(.checkbox)
+                                        .disabled(state.isBusy)
+                                        .frame(width: 28, alignment: .center)
+
+                                    Text(candidate.relativePath)
+                                        .font(.body.monospaced())
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                        .help(candidate.relativePath)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                                    Text(candidate.kind.label)
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 110, alignment: .leading)
+
+                                    Text(ByteFormat.string(candidate.size))
+                                        .monospacedDigit()
+                                        .frame(width: 90, alignment: .trailing)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(index.isMultiple(of: 2) ? Color.clear : Color.primary.opacity(0.02))
+                                .contentShape(Rectangle())
+                                .contextMenu {
+                                    Button("Finder에서 보기") { state.revealInFinder(candidate, volume: volume) }
+                                }
+                            }
+                        }
                     }
-                    .width(min: 90, ideal: 110, max: 140)
-                    TableColumn("크기") { candidate in
-                        Text(ByteFormat.string(candidate.size))
-                            .monospacedDigit()
-                            .frame(maxWidth: .infinity, alignment: .trailing)
-                    }
-                    .width(min: 70, ideal: 90, max: 110)
                 }
-                .frame(minHeight: 260, idealHeight: CGFloat(min(600, 28 * max(visible.count, 3) + 40)))
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.primary.opacity(0.08)))
-
-                if visible.isEmpty {
-                    Text("검색어와 일치하는 항목이 없습니다.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
                 Text("표시 \(visible.count)개 · 표시 중 선택 \(visible.filter { selectedIDs.contains($0.id) }.count)개 · 전체 선택 \(selectedIDs.count)개 · 확인 시각 \(Theme.dateFormatter.string(from: scan.finishedAt))")
                     .font(.caption)
                     .foregroundStyle(.secondary)

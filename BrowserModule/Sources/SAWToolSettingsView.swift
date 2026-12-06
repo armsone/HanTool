@@ -489,14 +489,31 @@ struct SAWToolSettingsView: View {
     }
 
     private func jsonEditor(_ label: String, text: Binding<String>) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
+        let sizingText = text.wrappedValue.isEmpty
+            ? " "
+            : (text.wrappedValue.hasSuffix("\n") ? text.wrappedValue + " " : text.wrappedValue)
+        return VStack(alignment: .leading, spacing: 2) {
             Text(label)
                 .font(.system(size: 11, weight: .bold))
                 .foregroundColor(palette.textColor.opacity(0.7))
-            TextEditor(text: text)
-                .font(.system(size: 12, design: .monospaced))
-                .frame(height: 44)
-                .overlay(RoundedRectangle(cornerRadius: 4).stroke(palette.textColor.opacity(0.2)))
+            ZStack(alignment: .topLeading) {
+                Text(sizingText)
+                    .font(.system(size: 12, design: .monospaced))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .opacity(0)
+                    .accessibilityHidden(true)
+
+                TextEditor(text: text)
+                    .font(.system(size: 12, design: .monospaced))
+                    .scrollDisabled(true)
+                    .scrollContentBackground(.hidden)
+            }
+            .frame(minHeight: 44)
+            .background(palette.cardColor)
+            .overlay(RoundedRectangle(cornerRadius: 4).stroke(palette.textColor.opacity(0.2)))
         }
     }
 
