@@ -163,7 +163,6 @@ struct InputMateSettingsView: View {
                         .padding(.vertical, 4)
                     }
                 }
-            }
         }
         .formStyle(.grouped)
         .padding(.horizontal, 4)
