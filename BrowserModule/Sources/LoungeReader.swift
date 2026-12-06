@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 import WebKit
 
@@ -62,7 +63,7 @@ final class LoungeReaderHost: NSObject, ObservableObject {
     @Published private(set) var errorMessage: String?
     @Published private(set) var documentHeight: CGFloat = 480
 
-    let webView: WKWebView
+    @Published private(set) var webView: WKWebView
     var openArticles: ([LoungeLink]) -> Void = { _ in }
     /// 지금 더 열 수 있는 탭 수. 넘는 글은 받지 않아 원본 화면에서 안 읽은 채로 남는다.
     var tabRoom: () -> Int = { LoungeReaderHost.maxBulk }
@@ -76,23 +77,51 @@ final class LoungeReaderHost: NSObject, ObservableObject {
     private var pending: [URL]?
     private var awaitingDocument = false
     private let heightHandler = LoungeReaderHeightHandler()
+    private var storeCancellable: AnyCancellable?
 
     init(origin: LoungeOrigin, dataStore: WKWebsiteDataStore,
          document: @escaping () -> String? = LoungeReaderHost.bundledDocument) {
         self.origin = origin
         self.document = document
+        let wv = Self.makeWebView(dataStore: dataStore, heightHandler: heightHandler)
+        self.webView = wv
+        super.init()
+        heightHandler.host = self
+        wv.navigationDelegate = self
+        wv.uiDelegate = self
+        self.storeCancellable = HanstreePlaygroundStore.shared.$activeStore
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] newStore in
+                self?.rebindStore(newStore)
+            }
+    }
+
+    private static func makeWebView(dataStore: WKWebsiteDataStore, heightHandler: LoungeReaderHeightHandler) -> WKWebView {
         let configuration = WKWebViewConfiguration()
         // 하나 화면과 같은 저장소: 그 로그인과 모아보기 설정(정렬 등)을 그대로 쓴다.
         configuration.websiteDataStore = dataStore
         // 새 창은 사용자가 누른 동작에서만 열린다.
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
         ScrollGestureWeb.prepare(configuration)
-        webView = LoungeReaderWebView(frame: .zero, configuration: configuration)
-        super.init()
-        heightHandler.host = self
+        let wv = LoungeReaderWebView(frame: .zero, configuration: configuration)
         configuration.userContentController.add(heightHandler, contentWorld: Self.world, name: "loungeReaderHeight")
-        webView.navigationDelegate = self
-        webView.uiDelegate = self
+        return wv
+    }
+
+    func rebindStore(_ store: WKWebsiteDataStore) {
+        guard webView.configuration.websiteDataStore !== store else { return }
+        webView.stopLoading()
+        webView.navigationDelegate = nil
+        webView.uiDelegate = nil
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "loungeReaderHeight", contentWorld: Self.world)
+        let newWebView = Self.makeWebView(dataStore: store, heightHandler: heightHandler)
+        newWebView.navigationDelegate = self
+        newWebView.uiDelegate = self
+        webView = newWebView
+        if account != nil {
+            load()
+        }
     }
 
     nonisolated static func bundledDocument() -> String? {

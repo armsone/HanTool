@@ -18,6 +18,7 @@ public struct BrowserTabStrip: View {
     @ObservedObject private var audioController = PageAudioController.shared
     @ObservedObject private var bookmarkAppearance = BookmarkAppearanceManager.shared
     @ObservedObject private var loungePlayer = LoungePpabangPlayerController.shared
+    @ObservedObject private var playgroundStore = HanstreePlaygroundStore.shared
 
     public init(appModel: AppModel, sidebarEdgeX: CGFloat = 0, rightLimitX: CGFloat = 0) {
         self.appModel = appModel
@@ -35,7 +36,7 @@ public struct BrowserTabStrip: View {
     public var body: some View {
         HStack(alignment: .center, spacing: 4) {
             Color.clear.frame(width: leadingInset, height: 1)
-            if appModel.lounge != nil {
+            if playgroundStore.isConnected && appModel.lounge != nil {
                 loungeButton
             }
             tabOverviewButton
@@ -130,7 +131,7 @@ public struct BrowserTabStrip: View {
 
     private var newTabButton: some View {
         let active = appModel.isFavoritesHomeVisible
-        let label = active || appModel.lounge == nil ? "새 탭 열기" : "즐겨찾기 홈 열기"
+        let label = active || !appModel.supportsFavoritesHome ? "새 탭 열기" : "즐겨찾기 홈 열기"
         return Button {
             appModel.pressFavoritesButton()
         } label: {

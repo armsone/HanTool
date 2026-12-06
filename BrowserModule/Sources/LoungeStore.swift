@@ -128,6 +128,7 @@ final class LoungeStore: NSObject, ObservableObject, WKHTTPCookieStoreObserver {
     /// 점검에서만 바꾼다.
     var clock: () -> ContinuousClock.Instant = { ContinuousClock.now }
     private var observers: Set<AnyCancellable> = []
+    private var observedCookieStore: WKHTTPCookieStore?
     private var cookieCheckScheduled = false
 
     private static let feedInterval: TimeInterval = 60
@@ -161,7 +162,14 @@ final class LoungeStore: NSObject, ObservableObject, WKHTTPCookieStoreObserver {
 
     /// 앱에서만 부른다: 주기 갱신·로그인 변화·남은 공개 해제를 이어받는다. 패널이 닫혀 있고 반영할 것이 없으면 통신하지 않는다.
     func start(cookieStore: WKHTTPCookieStore) {
-        cookieStore.add(self)
+        bindCookieStore(cookieStore)
+        HanstreePlaygroundStore.shared.$activeStore
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] newStore in
+                MainActor.assumeIsolated { self?.handleStoreSwitch(newStore) }
+            }
+            .store(in: &observers)
         Timer.publish(every: Self.feedInterval, tolerance: 5, on: .main, in: .common).autoconnect()
             .sink { [weak self] _ in
                 MainActor.assumeIsolated {
@@ -188,6 +196,25 @@ final class LoungeStore: NSObject, ObservableObject, WKHTTPCookieStoreObserver {
             .store(in: &observers)
         DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self] in
             guard let self, self.shelf.needsSync else { return }
+            Task { await self.refresh() }
+        }
+    }
+
+    private func bindCookieStore(_ cookieStore: WKHTTPCookieStore) {
+        guard observedCookieStore !== cookieStore else { return }
+        observedCookieStore?.remove(self)
+        observedCookieStore = cookieStore
+        cookieStore.add(self)
+    }
+
+    private func handleStoreSwitch(_ newStore: WKWebsiteDataStore) {
+        bindCookieStore(newStore.httpCookieStore)
+        epoch &+= 1
+        account = nil
+        threads = []
+        session = .checking
+        reader?.reset()
+        if isOpen || shelf.needsSync {
             Task { await self.refresh() }
         }
     }
@@ -506,6 +533,16 @@ final class LoungeStore: NSObject, ObservableObject, WKHTTPCookieStoreObserver {
 
     // MARK: - 공유 기간
 
+    /// 공유 모음의 남은 기간 표시(예: `7일 남음`, `6일 남음`, `1일 남음`). 만료 시각 정보가 없는 이전 서버 응답이면 nil.
+    func remainingLabel(for thread: LoungeThread, at now: ContinuousClock.Instant? = nil) -> String? {
+        guard thread.kind == .collection, let deadline = deadlines[thread.ref] else { return nil }
+        let remaining = (now ?? clock()).duration(to: deadline)
+        guard remaining > .zero else { return "만료됨" }
+        let seconds = remaining.components.seconds + (remaining.components.attoseconds > 0 ? 1 : 0)
+        let days = (seconds + 86_399) / 86_400
+        return "\(days)일 남음"
+    }
+
     private func isExpired(_ ref: String) -> Bool {
         deadlines[ref].map { clock() >= $0 } ?? false
     }
@@ -744,10 +781,15 @@ final class LoungeStore: NSObject, ObservableObject, WKHTTPCookieStoreObserver {
                                   title: LoungeLinkPolicy.cleanTitle(category.name, fallback: "즐겨찾기 모음", limit: LoungeLinkPolicy.maxShareTitle),
                                   links: chosen.map { LoungeLink(title: LoungeLinkPolicy.cleanTitle($0.title, fallback: $0.host), url: $0.url) },
                                   skipped: all.count - publishable.count)
-        next.approvals = chosen.map { .init(id: $0.id, url: $0.url) }
+        next.approvals = publishable.map { .init(id: $0.id, url: $0.url) }
         // 같은 분류를 전에 올렸으면 그때의 추천 이유를 이어 쓴다.
         if let account {
             let shareID = LoungeLinkPolicy.stableUUID(Self.categoryShareSeed(account: account.key, categoryID: categoryID))
+            let activeShareIDs = Set(threads.filter { $0.mine && $0.kind == .collection && !isExpired($0.ref) }.map { $0.itemID.lowercased() })
+            if !activeShareIDs.contains(shareID) && activeShareIDs.count >= LoungeLinkPolicy.maxActiveSharesPerAccount {
+                warn("한 사람이 동시에 공유할 수 있는 모음은 최대 \(LoungeLinkPolicy.maxActiveSharesPerAccount)개입니다. 기존 모음의 공유를 해제한 뒤 다시 올려 주세요.")
+                return
+            }
             next.note = threads.first { $0.mine && $0.kind == .collection && $0.itemID.lowercased() == shareID }?.text ?? ended?.note ?? ""
         }
         recommendation = next
@@ -763,6 +805,11 @@ final class LoungeStore: NSObject, ObservableObject, WKHTTPCookieStoreObserver {
         let seed = current.categoryID.map { Self.categoryShareSeed(account: account.key, categoryID: $0) }
             ?? "lounge-page|\(account.key)|\(LoungeLinkPolicy.pageKey(current.links.first?.url ?? ""))"
         let shareID = LoungeLinkPolicy.stableUUID(seed)
+        let activeShareIDs = Set(threads.filter { $0.mine && $0.kind == .collection && !isExpired($0.ref) }.map { $0.itemID.lowercased() })
+        if !activeShareIDs.contains(shareID) && activeShareIDs.count >= LoungeLinkPolicy.maxActiveSharesPerAccount {
+            warn("한 사람이 동시에 공유할 수 있는 모음은 최대 \(LoungeLinkPolicy.maxActiveSharesPerAccount)개입니다. 기존 모음의 공유를 해제한 뒤 다시 올려 주세요.")
+            return false
+        }
         let note: String
         do {
             note = try content(text: current.note, link: "", linkTitle: "", textRequired: false).text

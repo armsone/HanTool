@@ -58,9 +58,8 @@ public final class AILoginStatusStore: ObservableObject {
         activeProbes.removeValue(forKey: service.id)
 
         if service.isHana {
-            let host = HanaPanelHost.shared
-            let isConnected = host.isBridgeReady && HanaPanelHost.isTrustedAlfredURL(host.webView.url)
-            statuses[service.id] = isConnected ? .connected : .unknown
+            let playground = HanstreePlaygroundStore.shared
+            statuses[service.id] = playground.isConnected ? .connected : .notLoggedIn
             return
         }
 
@@ -425,6 +424,33 @@ final class AILoginProbeSession: NSObject, WKNavigationDelegate {
         } else if service.isHana {
             // Hana Alfred on NAS: check login / session
             return nil
+        } else if sid == "grok" {
+            if AIOriginValidator.isCommonAuthPath(currentURL.path) {
+                return .notLoggedIn
+            }
+            guard GrokAuthVerifier.isExactOrigin(currentURL) else {
+                return nil
+            }
+            let arguments: [String: Any] = ["expectedHref": expectedHref]
+            return await withCheckedContinuation { continuation in
+                wv.callAsyncJavaScript(GrokAuthVerifier.script, arguments: arguments, in: nil, in: .defaultClient) { [weak self, weak wv] result in
+                    guard let self = self, !self.isCancelled, self.generation == currentGen,
+                          let targetWV = self.webView, targetWV === wv,
+                          targetWV.url?.absoluteString == expectedHref else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    switch result {
+                    case .success(let val):
+                        let str = val as? String
+                        if str == "authenticated" { continuation.resume(returning: .loggedIn) }
+                        else if str == "login" { continuation.resume(returning: .notLoggedIn) }
+                        else { continuation.resume(returning: nil) }
+                    case .failure:
+                        continuation.resume(returning: nil)
+                    }
+                }
+            }
         } else {
             // Curated other & custom services: conservative visible account evidence
             if AIOriginValidator.isCommonAuthPath(currentURL.path) {
@@ -529,6 +555,89 @@ final class AILoginProbeSession: NSObject, WKNavigationDelegate {
             }
         }
     }
+}
+
+// MARK: - Shared Origin-Bound Grok Verifier
+
+private enum GrokAuthVerifier {
+    static func isExactOrigin(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              url.host?.lowercased() == "grok.com" else {
+            return false
+        }
+        return (url.port ?? 443) == 443
+    }
+
+    static let script = """
+    if (window.location.href !== expectedHref) return null;
+    const visible = (el) => {
+      if (!el) return false;
+      const style = window.getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    };
+    for (const el of document.querySelectorAll("iframe[src*='challenges.cloudflare.com'], #challenge-running, #challenge-stage")) {
+      if (visible(el)) return 'unknown';
+    }
+    const isLogoutMatch = (t) => {
+      if (['logout', 'log out', 'sign out', '로그아웃'].includes(t)) return true;
+      return /^(logout|log out|sign out|로그아웃)(\\s|[\\u2190-\\u21ff\\u2300-\\u23ff\\u2460-\\u25ff\\u2b00-\\u2bff]|$)/i.test(t);
+    };
+    let hasLogin = false;
+    for (const el of document.querySelectorAll('a, button, [role="menuitem"]')) {
+      if (!visible(el)) continue;
+      const rawAria = el.getAttribute('aria-label');
+      const raw = (rawAria && rawAria.trim().length > 0) ? rawAria : (el.innerText || el.textContent || '');
+      const firstLine = String(raw).trim().split('\\n')[0].trim();
+      const text = firstLine.toLowerCase();
+      if (isLogoutMatch(text)) return 'authenticated';
+      if (['login', 'log in', 'sign in', '로그인', '로그인하기'].includes(text)) {
+        hasLogin = true;
+      }
+    }
+    if (hasLogin) return 'login';
+    const resolveLabel = (el) => {
+      const aria = (el.getAttribute('aria-label') || '').trim();
+      if (aria.length > 0) return aria;
+      const labelledBy = (el.getAttribute('aria-labelledby') || '').trim();
+      if (!labelledBy) return '';
+      return labelledBy.split(/\\s+/).map((id) => {
+        const ref = document.getElementById(id);
+        return ref ? (ref.textContent || '').trim() : '';
+      }).filter(Boolean).join(' ').trim();
+    };
+    const guestPlaceholders = new Set(['', 'guest', '게스트', 'anonymous', '익명', 'sign in', 'log in', 'login', '로그인', 'account', '계정', 'user', '사용자']);
+    const markers = ['계정 메뉴', 'account menu'];
+    const candidates = [];
+    for (const b of document.querySelectorAll('button, [role="button"], [role="combobox"], [aria-haspopup]')) {
+      if (!visible(b)) continue;
+      const label = resolveLabel(b);
+      if (!label) continue;
+      const lower = label.toLowerCase();
+      let matched = null;
+      for (const m of markers) {
+        if (lower.startsWith(m) || lower.endsWith(m)) {
+          matched = m;
+          break;
+        }
+      }
+      if (!matched) continue;
+      const namePart = (lower.startsWith(matched) ? label.slice(matched.length) : label.slice(0, label.length - matched.length))
+        .replace(/^[\\s,:\\-·]+|[\\s,:\\-·]+$/g, '');
+      if (namePart.length > 0 && !guestPlaceholders.has(namePart.toLowerCase())) {
+        return 'authenticated';
+      }
+      candidates.push(b);
+    }
+    if (!window.__httLoginMenuExpanded && candidates.length === 1) {
+      window.__httLoginMenuExpanded = true;
+      candidates[0].dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, pointerType: 'mouse', button: 0, isPrimary: true }));
+      candidates[0].dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, pointerType: 'mouse', button: 0, isPrimary: true }));
+      candidates[0].click();
+    }
+    return 'unknown';
+    """
 }
 
 // MARK: - Login Window Coordinator (WebKit Child Popup & Positive Auth Dismissal)
@@ -694,6 +803,55 @@ final class AILoginWindowCoordinator: NSObject, WKNavigationDelegate, WKUIDelega
                 }
             }
         }
+        if service.isHana {
+            guard HanstreePlaygroundStore.isCanonicalOrigin(url) else { return nil }
+            let js = """
+            return await (async () => {
+              if (location.origin !== "\(HanstreePlaygroundStore.canonicalOriginString)") return false;
+              const res = await fetch("/api/session", { credentials: "same-origin", redirect: "error", cache: "no-store" });
+              if (!res.ok) return false;
+              const data = await res.json();
+              return Boolean(data && data.authenticated === true && data.supportVerification !== true);
+            })();
+            """
+            return await withCheckedContinuation { continuation in
+                self.webView.callAsyncJavaScript(js, arguments: [:], in: nil, in: HanstreePlaygroundStore.probeWorld) { [weak self] res in
+                    guard let self = self, !self.isClosed, !self.hasSucceeded, self.generation == currentGen,
+                          HanstreePlaygroundStore.isCanonicalOrigin(self.webView.url) else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    if case .success(let val) = res, (val as? Bool) == true {
+                        continuation.resume(returning: .loggedIn)
+                    } else {
+                        continuation.resume(returning: nil)
+                    }
+                }
+            }
+        }
+        if sid == "grok" {
+            if AIOriginValidator.isCommonAuthPath(url.path) {
+                return .notLoggedIn
+            }
+            guard GrokAuthVerifier.isExactOrigin(url) else {
+                return nil
+            }
+            let arguments: [String: Any] = ["expectedHref": expectedHref]
+            return await withCheckedContinuation { continuation in
+                self.webView.callAsyncJavaScript(GrokAuthVerifier.script, arguments: arguments, in: nil, in: .defaultClient) { [weak self] res in
+                    guard let self = self, !self.isClosed, !self.hasSucceeded, self.generation == currentGen,
+                          self.webView.url?.absoluteString == expectedHref else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    if case .success(let val) = res, (val as? String) == "authenticated" {
+                        continuation.resume(returning: .loggedIn)
+                    } else {
+                        continuation.resume(returning: nil)
+                    }
+                }
+            }
+        }
         return nil
     }
 
@@ -738,5 +896,419 @@ final class AILoginWindowCoordinator: NSObject, WKNavigationDelegate, WKUIDelega
             scheduleCheck()
             break
         }
+    }
+}
+
+// MARK: - Unified Hanstree-AI Playground Connection
+
+/// Single source of truth for Hanstree-AI playground eligibility across Hana, Lounge, Profile Sync, and CCMB.
+/// Reuses `WKWebsiteDataStore.default()` and validates `/api/session` only against the exact canonical origin.
+@MainActor
+public final class HanstreePlaygroundStore: NSObject, ObservableObject, WKHTTPCookieStoreObserver {
+    public static let shared = HanstreePlaygroundStore()
+    public static let canonicalOriginString = "https://hanstree.synology.me:5443"
+    public static let canonicalOrigin = URL(string: canonicalOriginString)!
+    static let probeWorld = WKContentWorld.world(name: "HanstreePlaygroundProbe")
+    private static let canonicalHost = "hanstree.synology.me"
+    private static let canonicalPort = 5443
+    private static let persistedConnectedKey = "hanstreePlaygroundConnected"
+
+    @Published public private(set) var isConnected: Bool
+    @Published public private(set) var isChecking: Bool = false
+    @Published public private(set) var role: String? = nil
+    @Published public private(set) var activeStore: WKWebsiteDataStore = .default()
+
+    private var probeGeneration: UInt64 = 0
+    private var cookieDebounceTask: Task<Void, Never>?
+    private var activeProbe: PlaygroundSessionProbe?
+    private var lastProbeFinishedAt: Date = .distantPast
+    private var pendingCookieRecheck = false
+    private var observedStoreIDs: Set<ObjectIdentifier> = []
+
+    private override init() {
+        let persisted = UserDefaults.standard.bool(forKey: Self.persistedConnectedKey)
+        self.isConnected = persisted
+        super.init()
+        observeCandidateCookieStores()
+        if persisted {
+            Task { @MainActor [weak self] in
+                await self?.refreshEligibility()
+            }
+        } else {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if await self.hasAnyCanonicalCookie() {
+                    await self.refreshEligibility()
+                }
+            }
+        }
+    }
+
+    private func candidateStores() -> [WKWebsiteDataStore] {
+        var result: [WKWebsiteDataStore] = []
+        var seen = Set<ObjectIdentifier>()
+        for store in [.default()] + SessionManager.existingCandidateStores {
+            let id = ObjectIdentifier(store)
+            if seen.insert(id).inserted {
+                result.append(store)
+            }
+        }
+        return result
+    }
+
+    private func observeCandidateCookieStores() {
+        for store in candidateStores() {
+            let id = ObjectIdentifier(store)
+            if observedStoreIDs.insert(id).inserted {
+                store.httpCookieStore.add(self)
+            }
+        }
+    }
+
+    nonisolated public func cookiesDidChange(in cookieStore: WKHTTPCookieStore) {
+        Task { @MainActor [weak self] in
+            self?.handleCookiesChanged()
+        }
+    }
+
+    private func handleCookiesChanged() {
+        if isChecking {
+            pendingCookieRecheck = true
+            return
+        }
+        scheduleCookieRecheck()
+    }
+
+    private func scheduleCookieRecheck() {
+        cookieDebounceTask?.cancel()
+        let elapsed = Date().timeIntervalSince(lastProbeFinishedAt)
+        let delaySeconds = max(0.25, 2.0 - elapsed)
+        cookieDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
+            guard !Task.isCancelled, let self else { return }
+            if self.isChecking {
+                self.pendingCookieRecheck = true
+                return
+            }
+            self.pendingCookieRecheck = false
+            if self.isConnected {
+                await self.refreshEligibility()
+            } else if await self.hasAnyCanonicalCookie() {
+                await self.refreshEligibility()
+            }
+        }
+    }
+
+    private func hasAnyCanonicalCookie() async -> Bool {
+        for store in candidateStores() {
+            if await hasCanonicalCookie(in: store) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func hasCanonicalCookie(in store: WKWebsiteDataStore) async -> Bool {
+        await withCheckedContinuation { continuation in
+            store.httpCookieStore.getAllCookies { cookies in
+                let found = cookies.contains { cookie in
+                    let domain = cookie.domain.lowercased()
+                    let normalized = domain.hasPrefix(".") ? String(domain.dropFirst()) : domain
+                    return normalized == Self.canonicalHost || Self.canonicalHost.hasSuffix("." + normalized)
+                }
+                continuation.resume(returning: found)
+            }
+        }
+    }
+
+    private func markConnected(role: String? = nil) {
+        self.isConnected = true
+        if let role {
+            self.role = role
+        }
+        UserDefaults.standard.set(true, forKey: Self.persistedConnectedKey)
+    }
+
+    private func markDisconnected() {
+        self.isConnected = false
+        self.role = nil
+        UserDefaults.standard.set(false, forKey: Self.persistedConnectedKey)
+    }
+
+    public func connect(onSuccess: (() -> Void)? = nil) {
+        guard let hana = CuratedAIServices.all.first(where: { $0.isHana }) else { return }
+        let targetStore = isConnected ? activeStore : .default()
+        AILoginStatusStore.shared.openLoginWindow(for: hana, store: targetStore) { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.revalidateStore(targetStore)
+                if self.isConnected, self.activeStore === targetStore {
+                    onSuccess?()
+                }
+            }
+        }
+    }
+
+    private func revalidateStore(_ store: WKWebsiteDataStore) async {
+        probeGeneration &+= 1
+        let gen = probeGeneration
+        observeCandidateCookieStores()
+
+        isChecking = true
+        defer {
+            lastProbeFinishedAt = Date()
+            if gen == self.probeGeneration {
+                isChecking = false
+                if pendingCookieRecheck {
+                    pendingCookieRecheck = false
+                    scheduleCookieRecheck()
+                }
+            }
+        }
+
+        let outcome = await probeViaDedicatedWebView(store: store)
+        guard gen == self.probeGeneration else { return }
+        switch outcome {
+        case .authenticated(let role):
+            if activeStore !== store {
+                activeStore = store
+            }
+            markConnected(role: role)
+        case .unauthenticated:
+            if activeStore !== store {
+                activeStore = store
+            }
+            markDisconnected()
+        case .transientFailure:
+            break
+        }
+    }
+
+    public static func isCanonicalOrigin(_ url: URL?) -> Bool {
+        guard let url,
+              url.scheme?.lowercased() == "https",
+              url.host?.lowercased() == canonicalHost else {
+            return false
+        }
+        let effectivePort = url.port ?? 443
+        return effectivePort == canonicalPort
+    }
+
+    public static func isCanonicalSessionURL(_ url: URL?) -> Bool {
+        guard isCanonicalOrigin(url), let url else { return false }
+        return url.path == "/api/session"
+    }
+
+    /// Validates eligibility against `<canonicalOrigin>/api/session` using native WebKit session state only.
+    public func refreshEligibility() async {
+        probeGeneration &+= 1
+        let gen = probeGeneration
+        observeCandidateCookieStores()
+
+        isChecking = true
+        defer {
+            lastProbeFinishedAt = Date()
+            if gen == self.probeGeneration {
+                isChecking = false
+                if pendingCookieRecheck {
+                    pendingCookieRecheck = false
+                    scheduleCookieRecheck()
+                }
+            }
+        }
+
+        let hanaWebView = HanaPanelHost.shared.webView
+        if Self.isCanonicalOrigin(hanaWebView.url) {
+            let hanaOutcome = await probeViaHanaWebView(hanaWebView)
+            guard gen == self.probeGeneration else { return }
+            if case .authenticated(let role) = hanaOutcome {
+                let currentStore = hanaWebView.configuration.websiteDataStore
+                if activeStore !== currentStore {
+                    activeStore = currentStore
+                }
+                markConnected(role: role)
+                return
+            }
+        }
+
+        var sawTransientFailure = false
+        for store in candidateStores() {
+            guard gen == self.probeGeneration else { return }
+            let hasCookie = await hasCanonicalCookie(in: store)
+            guard gen == self.probeGeneration else { return }
+            if !hasCookie && store !== activeStore {
+                continue
+            }
+            let outcome = await probeViaDedicatedWebView(store: store)
+            guard gen == self.probeGeneration else { return }
+            switch outcome {
+            case .authenticated(let role):
+                if activeStore !== store {
+                    activeStore = store
+                }
+                markConnected(role: role)
+                return
+            case .unauthenticated:
+                continue
+            case .transientFailure:
+                sawTransientFailure = true
+            }
+        }
+
+        guard gen == self.probeGeneration else { return }
+        if !sawTransientFailure {
+            if activeStore !== WKWebsiteDataStore.default() {
+                activeStore = .default()
+            }
+            markDisconnected()
+        }
+    }
+
+    fileprivate static func probeSession(in webView: WKWebView) async -> PlaygroundProbeOutcome {
+        guard isCanonicalOrigin(webView.url) else { return .transientFailure }
+        let js = """
+        return await (async () => {
+          if (location.origin !== "\(canonicalOriginString)") return { ok: false, reason: "origin_mismatch" };
+          const res = await fetch("/api/session", { credentials: "same-origin", redirect: "error", cache: "no-store" });
+          if (res.status === 401 || res.status === 403) return { ok: true, authenticated: false };
+          if (!res.ok) return { ok: false, status: res.status };
+          const data = await res.json();
+          if (!data || typeof data.authenticated !== "boolean") return { ok: false };
+          if (!data.authenticated || data.supportVerification === true) return { ok: true, authenticated: false };
+          return { ok: true, authenticated: true, role: (typeof data.role === "string") ? data.role : null };
+        })();
+        """
+        do {
+            let raw = try await webView.callAsyncJavaScript(js, arguments: [:], in: nil, contentWorld: probeWorld)
+            guard isCanonicalOrigin(webView.url),
+                  let dict = raw as? [String: Any],
+                  let ok = dict["ok"] as? Bool, ok,
+                  let authenticated = dict["authenticated"] as? Bool else {
+                return .transientFailure
+            }
+            if authenticated {
+                return .authenticated(role: dict["role"] as? String)
+            } else {
+                return .unauthenticated
+            }
+        } catch {
+            return .transientFailure
+        }
+    }
+
+    private func probeViaHanaWebView(_ webView: WKWebView) async -> PlaygroundProbeOutcome {
+        await Self.probeSession(in: webView)
+    }
+
+    private func probeViaDedicatedWebView(store: WKWebsiteDataStore) async -> PlaygroundProbeOutcome {
+        activeProbe?.cancel()
+        let probe = PlaygroundSessionProbe(store: store)
+        activeProbe = probe
+        let result = await probe.run()
+        if activeProbe === probe {
+            activeProbe = nil
+        }
+        return result
+    }
+}
+
+private enum PlaygroundProbeOutcome {
+    case authenticated(role: String?)
+    case unauthenticated
+    case transientFailure
+}
+
+@MainActor
+private final class PlaygroundSessionProbe: NSObject, WKNavigationDelegate {
+    private let webView: WKWebView
+    private var continuation: CheckedContinuation<PlaygroundProbeOutcome, Never>?
+    private var timeoutTask: Task<Void, Never>?
+    private var finished = false
+
+    init(store: WKWebsiteDataStore) {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = store
+        config.defaultWebpagePreferences.allowsContentJavaScript = true
+        self.webView = WKWebView(frame: .zero, configuration: config)
+        super.init()
+        self.webView.navigationDelegate = self
+    }
+
+    func run() async -> PlaygroundProbeOutcome {
+        await withCheckedContinuation { continuation in
+            self.continuation = continuation
+            self.timeoutTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
+                self?.finish(with: .transientFailure)
+            }
+            var request = URLRequest(url: HanaPanelHost.trustedURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+            request.httpMethod = "GET"
+            self.webView.load(request)
+        }
+    }
+
+    func cancel() {
+        finish(with: .transientFailure)
+    }
+
+    private func finish(with outcome: PlaygroundProbeOutcome) {
+        guard !finished else { return }
+        finished = true
+        timeoutTask?.cancel()
+        timeoutTask = nil
+        webView.stopLoading()
+        webView.navigationDelegate = nil
+        continuation?.resume(returning: outcome)
+        continuation = nil
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard navigationAction.targetFrame?.isMainFrame == true,
+              HanstreePlaygroundStore.isCanonicalOrigin(navigationAction.request.url) else {
+            decisionHandler(.cancel)
+            finish(with: .transientFailure)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        guard let http = navigationResponse.response as? HTTPURLResponse,
+              HanstreePlaygroundStore.isCanonicalOrigin(http.url) else {
+            decisionHandler(.cancel)
+            finish(with: .transientFailure)
+            return
+        }
+        if http.statusCode == 401 || http.statusCode == 403 {
+            decisionHandler(.cancel)
+            finish(with: .unauthenticated)
+            return
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            decisionHandler(.cancel)
+            finish(with: .transientFailure)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard HanstreePlaygroundStore.isCanonicalOrigin(webView.url) else {
+            finish(with: .transientFailure)
+            return
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let outcome = await HanstreePlaygroundStore.probeSession(in: webView)
+            self.finish(with: outcome)
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        finish(with: .transientFailure)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation: WKNavigation!, withError error: Error) {
+        finish(with: .transientFailure)
     }
 }

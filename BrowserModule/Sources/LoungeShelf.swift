@@ -25,8 +25,10 @@ struct LoungeShelfStatus {
     var binding: LoungeShelfBinding
     /// nil = 분류가 삭제됨.
     var categoryName: String?
-    /// 공개 대상(승인했고 공개 주소).
+    /// 공개 대상(승인했고 공개 주소, 최대 9개).
     var shared: [BookmarkItem]
+    /// 승인했지만 9개 한도를 넘어 순서가 오면 공개될 항목.
+    var overflow: [BookmarkItem]
     /// 분류에는 있지만 이 Mac 에서 공개를 승인하지 않은 항목(동기화·가져오기로 들어온 것 등).
     var waiting: [BookmarkItem]
     /// 내부망 주소 등 공개할 수 없는 항목 수.
@@ -211,9 +213,17 @@ final class LoungeShelf {
         let name = categoryName(binding.categoryID)
         let items = name == nil ? [] : preferences.bookmarks.filter { $0.categoryID == binding.categoryID }
         let shared = members(binding)
+        let sharedIDs = Set(shared.map(\.id))
         let publishable = items.filter { LoungeLinkPolicy.publicURL($0.url) != nil }
+        let approved = publishable.filter { item in
+            !sharedIDs.contains(item.id) && binding.approved.contains { $0.id == item.id && $0.url == item.url }
+        }
+        let unapproved = publishable.filter { item in
+            !sharedIDs.contains(item.id) && !binding.approved.contains { $0.id == item.id && $0.url == item.url }
+        }
         return LoungeShelfStatus(binding: binding, categoryName: name, shared: shared,
-                                 waiting: publishable.filter { item in !shared.contains { $0.id == item.id } },
+                                 overflow: approved,
+                                 waiting: unapproved,
                                  blocked: items.count - publishable.count,
                                  pending: binding.expired != true && isPending(binding))
     }

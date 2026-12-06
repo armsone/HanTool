@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Combine
 import WebKit
 import HTTThemeCore
 
@@ -144,11 +145,12 @@ final class HanaPanelHost: ObservableObject {
     static let handoffContextLimit = 6_000
     private var lastHandoffErrorMessage: String?
 
-    let webView: WKWebView
+    @Published private(set) var webView: WKWebView
     let themeSync = HanaThemeSync()
     private var navigationDelegateHandler: HanaNavigationDelegate?
     private var uiDelegateHandler: HanaUIDelegate?
     private var locationHandler: HanaLocationScriptMessageHandler?
+    private var storeCancellable: AnyCancellable?
 
     // Trusted typed delegation (isolated world, this panel's own configuration only).
     static let delegationWorld = WKContentWorld.world(name: "HanaDelegation")
@@ -203,38 +205,86 @@ final class HanaPanelHost: ObservableObject {
             HTDBrowserDefaults.standard.set(Double(Self.defaultWidth), forKey: Self.storageKey)
         }
 
+        let initialStore = HanstreePlaygroundStore.shared.activeStore
+        let delegationHandler = HanaDelegationMessageHandler()
+        self.delegationHandler = delegationHandler
+
+        let wv = Self.makeWebView(
+            store: initialStore,
+            themeSync: themeSync,
+            delegationHandler: delegationHandler
+        )
+        self.webView = wv
+
+        delegationHandler.host = self
+        self.locationHandler = HanaLocationScriptMessageHandler(host: self)
+        self.navigationDelegateHandler = HanaNavigationDelegate(host: self)
+        self.uiDelegateHandler = HanaUIDelegate(host: self)
+        attachWebView(wv)
+        wv.load(URLRequest(url: Self.trustedURL))
+
+        self.storeCancellable = HanstreePlaygroundStore.shared.$activeStore
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] newStore in
+                self?.rebindStore(newStore)
+            }
+    }
+
+    private static func makeWebView(
+        store: WKWebsiteDataStore,
+        themeSync: HanaThemeSync,
+        delegationHandler: HanaDelegationMessageHandler
+    ) -> WKWebView {
         let config = WKWebViewConfiguration()
-        config.websiteDataStore = .default()
+        config.websiteDataStore = store
         config.defaultWebpagePreferences.allowsContentJavaScript = true
 
         PageAudioController.shared.prepareConfiguration(config)
         themeSync.prepareConfiguration(config)
-        let delegationHandler = HanaDelegationMessageHandler()
         config.userContentController.addUserScript(WKUserScript(
             source: Self.delegationScript, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: Self.delegationWorld))
         config.userContentController.add(delegationHandler, contentWorld: Self.delegationWorld, name: Self.delegationHandlerName)
         ScrollGestureWeb.prepare(config)
-        let wv = WKWebView(frame: .zero, configuration: config)
-        self.webView = wv
+        return WKWebView(frame: .zero, configuration: config)
+    }
+
+    private func attachWebView(_ wv: WKWebView) {
+        if let locationHandler {
+            wv.configuration.userContentController.addScriptMessageHandler(locationHandler, contentWorld: .page, name: "hloc")
+        }
+        wv.navigationDelegate = navigationDelegateHandler
+        wv.uiDelegate = uiDelegateHandler
         PageAudioController.shared.register(webView: wv, kind: .hanaPanel)
-
-        delegationHandler.host = self
-        self.delegationHandler = delegationHandler
-
-        let locHandler = HanaLocationScriptMessageHandler(host: self)
-        self.locationHandler = locHandler
-        config.userContentController.addScriptMessageHandler(locHandler, contentWorld: .page, name: "hloc")
-
-        let navDelegate = HanaNavigationDelegate(host: self)
-        self.navigationDelegateHandler = navDelegate
-        wv.navigationDelegate = navDelegate
-
-        let uiDelegate = HanaUIDelegate(host: self)
-        self.uiDelegateHandler = uiDelegate
-        wv.uiDelegate = uiDelegate
-
         themeSync.start(webView: wv)
-        wv.load(URLRequest(url: Self.trustedURL))
+    }
+
+    func rebindStore(_ store: WKWebsiteDataStore) {
+        guard webView.configuration.websiteDataStore !== store else { return }
+        let oldWebView = webView
+        oldWebView.stopLoading()
+        oldWebView.navigationDelegate = nil
+        oldWebView.uiDelegate = nil
+        oldWebView.configuration.userContentController.removeScriptMessageHandler(forName: "hloc", contentWorld: .page)
+        oldWebView.configuration.userContentController.removeScriptMessageHandler(forName: Self.delegationHandlerName, contentWorld: Self.delegationWorld)
+
+        guard let delegationHandler else { return }
+        let newWebView = Self.makeWebView(
+            store: store,
+            themeSync: themeSync,
+            delegationHandler: delegationHandler
+        )
+        isBridgeReady = false
+        navigationGeneration &+= 1
+        webView = newWebView
+        attachWebView(newWebView)
+        plannerSession?.configure(
+            serviceID: CuratedAIServices.hanaID,
+            profileID: "default",
+            homeURL: Self.trustedURL.absoluteString,
+            webView: newWebView
+        )
+        newWebView.load(URLRequest(url: Self.trustedURL))
     }
 
     func setPreferredWidth(_ width: CGFloat) {

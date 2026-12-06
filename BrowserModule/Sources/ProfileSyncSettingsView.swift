@@ -4,11 +4,13 @@ import SwiftUI
 struct ProfileSyncSettingsSection: View {
     let appModel: AppModel
     @ObservedObject var coordinator: ProfileSyncCoordinator
+    @ObservedObject private var playgroundStore = HanstreePlaygroundStore.shared
     @State private var replacement: (account: String, name: String)?
     @State private var working = false
 
     var body: some View {
-        GroupBox("하나 계정 동기화") {
+        if playgroundStore.isConnected {
+            GroupBox("하나 계정 동기화") {
             VStack(alignment: .leading, spacing: 8) {
                 Toggle("이 Mac에서 하나 계정 동기화", isOn: Binding(
                     get: { coordinator.isEnabled },
@@ -73,6 +75,7 @@ struct ProfileSyncSettingsSection: View {
             Button("취소", role: .cancel) { replacement = nil }
         } message: {
             Text("지금 이 Mac의 즐겨찾기와 설정은 이 계정에 올리지 않고 이 Mac에 따로 보관합니다. 화면의 설정은 이 계정의 것으로 바뀝니다. 방문 기록과 열린 탭은 바뀌지 않습니다.")
+        }
         }
     }
 

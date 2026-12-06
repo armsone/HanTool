@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import Combine
+import HTTHTDCore
 
 /// 단축키로 호출할 대상 기능 (한브라 / 비서)
 enum BrowserDoubleTapAction {
@@ -319,7 +320,7 @@ final class BrowserDoubleTapShortcut: ObservableObject {
             }
         } else if isBrowserKey {
             // 한브라 전용 키: 브라우저가 이미 앞에 있으면 보던 페이지 ↔ 라운지, 그 밖에는 기존대로 열고 주소줄에 포커스
-            if !UnifiedBrowserManager.shared.toggleLoungeIfBrowserFrontmost() {
+            if !HanstreePlaygroundStore.shared.isConnected || !UnifiedBrowserManager.shared.toggleLoungeIfBrowserFrontmost() {
                 EmbeddedBrowser.open()
             }
         } else if isAssistantKey {

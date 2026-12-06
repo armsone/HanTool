@@ -64,8 +64,8 @@ public struct CCMBStatusView: View {
     }
 
     private var isNASUnconfigured: Bool {
-        integration.dataSource == CCMBIntegration.sourceNAS &&
-        integration.serverTarget.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        integration.effectiveDataSource == CCMBIntegration.sourceNAS &&
+        integration.effectiveServerTarget.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     @ViewBuilder
@@ -172,7 +172,7 @@ public struct CCMBStatusView: View {
             .clipShape(RoundedRectangle(cornerRadius: 10))
         } else {
             HTTCCMBInlineDashboard(width: width)
-                .id("\(integration.isEnabled)-\(integration.dataSource)-\(integration.serverTarget)-\(integration.runtimeGeneration)")
+                .id("\(integration.isEnabled)-\(integration.effectiveDataSource)-\(integration.effectiveServerTarget)-\(integration.runtimeGeneration)")
                 .frame(maxWidth: .infinity, alignment: .topLeading)
         }
     }

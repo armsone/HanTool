@@ -752,7 +752,7 @@ private struct LoungeCommunityColumn: View {
                     Text("올린 뒤에도 이 분류의 이름·순서·사이트 변경과 이 Mac에서 직접 넣고 뺀 것이 라운지에 반영됩니다. 동기화로 들어온 항목은 ‘공개’를 눌러야 올라갑니다. ‘공유 해제’로 끝냅니다.")
                         .font(.caption).foregroundColor(palette.mutedColor).fixedSize(horizontal: false, vertical: true)
                 }
-                Text("처음 올린 때부터 7일이 지나면 라운지에서 내려갑니다. 수정해도 기한은 늘지 않으며, 내 즐겨찾기는 그대로입니다.")
+                Text("처음 올린 때나 공개 내용(제목·이유·보이는 링크·순서)이 바뀐 때부터 7일이 지나면 라운지에서 내려갑니다. 댓글이나 같은 내용 다시 올리기로는 늘지 않으며, 내 즐겨찾기는 그대로입니다.")
                     .font(.caption).foregroundColor(palette.mutedColor).fixedSize(horizontal: false, vertical: true)
                 TextField("추천하는 이유 (선택)", text: Binding(get: { store.recommendation?.note ?? "" },
                                                           set: { store.recommendation?.note = $0 }), axis: .vertical)
@@ -785,13 +785,19 @@ private struct LoungeCommunityColumn: View {
             }
             DisclosureGroup {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("즐겨찾기에서 이 분류에 직접 넣은 항목만 모두에게 보이고, 빼면 공유도 해제됩니다. 처음 올린 때부터 7일 동안 보입니다.")
+                    Text("즐겨찾기에서 이 분류에 직접 넣은 항목만 최대 9개까지 모두에게 보이고, 빼면 공유도 해제됩니다. 처음 올린 때나 공개 내용이 바뀐 때부터 7일 동안 보입니다.")
                         .font(.caption).foregroundColor(palette.mutedColor).fixedSize(horizontal: false, vertical: true)
                     ForEach(status.shared) { item in
                         HStack {
                             Text(item.title).font(.caption).fixedSize(horizontal: false, vertical: true)
                             Spacer()
                             Button("빼기") { store.removeFromShelf(bookmarkID: item.id) }.controlSize(.mini)
+                        }
+                    }
+                    ForEach(status.overflow) { item in
+                        HStack {
+                            Text("\(item.title) · 9개 한도로 대기 중 (앞 항목을 빼면 공개됨)").font(.caption).foregroundColor(palette.mutedColor).fixedSize(horizontal: false, vertical: true)
+                            Spacer()
                         }
                     }
                     ForEach(status.waiting) { item in
@@ -896,7 +902,13 @@ private struct LoungeCommunityColumn: View {
             .contextMenu { moveActions(thread.ref, visible: visible) }
             trailing {
                 Text(author).font(.system(size: 12, weight: .semibold)).foregroundColor(palette.accentColor)
-                Text(LoungeType.stamp(milliseconds: thread.activityAt)).font(.caption2).foregroundColor(palette.mutedColor)
+                TimelineView(.periodic(from: .now, by: 60)) { _ in
+                    if let remaining = store.remainingLabel(for: thread) {
+                        Text(remaining)
+                            .font(.caption2)
+                            .foregroundColor(palette.mutedColor)
+                    }
+                }
                 if links.count > 1 {
                     Button("한 번에 열기") { openLinks(links) }
                         .buttonStyle(.link)
@@ -940,6 +952,9 @@ private struct LoungeCommunityColumn: View {
                 Text("라운지 공유 분류와 연결됨 · 넣고 빼면 반영됩니다.")
             } else if let status = store.linkStatus(thread) {
                 Text("내 분류 ‘\(status.categoryName ?? "삭제됨")’와 연결됨 · 바꾸면 반영됩니다.\(status.pending ? " (반영 대기)" : "")")
+                ForEach(status.overflow) { item in
+                    Text("\(item.title) · 9개 한도로 대기 중 (앞 항목을 빼면 공개됨)").fixedSize(horizontal: false, vertical: true)
+                }
                 ForEach(status.waiting) { item in
                     HStack {
                         Text("\(item.title) · 이 Mac에서 공개 확인 필요").fixedSize(horizontal: false, vertical: true)

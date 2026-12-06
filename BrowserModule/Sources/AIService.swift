@@ -206,11 +206,16 @@ public final class AIServiceStore: ObservableObject {
     }
 
     public var enabledServices: [AIService] {
-        allServices.filter { enabledServiceIDs.contains($0.id) }
+        let connected = HanstreePlaygroundStore.shared.isConnected
+        return allServices.filter { enabledServiceIDs.contains($0.id) && (connected || !$0.isHana) }
     }
 
     public var selectedService: AIService {
-        allServices.first { $0.id == selectedServiceID } ?? CuratedAIServices.defaultService()
+        let current = allServices.first { $0.id == selectedServiceID } ?? CuratedAIServices.defaultService()
+        if current.isHana && !HanstreePlaygroundStore.shared.isConnected {
+            return enabledServices.first ?? allServices.first(where: { !$0.isHana }) ?? current
+        }
+        return current
     }
 
     public func isServiceEnabled(id: String) -> Bool {

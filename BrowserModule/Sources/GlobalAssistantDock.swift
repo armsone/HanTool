@@ -144,8 +144,8 @@ struct GlobalAssistantDock: View {
     }
 
     private var isDockOpen: Bool {
-        let isHana = appModel.activeAIPanelIsHana || hanaHost.isPanelOpen
-        return isHana ? (appModel.isAIPanelOpen && hanaHost.isPanelOpen) : appModel.isAIPanelOpen
+        let isHana = appModel.activeAIPanelIsHana || (HanstreePlaygroundStore.shared.isConnected && hanaHost.isPanelOpen)
+        return isHana ? (appModel.isAIPanelOpen && HanstreePlaygroundStore.shared.isConnected && hanaHost.isPanelOpen) : appModel.isAIPanelOpen
     }
 
     private var isNativeInputAllowed: Bool {
@@ -189,7 +189,7 @@ struct GlobalAssistantDock: View {
 
     var body: some View {
         let open = isDockOpen
-        let isHanaPanel = appModel.activeAIPanelIsHana || hanaHost.isPanelOpen
+        let isHanaPanel = appModel.activeAIPanelIsHana || (HanstreePlaygroundStore.shared.isConnected && hanaHost.isPanelOpen)
         let maxPanel = max(324, windowWidth - 200 - 320 - 16)
         let availableWidth = maxPanel + 116
         let panelWidth = isHanaPanel

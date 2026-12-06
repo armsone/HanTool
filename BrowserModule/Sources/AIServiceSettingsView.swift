@@ -8,6 +8,7 @@ public struct AIServiceSettingsView: View {
     @ObservedObject var appModel: AppModel
     @ObservedObject var aiStore: AIServiceStore
     @ObservedObject var loginStatusStore = AILoginStatusStore.shared
+    @ObservedObject private var playgroundStore = HanstreePlaygroundStore.shared
     @ObservedObject private var hanaPanelHost = HanaPanelHost.shared
     @Environment(\.bkPalette) private var palette
 
@@ -33,6 +34,8 @@ public struct AIServiceSettingsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 headerOverviewSection
+
+                playgroundConnectionSection
 
                 selectedServiceBanner
 
@@ -87,19 +90,12 @@ public struct AIServiceSettingsView: View {
         }
         .task(id: isActive) {
             guard isActive && !hasRefreshedProbe else { return }
-            await Task.yield()
-            do {
-                try await Task.sleep(nanoseconds: 150_000_000)
-            } catch {
-                return
-            }
-            guard !Task.isCancelled else { return }
             hasRefreshedProbe = true
             let supportedIDs = ["chatgpt", "claude", "gemini", "grok", "hana", "perplexity"]
             for service in aiStore.allServices where supportedIDs.contains(service.id) {
-                guard !Task.isCancelled else { break }
                 loginStatusStore.checkStatus(for: service, store: appModel.store(for: service))
             }
+            await playgroundStore.refreshEligibility()
         }
     }
     // MARK: - Header & Overview
@@ -118,6 +114,46 @@ public struct AIServiceSettingsView: View {
                 .font(.callout)
                 .foregroundStyle(.secondary)
         }
+    }
+
+    // MARK: - Hanstree-AI Playground Connection
+
+    private var playgroundConnectionSection: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text("Hanstree-AI 놀이터")
+                        .font(.headline)
+                        .foregroundColor(palette.textColor)
+                    Text(playgroundStore.isConnected ? "연결됨" : "연결 안 됨")
+                        .font(.caption.bold())
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            RoundedRectangle(cornerRadius: 4)
+                                .fill(playgroundStore.isConnected ? palette.accentSoftColor : palette.surface2Color)
+                        )
+                        .foregroundColor(playgroundStore.isConnected ? palette.accentColor : .secondary)
+                }
+                Text(playgroundStore.isConnected
+                     ? "하나, 라운지, 계정 동기화, 놀이터 서버 현황을 사용할 수 있습니다."
+                     : "한 번 연결하면 하나, 라운지, 계정 동기화, 놀이터 서버 현황이 활성화됩니다.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            if playgroundStore.isChecking {
+                ProgressView()
+                    .controlSize(.small)
+            }
+            Button(playgroundStore.isConnected ? "다시 연결" : "놀이터 연결") {
+                playgroundStore.connect()
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardColor))
     }
 
     // MARK: - Selected Service Banner
@@ -176,11 +212,13 @@ public struct AIServiceSettingsView: View {
                         .buttonStyle(.bkProminent)
                         .controlSize(.small)
 
-                        Button("로그인 / 계정 열기") {
-                            loginStatusStore.openLoginWindow(for: selectedService, store: appModel.store(for: selectedService))
+                        if !selectedService.isHana {
+                            Button("로그인 / 계정 열기") {
+                                loginStatusStore.openLoginWindow(for: selectedService, store: appModel.store(for: selectedService))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
                     }
                 }
             } else {
@@ -205,8 +243,9 @@ public struct AIServiceSettingsView: View {
     // MARK: - Curated Services Section
 
     private var curatedServicesSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("공식 추천 AI 서비스 (\(aiStore.curatedServices.count)개)")
+        let visibleCurated = aiStore.curatedServices.filter { playgroundStore.isConnected || !$0.isHana }
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("공식 추천 AI 서비스 (\(visibleCurated.count)개)")
                 .font(.headline)
                 .foregroundColor(palette.textColor)
             Text("주요 공식 AI 대화 서비스 목록입니다. 로그인·계정 창과 사이드 대화창이 로그인 상태를 공유하므로 로그인 세션이 안전하게 유지됩니다.")
@@ -214,7 +253,7 @@ public struct AIServiceSettingsView: View {
                 .foregroundStyle(.secondary)
 
             VStack(spacing: 8) {
-                ForEach(aiStore.curatedServices) { service in
+                ForEach(visibleCurated) { service in
                     serviceRow(service)
                 }
             }
@@ -334,20 +373,22 @@ public struct AIServiceSettingsView: View {
                     .controlSize(.small)
                 }
 
-                Button("상태 확인") {
-                    loginStatusStore.checkStatus(for: service, store: serviceStore)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(status == .checking)
-                .help("현재 AI 웹 세션의 로그인 상태를 직접 안전하게 확인합니다.")
+                if !service.isHana {
+                    Button("상태 확인") {
+                        loginStatusStore.checkStatus(for: service, store: serviceStore)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(status == .checking)
+                    .help("현재 AI 웹 세션의 로그인 상태를 직접 안전하게 확인합니다.")
 
-                Button("로그인 / 계정 열기") {
-                    loginStatusStore.openLoginWindow(for: service, store: serviceStore)
+                    Button("로그인 / 계정 열기") {
+                        loginStatusStore.openLoginWindow(for: service, store: serviceStore)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("AI 대화창과 동일한 전용 웹 세션 창에서 공식 로그인을 진행합니다. 로그인 완료 시 자동으로 인식됩니다.")
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help("AI 대화창과 동일한 전용 웹 세션 창에서 공식 로그인을 진행합니다. 로그인 완료 시 자동으로 인식됩니다.")
 
                 if !service.isCurated {
                     Button(role: .destructive) {

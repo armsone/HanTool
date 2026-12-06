@@ -537,10 +537,13 @@ public final class AppModel: ObservableObject {
 
     // MARK: - 라운지(네이티브 화면)
 
-    private(set) var lounge: LoungeStore?
+    private var _lounge: LoungeStore?
+    var lounge: LoungeStore? { HanstreePlaygroundStore.shared.isConnected ? _lounge : nil }
+    var supportsFavoritesHome: Bool { _lounge != nil }
     /// 라운지가 지금 탭의 페이지 자리에 보이는지. 탭과 페이지는 그대로 남는다.
     @Published private(set) var isLoungePresented = false
     private var loungeObservation: AnyCancellable?
+    private var playgroundConnectionObservation: AnyCancellable?
     /// The fixed favorites home owns its address field but is not an open page.
     @Published private(set) var favoritesHome: LoginBrowserModel?
     var isFavoritesHomeVisible: Bool { favoritesHome != nil && !isTabOverviewPresented && !isLoungePresented && selectedTab == .browser }
@@ -550,7 +553,7 @@ public final class AppModel: ObservableObject {
     }
 
     func selectFavoritesHome() {
-        guard lounge != nil else { openExplicitBlankTab(); return }
+        guard supportsFavoritesHome else { openExplicitBlankTab(); return }
         selectedTab = .browser
         isTabOverviewPresented = false
         if favoritesHome == nil {
@@ -564,12 +567,12 @@ public final class AppModel: ObservableObject {
     }
 
     func pressFavoritesButton() {
-        if lounge == nil || isFavoritesHomeVisible { openExplicitBlankTab() }
+        if !supportsFavoritesHome || isFavoritesHomeVisible { openExplicitBlankTab() }
         else { selectFavoritesHome() }
     }
 
     func openExplicitBlankTab() {
-        if lounge != nil, let blank = pageTabs.first(where: { $0.isShowingHome && $0.currentURL == nil }) {
+        if supportsFavoritesHome, let blank = pageTabs.first(where: { $0.isShowingHome && $0.currentURL == nil }) {
             selectTab(blank.tabID)
             requestAddressFocus(for: blank, isNewTab: true, isExplicit: true)
             return
@@ -579,7 +582,7 @@ public final class AppModel: ObservableObject {
             return
         }
         // + and Cmd-T create a blank page for typing; other launch routes keep their start-page preference.
-        if let tab = newTab(explicitURL: lounge != nil) { requestAddressFocus(for: tab, isNewTab: true, isExplicit: true) }
+        if let tab = newTab(explicitURL: supportsFavoritesHome) { requestAddressFocus(for: tab, isNewTab: true, isExplicit: true) }
     }
 
     /// A valid navigation promotes the draft itself to a page, preserving its address and navigation request.
@@ -641,8 +644,8 @@ public final class AppModel: ObservableObject {
     }
 
     func attachLounge(_ store: LoungeStore) {
-        lounge = store
-        if tabs.count == 1, tabs[0].isShowingHome, tabs[0].address.isEmpty { markBackingTab(tabs[0]) }
+        _lounge = store
+        if lounge != nil, tabs.count == 1, tabs[0].isShowingHome, tabs[0].address.isEmpty { markBackingTab(tabs[0]) }
         store.canClose = { [weak self] in self?.isBackingOnly != true || self?.favoritesHome != nil }
         store.onUserClose = { [weak self] in self?.closeLounge() }
         store.onNotice = { [weak self] text in self?.browser.notice = text }
@@ -650,6 +653,10 @@ public final class AppModel: ObservableObject {
         loungeObservation = store.$isOpen.removeDuplicates().sink { [weak self] open in
             MainActor.assumeIsolated {
                 guard let self else { return }
+                guard self.lounge != nil else {
+                    self.isLoungePresented = false
+                    return
+                }
                 if open {
                     self.leaveFavoritesHome()
                     if self.selectedTab != .browser { self.selectedTab = .browser }
@@ -661,6 +668,38 @@ public final class AppModel: ObservableObject {
                 self.isLoungePresented = open
             }
         }
+        playgroundConnectionObservation = HanstreePlaygroundStore.shared.$isConnected
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] connected in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.objectWillChange.send()
+                    if connected {
+                        if self.tabs.count == 1, self.tabs[0].isShowingHome, self.tabs[0].address.isEmpty {
+                            self.markBackingTab(self.tabs[0])
+                        }
+                        if self.awaitsFirstBrowserScreen {
+                            self.setLoungePresented(true)
+                        }
+                    } else {
+                        self.revealBackingTab()
+                        if self.isLoungePresented {
+                            self.isLoungePresented = false
+                        }
+                        self._lounge?.close()
+                        let wasHanaPanel = self.isAIPanelOpen && self.activeAIPanelIsHana
+                        self.temporaryShowHanaPanel = false
+                        if wasHanaPanel {
+                            if !self.aiServices.enabledServices.isEmpty && !self.aiServices.selectedService.isHana {
+                                self.setAIPanelOpen(true)
+                            } else {
+                                self.setAIPanelOpen(false)
+                            }
+                        }
+                    }
+                }
+            }
     }
 
     /// 실행 뒤 처음 보이는 한브라 화면은 라운지다(되살린 탭은 뒤에 그대로 있다). 한 번만 정한다.
@@ -668,12 +707,15 @@ public final class AppModel: ObservableObject {
 
     /// 한브라 화면이 보일 때마다 부른다. 그보다 먼저 사용자가 주소·탭을 직접 골랐으면 그 선택을 덮지 않는다.
     func browserScreenDidAppear() {
-        guard awaitsFirstBrowserScreen else { return }
+        guard awaitsFirstBrowserScreen, lounge != nil else { return }
         setLoungePresented(true)
     }
 
     func setLoungePresented(_ presented: Bool) {
-        guard let lounge else { return }
+        guard let lounge else {
+            if isLoungePresented { isLoungePresented = false }
+            return
+        }
         // 열린 페이지가 없으면 라운지를 걷지 않는다(첫 화면 예약도 그대로 둔다).
         if !presented && isBackingOnly && favoritesHome == nil { return }
         awaitsFirstBrowserScreen = false
@@ -2081,10 +2123,13 @@ public final class AppModel: ObservableObject {
     // MARK: - AI Side-Panel Control
 
     public var activeAIPanelIsHana: Bool {
-        temporaryShowHanaPanel || aiServices.selectedService.isHana
+        (temporaryShowHanaPanel && HanstreePlaygroundStore.shared.isConnected) || aiServices.selectedService.isHana
     }
 
     public func setAIPanelOpen(_ open: Bool) {
+        if temporaryShowHanaPanel && !HanstreePlaygroundStore.shared.isConnected {
+            temporaryShowHanaPanel = false
+        }
         if open && aiServices.enabledServices.isEmpty && !temporaryShowHanaPanel {
             selectedTab = .ai
             isAIPanelOpen = false

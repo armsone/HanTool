@@ -182,6 +182,10 @@ public final class HTDHostExport: ObservableObject {
         appModel.clearAddressFocusRequest()
         if !appModel.isAIPanelOpen {
             if appModel.aiServices.enabledServices.isEmpty {
+                guard HanstreePlaygroundStore.shared.isConnected else {
+                    appModel.selectedTab = .ai
+                    return false
+                }
                 appModel.temporaryShowHanaPanel = true
             }
             appModel.setAIPanelOpen(true)

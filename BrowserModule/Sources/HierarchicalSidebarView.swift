@@ -12,6 +12,7 @@ struct HierarchicalSidebarView: View {
     @ObservedObject private var workspace: SAWWorkspace
     @Environment(\.bkPalette) private var palette
     @ObservedObject private var torrentSession = TorrentPeerDownloadSession.shared
+    @ObservedObject private var playgroundStore = HanstreePlaygroundStore.shared
 
     #if HTT_HOST
     @ObservedObject private var hostExport = HTDHostExport.shared
@@ -274,7 +275,7 @@ struct HierarchicalSidebarView: View {
             ScrollView(.vertical, showsIndicators: !isCompact) {
                 VStack(spacing: SidebarMetrics.rowSpacing) {
                     ForEach(Self.topDestinations) { dest in
-                        if dest == .browser { loungeNode }
+                        if dest == .browser && playgroundStore.isConnected { loungeNode }
                         destinationNode(dest)
                     }
                     #if HTT_HOST

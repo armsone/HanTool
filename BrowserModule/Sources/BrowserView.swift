@@ -516,7 +516,7 @@ struct BrowserPane: View {
             .accessibilityLabel(model.isLoading ? "불러오기 중지" : "새로 고침")
 
             Button {
-                if plannerSession == nil, appModel.lounge != nil {
+                if plannerSession == nil, appModel.supportsFavoritesHome {
                     appModel.selectFavoritesHome()
                     return
                 }
@@ -835,6 +835,10 @@ struct BrowserPane: View {
             }
             model.address = model.isShowingHome ? "" : (model.currentURL?.absoluteString ?? "")
             finishAddressEntry()
+            guard HanstreePlaygroundStore.shared.isConnected else {
+                model.notice = "비서 > 설정에서 Hanstree-AI 놀이터를 먼저 연결해 주세요."
+                return
+            }
             appModel.temporaryShowHanaPanel = true
             if appModel.aiServices.selectedService.isHana {
                 appModel.setAIPanelOpen(true)
@@ -1484,7 +1488,7 @@ struct BrowserPane: View {
         Menu {
             Menu {
                 Button {
-                    if plannerSession == nil, appModel.lounge != nil { appModel.selectFavoritesHome() }
+                    if plannerSession == nil, appModel.supportsFavoritesHome { appModel.selectFavoritesHome() }
                     else { model.showBuiltInHome() }
                 } label: {
                     Label("시작 화면 열기", systemImage: "house")

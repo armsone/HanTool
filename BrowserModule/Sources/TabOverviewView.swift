@@ -135,7 +135,7 @@ struct TabOverviewView: View {
                 HStack(spacing: 4) {
                     Image(systemName: "xmark")
                         .font(.system(size: 10, weight: .bold))
-                    Text(appModel.pageTabs.isEmpty ? "라운지로 돌아가기" : "현재 탭으로 돌아가기")
+                    Text(appModel.pageTabs.isEmpty && appModel.lounge != nil ? "라운지로 돌아가기" : "현재 탭으로 돌아가기")
                         .font(.system(size: 12, weight: .medium))
                 }
             }
@@ -143,7 +143,7 @@ struct TabOverviewView: View {
             .controlSize(.small)
             .keyboardShortcut(.cancelAction)
             .help("탭 전체보기 닫기 (Esc)")
-            .accessibilityLabel(appModel.pageTabs.isEmpty ? "탭 전체보기 닫고 라운지로 돌아가기" : "탭 전체보기 닫고 현재 탭으로 돌아가기")
+            .accessibilityLabel(appModel.pageTabs.isEmpty && appModel.lounge != nil ? "탭 전체보기 닫고 라운지로 돌아가기" : "탭 전체보기 닫고 현재 탭으로 돌아가기")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)

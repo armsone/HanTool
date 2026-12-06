@@ -605,6 +605,19 @@ public final class SessionManager: ObservableObject {
     /// The extension's default store remains the primary profile even when the first tab uses another route.
     var extensionDefaultStore: WKWebsiteDataStore { dataStore ?? makeStore() }
 
+    private static let primaryCandidateStore = WKWebsiteDataStore(forIdentifier: storeIdentifier)
+    private static let alternateCandidateStore = WKWebsiteDataStore(forIdentifier: alternateStoreIdentifier)
+
+    /// Existing persistent stores owned by SessionManager (primary, plus alternate only if already used).
+    /// Never creates new profiles or mutates opt-out state.
+    public static var existingCandidateStores: [WKWebsiteDataStore] {
+        var stores = [primaryCandidateStore]
+        if HTDBrowserDefaults.standard.bool(forKey: alternateStoreUsedKey) {
+            stores.append(alternateCandidateStore)
+        }
+        return stores
+    }
+
     private func makeStore() -> WKWebsiteDataStore {
         persistent ? WKWebsiteDataStore(forIdentifier: Self.storeIdentifier) : WKWebsiteDataStore.nonPersistent()
     }

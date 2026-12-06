@@ -1,14 +1,17 @@
 import SwiftUI
 import HTTThemeCore
 import HTTCCMB
+import HTTHTDCore
 
 /// HTT 설정 창 내의 '서버 현황' 설정 화면.
 /// - CCMB 원본 대시보드(팝업, 그래프, 카드, 옵션)를 재그리지 않고 모듈 런타임의 `showDashboard()`를 통해 원본 그대로 엽니다.
 /// - 기능 활성화 토글, 메뉴 막대 요약 표시 토글, 데이터 소스 선택(놀이터 서버 / 이 Mac), SSH 대상 서버 설정(초안 및 적용)을 제공합니다.
 public struct CCMBSettingsView: View {
     @ObservedObject private var integration = CCMBIntegration.shared
+    @ObservedObject private var playgroundStore = HanstreePlaygroundStore.shared
     @ObservedObject private var appearance = HTTAppearanceStore.shared
     @Environment(\.colorScheme) private var systemColorScheme
+    @State private var showCustomNASAdvanced = false
 
     public init() {}
 
@@ -48,93 +51,110 @@ public struct CCMBSettingsView: View {
                 Spacer()
             }
 
-            VStack(alignment: .leading, spacing: 8) {
-                Text("데이터 소스")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(palette.muted)
+            if integration.isNASAvailable {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("데이터 소스")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(palette.muted)
 
-                Picker("데이터 소스", selection: Binding(
-                    get: { integration.dataSource },
-                    set: { integration.setDataSource($0) }
-                )) {
-                    Text("놀이터 서버").tag(CCMBIntegration.sourceNAS)
-                    Text("이 Mac (로컬 수집)").tag(CCMBIntegration.sourceLocalMac)
+                    Picker("데이터 소스", selection: Binding(
+                        get: { integration.dataSource },
+                        set: { integration.setDataSource($0) }
+                    )) {
+                        Text("놀이터 서버").tag(CCMBIntegration.sourceNAS)
+                        Text("이 Mac (로컬 수집)").tag(CCMBIntegration.sourceLocalMac)
+                    }
+                    .pickerStyle(.segmented)
+
+                    Text(integration.dataSource == CCMBIntegration.sourceNAS
+                         ? "놀이터 서버의 웹 연결을 통해 AI 사용량과 작업 상태를 수집합니다."
+                         : "현재 실행 중인 로컬 Mac의 지원 항목을 직접 수집합니다. Gemini·Grok은 별도 CLI 설치 없이 앱 내 제공사 화면에서 확인할 수 있습니다.")
+                        .font(.caption2)
+                        .foregroundStyle(palette.muted)
                 }
-                .pickerStyle(.segmented)
-
-                Text(integration.dataSource == CCMBIntegration.sourceNAS
-                     ? "놀이터 서버의 웹 연결을 통해 AI 사용량과 작업 상태를 수집합니다 (기본값)."
-                     : "현재 실행 중인 로컬 Mac의 지원 항목을 직접 수집합니다. Gemini·Grok은 별도 CLI 설치 없이 앱 내 제공사 화면에서 확인할 수 있습니다.")
+            } else {
+                Text("현재 실행 중인 로컬 Mac의 지원 항목을 직접 수집합니다. 놀이터 서버 연동은 브라우저 ‘비서’ 설정에서 연결할 수 있습니다.")
                     .font(.caption2)
                     .foregroundStyle(palette.muted)
             }
 
-            if integration.dataSource == CCMBIntegration.sourceNAS {
+            if integration.isNASAvailable && integration.dataSource == CCMBIntegration.sourceNAS {
                 Divider()
 
-                VStack(alignment: .leading, spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("놀이터 주소")
+                if playgroundStore.isConnected && !integration.hasCustomTarget {
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(.httSuccess)
+                        Text("Hanstree-AI 놀이터 연결됨 · 기존 놀이터 수집 대상을 바로 사용합니다.")
                             .font(.caption.weight(.medium))
-                            .foregroundStyle(palette.muted)
-                        Text("놀이터 서버의 HTTPS 웹 주소(예: https://nas.example.com:8443)를 입력하세요.")
-                            .font(.caption2)
-                            .foregroundStyle(palette.muted)
+                            .foregroundStyle(.httSuccess)
                     }
+                }
 
-                    HStack(spacing: 8) {
-                        TextField("https://nas.example.com:8443 또는 https://host/alfred", text: $integration.targetDraft)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.body)
-
-                        Button("적용") {
-                            integration.applyTargetDraft()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.regular)
-                        .disabled(isApplyDisabled)
-                    }
-
-                    HStack(spacing: 8) {
-                        Button("연결 확인") {
-                            integration.checkConnection()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(!targetValidation.isValid)
-
-                        Button("로그인") {
-                            integration.openLoginWindow()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .disabled(!targetValidation.isValid)
-
-                        Spacer()
-                    }
-
-                    connectionStatusView
-
-                    if case .invalid(let message) = targetValidation {
-                        HStack(spacing: 6) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.httDanger)
-                            Text(message)
-                                .font(.caption)
-                                .foregroundStyle(.httDanger)
-                        }
-                    } else if integration.targetDraft.isEmpty {
-                        Text("주소가 비어 있으면 연결을 시도하지 않는 안전한 미설정 상태가 유지됩니다.")
+                DisclosureGroup("고급 설정: 사용자 지정 NAS 주소", isExpanded: $showCustomNASAdvanced) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("기본 놀이터 외에 별도 NAS 주소를 직접 지정할 때만 사용합니다.")
                             .font(.caption2)
                             .foregroundStyle(palette.muted)
-                    } else if integration.targetDraft != integration.serverTarget {
-                        Text("수정된 주소가 아직 적용되지 않았습니다. '적용' 버튼을 눌러주세요.")
-                            .font(.caption2)
-                            .foregroundStyle(.httWarn)
-                    } else {
-                        Text("현재 적용된 주소: \(integration.serverTarget)")
-                            .font(.caption2)
-                            .foregroundStyle(palette.muted)
+
+                        HStack(spacing: 8) {
+                            TextField("https://nas.example.com:8443", text: $integration.targetDraft)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.body)
+
+                            Button("적용") {
+                                integration.applyTargetDraft()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.regular)
+                            .disabled(isApplyDisabled)
+                        }
+
+                        HStack(spacing: 8) {
+                            Button("연결 확인") {
+                                integration.checkConnection()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(!targetValidation.isValid)
+
+                            Button("로그인") {
+                                integration.openLoginWindow()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(!targetValidation.isValid)
+
+                            Spacer()
+                        }
+
+                        connectionStatusView
+
+                        if case .invalid(let message) = targetValidation {
+                            HStack(spacing: 6) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.httDanger)
+                                Text(message)
+                                    .font(.caption)
+                                    .foregroundStyle(.httDanger)
+                            }
+                        } else if integration.targetDraft != integration.serverTarget {
+                            Text("수정된 주소가 아직 적용되지 않았습니다. '적용' 버튼을 눌러주세요.")
+                                .font(.caption2)
+                                .foregroundStyle(.httWarn)
+                        } else if !integration.serverTarget.isEmpty {
+                            Text("현재 적용된 사용자 지정 주소: \(integration.serverTarget)")
+                                .font(.caption2)
+                                .foregroundStyle(palette.muted)
+                        }
+                    }
+                    .padding(.top, 6)
+                }
+                .font(.caption.weight(.medium))
+                .foregroundStyle(palette.muted)
+                .onAppear {
+                    if integration.hasCustomTarget {
+                        showCustomNASAdvanced = true
                     }
                 }
             }
@@ -303,8 +323,10 @@ public struct CCMBSettingsView: View {
 /// 중첩 스크롤과 중복 대시보드/안내 블록 없이 핵심 연결·모니터링·메뉴막대 제어만 제공한다.
 public struct CCMBInlineOptionsView: View {
     @ObservedObject private var integration = CCMBIntegration.shared
+    @ObservedObject private var playgroundStore = HanstreePlaygroundStore.shared
     @ObservedObject private var appearance = HTTAppearanceStore.shared
     @Environment(\.colorScheme) private var systemColorScheme
+    @State private var showCustomNASAdvanced = false
 
     public init() {}
 
@@ -322,79 +344,101 @@ public struct CCMBInlineOptionsView: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("데이터 소스")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(palette.muted)
-
-                Picker("데이터 소스", selection: Binding(
-                    get: { integration.dataSource },
-                    set: { integration.setDataSource($0) }
-                )) {
-                    Text("놀이터 서버").tag(CCMBIntegration.sourceNAS)
-                    Text("이 Mac (로컬 수집)").tag(CCMBIntegration.sourceLocalMac)
-                }
-                .pickerStyle(.segmented)
-            }
-
-            if integration.dataSource == CCMBIntegration.sourceNAS {
-                Divider()
-
+            if integration.isNASAvailable {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("놀이터 주소")
+                    Text("데이터 소스")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(palette.muted)
 
-                    HStack(spacing: 8) {
-                        TextField("https://nas.example.com:8443 또는 https://host/alfred", text: $integration.targetDraft)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.body)
-
-                        Button("적용") {
-                            integration.applyTargetDraft()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.regular)
-                        .disabled(isApplyDisabled)
-
-                        Button("연결 확인") {
-                            integration.checkConnection()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.regular)
-                        .disabled(!targetValidation.isValid)
-
-                        Button("로그인") {
-                            integration.openLoginWindow()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.regular)
-                        .disabled(!targetValidation.isValid)
+                    Picker("데이터 소스", selection: Binding(
+                        get: { integration.dataSource },
+                        set: { integration.setDataSource($0) }
+                    )) {
+                        Text("놀이터 서버").tag(CCMBIntegration.sourceNAS)
+                        Text("이 Mac (로컬 수집)").tag(CCMBIntegration.sourceLocalMac)
                     }
+                    .pickerStyle(.segmented)
+                }
+            } else {
+                Text("현재 실행 중인 로컬 Mac의 지원 항목을 직접 수집합니다. 놀이터 서버 연동은 브라우저 ‘비서’ 설정에서 연결할 수 있습니다.")
+                    .font(.caption2)
+                    .foregroundStyle(palette.muted)
+            }
 
-                    if case .invalid(let message) = targetValidation {
-                        HStack(spacing: 6) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.httDanger)
-                            Text(message)
-                                .font(.caption)
-                                .foregroundStyle(.httDanger)
-                        }
-                    } else if integration.targetDraft.isEmpty {
-                        Text("주소가 비어 있으면 연결을 시도하지 않는 안전한 미설정 상태가 유지됩니다.")
+            if integration.isNASAvailable && integration.dataSource == CCMBIntegration.sourceNAS {
+                Divider()
+
+                if playgroundStore.isConnected && !integration.hasCustomTarget {
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(.httSuccess)
+                        Text("Hanstree-AI 놀이터 연결됨 · 기존 놀이터 수집 대상을 바로 사용합니다.")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.httSuccess)
+                    }
+                }
+
+                DisclosureGroup("고급 설정: 사용자 지정 NAS 주소", isExpanded: $showCustomNASAdvanced) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("기본 놀이터 외에 별도 NAS 주소를 직접 지정할 때만 사용합니다.")
                             .font(.caption2)
                             .foregroundStyle(palette.muted)
-                    } else if integration.targetDraft != integration.serverTarget {
-                        Text("수정된 주소가 아직 적용되지 않았습니다. '적용' 버튼을 눌러주세요.")
-                            .font(.caption2)
-                            .foregroundStyle(.httWarn)
-                    } else {
-                        Text("현재 적용된 주소: \(integration.serverTarget)")
-                            .font(.caption2)
-                            .foregroundStyle(palette.muted)
-                    }
 
-                    inlineConnectionStatusView
+                        HStack(spacing: 8) {
+                            TextField("https://nas.example.com:8443", text: $integration.targetDraft)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.body)
+
+                            Button("적용") {
+                                integration.applyTargetDraft()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.regular)
+                            .disabled(isApplyDisabled)
+
+                            Button("연결 확인") {
+                                integration.checkConnection()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.regular)
+                            .disabled(!targetValidation.isValid)
+
+                            Button("로그인") {
+                                integration.openLoginWindow()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.regular)
+                            .disabled(!targetValidation.isValid)
+                        }
+
+                        if case .invalid(let message) = targetValidation {
+                            HStack(spacing: 6) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.httDanger)
+                                Text(message)
+                                    .font(.caption)
+                                    .foregroundStyle(.httDanger)
+                            }
+                        } else if integration.targetDraft != integration.serverTarget {
+                            Text("수정된 주소가 아직 적용되지 않았습니다. '적용' 버튼을 눌러주세요.")
+                                .font(.caption2)
+                                .foregroundStyle(.httWarn)
+                        } else if !integration.serverTarget.isEmpty {
+                            Text("현재 적용된 사용자 지정 주소: \(integration.serverTarget)")
+                                .font(.caption2)
+                                .foregroundStyle(palette.muted)
+                        }
+
+                        inlineConnectionStatusView
+                    }
+                    .padding(.top, 6)
+                }
+                .font(.caption.weight(.medium))
+                .foregroundStyle(palette.muted)
+                .onAppear {
+                    if integration.hasCustomTarget {
+                        showCustomNASAdvanced = true
+                    }
                 }
             }
 

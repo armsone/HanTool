@@ -111,11 +111,20 @@ public final class NASHTTPClient: @unchecked Sendable {
         // 캐시 origin 전환 시 메모리 상태 초기화
     }
 
-    /// WKWebsiteDataStore.default에서 해당 대상 origin에 일치하는 쿠키만 추출 (외부 브라우저 쿠키 절대 추출 안 함)
     @MainActor
-    public static func cookies(for targetURL: URL) async -> [HTTPCookie] {
-        await withCheckedContinuation { continuation in
-            WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
+    public static var websiteDataStoreProvider: (@MainActor (URL) -> WKWebsiteDataStore?)?
+
+    @MainActor
+    public static func websiteDataStore(for targetURL: URL) -> WKWebsiteDataStore {
+        websiteDataStoreProvider?(targetURL) ?? .default()
+    }
+
+    /// 지정된 WKWebsiteDataStore(기본값: origin별 선택 저장소)에서 해당 대상 origin에 일치하는 쿠키만 추출 (외부 브라우저 쿠키 절대 추출 안 함)
+    @MainActor
+    public static func cookies(for targetURL: URL, in store: WKWebsiteDataStore? = nil) async -> [HTTPCookie] {
+        let targetStore = store ?? websiteDataStore(for: targetURL)
+        return await withCheckedContinuation { continuation in
+            targetStore.httpCookieStore.getAllCookies { cookies in
                 guard let host = targetURL.host?.lowercased() else {
                     continuation.resume(returning: [])
                     return
@@ -152,17 +161,18 @@ public final class NASHTTPClient: @unchecked Sendable {
         }
     }
 
-    /// 응답 헤더의 Set-Cookie를 WKWebsiteDataStore.default에 안전하게 저장
+    /// 응답 헤더의 Set-Cookie를 지정된 WKWebsiteDataStore에 안전하게 저장
     @MainActor
-    public static func saveCookies(from response: HTTPURLResponse, for targetURL: URL) {
+    public static func saveCookies(from response: HTTPURLResponse, for targetURL: URL, in store: WKWebsiteDataStore? = nil) {
         guard let headerFields = response.allHeaderFields as? [String: String],
               let host = targetURL.host?.lowercased() else { return }
+        let targetStore = store ?? websiteDataStore(for: targetURL)
         let cookies = HTTPCookie.cookies(withResponseHeaderFields: headerFields, for: targetURL)
         for cookie in cookies {
             let domain = cookie.domain.lowercased()
             // 공유 기본 저장소 보호: 요청 host와 정확히 같은 도메인의 쿠키만 저장 (상위/공용 접미사 도메인 쓰기 금지)
             if domain == host {
-                WKWebsiteDataStore.default().httpCookieStore.setCookie(cookie)
+                targetStore.httpCookieStore.setCookie(cookie)
             }
         }
     }
@@ -238,7 +248,8 @@ public final class NASHTTPClient: @unchecked Sendable {
         request.httpMethod = "GET"
         request.timeoutInterval = 15
 
-        let cookies = await Self.cookies(for: requestURL)
+        let snapshotStore = await MainActor.run { Self.websiteDataStore(for: requestURL) }
+        let cookies = await Self.cookies(for: requestURL, in: snapshotStore)
         let headers = HTTPCookie.requestHeaderFields(with: cookies)
         for (field, value) in headers {
             request.setValue(value, forHTTPHeaderField: field)
@@ -290,7 +301,7 @@ public final class NASHTTPClient: @unchecked Sendable {
         }
 
         await MainActor.run {
-            Self.saveCookies(from: httpResponse, for: requestURL)
+            Self.saveCookies(from: httpResponse, for: requestURL, in: snapshotStore)
         }
 
         if httpResponse.statusCode == 401 {
@@ -420,7 +431,7 @@ public final class NASLoginWindowController: NSObject, NSWindowDelegate, WKNavig
         self.onCompletion = onCompletion
 
         let config = WKWebViewConfiguration()
-        config.websiteDataStore = WKWebsiteDataStore.default()
+        config.websiteDataStore = NASHTTPClient.websiteDataStore(for: targetURL)
 
         self.webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 480, height: 620), configuration: config)
 

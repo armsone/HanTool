@@ -173,7 +173,8 @@ struct LoungeThread: Identifiable, Equatable {
         }
         let shares = feed.shares.map { share in
             LoungeThread(ref: share.ref, itemID: share.id, kind: .collection, title: share.title, text: share.note,
-                         links: share.links, authorName: share.authorName, mine: share.mine, createdAt: share.createdAt,
+                         links: Array(share.links.prefix(LoungeLinkPolicy.maxLinksPerShare)), authorName: share.authorName,
+                         mine: share.mine, createdAt: share.createdAt,
                          activityAt: max(share.updatedAt, share.replies.map(\.createdAt).max() ?? 0),
                          replies: share.replies, expiresAt: share.expiresAt)
         }
@@ -346,7 +347,8 @@ enum LoungeLinkPolicy {
     static let maxLinkTitle = 200
     static let maxShareTitle = 120
     static let maxText = 2000
-    static let maxLinksPerShare = 100
+    static let maxLinksPerShare = 9
+    static let maxActiveSharesPerAccount = 3
     /// 한 사람이 남길 수 있는 최신 한마디(질문 포함) 수. 답글과 즐겨찾기 공유는 세지 않는다.
     static let maxPostsPerAccount = 10
     private static let privateSuffixes: Set<String> = ["localhost", "local", "localdomain", "internal", "intranet", "lan", "home", "corp", "private", "test", "invalid", "example", "onion", "arpa"]
@@ -369,10 +371,10 @@ enum LoungeLinkPolicy {
         return URL(string: raw)
     }
 
-    /// 다른 회원이 올린 모음에서 열 수 있는 링크: 공개 주소만, 같은 페이지는 한 번, 올린 순서 그대로.
+    /// 다른 회원이 올린 모음에서 열 수 있는 링크: 공개 주소만, 같은 페이지는 한 번, 올린 순서 그대로 최대 9개.
     static func openable(_ links: [LoungeLink]) -> [LoungeLink] {
         var seen = Set<String>()
-        return links.filter { publicURL($0.url) != nil && seen.insert(pageKey($0.url)).inserted }
+        return Array(links.filter { publicURL($0.url) != nil && seen.insert(pageKey($0.url)).inserted }.prefix(maxLinksPerShare))
     }
 
     /// 모든 로그인 계정이 봐도 되는 공개 http(s) 주소면 그대로, 아니면 nil.

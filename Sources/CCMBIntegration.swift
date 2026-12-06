@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 import HTTCCMB
 import HTTHTDCore
@@ -48,6 +49,7 @@ public final class CCMBIntegration: ObservableObject {
     private var probeGeneration = 0
     private var loginGeneration = 0
     private var probeTask: Task<Void, Never>?
+    private var playgroundCancellable: AnyCancellable?
 
     /// 진행 중인 probe를 취소하고 이전 세대의 결과 적용을 막습니다. closeLogin이면 로그인 창/콜백도 무효화합니다.
     private func invalidateAsyncWork(closeLogin: Bool) {
@@ -86,12 +88,67 @@ public final class CCMBIntegration: ObservableObject {
         self.serverTarget = savedTarget
         self.dataSource = savedSource
         self.targetDraft = savedTarget
+
+        self.playgroundCancellable = HanstreePlaygroundStore.shared.$isConnected
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+                self?.syncModuleTargetWithPlayground()
+            }
+    }
+
+    public var hasCustomTarget: Bool {
+        let normalized = Self.normalizedTarget(serverTarget)
+        guard !normalized.isEmpty else { return false }
+        return normalized != Self.normalizedTarget(HanstreePlaygroundStore.canonicalOriginString)
+    }
+
+    public var isNASAvailable: Bool {
+        HanstreePlaygroundStore.shared.isConnected || hasCustomTarget
+    }
+
+    public var effectiveServerTarget: String {
+        if hasCustomTarget {
+            return serverTarget
+        }
+        if HanstreePlaygroundStore.shared.isConnected {
+            return HanstreePlaygroundStore.canonicalOriginString
+        }
+        return ""
+    }
+
+    public var effectiveDataSource: String {
+        if !isNASAvailable {
+            return Self.sourceLocalMac
+        }
+        return dataSource
+    }
+
+    private func syncModuleTargetWithPlayground() {
+        let target = effectiveServerTarget
+        HTTCCMBRuntime.setServerTarget(target)
+        HTTCCMBRuntime.setDataSource(effectiveDataSource)
+        if isEnabled {
+            runtimeGeneration &+= 1
+        }
     }
 
     // MARK: - 호스트 초기 설정 주입
     func setup(updater: UpdaterManager?, loginItem: LoginItemManager?) {
         self.updater = updater
         self.loginItem = loginItem
+        NASHTTPClient.websiteDataStoreProvider = { url in
+            guard let canonical = URL(string: HanstreePlaygroundStore.canonicalOriginString),
+                  let scheme = url.scheme?.lowercased(),
+                  let canonicalScheme = canonical.scheme?.lowercased(),
+                  scheme == canonicalScheme,
+                  url.host?.lowercased() == canonical.host?.lowercased(),
+                  (url.port ?? (scheme == "https" ? 443 : 80)) == (canonical.port ?? (canonicalScheme == "https" ? 443 : 80))
+            else {
+                return nil
+            }
+            return HanstreePlaygroundStore.shared.activeStore
+        }
         HTTCCMBProviderPageRouter.openPage = { url in EmbeddedBrowser.open(urls: [url]) }
         // 기존 메뉴 막대 수집값을 사이드바 남은 사용량 표시로 전달(값 없음은 nil).
         HTTCCMBRuntime.onUsageUpdate = { SidebarUsageStore.shared.update($0) }
@@ -135,7 +192,7 @@ public final class CCMBIntegration: ObservableObject {
         invalidateAsyncWork(closeLogin: true)
         dataSource = source
         UserDefaults.standard.set(source, forKey: Self.dataSourceKey)
-        HTTCCMBRuntime.setDataSource(source)
+        HTTCCMBRuntime.setDataSource(effectiveDataSource)
     }
 
     /// 대상 서버 초안(targetDraft) 검증 및 적용
@@ -147,13 +204,13 @@ public final class CCMBIntegration: ObservableObject {
             invalidateAsyncWork(closeLogin: true)
             serverTarget = ""
             UserDefaults.standard.set("", forKey: Self.serverTargetKey)
-            HTTCCMBRuntime.setServerTarget("")
+            syncModuleTargetWithPlayground()
             connectionState = .idle
             return true
         case .valid(let validated):
             serverTarget = validated
             UserDefaults.standard.set(validated, forKey: Self.serverTargetKey)
-            HTTCCMBRuntime.setServerTarget(validated)
+            syncModuleTargetWithPlayground()
             checkConnection()
             return true
         case .invalid:
@@ -219,9 +276,20 @@ public final class CCMBIntegration: ObservableObject {
 
     /// 내장 브라우저 창을 띄워 사용자가 놀이터 웹 화면에서 직접 로그인하도록 합니다.
     public func openLoginWindow() {
-        let raw = (targetDraft.isEmpty ? serverTarget : targetDraft).trimmingCharacters(in: .whitespacesAndNewlines)
+        let raw = (targetDraft.isEmpty ? effectiveServerTarget : targetDraft).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty, dataSource == Self.sourceNAS,
               case .valid(let target) = Self.validateTarget(raw) else { return }
+
+        if Self.normalizedTarget(target) == Self.normalizedTarget(HanstreePlaygroundStore.canonicalOriginString) {
+            HanstreePlaygroundStore.shared.connect { [weak self] in
+                guard let self else { return }
+                self.connectionState = .connected(authenticated: true, role: HanstreePlaygroundStore.shared.role)
+                if self.isAppliedNASTarget(target) {
+                    HTTCCMBRuntime.triggerNASRefresh()
+                }
+            }
+            return
+        }
 
         let generation = loginGeneration
         NASLoginWindowController.show(target: target) { [weak self] success in
@@ -265,8 +333,8 @@ public final class CCMBIntegration: ObservableObject {
     // MARK: - 모듈 설정 및 런타임 구동 헬퍼
 
     private func configureModuleSettings() {
-        HTTCCMBRuntime.setDataSource(dataSource)
-        HTTCCMBRuntime.setServerTarget(serverTarget)
+        HTTCCMBRuntime.setDataSource(effectiveDataSource)
+        HTTCCMBRuntime.setServerTarget(effectiveServerTarget)
     }
 
     private func startRuntime() {

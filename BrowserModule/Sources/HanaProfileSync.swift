@@ -149,6 +149,7 @@ final class HanaProfileTransport: ProfileTransport {
 final class HanaProfileSync: NSObject, WKHTTPCookieStoreObserver {
     let coordinator: ProfileSyncCoordinator
     private var observers: Set<AnyCancellable> = []
+    private var observedCookieStore: WKHTTPCookieStore?
     private var cookieRefreshScheduled = false
 
     init(appModel: AppModel, directory: URL) {
@@ -205,10 +206,28 @@ final class HanaProfileSync: NSObject, WKHTTPCookieStoreObserver {
         for delay in [4.0, 15.0] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                 guard let self else { return }
-                if delay == 4.0 { HanaPanelHost.shared.webView.configuration.websiteDataStore.httpCookieStore.add(self) }
+                if delay == 4.0 { self.bindCookieStore(HanaPanelHost.shared.webView.configuration.websiteDataStore.httpCookieStore) }
                 self.run { await $0.sync() }
             }
         }
+        HanstreePlaygroundStore.shared.$activeStore
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] newStore in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.bindCookieStore(newStore.httpCookieStore)
+                    self.run { await $0.sync() }
+                }
+            }
+            .store(in: &observers)
+    }
+
+    private func bindCookieStore(_ cookieStore: WKHTTPCookieStore) {
+        guard observedCookieStore !== cookieStore else { return }
+        observedCookieStore?.remove(self)
+        observedCookieStore = cookieStore
+        cookieStore.add(self)
     }
 
     private func run(_ action: @escaping @MainActor (ProfileSyncCoordinator) async -> Void) {
