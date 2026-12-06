@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import NaturalLanguage
 #if canImport(Translation)
@@ -9,7 +10,7 @@ import Translation
 enum ManualTextConversion {
     enum Result: Equatable {
         case synchronous(String)
-        case needsAsyncTranslation(String)
+        case needsAsyncTranslation(String, direction: LineDirection)
     }
 
     // 1월..12월 -> 영어 월 이름
@@ -127,8 +128,21 @@ enum ManualTextConversion {
         "길": "road",
         "도시": "city",
         "나라": "country",
-        "고양이": "cat"
+        "고양이": "cat",
+        "변환": "conversion"
     ]
+
+    // 내장 어휘 사전의 일대일 영->한 역방향 조회표(중복 영어 표기는 모호성을 피해 제외).
+    private static let reverseCommonWordDictionary: [String: String] = {
+        var counts: [String: Int] = [:]
+        var mapping: [String: String] = [:]
+        for (korean, english) in commonWordDictionary {
+            let key = english.lowercased()
+            counts[key, default: 0] += 1
+            mapping[key] = korean
+        }
+        return mapping.filter { counts[$0.key] == 1 }
+    }()
 
     // HaneulKeyboard 발음 사전(ThirdParty/HaneulKeyboard). 수동 변환에서 처음 필요할 때 한 번만 읽는다.
     private static let phoneticDictionary: [String: String] = {
@@ -181,8 +195,21 @@ enum ManualTextConversion {
     static func convertPrecedingWord(_ word: String) -> Result? {
         guard !word.isEmpty else { return nil }
 
-        // 1. ASCII 영문 자판 입력인 경우: 두벌식 오타 한글 복원 (tjqltm -> 서비스)
+        // 1. ASCII 영문 자판 입력인 경우:
+        // 내장 어휘 역방향(일대일) 일치 시 즉시 한국어로 변환하고,
+        // 그 외 실제 영어 단어이면 영→한 온디바이스 번역을 요청하며, 아니면 두벌식 오타 한글 복원 (tjqltm -> 서비스)
         if word.allSatisfy({ ("a"..."z").contains($0) || ("A"..."Z").contains($0) }) {
+            if let korean = reverseCommonWordDictionary[word.lowercased()] {
+                return .synchronous(korean)
+            }
+            if isConservativeEnglishWord(word) {
+                #if canImport(Translation)
+                if #available(macOS 26.0, *) {
+                    return .needsAsyncTranslation(word, direction: .englishToKorean)
+                }
+                #endif
+                return nil
+            }
             if let hangul = DubeolsikComposer.compose(fromQwerty: word), hangul != word {
                 return .synchronous(hangul)
             }
@@ -218,12 +245,22 @@ enum ManualTextConversion {
         if isAllHangulSyllables(word) {
             #if canImport(Translation)
             if #available(macOS 26.0, *) {
-                return .needsAsyncTranslation(word)
+                return .needsAsyncTranslation(word, direction: .koreanToEnglish)
             }
             #endif
         }
 
         return nil
+    }
+
+    /// 실제 영어 단어인지 보수적으로 판별한다.
+    /// 시스템 영어 맞춤법 검사기에서 철자 오류가 없고 두 글자 이상인 ASCII 영문자만 영어로 본다.
+    private static func isConservativeEnglishWord(_ word: String) -> Bool {
+        guard word.count >= 2,
+              word.allSatisfy({ ("a"..."z").contains($0) || ("A"..."Z").contains($0) }) else { return false }
+        return NSSpellChecker.shared.checkSpelling(
+            of: word, startingAt: 0, language: "en", wrap: false, inSpellDocumentWithTag: 0, wordCount: nil
+        ).location == NSNotFound
     }
 
     /// 분리된 한글 자모(초성/중성/종성 자모 0x1100...0x11FF, 호환용 자모 0x3130...0x318F)가 하나라도 포함되어 있는지 검사한다.
@@ -244,8 +281,8 @@ enum ManualTextConversion {
     }
 
     struct LineRequest: Equatable {
-        /// 번역 모델에 넘기는 공백 제거본. 선택 범위·되돌리기·캐시 키에는 쓰지 않는다.
-        let compact: String
+        /// 번역 모델에 넘기는 원문(앞뒤 공백 제거, 단어 사이 공백 유지). 선택 범위·되돌리기·캐시 키에는 쓰지 않는다.
+        let text: String
         let direction: LineDirection
     }
 
@@ -273,16 +310,15 @@ enum ManualTextConversion {
             || (0x3130...0x318F).contains(scalar.value)
     }
 
-    /// 줄의 모든 공백을 제거해 번역 요청을 만든다. 한글이 있으면 한→영, 한글 없이 ASCII 영문자만 있으면 영→한.
+    /// 줄의 앞뒤 공백만 다듬어(단어 사이 공백 유지) 번역 요청을 만든다. 한글이 있으면 한→영, 한글 없이 ASCII 영문자만 있으면 영→한.
     /// 글자가 없거나 다른 문자 체계가 섞여 방향이 불분명하면 nil(원문 유지).
     static func lineTranslationRequest(for line: String) -> LineRequest? {
-        let compact = String(String.UnicodeScalarView(line.unicodeScalars.filter {
-            !$0.properties.isWhitespace && !lineBreakUnits.contains(UInt16(truncatingIfNeeded: $0.value))
-        }))
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
         var hasHangul = false
         var hasASCIILetter = false
         var hasOtherLetter = false
-        for scalar in compact.unicodeScalars where scalar.properties.isAlphabetic {
+        for scalar in trimmed.unicodeScalars where scalar.properties.isAlphabetic {
             if isHangulScalar(scalar) {
                 hasHangul = true
             } else if scalar.isASCII {
@@ -291,8 +327,8 @@ enum ManualTextConversion {
                 hasOtherLetter = true
             }
         }
-        if hasHangul { return LineRequest(compact: compact, direction: .koreanToEnglish) }
-        if hasASCIILetter && !hasOtherLetter { return LineRequest(compact: compact, direction: .englishToKorean) }
+        if hasHangul { return LineRequest(text: trimmed, direction: .koreanToEnglish) }
+        if hasASCIILetter && !hasOtherLetter { return LineRequest(text: trimmed, direction: .englishToKorean) }
         return nil
     }
 
@@ -301,7 +337,7 @@ enum ManualTextConversion {
     static func acceptedLineTranslation(_ translated: String, for request: LineRequest, originalLine: String) -> String? {
         let trimmed = translated.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !trimmed.contains("\n"), !trimmed.contains("\r"),
-              trimmed != request.compact,
+              trimmed != request.text,
               trimmed != originalLine.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
         let hasHangul = trimmed.unicodeScalars.contains(where: isHangulScalar)
         switch request.direction {

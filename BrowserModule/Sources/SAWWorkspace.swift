@@ -1221,6 +1221,7 @@ final class SAWProjectSession: ObservableObject {
     }
     private var currentRunRecordID: UUID?
     private var localEventMonitor: Any? = nil
+    private var heldPressObserver: NSObjectProtocol?
 
     init(projectID: UUID, workspace: SAWWorkspace) {
         self.projectID = projectID
@@ -1699,7 +1700,7 @@ final class SAWProjectSession: ObservableObject {
     private func setupNativeEventMonitor() {
         teardownNativeEventMonitor()
 
-        localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
+        let observe: (NSEvent) -> NSEvent? = { [weak self] event in
             guard let self = self else { return event }
             guard self.workspace.appModel.selectedTab == .saw else { return event }
             // Only intercept for the currently selected project in SAW
@@ -1731,9 +1732,17 @@ final class SAWProjectSession: ObservableObject {
             }
             return event
         }
+        localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown], handler: observe)
+        // A right press held back for a mouse gesture is still the user acting here.
+        heldPressObserver = NotificationCenter.default.addObserver(
+            forName: ScrollGestureCenter.heldRightMouseDown, object: nil, queue: nil) { note in
+            if let event = note.object as? NSEvent { _ = observe(event) }
+        }
     }
 
     private func teardownNativeEventMonitor() {
+        if let observer = heldPressObserver { NotificationCenter.default.removeObserver(observer) }
+        heldPressObserver = nil
         if let monitor = localEventMonitor {
             NSEvent.removeMonitor(monitor)
             localEventMonitor = nil

@@ -495,6 +495,7 @@ final class WebPageAgentCoordinator: ObservableObject {
 
     private var ongoingLoopTask: Task<Void, Never>? = nil
     private var localEventMonitor: Any? = nil
+    private var heldPressObserver: NSObjectProtocol?
 
     let transport = WebPageAgentTransport()
 
@@ -1123,7 +1124,7 @@ final class WebPageAgentCoordinator: ObservableObject {
 
     private func setupEventMonitor(for webView: WKWebView) {
         teardownEventMonitor()
-        localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self, weak webView] event in
+        let observe: (NSEvent) -> NSEvent? = { [weak self, weak webView] event in
             guard let self = self, let webView = webView else { return event }
             guard let targetWindow = webView.window, let eventWindow = event.window, eventWindow === targetWindow else {
                 return event
@@ -1147,9 +1148,17 @@ final class WebPageAgentCoordinator: ObservableObject {
             }
             return event
         }
+        localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown], handler: observe)
+        // A right press held back for a mouse gesture is still the user acting here.
+        heldPressObserver = NotificationCenter.default.addObserver(
+            forName: ScrollGestureCenter.heldRightMouseDown, object: nil, queue: nil) { note in
+            if let event = note.object as? NSEvent { _ = observe(event) }
+        }
     }
 
     private func teardownEventMonitor() {
+        if let observer = heldPressObserver { NotificationCenter.default.removeObserver(observer) }
+        heldPressObserver = nil
         if let monitor = localEventMonitor {
             NSEvent.removeMonitor(monitor)
             localEventMonitor = nil

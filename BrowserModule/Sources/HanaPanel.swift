@@ -213,6 +213,7 @@ final class HanaPanelHost: ObservableObject {
         config.userContentController.addUserScript(WKUserScript(
             source: Self.delegationScript, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: Self.delegationWorld))
         config.userContentController.add(delegationHandler, contentWorld: Self.delegationWorld, name: Self.delegationHandlerName)
+        ScrollGestureWeb.prepare(config)
         let wv = WKWebView(frame: .zero, configuration: config)
         self.webView = wv
         PageAudioController.shared.register(webView: wv, kind: .hanaPanel)

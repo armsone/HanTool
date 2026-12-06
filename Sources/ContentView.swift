@@ -9,7 +9,6 @@ struct ContentView: View {
     /// 메일 섹션이 앞에 보이는지. false여도 번역 작업과 상태는 그대로 이어진다.
     var isActive = true
     @State private var model = AppModel.shared
-    @State private var confirmRemoteImages = false
     @State private var isDropTargeted = false
 
     init(isActive: Bool = true) {
@@ -24,44 +23,9 @@ struct ContentView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            StatusBar(model: model)
-            Divider()
-            if isActive {
-                // 같은 동작의 이름은 상단 우측 '메일 번역' 팝오버와 메뉴 항목에서도 동일하게 쓴다.
-                HStack(spacing: 8) {
-                    Button("선택한 메일 번역") {
-                        model.translateSelectedMail()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(model.isLoading)
-
-                    Button("파일 열기…") {
-                        model.showImporter = true
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-
-                    Button("메일 삭제") {
-                        if let id = model.document?.id {
-                            model.trashCurrentMail(confirmedDocumentID: id)
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(!model.canTrashCurrentMail)
-
-                    Button("원격 이미지 불러오기") {
-                        confirmRemoteImages = true
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(!model.hasUnrequestedRemoteImages)
-
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
+            // 동작 버튼은 번역 머리글의 MailHeaderActions에 있다. 여기에는 진행·오류 줄만 보이며, 대기 상태면 줄 자체가 없다.
+            if model.isLoading || model.document != nil || model.errorMessage != nil {
+                StatusBar(model: model)
                 Divider()
             }
             Group {
@@ -100,12 +64,6 @@ struct ContentView: View {
             if case .success(let url) = result { model.open(url: url) }
         }
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted, perform: handleDrop)
-        .alert("이 메시지의 원격 이미지를 불러올까요?", isPresented: $confirmRemoteImages) {
-            Button("불러오기") { model.loadRemoteImages() }
-            Button("취소", role: .cancel) {}
-        } message: {
-            Text("원격 이미지를 불러오면 보낸 사람의 서버가 이 Mac의 IP 주소와 열람 시각을 알 수 있습니다(수신 확인 추적). 이 메시지에 한해 HTTPS 주소만, 쿠키와 캐시 없이 메모리로만 불러옵니다.")
-        }
         .alert(model.consentRequest.map { "\($0.service.title)로 번역할까요?" } ?? "",
                isPresented: Binding(get: { model.consentRequest != nil },
                                     set: { if !$0 { model.consentRequest = nil } }),
@@ -125,6 +83,86 @@ struct ContentView: View {
             Task { @MainActor in AppModel.shared.open(url: url) }
         }
         return true
+    }
+}
+
+/// 메일 탭 전용 동작 버튼 묶음(제목 없음). 호스트 브리지(HTDHostExport.hostedMailHeaderActions)로 번역 머리글에 붙는다.
+/// 폭이 모자라면 같은 동작을 라벨 메뉴 하나로 접는다. 원격 이미지 확인 창은 이 뷰가 직접 가진다(로컬 @State).
+struct MailHeaderActions: View {
+    @State private var model = AppModel.shared
+    @State private var confirmRemoteImages = false
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6) {
+                Button("선택한 메일 번역") {
+                    model.translateSelectedMail()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(model.isLoading)
+
+                Button("파일 열기…") {
+                    model.showImporter = true
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button("메일 삭제", role: .destructive) {
+                    trashCurrentMail()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(!model.canTrashCurrentMail)
+
+                Button("원격 이미지 불러오기") {
+                    confirmRemoteImages = true
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(!model.hasUnrequestedRemoteImages)
+            }
+            .fixedSize()
+
+            Menu {
+                Button("선택한 메일 번역") {
+                    model.translateSelectedMail()
+                }
+                .disabled(model.isLoading)
+
+                Button("파일 열기…") {
+                    model.showImporter = true
+                }
+
+                Button("메일 삭제", role: .destructive) {
+                    trashCurrentMail()
+                }
+                .disabled(!model.canTrashCurrentMail)
+
+                Button("원격 이미지 불러오기") {
+                    confirmRemoteImages = true
+                }
+                .disabled(!model.hasUnrequestedRemoteImages)
+            } label: {
+                Label("메일 동작", systemImage: "envelope")
+                    .font(.caption)
+            }
+            .controlSize(.small)
+            .fixedSize()
+        }
+        .alert("이 메시지의 원격 이미지를 불러올까요?", isPresented: $confirmRemoteImages) {
+            Button("불러오기") { model.loadRemoteImages() }
+            Button("취소", role: .cancel) {}
+        } message: {
+            Text("원격 이미지를 불러오면 보낸 사람의 서버가 이 Mac의 IP 주소와 열람 시각을 알 수 있습니다(수신 확인 추적). 이 메시지에 한해 HTTPS 주소만, 쿠키와 캐시 없이 메모리로만 불러옵니다.")
+        }
+    }
+
+    /// 기존 동작과 같다: 현재 문서 id를 확인값으로 넘겨 다른 메일을 지우지 않게 한다.
+    private func trashCurrentMail() {
+        if let id = model.document?.id {
+            model.trashCurrentMail(confirmedDocumentID: id)
+        }
     }
 }
 
@@ -306,15 +344,20 @@ struct OriginalTranslateSwitch: View {
 private struct StatusBar: View {
     let model: AppModel
 
+    /// 대기(문서 없음·작업 없음) 상태에서는 진행 줄을 그리지 않는다.
+    private var showsProgressRow: Bool { model.isLoading || model.document != nil }
+
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                statusContent
-                Spacer(minLength: 0)
+            if showsProgressRow {
+                HStack(spacing: 10) {
+                    statusContent
+                    Spacer(minLength: 0)
+                }
+                .font(.callout)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
             }
-            .font(.callout)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 7)
 
             if let error = model.errorMessage {
                 HStack(alignment: .top, spacing: 8) {
@@ -397,9 +440,6 @@ private struct StatusBar: View {
                     .foregroundStyle(.httWarn)
                     .lineLimit(2)
             }
-        } else {
-            Text("Mail에서 메시지를 선택한 뒤 Mail › 서비스 › 메일 전체 번역을 고르세요.")
-                .foregroundStyle(.secondary)
         }
     }
 
@@ -467,7 +507,7 @@ private struct EmptyStateView: View {
                 .font(.title2.bold())
             VStack(alignment: .leading, spacing: 6) {
                 Text("1. Mail에서 번역할 메시지를 하나 선택합니다.")
-                Text("2. 이 화면 맨 위의 ‘선택한 메일 번역’을 누릅니다.")
+                Text("2. 창 도구 막대의 ‘선택한 메일 번역’을 누릅니다.")
                 Text("   오른쪽 위 ‘메일 번역’을 열어도 ‘선택한 메일 번역’을 누를 수 있습니다.")
                     .foregroundStyle(.secondary)
                 Text("   메뉴의 ‘Mail에서 선택한 메일 번역’ 또는 전역 단축키 \(GlobalHotKey.mailDisplayString)로도 실행할 수 있습니다.")

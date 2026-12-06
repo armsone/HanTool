@@ -367,31 +367,21 @@ public final class ClipboardHistoryStore: ObservableObject {
         let fileURL = imagesDirectory.appendingPathComponent(fileName)
 
         // PNG로 변환하여 저장하거나 원본 바이트 저장
-        var savedSuccessfully = false
-        if let pngData = convertToPNGData(from: imageSource) {
-            do {
-                try pngData.write(to: fileURL, options: .atomic)
-                savedSuccessfully = true
-            } catch {
-                NSLog("[ClipboardHistoryStore] 이미지 쓰기 실패: %@", error.localizedDescription)
-            }
-        } else {
-            do {
-                try data.write(to: fileURL, options: .atomic)
-                savedSuccessfully = true
-            } catch {
-                NSLog("[ClipboardHistoryStore] 원본 이미지 쓰기 실패: %@", error.localizedDescription)
-            }
+        let storedData = convertToPNGData(from: imageSource) ?? data
+        do {
+            try storedData.write(to: fileURL, options: .atomic)
+        } catch {
+            NSLog("[ClipboardHistoryStore] 이미지 쓰기 실패: %@", error.localizedDescription)
+            return
         }
-
-        guard savedSuccessfully else { return }
 
         let newItem = ClipboardItem(
             type: .image,
             imageFileName: fileName,
             imageWidth: pixelWidth,
             imageHeight: pixelHeight,
-            fileSize: byteCount,
+            // 원본 pasteboard 크기가 아니라 실제로 저장한 파일 크기
+            fileSize: storedFileSize(fileName: fileName) ?? Int64(storedData.count),
             sha256: hash,
             copiedAt: Date(),
             sourceAppBundleID: bundleID,
@@ -517,7 +507,8 @@ public final class ClipboardHistoryStore: ObservableObject {
             // 오래된 이미지부터 역순으로 제거
             for it in currentItems.reversed() where it.type == .image {
                 if currentBytes <= maxBytes { break }
-                let sz = it.fileSize ?? 0
+                // 크기를 확인할 수 없는 항목은 지워도 용량이 줄지 않으므로 용량 사유로 삭제하지 않음
+                guard let sz = it.fileSize else { continue }
                 currentBytes -= sz
                 removedItems.append(it)
                 currentItems.removeAll { $0.id == it.id }
@@ -691,6 +682,8 @@ public final class ClipboardHistoryStore: ObservableObject {
             let loaded = try decoder.decode([ClipboardItem].self, from: data)
             self.items = loaded
             self.metadataLoadedSuccessfully = true
+            // 한도 집행(enforceLimits)보다 먼저 기존 기록의 크기를 실제 파일 크기로 맞춤
+            reconcileImageFileSizes()
             // 유효 메타데이터 정상 로드 완료 후 고아 파일 청소 안전하게 수행
             cleanupOrphanFilesSafely()
         } catch {
@@ -698,6 +691,27 @@ public final class ClipboardHistoryStore: ObservableObject {
             metadataLoadedSuccessfully = false
             NSLog("[ClipboardHistoryStore] 메타데이터 로드 실패 (파일 보존됨): %@", error.localizedDescription)
         }
+    }
+
+    /// 저장된 이미지 파일의 실제 크기. 일반 파일이 아니거나 확인할 수 없으면 nil.
+    private func storedFileSize(fileName: String) -> Int64? {
+        let url = imagesDirectory.appendingPathComponent(fileName)
+        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true,
+              let size = values.fileSize else { return nil }
+        return Int64(size)
+    }
+
+    /// 로드 시 1회: 이미지 기록의 `fileSize`를 실제 파일 크기로 교정한다(사용량 합계·용량 한도의 기준).
+    /// 기록이나 파일은 삭제하지 않으며, 크기를 확인할 수 없는 항목은 nil(합계에서 제외)로 둔다.
+    private func reconcileImageFileSizes() {
+        var updated = items
+        for index in updated.indices where updated[index].type == .image {
+            updated[index].fileSize = updated[index].imageFileName.flatMap { storedFileSize(fileName: $0) }
+        }
+        guard updated != items else { return }
+        items = updated
+        persistMetadataAtomic()
     }
 
     /// 고아 파일 정리 안전 규칙:

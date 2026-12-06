@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import Combine
+import HTTHTDCore
 
 // MARK: - 병기스타일 클립보드 패널 환경설정 (Color / Opacity Live Preferences)
 
@@ -163,6 +164,7 @@ public final class ClipboardHistoryPanelController: NSObject, ObservableObject {
     private var previousApp: NSRunningApplication?
     // 표시 중에만 등록되는 바깥 클릭 관찰자(local: 우리 앱 다른 창, global: 다른 앱). 이벤트는 소비하지 않는다.
     private var outsideLocalMonitor: Any?
+    private var heldPressObserver: NSObjectProtocol?
     private var outsideGlobalMonitor: Any?
     private var shownAt: TimeInterval = 0
 
@@ -304,12 +306,18 @@ public final class ClipboardHistoryPanelController: NSObject, ObservableObject {
         removeOutsideClickObservers()
         shownAt = ProcessInfo.processInfo.systemUptime
         let mask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
-        outsideLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self, weak p] event in
+        let observe: (NSEvent) -> NSEvent? = { [weak self, weak p] event in
             MainActor.assumeIsolated {
                 guard let self = self, let p = p, event.window !== p, event.timestamp > self.shownAt else { return }
                 self.close(.outsideClick)
             }
             return event
+        }
+        outsideLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: mask, handler: observe)
+        // A right press held back for a mouse gesture is still the user acting here.
+        heldPressObserver = NotificationCenter.default.addObserver(
+            forName: ScrollGestureCenter.heldRightMouseDown, object: nil, queue: nil) { note in
+            if let event = note.object as? NSEvent { _ = observe(event) }
         }
         outsideGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in
             MainActor.assumeIsolated {
@@ -321,6 +329,7 @@ public final class ClipboardHistoryPanelController: NSObject, ObservableObject {
 
     private func removeOutsideClickObservers() {
         if let m = outsideLocalMonitor { NSEvent.removeMonitor(m); outsideLocalMonitor = nil }
+        if let o = heldPressObserver { NotificationCenter.default.removeObserver(o); heldPressObserver = nil }
         if let m = outsideGlobalMonitor { NSEvent.removeMonitor(m); outsideGlobalMonitor = nil }
     }
 
@@ -381,9 +390,13 @@ public final class ClipboardHistoryPanelController: NSObject, ObservableObject {
         }
     }
 
+    /// 팝업 전용 검색 결과. 브라우저 화면은 같은 `filter`를 자체 검색어로 호출해 팝업 상태를 건드리지 않는다.
     public var filteredItems: [ClipboardItem] {
-        let all = ClipboardHistoryStore.shared.items
-        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        Self.filter(ClipboardHistoryStore.shared.items, query: searchQuery)
+    }
+
+    static func filter(_ all: [ClipboardItem], query: String) -> [ClipboardItem] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if q.isEmpty {
             return all
         }
@@ -405,12 +418,61 @@ public final class ClipboardHistoryPanelController: NSObject, ObservableObject {
 // MARK: - SwiftUI View for Clipboard History Panel
 struct ClipboardHistoryContentView: View {
     @ObservedObject var controller: ClipboardHistoryPanelController
-    /// 브라우저 왼쪽 메뉴 '클립보드' 화면에 삽입될 때 true: 행 클릭은 복사만 하고 창 닫기/앱 전환은 하지 않는다.
+    /// 브라우저 왼쪽 메뉴 '클립보드' 화면에 삽입될 때 true: 행 클릭은 선택만 하고, 복사는 '복사' 버튼/Return으로만 한다.
+    /// 검색어·선택은 아래 자체 상태를 쓰며 팝업 상태와 붙여넣기 대상은 건드리지 않는다.
     var embedded = false
     @ObservedObject var store = ClipboardHistoryStore.shared
     @ObservedObject var appearanceStore = HTTAppearanceStore.shared
     @ObservedObject var panelPrefs = ClipboardPanelPreferences.shared
     @Environment(\.colorScheme) private var systemColorScheme
+
+    // 브라우저 화면 전용 상태 (팝업은 controller의 상태를 사용)
+    @State private var embeddedQuery = ""
+    @State private var embeddedSelectedID: UUID?
+    @State private var copiedItemID: UUID?
+    @State private var revealRequest = 0
+    @State private var listFocus = ClipboardListFocus()
+
+    private var visibleItems: [ClipboardItem] {
+        embedded ? ClipboardHistoryPanelController.filter(store.items, query: embeddedQuery) : controller.filteredItems
+    }
+
+    private var query: String { embedded ? embeddedQuery : controller.searchQuery }
+
+    /// 브라우저 화면은 항목 ID로 선택을 유지한다(새 복사가 앞에 끼어들어도 선택이 밀리지 않음).
+    private func selectedIndex(in items: [ClipboardItem]) -> Int? {
+        if embedded {
+            if let index = items.firstIndex(where: { $0.id == embeddedSelectedID }) { return index }
+            return items.isEmpty ? nil : 0
+        }
+        return items.indices.contains(controller.selectedIndex) ? controller.selectedIndex : nil
+    }
+
+    private var embeddedSelectedItem: ClipboardItem? {
+        let items = visibleItems
+        return selectedIndex(in: items).map { items[$0] }
+    }
+
+    private func moveEmbeddedSelection(by delta: Int) {
+        let items = visibleItems
+        guard let current = selectedIndex(in: items) else { return }
+        let next = min(max(current + delta, 0), items.count - 1)
+        embeddedSelectedID = items[next].id
+        copiedItemID = nil
+        revealRequest += 1
+    }
+
+    /// 이미지 파일이 없으면 복사하지 않는다(기존 시스템 클립보드가 비워지는 것을 방지).
+    private func canCopy(_ item: ClipboardItem) -> Bool {
+        item.type == .text || item.fileSize != nil
+    }
+
+    private func copyEmbedded(_ item: ClipboardItem?) {
+        guard let item, canCopy(item) else { return }
+        store.copyToPasteboard(item: item)
+        embeddedSelectedID = item.id
+        copiedItemID = item.id
+    }
 
     private var themeIsDark: Bool {
         appearanceStore.effectiveColorScheme(for: systemColorScheme).map { $0 == .dark } ?? (systemColorScheme == .dark)
@@ -427,9 +489,19 @@ struct ClipboardHistoryContentView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // 1. 상단 전폭 검색창 (높이 52pt, 폰트 26pt Light)
-            searchHeaderView
-                .frame(height: 52)
+            // 1. 상단 검색창: 팝업은 높이 52pt/26pt Light, 브라우저 화면은 표준 크기 검색 필드
+            if embedded {
+                ClipboardSearchField(
+                    text: $embeddedQuery,
+                    onMove: { moveEmbeddedSelection(by: $0) },
+                    onReturn: { copyEmbedded(embeddedSelectedItem) }
+                )
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+            } else {
+                searchHeaderView
+                    .frame(height: 52)
+            }
 
             Divider()
                 .background(palette.border)
@@ -438,7 +510,16 @@ struct ClipboardHistoryContentView: View {
             HStack(spacing: 0) {
                 // 좌측 목록 (~410pt)
                 itemListView
-                    .frame(maxWidth: .infinity)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background {
+                        if embedded {
+                            ClipboardListKeyCatcher(
+                                focus: listFocus,
+                                onMove: { moveEmbeddedSelection(by: $0) },
+                                onReturn: { copyEmbedded(embeddedSelectedItem) }
+                            )
+                        }
+                    }
 
                 Rectangle()
                     .fill(palette.border)
@@ -449,6 +530,11 @@ struct ClipboardHistoryContentView: View {
                     .frame(maxWidth: .infinity)
             }
             .frame(maxHeight: .infinity)
+
+            if embedded {
+                Divider()
+                usageStatusView
+            }
         }
         .background(panelPrefs.effectiveBackgroundColor(palette: palette))
         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
@@ -472,6 +558,7 @@ struct ClipboardHistoryContentView: View {
                 .font(.system(size: 26, weight: .light))
                 .foregroundColor(palette.text)
                 .accentColor(palette.accent)
+                .accessibilityLabel("클립보드 검색")
 
             if !controller.searchQuery.isEmpty {
                 Button(action: { controller.searchQuery = "" }) {
@@ -480,6 +567,7 @@ struct ClipboardHistoryContentView: View {
                         .font(.system(size: 16))
                 }
                 .buttonStyle(PlainButtonStyle())
+                .accessibilityLabel("검색어 지우기")
                 .padding(.trailing, 16)
             } else {
                 Spacer().frame(width: 16)
@@ -489,7 +577,8 @@ struct ClipboardHistoryContentView: View {
 
     // MARK: - Left Item List
     private var itemListView: some View {
-        let items = controller.filteredItems
+        let items = visibleItems
+        let selected = selectedIndex(in: items)
 
         return Group {
             if items.isEmpty {
@@ -498,7 +587,7 @@ struct ClipboardHistoryContentView: View {
                     Image(systemName: "doc.on.clipboard")
                         .font(.system(size: 32, weight: .light))
                         .foregroundColor(palette.muted)
-                    Text(controller.searchQuery.isEmpty ? "클립보드 기록이 없습니다." : "검색 결과가 없습니다.")
+                    Text(query.isEmpty ? "클립보드 기록이 없습니다." : "검색 결과가 없습니다.")
                         .font(.system(size: 14))
                         .foregroundColor(palette.muted)
                     Spacer()
@@ -508,28 +597,154 @@ struct ClipboardHistoryContentView: View {
                     ScrollView(.vertical, showsIndicators: true) {
                         LazyVStack(spacing: 2) {
                             ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                                listItemRow(item: item, index: index, palette: palette)
-                                    .id(index)
-                                    .onTapGesture {
-                                        controller.selectedIndex = index
-                                        if embedded {
-                                            store.copyToPasteboard(item: item)
-                                        } else {
-                                            controller.confirmSelection()
-                                        }
-                                    }
+                                row(item: item, index: index, isSelected: index == selected)
+                                    .id(item.id)
+                                    .onTapGesture { activateRow(item: item, index: index) }
+                                    .accessibilityElement(children: .combine)
+                                    .accessibilityAddTraits(index == selected ? [.isButton, .isSelected] : .isButton)
+                                    .accessibilityAction { activateRow(item: item, index: index) }
                             }
                         }
                         .padding(.vertical, 4)
                     }
-                    .onChange(of: controller.selectedIndex) { newIdx in
+                    .onChange(of: controller.selectedIndex) { _, newIdx in
+                        let current = controller.filteredItems
+                        guard !embedded, current.indices.contains(newIdx) else { return }
                         withAnimation(.easeInOut(duration: 0.1)) {
-                            proxy.scrollTo(newIdx, anchor: .center)
+                            proxy.scrollTo(current[newIdx].id, anchor: .center)
                         }
                     }
+                    // 브라우저 화면: 방향키/검색/기록 변화 후 선택 행이 보이도록 최소한만 스크롤
+                    .onChange(of: revealRequest) { _, _ in revealEmbeddedSelection(proxy) }
+                    .onChange(of: embeddedQuery) { _, _ in
+                        copiedItemID = nil
+                        revealEmbeddedSelection(proxy)
+                    }
+                    // 검색 결과 없음 → 있음으로 목록이 다시 생길 때도 선택 행을 보여 준다.
+                    .onAppear { revealEmbeddedSelection(proxy) }
                 }
             }
         }
+    }
+
+    private func revealEmbeddedSelection(_ proxy: ScrollViewProxy) {
+        guard embedded, let id = embeddedSelectedItem?.id else { return }
+        proxy.scrollTo(id)
+    }
+
+    private func activateRow(item: ClipboardItem, index: Int) {
+        if embedded {
+            embeddedSelectedID = item.id
+            copiedItemID = nil
+            listFocus.focus()
+        } else {
+            controller.selectedIndex = index
+            controller.confirmSelection()
+        }
+    }
+
+    @ViewBuilder
+    private func row(item: ClipboardItem, index: Int, isSelected: Bool) -> some View {
+        if embedded {
+            embeddedRow(item: item, isSelected: isSelected)
+        } else {
+            listItemRow(item: item, index: index, palette: palette)
+        }
+    }
+
+    /// 브라우저 화면 행: 이미지는 비율을 유지한 썸네일 + 출처 앱 + 복사 시각 + 실제 파일 크기.
+    private func embeddedRow(item: ClipboardItem, isSelected: Bool) -> some View {
+        HStack(spacing: 8) {
+            RoundedRectangle(cornerRadius: 1.5)
+                .fill(isSelected ? palette.accent : Color.clear)
+                .frame(width: 3, height: 18)
+                .padding(.leading, 2)
+
+            if item.type == .image {
+                fittedThumbnail(item: item)
+                    .frame(width: 72, height: 52)
+                    .background(palette.surface2)
+                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+            } else {
+                leadingIconView(item: item, palette: palette)
+                    .frame(width: 24, height: 24)
+                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.displayTitle)
+                    .font(.system(size: 13, weight: isSelected ? .medium : .regular))
+                    .foregroundColor(isSelected ? palette.text : palette.text2)
+                    .lineLimit(1)
+                Text("\(sourceName(item)) · \(formattedRelativeDate(item.copiedAt))")
+                    .font(.system(size: 11))
+                    .foregroundColor(palette.muted)
+                    .lineLimit(1)
+                if item.type == .image {
+                    Text(fileSizeLabel(item))
+                        .font(.system(size: 11))
+                        .foregroundColor(palette.muted)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(.trailing, 8)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(isSelected ? palette.accentSoft.opacity(0.35) : Color.clear)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .stroke(isSelected ? palette.accent.opacity(0.7) : Color.clear, lineWidth: 1.5)
+        )
+        .padding(.horizontal, 6)
+        .contentShape(Rectangle())
+    }
+
+    @ViewBuilder
+    private func fittedThumbnail(item: ClipboardItem) -> some View {
+        if let thumb = store.loadThumbnail(for: item), let rep = thumb.representations.first,
+           rep.pixelsWide > 0, rep.pixelsHigh > 0 {
+            // 저장소 썸네일의 NSImage.size는 정사각형이므로 실제 픽셀 비율을 지정해 찌그러짐을 막는다.
+            Image(nsImage: thumb)
+                .renderingMode(.original)
+                .resizable()
+                .aspectRatio(CGSize(width: rep.pixelsWide, height: rep.pixelsHigh), contentMode: .fit)
+                .accessibilityLabel("이미지 미리 보기")
+        } else {
+            Image(systemName: "photo")
+                .foregroundColor(palette.muted)
+                .accessibilityLabel("이미지 미리 보기 없음")
+        }
+    }
+
+    private func sourceName(_ item: ClipboardItem) -> String {
+        if let name = item.sourceAppName, !name.isEmpty { return name }
+        return "알 수 없는 앱"
+    }
+
+    /// `fileSize`는 저장소가 저장 파일의 resourceValues로 맞춘 값이다(여기서 파일을 읽지 않음).
+    private func fileSizeLabel(_ item: ClipboardItem) -> String {
+        guard let bytes = item.fileSize else { return "파일 크기 확인 불가" }
+        return "파일 크기 \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))"
+    }
+
+    private var usageStatusView: some View {
+        let imageCount = store.items.filter { $0.type == .image }.count
+        let total = ByteCountFormatter.string(
+            fromByteCount: store.items.compactMap { $0.fileSize }.reduce(0, +), countStyle: .file)
+        let matches = query.isEmpty ? "" : "검색 \(visibleItems.count)개 · "
+
+        return Text("\(matches)텍스트 \(store.items.count - imageCount)개 · 이미지 \(imageCount)개 · 이미지 파일 디스크 합계 \(total)")
+            .font(.system(size: 11))
+            .foregroundColor(palette.muted)
+            .lineLimit(2)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
     }
 
     private func listItemRow(item: ClipboardItem, index: Int, palette: HTTThemePalette) -> some View {
@@ -630,13 +845,8 @@ struct ClipboardHistoryContentView: View {
 
     // MARK: - Right Preview Pane
     private var previewPaneView: some View {
-        let items = controller.filteredItems
-        let selectedItem: ClipboardItem? = {
-            guard controller.selectedIndex >= 0 && controller.selectedIndex < items.count else {
-                return nil
-            }
-            return items[controller.selectedIndex]
-        }()
+        let items = visibleItems
+        let selectedItem: ClipboardItem? = selectedIndex(in: items).map { items[$0] }
 
         return Group {
             if let item = selectedItem {
@@ -650,10 +860,14 @@ struct ClipboardHistoryContentView: View {
                         .background(palette.border)
 
                     // 하단 푸터 (단어/글자수 또는 해상도, 복사 시간)
-                    previewFooterView(item: item, palette: palette)
-                        .frame(height: 32)
-                        .padding(.horizontal, 14)
-                        .background(palette.card.opacity(0.5))
+                    if embedded {
+                        embeddedFooterView(item: item)
+                    } else {
+                        previewFooterView(item: item, palette: palette)
+                            .frame(height: 32)
+                            .padding(.horizontal, 14)
+                            .background(palette.card.opacity(0.5))
+                    }
                 }
                 .background(palette.card.opacity(0.3))
                 .overlay(
@@ -664,11 +878,12 @@ struct ClipboardHistoryContentView: View {
             } else {
                 VStack {
                     Spacer()
-                    Text("항목을 선택하면 미리보기가 표시됩니다.")
+                    Text(items.isEmpty ? "미리 볼 항목이 없습니다." : "항목을 선택하면 미리보기가 표시됩니다.")
                         .font(.system(size: 13.5))
                         .foregroundColor(palette.muted)
                     Spacer()
                 }
+                .frame(maxWidth: .infinity)
                 .background(palette.card.opacity(0.2))
             }
         }
@@ -724,9 +939,7 @@ struct ClipboardHistoryContentView: View {
             } else if item.type == .image {
                 let w = item.imageWidth ?? 0
                 let h = item.imageHeight ?? 0
-                let bytes = item.fileSize ?? 0
-                let sizeStr = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
-                Text("\(w) × \(h)  •  \(sizeStr)")
+                Text("\(w) × \(h)  •  \(fileSizeLabel(item))")
                     .font(.system(size: 11.5))
                     .foregroundColor(palette.text2)
             }
@@ -745,6 +958,43 @@ struct ClipboardHistoryContentView: View {
                 .font(.system(size: 11.5))
                 .foregroundColor(palette.text2)
         }
+    }
+
+    /// 좁은 폭에서도 잘리지 않도록 정보와 '복사' 버튼을 배치한 브라우저 화면 전용 푸터.
+    private func embeddedFooterView(item: ClipboardItem) -> some View {
+        let detail: String
+        if item.type == .image {
+            detail = "\(item.imageWidth ?? 0) × \(item.imageHeight ?? 0) · \(fileSizeLabel(item))"
+        } else {
+            detail = item.textStats.map { "단어 \($0.words)개 · 글자 \($0.chars)자" } ?? ""
+        }
+
+        return HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(detail)
+                    .foregroundColor(palette.text2)
+                Text("\(sourceName(item)) · 복사 \(formattedRelativeDate(item.copiedAt))")
+                    .foregroundColor(palette.muted)
+            }
+            .font(.system(size: 11))
+            .lineLimit(2)
+
+            Spacer(minLength: 0)
+
+            Button {
+                copyEmbedded(item)
+            } label: {
+                Label(copiedItemID == item.id ? "복사됨" : "복사",
+                      systemImage: copiedItemID == item.id ? "checkmark" : "doc.on.doc")
+            }
+            .fixedSize()
+            .disabled(!canCopy(item))
+            .help("선택한 항목을 클립보드에 복사합니다 (Return)")
+            .accessibilityLabel("선택한 항목 복사")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(palette.card.opacity(0.5))
     }
 
     private func formattedRelativeDate(_ date: Date) -> String {
@@ -773,11 +1023,10 @@ struct ClipboardHistoryContentView: View {
     }
 }
 
-/// 브라우저 왼쪽 메뉴 '클립보드' 화면: 저장 목록/미리보기를 보여 주고, 같은 화면에서 설정으로 이동한다.
+/// 브라우저 왼쪽 메뉴 '클립보드' 화면: 설정 도구 막대 아래에 검색·목록·미리보기를 함께 보여 준다.
 struct ClipboardHistoryBrowserPane: View {
     @ObservedObject private var appearanceStore = HTTAppearanceStore.shared
     @Environment(\.colorScheme) private var systemColorScheme
-    @State private var showingSettings = false
 
     private var palette: HTTThemePalette {
         appearanceStore.palette(for: systemColorScheme)
@@ -785,29 +1034,145 @@ struct ClipboardHistoryBrowserPane: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("클립보드")
-                    .font(.headline)
-                    .foregroundColor(palette.text)
-                Spacer()
-                Button(showingSettings ? "목록 보기" : "설정") {
-                    showingSettings.toggle()
-                }
-                .help(showingSettings ? "저장된 클립보드 목록으로 돌아갑니다" : "클립보드 설정을 엽니다")
-            }
-            .padding(.horizontal, 14)
-            .frame(height: 40)
+            ClipboardHistorySettingsView()
             Divider()
-            if showingSettings {
-                ClipboardHistorySettingsView()
-            } else {
-                ClipboardHistoryContentView(controller: ClipboardHistoryPanelController.shared, embedded: true)
-                    .onAppear {
-                        ClipboardHistoryPanelController.shared.searchQuery = ""
-                        ClipboardHistoryPanelController.shared.selectedIndex = 0
-                    }
-            }
+            ClipboardHistoryContentView(controller: ClipboardHistoryPanelController.shared, embedded: true)
         }
         .background(palette.bg)
+    }
+}
+
+// MARK: - 브라우저 화면 키보드 처리 (검색 필드/목록이 first responder일 때만 동작)
+
+/// 행을 클릭하면 목록 키 처리 뷰로 키보드 포커스를 옮기기 위한 참조.
+@MainActor
+private final class ClipboardListFocus {
+    weak var view: NSView?
+
+    func focus() {
+        guard let view else { return }
+        view.window?.makeFirstResponder(view)
+    }
+}
+
+private struct ClipboardListKeyCatcher: NSViewRepresentable {
+    let focus: ClipboardListFocus
+    let onMove: (Int) -> Void
+    let onReturn: () -> Void
+
+    final class CatcherView: NSView {
+        var onMove: ((Int) -> Void)?
+        var onReturn: (() -> Void)?
+
+        override var acceptsFirstResponder: Bool { true }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func keyDown(with event: NSEvent) {
+            guard event.modifierFlags.isDisjoint(with: [.command, .control, .option]) else {
+                super.keyDown(with: event)
+                return
+            }
+            switch event.keyCode {
+            case 126: onMove?(-1)
+            case 125: onMove?(1)
+            case 36, 76: onReturn?()
+            case 48: // Tab
+                if event.modifierFlags.contains(.shift) {
+                    window?.selectPreviousKeyView(self)
+                } else {
+                    window?.selectNextKeyView(self)
+                }
+            default: super.keyDown(with: event)
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> CatcherView {
+        CatcherView()
+    }
+
+    func updateNSView(_ view: CatcherView, context: Context) {
+        view.onMove = onMove
+        view.onReturn = onReturn
+        focus.view = view
+    }
+}
+
+/// 표준 크기 검색 필드. 입력 중에도 ↑/↓는 목록 선택, Return은 복사로 전달한다.
+private struct ClipboardSearchField: NSViewRepresentable {
+    @Binding var text: String
+    let onMove: (Int) -> Void
+    let onReturn: () -> Void
+
+    /// 화면이 열려 창에 붙을 때 한 번만 검색 필드에 포커스를 준다(다시 그리기에서는 호출되지 않음).
+    /// 창이 보일 때만 적용하며, 창을 앞으로 올리거나 키 윈도우로 만들지 않는다.
+    final class AutoFocusSearchField: NSSearchField {
+        private var didRequestFocus = false
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard window != nil, !didRequestFocus else { return }
+            didRequestFocus = true
+            // 사이드바 클릭 처리와 SwiftUI 레이아웃이 끝난 다음 차례에 적용한다.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let window = self.window, window.isVisible,
+                      window.attachedSheet == nil, !self.isHiddenOrHasHiddenAncestor else { return }
+                window.makeFirstResponder(self)
+            }
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSSearchFieldDelegate {
+        var parent: ClipboardSearchField
+
+        init(_ parent: ClipboardSearchField) {
+            self.parent = parent
+        }
+
+        func controlTextDidChange(_ notification: Notification) {
+            guard let field = notification.object as? NSSearchField else { return }
+            parent.text = field.stringValue
+        }
+
+        /// 검색 필드의 지우기(x) 버튼 반영.
+        @objc func searchFieldAction(_ field: NSSearchField) {
+            if parent.text != field.stringValue {
+                parent.text = field.stringValue
+            }
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            switch commandSelector {
+            case #selector(NSResponder.moveUp(_:)): parent.onMove(-1)
+            case #selector(NSResponder.moveDown(_:)): parent.onMove(1)
+            case #selector(NSResponder.insertNewline(_:)): parent.onReturn()
+            default: return false
+            }
+            return true
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeNSView(context: Context) -> NSSearchField {
+        let field = AutoFocusSearchField()
+        field.placeholderString = "클립보드 검색"
+        field.setAccessibilityLabel("클립보드 검색")
+        field.sendsSearchStringImmediately = true
+        field.delegate = context.coordinator
+        field.target = context.coordinator
+        field.action = #selector(Coordinator.searchFieldAction(_:))
+        field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        return field
+    }
+
+    func updateNSView(_ field: NSSearchField, context: Context) {
+        context.coordinator.parent = self
+        if field.stringValue != text {
+            field.stringValue = text
+        }
     }
 }

@@ -153,6 +153,7 @@ public struct BrowserPreferencesData: Codable {
     public var adBlockingEnabled: Bool = true
     public var adHideRules: [AdHideRule] = []
     public var adHideSiteRules: [AdHideSiteRule] = []
+    public var mouseGestureBindings: [MouseGestureBinding] = []
 
     public init(
         startPageMode: StartPageMode = .builtInHome,
@@ -165,7 +166,8 @@ public struct BrowserPreferencesData: Codable {
         autoRetryTLS: Bool = true,
         adBlockingEnabled: Bool = true,
         adHideRules: [AdHideRule] = [],
-        adHideSiteRules: [AdHideSiteRule] = []
+        adHideSiteRules: [AdHideSiteRule] = [],
+        mouseGestureBindings: [MouseGestureBinding] = []
     ) {
         self.startPageMode = startPageMode
         self.customHomeURL = customHomeURL
@@ -178,10 +180,11 @@ public struct BrowserPreferencesData: Codable {
         self.adBlockingEnabled = adBlockingEnabled
         self.adHideRules = adHideRules
         self.adHideSiteRules = adHideSiteRules
+        self.mouseGestureBindings = mouseGestureBindings
     }
 
     enum CodingKeys: String, CodingKey {
-        case startPageMode, customHomeURL, newTabStartPageMode, newTabCustomHomeURL, bookmarks, categories, mouseGesturesEnabled, autoRetryTLS, adBlockingEnabled, adHideRules, adHideSiteRules
+        case startPageMode, customHomeURL, newTabStartPageMode, newTabCustomHomeURL, bookmarks, categories, mouseGesturesEnabled, autoRetryTLS, adBlockingEnabled, adHideRules, adHideSiteRules, mouseGestureBindings
     }
 
     public init(from decoder: Decoder) throws {
@@ -197,6 +200,14 @@ public struct BrowserPreferencesData: Codable {
         self.adBlockingEnabled = try container.decodeIfPresent(Bool.self, forKey: .adBlockingEnabled) ?? true
         self.adHideRules = (try? container.decodeIfPresent([AdHideRule].self, forKey: .adHideRules)) ?? []
         self.adHideSiteRules = (try? container.decodeIfPresent([AdHideSiteRule].self, forKey: .adHideSiteRules)) ?? []
+        // One unreadable entry is dropped on its own.
+        let bindings = (try? container.decodeIfPresent([LossyGestureBinding].self, forKey: .mouseGestureBindings)) ?? []
+        self.mouseGestureBindings = bindings.compactMap(\.value)
+    }
+
+    private struct LossyGestureBinding: Decodable {
+        let value: MouseGestureBinding?
+        init(from decoder: Decoder) throws { value = try? MouseGestureBinding(from: decoder) }
     }
 }
 
@@ -234,6 +245,10 @@ public final class BrowserPreferences: ObservableObject {
     @Published public private(set) var bookmarks: [BookmarkItem] = []
     @Published public private(set) var categories: [BookmarkCategory] = []
     @Published public private(set) var mouseGesturesEnabled: Bool = true
+    /// Per-shape gesture settings; shapes without one keep the built-in behaviour. This Mac only (not synced).
+    @Published public private(set) var mouseGestureBindings: [MouseGestureBinding] = []
+    /// Stored settings of 3 and 4 stroke shapes, which no longer exist: never used, only written back unchanged.
+    private var retiredGestureBindings: [MouseGestureBinding] = []
     /// Default ON: browser-only pre-request TLS retry inside the validated proxy (see HTD Engine/connection.py).
     @Published public private(set) var autoRetryTLS: Bool = true
     /// Default ON: browser-only WebKit WKContentRuleList third-party ad blocking.
@@ -262,6 +277,14 @@ public final class BrowserPreferences: ObservableObject {
         self.storeURL = storeDirectory.appendingPathComponent("browser-preferences.json")
         self.addressSearch = AddressSearchStore(storeDirectory: storeDirectory)
         load()
+    }
+
+    /// The stored gesture settings without creating the store (nothing is written); defaults when unreadable.
+    static func storedGestureSettings(in storeDirectory: URL) -> (enabled: Bool, bindings: [MouseGestureBinding]) {
+        let url = storeDirectory.appendingPathComponent("browser-preferences.json")
+        guard let data = try? Data(contentsOf: url), data.count <= maxFileSizeBytes,
+              let stored = try? JSONDecoder().decode(BrowserPreferencesData.self, from: data) else { return (true, []) }
+        return (stored.mouseGesturesEnabled, MouseGestureRules.sanitized(stored.mouseGestureBindings))
     }
 
     // MARK: - Validation
@@ -340,6 +363,10 @@ public final class BrowserPreferences: ObservableObject {
             }
 
             self.mouseGesturesEnabled = decoded.mouseGesturesEnabled
+            self.mouseGestureBindings = MouseGestureRules.sanitized(decoded.mouseGestureBindings)
+            self.retiredGestureBindings = decoded.mouseGestureBindings.filter {
+                (MouseGestureStroke.parse($0.strokes)?.count ?? 0) > MouseGestureShape.maxStrokes
+            }
             self.autoRetryTLS = decoded.autoRetryTLS
             self.adBlockingEnabled = decoded.adBlockingEnabled
 
@@ -433,7 +460,8 @@ public final class BrowserPreferences: ObservableObject {
                 autoRetryTLS: autoRetryTLS,
                 adBlockingEnabled: adBlockingEnabled,
                 adHideRules: adHideRules,
-                adHideSiteRules: adHideSiteRules
+                adHideSiteRules: adHideSiteRules,
+                mouseGestureBindings: mouseGestureBindings + retiredGestureBindings
             )
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -457,6 +485,41 @@ public final class BrowserPreferences: ObservableObject {
     public func setMouseGesturesEnabled(_ enabled: Bool) -> Bool {
         self.mouseGesturesEnabled = enabled
         return persist()
+    }
+
+    /// Sets what one shape does. Without an action the shape is stored as off; the untouched state removes the entry.
+    /// false = nothing changed (unknown shape, or the file could not be written).
+    @discardableResult
+    public func setMouseGesture(_ code: String, action: MouseGestureAction?, enabled: Bool) -> Bool {
+        guard MouseGestureRules.problem(strokes: code) == nil else { return false }
+        var next = mouseGestureBindings
+        let index = next.firstIndex { $0.strokes == code }
+        var binding = MouseGestureBinding(strokes: code, action: action, enabled: enabled)
+        if let index { binding.id = next[index].id }
+        if let stored = MouseGestureRules.normalized(binding) {
+            if let index { next[index] = stored } else { next.append(stored) }
+        } else {
+            guard let index else { return true }
+            next.remove(at: index)
+        }
+        return replaceMouseGestureBindings(next)
+    }
+
+    /// Back to the built-in gestures only.
+    @discardableResult
+    public func resetMouseGestures() -> Bool {
+        replaceMouseGestureBindings([])
+    }
+
+    private func replaceMouseGestureBindings(_ next: [MouseGestureBinding]) -> Bool {
+        let previous = mouseGestureBindings
+        mouseGestureBindings = next
+        if persist() {
+            errorMessage = nil
+            return true
+        }
+        mouseGestureBindings = previous
+        return false
     }
 
     @discardableResult

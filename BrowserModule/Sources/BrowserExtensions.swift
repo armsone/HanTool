@@ -1051,6 +1051,7 @@ final class ExtensionRuntime: NSObject, WKWebExtensionControllerDelegate, NSPopo
 
     private func loadToolbarPage(context: WKWebExtensionContext, anchor: NSView?) -> String? {
         guard let config = context.webViewConfiguration else { return "번역 창을 준비하지 못했습니다." }
+        ScrollGestureWeb.prepare(config)
         let page = WKWebView(frame: NSRect(x: 0, y: 0, width: 340, height: 225), configuration: config)
         toolbarPage = page
         if let anchor {

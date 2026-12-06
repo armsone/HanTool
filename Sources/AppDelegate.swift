@@ -177,6 +177,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var hotKey: GlobalHotKey?
     private var mailHotKey: GlobalHotKey?
     private var browserHotKey: GlobalHotKey?
+
+    /// '제스쳐 › 단축키'에 보여 주는 전역 단축키의 지금 등록 상태.
+    var globalShortcuts: [(keys: String, title: String, status: String)] {
+        [(GlobalHotKey.displayString, "투명 캡처 영역 번역", hotKey?.statusDescription ?? "등록 전"),
+         (GlobalHotKey.mailDisplayString, "Mail에서 선택한 메일 번역", mailHotKey?.statusDescription ?? "등록 전"),
+         (GlobalHotKey.browserDisplayString, "한툴 브라우저 열기", browserHotKey?.statusDescription ?? "등록 전")]
+    }
     private var statusItem: NSStatusItem?
     private var networkRateStatusItem: NSStatusItem?
     private var cachedNormalMenuBarIcon: NSImage?
@@ -273,6 +280,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         BundledFonts.registerIfNeeded()
+        // 스크롤되는 모든 한툴 창의 마우스 제스쳐(이 앱의 이벤트만, 추가 권한 없음)
+        ScrollGestureCenter.shared.install()
         // 원화 환산 환율(번역과 별도): 저장 환율을 읽고, 연결 상태·앱 활성화를 지켜보며 뒤에서 갱신한다.
         ExchangeRateStore.shared.start()
         applyBundleIcon()
@@ -1075,6 +1084,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
     }
 
+    @objc private func showGestures() {
+        showDockIconForBrowser()
+        MailWindowCoordinator.shared.presentWorkbenchPreservingSelection()
+        UnifiedNavigationModel.shared.openBrowserSettingsPane(
+            .gestures,
+            appModel: HTDHostExport.shared.appModel,
+            currentToolID: HTDHostExport.shared.hostedToolID,
+            selectTool: HTDHostExport.shared.selectToolFromSidebar,
+            clearTool: HTDHostExport.shared.clearHostedTool
+        )
+    }
+
     @objc private func showInputSettings() {
         MailWindowCoordinator.shared.presentWorkbenchPreservingSelection()
         UnifiedNavigationModel.shared.openFeatureSettings(
@@ -1379,6 +1400,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let navClipboard = NSMenuItem(title: "클립보드", action: #selector(showClipboardHistory), keyEquivalent: "")
         navClipboard.target = self
         navMenu.addItem(navClipboard)
+
+        let navGestures = NSMenuItem(title: "제스쳐", action: #selector(showGestures), keyEquivalent: "")
+        navGestures.target = self
+        navMenu.addItem(navGestures)
 
         navMenu.addItem(.separator())
         navMenu.addItem(item("앱 상태 개요", #selector(showOverview), symbol: "house"))

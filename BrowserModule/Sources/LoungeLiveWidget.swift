@@ -424,6 +424,7 @@ final class LiveWidgetRenderer: NSObject, WKNavigationDelegate {
         let host = LiveWidgetOffstageView(frame: NSRect(origin: .zero, size: size))
         host.alphaValue = 0
         host.setAccessibilityHidden(true)
+        ScrollGestureWeb.prepare(configuration)
         let webView = WKWebView(frame: host.bounds, configuration: configuration)
         webView.pageZoom = CGFloat(widget.pageZoom)
         webView.navigationDelegate = self

@@ -18,6 +18,8 @@ public final class HTDHostExport: ObservableObject {
     public var onToolSelected: ((String) -> Void)? = nil
     public var onScreenCaptureRequested: (() -> Void)? = nil
     public var hostedTranslationControl: ((String) -> AnyView?)? = nil
+    /// 메일 탭 전용 한 줄 머리글(제목·메일 동작 4개)을 호스트가 제공한다. 모듈은 내용을 알지 못하고 자리만 맡는다.
+    public var hostedMailHeaderActions: (() -> AnyView?)? = nil
     public var hostedFeatureSettings: ((String) -> AnyView?)? = nil
     /// 호스트의 번역 OCR(ImageTextRecognizer) 연결. 없으면 nil(OCR 불가). 이미지는 호출 전에 이미 마스킹된 것이어야 하고,
     /// 결과는 인식 순서대로 합친 텍스트다. 취소는 CancellationError로 전파된다.
@@ -37,6 +39,8 @@ public final class HTDHostExport: ObservableObject {
         ExternalURLCoordinator.shared.ingestLaunchArguments(CommandLine.arguments)
         self.appModel = AppModel()
         self.appearance = AppearanceStore()
+        ScrollGestureCenter.shared.app = appModel
+        ScrollGestureCenter.shared.install()
         TorrentPeerDownloadSession.shared.bind(appModel: self.appModel)
         TorrentWatchFolderManager.shared.restoreIfEnabled(appModel: self.appModel)
     }

@@ -114,47 +114,7 @@ struct AISettingsView: View {
         }
 
         Section {
-            HStack {
-                Text("한브라 호출")
-                Spacer()
-                Picker("", selection: $doubleTapShortcut.browserModifier) {
-                    ForEach(BrowserDoubleTapModifier.allCases) { modifier in
-                        Text(modifier.displayName).tag(modifier)
-                    }
-                }
-                .pickerStyle(.menu)
-                .frame(width: 170)
-            }
-
-            HStack {
-                Text("비서 호출")
-                Spacer()
-                Picker("", selection: $doubleTapShortcut.assistantModifier) {
-                    ForEach(BrowserDoubleTapModifier.allCases) { modifier in
-                        Text(modifier.displayName).tag(modifier)
-                    }
-                }
-                .pickerStyle(.menu)
-                .frame(width: 170)
-            }
-
-            if (doubleTapShortcut.browserModifier != .off || doubleTapShortcut.assistantModifier != .off) && !doubleTapShortcut.isAccessibilityTrusted {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(alignment: .top, spacing: 6) {
-                        Image(systemName: "exclamationmark.triangle")
-                            .foregroundStyle(.httWarn)
-                        Text("다른 앱 실행 중 전역 키 감지에는 손쉬운 사용 권한이 필요합니다. 권한이 없으면 한툴 앱 외부에서의 두 번 누름이 동작하지 않을 수 있습니다.")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                    }
-                    Button("손쉬운 사용 권한 설정 열기…") {
-                        InputMateCoordinator.shared.appState.requestAccessibilityAndRetry()
-                        doubleTapShortcut.updateAccessibilityStatus()
-                    }
-                    .controlSize(.small)
-                }
-                .padding(.vertical, 2)
-            }
+            DoubleTapShortcutRows()
         } header: {
             Text("한브라·비서 호출 단축키")
         } footer: {

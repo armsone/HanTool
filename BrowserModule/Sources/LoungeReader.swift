@@ -86,6 +86,7 @@ final class LoungeReaderHost: NSObject, ObservableObject {
         configuration.websiteDataStore = dataStore
         // 새 창은 사용자가 누른 동작에서만 열린다.
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
+        ScrollGestureWeb.prepare(configuration)
         webView = LoungeReaderWebView(frame: .zero, configuration: configuration)
         super.init()
         heightHandler.host = self

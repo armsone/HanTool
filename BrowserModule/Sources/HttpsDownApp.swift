@@ -155,6 +155,8 @@ struct HttpsDownApp: App {
                 .environmentObject(appearance)
                 .byungkiThemed(appearance.palette)
                 .onAppear {
+                    ScrollGestureCenter.shared.app = appModel
+                    ScrollGestureCenter.shared.install()
                     appearance.startObservingSystem()
                     TorrentWatchFolderManager.shared.restoreIfEnabled(appModel: appModel)
                 }

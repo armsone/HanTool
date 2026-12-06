@@ -55,6 +55,8 @@ struct LoungeWorkspaceView: View {
     private static let minReaderWidth: CGFloat = 400
     private static let minSideWidth: CGFloat = 300
     private static let handleWidth: CGFloat = 10
+    private static let topAnchorID = "LoungeScrollTopAnchor"
+    private static let bottomAnchorID = "LoungeScrollBottomAnchor"
 
     var body: some View {
         GeometryReader { geometry in
@@ -63,6 +65,7 @@ struct LoungeWorkspaceView: View {
             ScrollViewReader { proxy in
                 ScrollView(.vertical) {
                     VStack(spacing: 0) {
+                        Color.clear.frame(height: 0).id(Self.topAnchorID)
                         masthead
                         if let notice = store.notice { noticeBar(notice) }
                         if showsWidgets, let problem = liveWidgets.storageProblem {
@@ -73,12 +76,25 @@ struct LoungeWorkspaceView: View {
                                       color: palette.textColor, fill: palette.accentSoftColor)
                         }
                         content(widgetDocking, width: canvasWidth)
+                        Color.clear.frame(height: 0).id(Self.bottomAnchorID)
                     }
                     .frame(width: canvasWidth)
                     .frame(minHeight: geometry.size.height, alignment: .top)
                     .background(palette.bgColor)
                 }
                 .scrollBounceBehavior(.basedOnSize)
+                // 오른쪽 버튼 제스처에 라운지 화면임을 알린다. 라운지에서 못 하는 동작은 안내만 한다.
+                .overlay(
+                    BrowserPageGestureOverlay(
+                        surface: .lounge,
+                        targetModel: { [weak appModel] in appModel?.displayedBrowser },
+                        isSurfaceVisible: { [weak appModel] in
+                            guard let app = appModel else { return false }
+                            return app.isLoungePresented && !app.isTabOverviewPresented
+                        }
+                    )
+                    .allowsHitTesting(false)
+                )
                 .onChange(of: store.composeRequest) { _, _ in
                     let target = store.recommendation != nil ? LoungeCommunityColumn.recommendAnchor : LoungeCommunityColumn.memoAnchor
                     withAnimation { proxy.scrollTo(target, anchor: .center) }
@@ -2137,6 +2153,7 @@ final class LoungePpabangPlayerController: NSObject, ObservableObject {
         userContentController.addUserScript(script)
         configuration.userContentController = userContentController
 
+        ScrollGestureWeb.prepare(configuration)
         let view = WKWebView(frame: .zero, configuration: configuration)
         self.webView = view
 

@@ -405,6 +405,7 @@ final class WebPageAgentTransport: NSObject, ObservableObject, WKNavigationDeleg
         config.applicationNameForUserAgent = "Version/\(major >= 26 ? major : major + 3).0 Safari/605.1.15"
 
         PageAudioController.shared.prepareConfiguration(config)
+        ScrollGestureWeb.prepare(config)
         let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: 420, height: 500), configuration: config)
         wv.navigationDelegate = self
         wv.uiDelegate = self
@@ -2426,6 +2427,7 @@ final class WebPageAgentTransport: NSObject, ObservableObject, WKNavigationDeleg
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         guard openChildWindows.count < 4 else { return nil }
         PageAudioController.shared.prepareConfiguration(configuration)
+        ScrollGestureWeb.prepare(configuration)
         let child = WKWebView(frame: NSRect(x: 0, y: 0, width: 800, height: 600), configuration: configuration)
         child.navigationDelegate = self
         child.uiDelegate = self

@@ -160,6 +160,7 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
         if let webView, webView.configuration.websiteDataStore === dataStore { return webView }
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = dataStore
+        ScrollGestureWeb.prepare(configuration)
         let view = WKWebView(frame: .zero, configuration: configuration)
         view.navigationDelegate = self
         webView = view
@@ -280,19 +281,27 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
                 }
 
                 let current = Self.dailyPoints(allDailyPoints, month: monthStart, now: now)
+                let dailyMonthTotal = current.reduce(0) { $0 + $1.amount }
                 let monthlyRecords = Self.records(payload["monthly"])
-                let yearly = monthlyRecords.flatMap { Self.yearPoints($0, yearMonth: currentMonth, currentMonthTotal: current.reduce(0) { $0 + $1.amount }) } ?? []
+                let parsedMonthly = monthlyRecords.flatMap(Self.monthlyAmountsByKey)
+                var seoulCalendar = Calendar(identifier: .gregorian)
+                seoulCalendar.timeZone = TimeZone(identifier: "Asia/Seoul") ?? .autoupdatingCurrent
+                let isKoreanDay31 = seoulCalendar.component(.day, from: now) == 31
+                let resolvedMonthTotal = isKoreanDay31
+                    ? (parsedMonthly?[currentMonth] ?? dailyMonthTotal)
+                    : dailyMonthTotal
+                let yearly = parsedMonthly.map {
+                    Self.yearPoints($0, monthStart: monthStart, yearMonth: currentMonth,
+                                    currentMonthTotal: resolvedMonthTotal)
+                } ?? []
                 let today = calendar.startOfDay(for: now)
-                let weekStart = calendar.date(byAdding: .day, value: -6, to: today) ?? today
-                let week = allDailyPoints.filter { $0.date >= weekStart && $0.date <= today }
-                    .sorted { $0.date < $1.date }
-                self.weekPoints = week.count == 7 ? week : []
-                self.monthPoints = current
+                self.weekPoints = Self.rollingDailyPoints(allDailyPoints, endingAt: today, days: 7, calendar: calendar)
+                self.monthPoints = Self.rollingDailyPoints(allDailyPoints, endingAt: today, days: 30, calendar: calendar)
                 self.yearPoints = yearly
                 self.hasYearData = !yearly.isEmpty
                 self.month = monthStart
                 self.todayAmount = current.first(where: { calendar.isDate($0.date, inSameDayAs: today) })?.amount ?? 0
-                self.monthTotal = current.reduce(0) { $0 + $1.amount }
+                self.monthTotal = resolvedMonthTotal
                 self.loading = false
                 self.connected = true
                 self.failed = false
@@ -375,29 +384,53 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
         }
     }
 
-    private static func yearPoints(_ records: [[String: Any]], yearMonth: String,
-                                   currentMonthTotal: Double) -> [LoungeSalesPoint]? {
+    private static func rollingDailyPoints(_ points: [LoungeSalesPoint], endingAt today: Date,
+                                           days: Int, calendar: Calendar) -> [LoungeSalesPoint] {
+        let byDate = Dictionary(
+            points.map { (calendar.startOfDay(for: $0.date), $0.amount) },
+            uniquingKeysWith: { _, latest in latest }
+        )
+        return (-(days - 1)...0).compactMap { offset in
+            guard let date = calendar.date(byAdding: .day, value: offset, to: today) else { return nil }
+            let start = calendar.startOfDay(for: date)
+            return LoungeSalesPoint(date: start, amount: byDate[start] ?? 0)
+        }
+    }
+
+    private static func monthlyAmountsByKey(_ records: [[String: Any]]) -> [String: Double]? {
         let calendar = Calendar.autoupdatingCurrent
         let formatter = DateFormatter()
         formatter.calendar = calendar
         formatter.timeZone = .autoupdatingCurrent
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM"
-        let year = String(yearMonth.prefix(4))
         var byMonth: [String: Double] = [:]
         for record in records {
-            guard let rawMonth = (record["year_month"] ?? record["month"]) as? String,
-                  rawMonth.hasPrefix(year),
+            guard let rawMonth = (record["year_month"] ?? record["month"]) as? String else { continue }
+            let key = String(rawMonth.prefix(7))
+            guard formatter.date(from: key) != nil,
                   let total = amount(record["monthly_sales_amount"] ?? record["sales_amount"] ?? record["amount"]) else { continue }
-            byMonth[rawMonth] = total
+            byMonth[key] = total
         }
         if !records.isEmpty && byMonth.isEmpty { return nil }
+        return byMonth
+    }
+
+    private static func yearPoints(_ parsedMonthly: [String: Double], monthStart: Date,
+                                   yearMonth: String, currentMonthTotal: Double) -> [LoungeSalesPoint] {
+        let calendar = Calendar.autoupdatingCurrent
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.timeZone = .autoupdatingCurrent
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM"
+        var byMonth = parsedMonthly
         byMonth[yearMonth] = currentMonthTotal
-        let endMonth = Int(yearMonth.suffix(2)) ?? 12
-        return (1...min(max(1, endMonth), 12)).compactMap { monthNumber in
-            let key = "\(year)-\(String(format: "%02d", monthNumber))"
-            guard let date = formatter.date(from: key) else { return nil }
-            return LoungeSalesPoint(date: calendar.startOfDay(for: date), amount: byMonth[key] ?? 0)
+        return (-11...0).compactMap { offset in
+            guard let date = calendar.date(byAdding: .month, value: offset, to: monthStart) else { return nil }
+            let start = calendar.startOfDay(for: date)
+            let key = formatter.string(from: start)
+            return LoungeSalesPoint(date: start, amount: byMonth[key] ?? 0)
         }
     }
 }
@@ -426,8 +459,8 @@ struct LoungePrivateSalesCard: View {
     private var periodCaption: String {
         switch period {
         case .week: "최근 7일 · 날짜별 매출"
-        case .month: "이번 달 · 날짜별 매출"
-        case .year: "올해 · 월별 매출"
+        case .month: "최근 30일 · 날짜별 매출"
+        case .year: "최근 12개월 · 월별 매출"
         }
     }
 

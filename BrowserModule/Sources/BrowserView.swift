@@ -619,6 +619,8 @@ struct BrowserPane: View {
                                             services: searchRecommendations,
                                             maxAvailableHeight: max(60, paneAvailableHeight - 8),
                                             selection: $pickerSelection,
+                                            showsSelection: isDefaultSearchSelection || pickerSelectionText == model.address,
+                                            allowHoverSelection: isDefaultSearchSelection,
                                             onHover: { pickerHovering = $0 },
                                             onChoose: { openSearch(serviceID: $0) })
                             .offset(y: 28)
@@ -665,10 +667,29 @@ struct BrowserPane: View {
         AddressCommandResolver.resolve(model.address, store: addressStore)
     }
 
-    /// The search words while the field text is an ordinary search (the 추천 검색 choice).
+    private var isDefaultSearchSelection: Bool {
+        if case .pickEngine = addressCommand { return true }
+        return false
+    }
+
+    /// The search words while the field text is an ordinary search or an exact command/shortcut.
     private var pickerQuery: String? {
-        if case .pickEngine(let query) = addressCommand { return query }
-        return nil
+        switch addressCommand {
+        case .pickEngine(let query):
+            return query
+        case .openURL:
+            let folded = AddressText.fold(model.address)
+            guard !folded.isEmpty,
+                  addressStore.services.contains(where: {
+                      $0.enabled && $0.allNames.contains { AddressText.fold($0) == folded }
+                  }) else {
+                return nil
+            }
+            let normalized = AddressText.normalizedInput(model.address)
+            return normalized.isEmpty ? nil : normalized
+        case .openApp, .openAI, .hana, .hanaWindow, .route, .empty, .open, .invalid:
+            return nil
+        }
     }
 
     /// The rows of the search choice: what is shown, moved through and opened.
@@ -704,6 +725,10 @@ struct BrowserPane: View {
     }
 
     private func submitAddressField() {
+        if addressPickerVisible && pickerSelectionText == model.address {
+            chooseSearch(pickerSelection)
+            return
+        }
         runAddressCommand()
     }
 
@@ -836,6 +861,7 @@ struct BrowserPane: View {
 
     private func finishAddressEntry() {
         pickerSuppressedText = model.address
+        pickerSelectionText = nil
         pickerHovering = false
         addressFocused = false
     }
@@ -1252,10 +1278,17 @@ struct BrowserPane: View {
             case 126: movePickerSelection(down: false); return nil
             case 125: movePickerSelection(down: true); return nil
             case 36, 76:
-                if slash { chooseSlash(pickerSelection) } else { chooseSearch(pickerSelection) }
+                if slash {
+                    chooseSlash(pickerSelection)
+                } else if case .pickEngine = addressCommand {
+                    chooseSearch(pickerSelection)
+                } else {
+                    submitAddressField()
+                }
                 return nil
             case 53:
                 pickerSuppressedText = model.address
+                pickerSelectionText = nil
                 return nil
             default: return event
             }
@@ -1265,6 +1298,11 @@ struct BrowserPane: View {
     private func movePickerSelection(down: Bool) {
         let count = slashListVisible ? slashChoices.count : searchRecommendations.count
         guard count > 0 else { return }
+        if !slashListVisible, !isDefaultSearchSelection, pickerSelectionText != model.address {
+            pickerSelectionText = model.address
+            pickerSelection = down ? 0 : count - 1
+            return
+        }
         let current = (0..<count).contains(pickerSelection) ? pickerSelection : 0
         pickerSelectionText = model.address
         pickerSelection = (current + (down ? 1 : count - 1)) % count
@@ -1571,11 +1609,20 @@ struct BrowserPane: View {
 
             Divider()
 
+            Button {
+                UnifiedNavigationModel.shared.openBrowserSettingsPane(
+                    .gestures, appModel: appModel,
+                    selectTool: { HTDHostExport.shared.selectToolFromSidebar($0) },
+                    clearTool: { HTDHostExport.shared.clearHostedTool() })
+            } label: {
+                Label("제스쳐…", systemImage: "hand.draw")
+            }
+
             Toggle(isOn: Binding(
                 get: { appModel.preferences.mouseGesturesEnabled },
                 set: { appModel.preferences.setMouseGesturesEnabled($0) }
             )) {
-                Label("마우스 제스처", systemImage: "hand.draw")
+                Label("마우스 제스쳐 사용", systemImage: "power")
             }
 
             Toggle(isOn: Binding(
@@ -2715,6 +2762,8 @@ private struct AddressSearchPicker: View {
     let services: [AddressService]
     var maxAvailableHeight: CGFloat = 400
     @Binding var selection: Int
+    var showsSelection: Bool = true
+    var allowHoverSelection: Bool = true
     let onHover: (Bool) -> Void
     /// Called with the clicked site's id, never a row number.
     let onChoose: (String) -> Void
@@ -2748,18 +2797,18 @@ private struct AddressSearchPicker: View {
                                 .truncationMode(.tail)
                                 .foregroundColor(palette.textColor)
                             Spacer(minLength: 4)
-                            if index == selection {
+                            if showsSelection, index == selection {
                                 Image(systemName: "return").font(.caption).foregroundColor(.secondary)
                             }
                         }
                         .padding(.horizontal, 8)
                         .frame(height: Self.rowHeight)
-                        .background(index == selection ? palette.accentSoftColor : Color.clear)
+                        .background(showsSelection && index == selection ? palette.accentSoftColor : Color.clear)
                         .contentShape(Rectangle())
                         .onTapGesture { onChoose(service.id) }
-                        .onHover { if $0 { selection = index } }
+                        .onHover { if $0, allowHoverSelection { selection = index } }
                         .accessibilityElement(children: .combine)
-                        .accessibilityAddTraits(index == selection ? [.isButton, .isSelected] : .isButton)
+                        .accessibilityAddTraits(showsSelection && index == selection ? [.isButton, .isSelected] : .isButton)
                         .id(service.id)
                     }
                 }

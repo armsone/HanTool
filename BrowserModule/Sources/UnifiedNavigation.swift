@@ -54,6 +54,7 @@ public enum BrowserSettingsPane: String, CaseIterable, Identifiable {
     case history
     case general
     case address
+    case gestures
 
     public var id: String { rawValue }
 }
@@ -1113,15 +1114,19 @@ public struct TranslationHeaderView: View {
     @Environment(\.bkPalette) private var palette
     public var onSelectChild: (String) -> Void
     public var onOpenWebSettings: () -> Void
+    /// 메일 탭일 때 호스트가 제공하는 메일 동작 머리글(버튼만). nil이면 아무것도 붙이지 않는다.
+    public var mailHeaderActions: AnyView?
 
     public init(
         activeChild: Binding<String>,
         onSelectChild: @escaping (String) -> Void,
-        onOpenWebSettings: @escaping () -> Void
+        onOpenWebSettings: @escaping () -> Void,
+        mailHeaderActions: AnyView? = nil
     ) {
         self._activeChild = activeChild
         self.onSelectChild = onSelectChild
         self.onOpenWebSettings = onOpenWebSettings
+        self.mailHeaderActions = mailHeaderActions
     }
 
     private var activeChildTitle: String {
@@ -1133,17 +1138,19 @@ public struct TranslationHeaderView: View {
     }
 
     public var body: some View {
-        HStack(alignment: .center, spacing: 16) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("번역 · \(activeChildTitle)")
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundColor(palette.textColor)
-                Text("메일·이미지 번역과 화면 번역을 바로 실행합니다.")
-                    .font(.system(size: 11))
-                    .foregroundColor(palette.mutedColor)
+        HStack(alignment: .center, spacing: 12) {
+            Text("번역 · \(activeChildTitle)")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundColor(palette.textColor)
+                .lineLimit(1)
+                .fixedSize()
+
+            if activeChild == "mail", let mailHeaderActions {
+                mailHeaderActions
+                    .frame(height: 26)
             }
 
-            Spacer()
+            Spacer(minLength: 8)
 
             HStack(spacing: 4) {
                 let options: [(id: String, title: String)] = [

@@ -90,6 +90,7 @@ public final class AILoginStatusStore: ObservableObject {
         config.applicationNameForUserAgent = "Version/\(major >= 26 ? major : major + 3).0 Safari/605.1.15"
 
         PageAudioController.shared.prepareConfiguration(config)
+        ScrollGestureWeb.prepare(config)
         let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 800, height: 680), configuration: config)
         let coordinator = AILoginWindowCoordinator(service: service, store: store, webView: webView)
 
@@ -702,6 +703,7 @@ final class AILoginWindowCoordinator: NSObject, WKNavigationDelegate, WKUIDelega
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         guard childPopups.count < 4 else { return nil }
         PageAudioController.shared.prepareConfiguration(configuration)
+        ScrollGestureWeb.prepare(configuration)
         let child = WKWebView(frame: NSRect(x: 0, y: 0, width: 800, height: 680), configuration: configuration)
         child.navigationDelegate = self
         child.uiDelegate = self

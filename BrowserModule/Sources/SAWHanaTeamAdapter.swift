@@ -36,6 +36,7 @@ final class SAWHanaTeamAdapter: NSObject, ObservableObject {
         config.defaultWebpagePreferences.allowsContentJavaScript = true
 
         PageAudioController.shared.prepareConfiguration(config)
+        ScrollGestureWeb.prepare(config)
         let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 420, height: 500), configuration: config)
         wv.navigationDelegate = self
         self.plannerWebView = wv

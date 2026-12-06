@@ -265,6 +265,7 @@ struct HierarchicalSidebarView: View {
                         if dest == .browser { loungeNode }
                         destinationNode(dest)
                     }
+                    gestureNode
                 }
                 .padding(.top, 10)
                 .padding(.horizontal, 8)
@@ -387,7 +388,8 @@ struct HierarchicalSidebarView: View {
     }
 
     private func revealSettingsOwnerParentIfNeeded() {
-        if navModel.destination == .settings, let owner = navModel.settingsOwner {
+        if navModel.destination == .settings, let owner = navModel.settingsOwner,
+           !(owner == .browser && navModel.browserSettingsPane == .gestures) {
             let parentDest = owner.correspondingDestination
             if isExpandable(parentDest) && !expandedDestinations.contains(parentDest) {
                 expandedDestinations.insert(parentDest)
@@ -442,12 +444,56 @@ struct HierarchicalSidebarView: View {
         }
     }
 
+    private var isGesturesShown: Bool {
+        isBrowserPaneSelected(.gestures) && hostedToolID == nil
+    }
+
+    /// '제스쳐': 마우스 제스쳐와 단축키를 모은 한 화면.
+    private var gestureNode: some View {
+        let isSelected = isGesturesShown
+        return HStack(spacing: 4) {
+            Spacer()
+                .frame(width: 16)
+            Button {
+                openBrowserPane(.gestures)
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "hand.draw")
+                        .font(.system(size: 14))
+                        .frame(width: 18, height: 18, alignment: .center)
+                        .foregroundColor(isSelected ? palette.accentColor : palette.textColor)
+                    Text("제스쳐")
+                        .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
+                        .foregroundColor(isSelected ? palette.accentColor : palette.textColor)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .opacity(isCompact ? 0 : 1)
+                    Spacer()
+                }
+                .padding(.vertical, 5)
+                .padding(.trailing, 8)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("제스쳐: 마우스 제스쳐와 단축키")
+            .accessibilityLabel("제스쳐")
+            .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
+        }
+        .padding(.leading, 4)
+        .background(
+            RoundedRectangle(cornerRadius: 7)
+                .fill(isSelected ? palette.accentSoftColor : Color.clear)
+        )
+        .sidebarRowHover(isSelected: isSelected, cornerRadius: 7)
+    }
+
     @ViewBuilder
     private func destinationNode(_ dest: MainNavDestination) -> some View {
         let hasChildren = isExpandable(dest)
         let isExpanded = hasChildren && expandedDestinations.contains(dest)
         let isDestDirectSelected = (navModel.destination == dest)
+        // '제스쳐' 화면은 자기 줄이 선택된다.
         let isSettingsOwnerSelected = (navModel.destination == .settings && navModel.settingsOwner?.correspondingDestination == dest)
+            && !(dest == .browser && navModel.browserSettingsPane == .gestures)
         // 라운지가 보이는 동안에는 '브라우저' 대신 '라운지' 줄이 선택된다.
         let isDestSelected = (isDestDirectSelected || isSettingsOwnerSelected) && !(dest == .browser && isLoungeShown)
         // 다운로드를 펼치면 하위 줄이 진행률을 보여 주므로 상위 줄에는 표시하지 않는다.

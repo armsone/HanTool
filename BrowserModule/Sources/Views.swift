@@ -252,10 +252,15 @@ public struct MainView: View {
     private var hostedToolID: String? { hostExport.hostedToolID }
     private func selectTool(_ id: String) { hostExport.selectToolFromSidebar(id) }
     private func clearHostedTool() { hostExport.clearHostedTool() }
+    /// 번역 머리글에 붙일 메일 동작(호스트 브리지). 메일 도구가 선택된 때만 값이 있다.
+    private var mailHeaderActionsForTranslation: AnyView? {
+        hostedToolID == "mail" ? hostExport.hostedMailHeaderActions?() : nil
+    }
     #else
     private var hostedToolID: String? { nil }
     private func selectTool(_ id: String) {}
     private func clearHostedTool() {}
+    private var mailHeaderActionsForTranslation: AnyView? { nil }
     #endif
     var toolView: AnyView? = nil
     @ObservedObject private var navModel = UnifiedNavigationModel.shared
@@ -580,7 +585,9 @@ public struct MainView: View {
                         .accessibilityLabel("작업으로 복귀")
 
                         let headerTitle: String = {
-                            if navModel.settingsOwner == .browser {
+                            if navModel.settingsOwner == .browser && navModel.browserSettingsPane == .gestures {
+                                return "제스쳐"
+                            } else if navModel.settingsOwner == .browser {
                                 return "브라우저 및 주소창 설정"
                             } else if navModel.settingsOwner == .server {
                                 return "서버 현황 설정"
@@ -608,7 +615,8 @@ public struct MainView: View {
                         },
                         onOpenWebSettings: {
                             navModel.selectSettingsTab(.webSettings, appModel: appModel, selectTool: selectTool, clearTool: clearHostedTool)
-                        }
+                        },
+                        mailHeaderActions: mailHeaderActionsForTranslation
                     )
                     Divider()
                 } else if navModel.destination == .inputHelper {
@@ -792,6 +800,8 @@ public struct MainView: View {
                     Group {
                         if isWebSettingsActive && navModel.browserSettingsPane == .history {
                             VisitHistoryView(appModel: appModel, navModel: navModel, store: appModel.visitHistory)
+                        } else if navModel.browserSettingsPane == .gestures {
+                            GestureCenterView(appModel: appModel)
                         } else {
                             SettingsView(appModel: appModel, owner: .browser, browserPane: navModel.browserSettingsPane)
                         }

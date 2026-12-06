@@ -71,7 +71,11 @@ public final class UnifiedBrowserManager {
             guard id == "mail" || id == "screen" else { return nil }
             return AnyView(HostedTranslationToolbarButton(context: id))
         }
+        HTDHostExport.shared.hostedMailHeaderActions = {
+            AnyView(MailHeaderActions())
+        }
         HTDHostExport.shared.hostedFeatureSettings = { key in
+            if key == "shortcuts" { return AnyView(HostShortcutsView()) }
             guard key == "browser" else { return nil }
             return AnyView(AISettingsView(scope: .browser))
         }

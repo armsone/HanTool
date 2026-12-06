@@ -458,6 +458,7 @@ public final class ThirdPartyAIPanelHost: NSObject, ObservableObject, WKNavigati
         config.applicationNameForUserAgent = "Version/\(major >= 26 ? major : major + 3).0 Safari/605.1.15"
 
         PageAudioController.shared.prepareConfiguration(config)
+        ScrollGestureWeb.prepare(config)
         self.webView = WKWebView(frame: .zero, configuration: config)
         super.init()
 
@@ -484,6 +485,7 @@ public final class ThirdPartyAIPanelHost: NSObject, ObservableObject, WKNavigati
         config.applicationNameForUserAgent = "Version/\(major >= 26 ? major : major + 3).0 Safari/605.1.15"
 
         PageAudioController.shared.prepareConfiguration(config)
+        ScrollGestureWeb.prepare(config)
         let newWV = WKWebView(frame: .zero, configuration: config)
         newWV.navigationDelegate = self
         newWV.uiDelegate = self
@@ -735,6 +737,7 @@ public final class ThirdPartyAIPanelHost: NSObject, ObservableObject, WKNavigati
         }
         copilotNavLog(webView, navigationAction, navigationAction.request.url, "popup")
         PageAudioController.shared.prepareConfiguration(configuration)
+        ScrollGestureWeb.prepare(configuration)
         let child = WKWebView(frame: NSRect(x: 0, y: 0, width: 800, height: 680), configuration: configuration)
         child.navigationDelegate = self
         child.uiDelegate = self

@@ -236,22 +236,14 @@ struct BrowserHomeView: View {
             }
             .coordinateSpace(name: coordinateSpaceName)
             .background(
-                HomeGestureOverlay(
-                    appModel: appModel,
-                    model: model,
-                    onScrollTop: {
-                        withAnimation(.easeInOut(duration: 0.25)) {
-                            proxy.scrollTo(Self.topAnchorID, anchor: .top)
-                        }
-                    },
-                    onScrollBottom: {
-                        withAnimation(.easeInOut(duration: 0.25)) {
-                            proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
-                        }
-                    },
-                    onCloseTab: { [weak appModel, weak model] in
-                        guard let app = appModel, let m = model else { return }
-                        app.closeTab(m.tabID)
+                BrowserPageGestureOverlay(
+                    surface: .startPage,
+                    targetModel: { [weak model] in model },
+                    isSurfaceVisible: { [weak appModel, weak model] in
+                        guard let app = appModel, let m = model else { return false }
+                        // 즐겨찾기 홈은 탭(`browser`)이 아니라 `displayedBrowser`다. 위에 덮인 라운지·모아보기 뒤에서는 받지 않는다.
+                        return app.displayedBrowser === m && m.isShowingHome
+                            && !app.isLoungePresented && !app.isTabOverviewPresented
                     }
                 )
             )
@@ -2392,242 +2384,42 @@ private extension BrowserHomeView {
     }
 }
 
-// MARK: - Native Mouse Gesture Support for BrowserHomeView
+// MARK: - Native Mouse Gesture Support (BrowserHomeView, LoungeWorkspaceView)
 
-private struct HomeGestureOverlay: NSViewRepresentable {
-    let appModel: AppModel
-    let model: LoginBrowserModel
-    let onScrollTop: () -> Void
-    let onScrollBottom: () -> Void
-    let onCloseTab: () -> Void
+/// Marks the start screen and the lounge for `ScrollGestureCenter`: while one is visible under the pointer, its
+/// page and tab actions apply. It receives no events itself.
+struct BrowserPageGestureOverlay: NSViewRepresentable {
+    let surface: MouseGestureSurface
+    /// The browser model on screen: the tab actions act on, and the banner that explains an unsupported gesture.
+    let targetModel: @MainActor () -> LoginBrowserModel?
+    let isSurfaceVisible: @MainActor () -> Bool
 
-    func makeNSView(context: Context) -> HomeGestureHostView {
-        let view = HomeGestureHostView()
-        view.appModel = appModel
-        view.model = model
-        view.onScrollTop = onScrollTop
-        view.onScrollBottom = onScrollBottom
-        view.onCloseTab = onCloseTab
+    func makeNSView(context: Context) -> BrowserPageGestureHostView {
+        let view = BrowserPageGestureHostView()
+        updateNSView(view, context: context)
         return view
     }
 
-    func updateNSView(_ nsView: HomeGestureHostView, context: Context) {
-        nsView.appModel = appModel
-        nsView.model = model
-        nsView.onScrollTop = onScrollTop
-        nsView.onScrollBottom = onScrollBottom
-        nsView.onCloseTab = onCloseTab
+    func updateNSView(_ nsView: BrowserPageGestureHostView, context: Context) {
+        nsView.surface = surface
+        nsView.targetModel = targetModel
+        nsView.isSurfaceVisible = isSurfaceVisible
     }
 }
 
-private final class HomeGestureHostView: NSView {
+final class BrowserPageGestureHostView: NSView {
+    static let mounted = NSHashTable<BrowserPageGestureHostView>.weakObjects()
+
     override var isFlipped: Bool { true }
+    // 본문 위에 얹어도 클릭을 가로채지 않는다.
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-    weak var appModel: AppModel?
-    weak var model: LoginBrowserModel?
-    var onScrollTop: (() -> Void)?
-    var onScrollBottom: (() -> Void)?
-    var onCloseTab: (() -> Void)?
+    var surface: MouseGestureSurface = .startPage
+    var targetModel: (@MainActor () -> LoginBrowserModel?)?
+    var isSurfaceVisible: (@MainActor () -> Bool)?
 
-    private var deferredRightMouseDownEvent: NSEvent?
-    private var isGestureTracking = false
-    private var gesturePoints: [CGPoint] = []
-    private var gestureTrailLayer: CAShapeLayer?
-    private var gestureTrailPath: CGMutablePath?
-    private var globalMonitor: Any?
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        setupMonitor()
-    }
-
-    required init?(coder: NSCoder) {
-        super.init(coder: coder)
-        setupMonitor()
-    }
-
-    deinit {
-        if let monitor = globalMonitor {
-            NSEvent.removeMonitor(monitor)
-        }
-    }
-
-    private func setupMonitor() {
-        globalMonitor = NSEvent.addLocalMonitorForEvents(matching: [.rightMouseDown, .rightMouseDragged, .rightMouseUp]) { [weak self] event in
-            guard let self = self else { return event }
-            return self.handleEvent(event)
-        }
-    }
-
-    private func clearGestureTrail() {
-        gestureTrailLayer?.removeFromSuperlayer()
-        gestureTrailLayer = nil
-        gestureTrailPath = nil
-        gesturePoints.removeAll(keepingCapacity: false)
-    }
-
-    private func appendGestureTrailPoint(_ pt: CGPoint, startPt: CGPoint) {
-        if gesturePoints.isEmpty {
-            gesturePoints.append(startPt)
-        }
-        if let last = gesturePoints.last {
-            let ddx = pt.x - last.x
-            let ddy = pt.y - last.y
-            if (ddx * ddx + ddy * ddy) >= 4.0 {
-                if gesturePoints.count < 256 {
-                    gesturePoints.append(pt)
-                }
-            }
-        }
-        let dx = pt.x - startPt.x
-        let dy = pt.y - startPt.y
-        if gestureTrailPath == nil {
-            guard (dx * dx + dy * dy) >= 16.0 else { return }
-            let path = CGMutablePath()
-            path.move(to: startPt)
-            path.addLine(to: pt)
-            gestureTrailPath = path
-
-            let layer = CAShapeLayer()
-            layer.fillColor = nil
-            layer.strokeColor = NSColor.systemTeal.cgColor
-            layer.lineWidth = 3.5
-            layer.lineCap = .round
-            layer.lineJoin = .round
-            layer.path = path
-            layer.frame = bounds
-            layer.zPosition = 1000
-
-            self.wantsLayer = true
-            self.layer?.addSublayer(layer)
-            gestureTrailLayer = layer
-        } else if let path = gestureTrailPath, let layer = gestureTrailLayer {
-            path.addLine(to: pt)
-            layer.path = path
-        }
-    }
-
-    override func viewWillMove(toWindow newWindow: NSWindow?) {
-        super.viewWillMove(toWindow: newWindow)
-        if newWindow == nil {
-            clearGestureTrail()
-            isGestureTracking = false
-            deferredRightMouseDownEvent = nil
-        }
-    }
-
-    private func canHandleGestures() -> Bool {
-        guard let win = window,
-              let app = appModel,
-              let currentModel = model,
-              app.preferences.mouseGesturesEnabled,
-              app.selectedTab == .browser,
-              app.browser === currentModel,
-              currentModel.isShowingHome,
-              win.isKeyWindow || NSApp.keyWindow === win,
-              !(win is NSPanel),
-              win.attachedSheet == nil else {
-            return false
-        }
-        return true
-    }
-
-    private var isReplayingEvent = false
-
-    private func handleEvent(_ event: NSEvent) -> NSEvent? {
-        guard event.window === window else { return event }
-        if isReplayingEvent { return event }
-
-        switch event.type {
-        case .rightMouseDown:
-            clearGestureTrail()
-            guard canHandleGestures() else {
-                deferredRightMouseDownEvent = nil
-                isGestureTracking = false
-                return event
-            }
-
-            let loc = convert(event.locationInWindow, from: nil)
-            guard bounds.contains(loc) else {
-                deferredRightMouseDownEvent = nil
-                isGestureTracking = false
-                return event
-            }
-
-            deferredRightMouseDownEvent = event
-            isGestureTracking = true
-            gesturePoints = [loc]
-            // Absorb the event during gesture tracking to delay context menu
-            return nil
-
-        case .rightMouseDragged:
-            guard isGestureTracking, let downEvent = deferredRightMouseDownEvent else {
-                return event
-            }
-
-            let startPt = convert(downEvent.locationInWindow, from: nil)
-            let currPt = convert(event.locationInWindow, from: nil)
-            appendGestureTrailPoint(currPt, startPt: startPt)
-            return nil
-
-        case .rightMouseUp:
-            guard isGestureTracking, let downEvent = deferredRightMouseDownEvent else {
-                clearGestureTrail()
-                isGestureTracking = false
-                deferredRightMouseDownEvent = nil
-                return event
-            }
-
-            let trackedPoints = gesturePoints
-            clearGestureTrail()
-            isGestureTracking = false
-            deferredRightMouseDownEvent = nil
-
-            let startPt = convert(downEvent.locationInWindow, from: nil)
-            let endPt = convert(event.locationInWindow, from: nil)
-            let endInView = bounds.contains(endPt)
-
-            var pointsForRecognition = trackedPoints
-            if pointsForRecognition.isEmpty {
-                pointsForRecognition = [startPt, endPt]
-            } else if let last = pointsForRecognition.last, last != endPt {
-                pointsForRecognition.append(endPt)
-            }
-
-            let direction = endInView ? MouseGestureRecognizer.recognizeGesture(points: pointsForRecognition) : nil
-
-            guard let recognizedDirection = direction else {
-                // Not recognized as gesture: replay deferred right click so standard context menu appears
-                if canHandleGestures(), let targetWin = window {
-                    DispatchQueue.main.async { [weak self] in
-                        guard let self = self, self.canHandleGestures(), self.window === targetWin else { return }
-                        self.isReplayingEvent = true
-                        targetWin.sendEvent(downEvent)
-                        targetWin.sendEvent(event)
-                        self.isReplayingEvent = false
-                    }
-                }
-                return nil
-            }
-
-            guard canHandleGestures(), bounds.contains(startPt), endInView else {
-                return nil
-            }
-
-            switch recognizedDirection {
-            case .up:
-                onScrollTop?()
-            case .down:
-                onScrollBottom?()
-            case .closeTab:
-                onCloseTab?()
-            default:
-                break
-            }
-            return nil
-
-        default:
-            return event
-        }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { Self.mounted.remove(self) } else { Self.mounted.add(self) }
     }
 }
