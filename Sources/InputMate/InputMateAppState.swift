@@ -32,6 +32,8 @@ final class InputMateAppState: ObservableObject {
     private var automaticUnlockTask: Task<Void, Never>?
     private var lastAutomaticServiceRecoveryAt: Date?
     private var lastActualKeyDownUptime: Double = 0
+    private var localKeyDownMonitor: Any?
+    private let deferredKeyEventSentinel: Int64 = 0x494D_4445_4645_5231
 
     // 권한 요청 창을 이미 한 번 띄웠는지만 기억한다. 권한이 있다는 근거로는 쓰지 않고 자동 재요청을 막는 데만 쓴다.
     private let accessibilityPromptedKey = "TrackpadGuard.didPromptForAccessibility"
@@ -58,6 +60,10 @@ final class InputMateAppState: ObservableObject {
             guard let self, self.isStarted else { return false }
             if self.settings.preferences.trackpadProtectionEnabled {
                 self.lockForTyping()
+            }
+            if self.shouldDeferKeyDownToLocalMonitor(event) {
+                self.markDeferredKeyEvent(event)
+                return false
             }
             return self.typoCorrector.handleKeyDown(event)
         }
@@ -302,6 +308,7 @@ final class InputMateAppState: ObservableObject {
             return
         }
 
+        installLocalKeyDownMonitorIfNeeded()
         serviceStatus = .ready
         if preferences.automaticallyRecoverFromHighLoad {
             healthMonitor.start()
@@ -352,6 +359,7 @@ final class InputMateAppState: ObservableObject {
         automaticUnlockTask?.cancel()
         automaticUnlockTask = nil
         setLocked(false)
+        removeLocalKeyDownMonitor()
         eventTap.stop()
         multitouchMonitor.stop()
     }
@@ -471,5 +479,65 @@ final class InputMateAppState: ObservableObject {
     private func openAccessibilitySettings() {
         guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") else { return }
         NSWorkspace.shared.open(url)
+    }
+
+    private func installLocalKeyDownMonitorIfNeeded() {
+        guard localKeyDownMonitor == nil else { return }
+        localKeyDownMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] nsEvent in
+            guard let self else { return nsEvent }
+            return self.handleLocalKeyDown(nsEvent)
+        }
+    }
+
+    private func removeLocalKeyDownMonitor() {
+        if let monitor = localKeyDownMonitor {
+            NSEvent.removeMonitor(monitor)
+            localKeyDownMonitor = nil
+        }
+    }
+
+    private func shouldDeferKeyDownToLocalMonitor(_ event: CGEvent) -> Bool {
+        localKeyDownMonitor != nil
+            && typoCorrector.isEnabled
+            && event.getIntegerValueField(.eventSourceUserData) == 0
+            && isOwnAppFocusedWK()
+    }
+
+    private func isOwnAppFocusedWK() -> Bool {
+        guard NSApp.isActive,
+              let keyWindow = NSApp.keyWindow,
+              let firstResponder = keyWindow.firstResponder,
+              let wkWebViewClass = NSClassFromString("WKWebView") else {
+            return false
+        }
+        var current: NSResponder? = firstResponder
+        while let responder = current {
+            if responder.isKind(of: wkWebViewClass) {
+                return true
+            }
+            if let view = responder as? NSView {
+                current = view.superview
+            } else {
+                current = responder.nextResponder
+            }
+        }
+        return false
+    }
+
+    private func handleLocalKeyDown(_ nsEvent: NSEvent) -> NSEvent? {
+        guard isStarted,
+              typoCorrector.isEnabled,
+              let cgEvent = nsEvent.cgEvent,
+              cgEvent.getIntegerValueField(.eventSourceUserData) == deferredKeyEventSentinel,
+              isOwnAppFocusedWK() else {
+            return nsEvent
+        }
+        cgEvent.setIntegerValueField(.eventSourceUserData, value: 0)
+        typoCorrector.prefetchSelfWKFocusIfNeeded()
+        return typoCorrector.handleKeyDown(cgEvent) ? nil : nsEvent
+    }
+
+    private func markDeferredKeyEvent(_ event: CGEvent) {
+        event.setIntegerValueField(.eventSourceUserData, value: deferredKeyEventSentinel)
     }
 }

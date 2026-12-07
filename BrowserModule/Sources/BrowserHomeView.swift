@@ -277,7 +277,7 @@ struct BrowserHomeView: View {
                 onSave: { newTitle, newURL, newCategoryID in
                     let result = preferences.updateBookmark(id: item.id, title: newTitle, url: newURL, categoryID: newCategoryID)
                     if result.success {
-                        BookmarkAppearanceManager.shared.loadIfNeeded(for: newURL)
+                        BookmarkAppearanceManager.shared.loadTileIfNeeded(for: newURL)
                         bookmarkToEdit = nil
                         return (true, nil)
                     } else {
@@ -581,20 +581,12 @@ struct BrowserHomeView: View {
                     .font(.subheadline.bold())
                     .foregroundColor(palette.textColor)
 
-                Button {
-                    openAllBookmarks(in: items, categoryTitle: title)
-                } label: {
-                    Text("\(items.count)")
-                        .font(.caption2.bold())
-                        .foregroundColor(palette.mutedColor)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1)
-                        .background(Capsule().fill(palette.surfaceColor))
-                }
-                .buttonStyle(.plain)
-                .disabled(items.isEmpty)
-                .help("\(title)의 즐겨찾기 \(items.count)개 모두 새 탭으로 열기")
-                .accessibilityLabel("\(title) 즐겨찾기 \(items.count)개 모두 새 탭으로 열기")
+                Text("\(items.count)")
+                    .font(.caption2.bold())
+                    .foregroundColor(palette.mutedColor)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(Capsule().fill(palette.surfaceColor))
 
                 if appModel.lounge?.shelf.binding(categoryID: categoryID) != nil {
                     Text("라운지 공유 · 넣은 항목이 회원에게 보입니다")
@@ -613,23 +605,15 @@ struct BrowserHomeView: View {
                         .accessibilityLabel("미분류 즐겨찾기에 카테고리 이름 지정")
                 }
 
-                if let onMoveUp = onMoveUp, let onMoveDown = onMoveDown {
-                    Button(action: onMoveUp) {
-                        Image(systemName: "chevron.up")
-                            .font(.system(size: 10, weight: .bold))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!canMoveUp)
-                    .help("카테고리 위로 이동")
-
-                    Button(action: onMoveDown) {
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 10, weight: .bold))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!canMoveDown)
-                    .help("카테고리 아래로 이동")
+                Button("모두열기") {
+                    openAllBookmarks(in: items, categoryTitle: title)
                 }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .fixedSize()
+                .disabled(items.isEmpty)
+                .help("\(title)의 즐겨찾기 \(items.count)개를 각각 새 탭으로 열기")
+                .accessibilityLabel("\(title) 모두열기")
 
                 Button {
                     addBookmarkInitialCategoryID = categoryID
@@ -987,9 +971,11 @@ struct BookmarkTileView: View {
 
     var body: some View {
         let appearance = icon == nil ? appearanceManager.appearance(for: item.url) : nil
+        let pagePreview = appearanceManager.pagePreview(for: item.url)
         let siteColor = appearance?.siteColor
         let displaySubtitle = subtitle ?? item.host
-        let displayIcon = icon ?? appearance?.favicon
+        let profilePhoto = loungeAccountPhoto(for: item.url)
+        let displayIcon = pagePreview ?? profilePhoto ?? icon ?? appearance?.favicon
 
         ZStack(alignment: .topTrailing) {
             Button(action: onOpen) {
@@ -997,16 +983,18 @@ struct BookmarkTileView: View {
                     if let fav = displayIcon {
                         Image(nsImage: fav)
                             .resizable()
-                            .scaledToFit()
-                            .frame(width: 18, height: 18)
+                            .scaledToFill()
                             .frame(width: 28, height: 28)
-                            .background(Circle().fill(siteColor?.opacity(0.18) ?? palette.accentSoftColor))
+                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                     } else {
                         Image(systemName: "globe")
                             .font(.system(size: 16))
                             .foregroundColor(palette.accentColor)
                             .frame(width: 28, height: 28)
-                            .background(Circle().fill(palette.accentSoftColor))
+                            .background(
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .fill(palette.accentSoftColor)
+                            )
                             .accessibilityHidden(true)
                     }
 
@@ -1120,7 +1108,7 @@ struct BookmarkTileView: View {
         }
         .task(id: item.url) {
             if icon == nil {
-                appearanceManager.loadIfNeeded(for: item.url)
+                appearanceManager.loadTileIfNeeded(for: item.url)
             }
         }
     }
@@ -1137,22 +1125,39 @@ final class BookmarkAppearanceManager: ObservableObject {
         var siteColor: Color?
     }
 
+    private struct PagePreviewEntry {
+        var image: NSImage?
+        var fetchedAt: TimeInterval
+        var lastAccessedAt: TimeInterval
+    }
+
     @Published private(set) var appearances: [String: Appearance] = [:]
     private var inFlight: [String: Task<Appearance, Never>] = [:]
     /// In-session time of the last refresh attempt per site, so an expired entry is retried at most once per negativeTTL.
     private var lastRefreshAttempt: [String: TimeInterval] = [:]
+    @Published private var pagePreviewEntries: [String: PagePreviewEntry] = [:]
+    private var pageInFlight: [String: Task<NSImage?, Never>] = [:]
 
     // MARK: Persistent cache (derived icon/color only, keyed by normalized origin)
 
     /// File name inside the app configuration's store directory.
     nonisolated static let cacheFileName = "bookmark-appearance-cache.json"
+    nonisolated static let pagePreviewCacheFileName = "bookmark-page-preview-cache.json"
     /// A site with a decoded favicon is trusted for 14 days.
     nonisolated private static let positiveTTL: TimeInterval = 14 * 24 * 3600
     /// A fetch that found no favicon (offline, error, none published) is retried after 2 hours, never kept longer.
     nonisolated private static let negativeTTL: TimeInterval = 2 * 3600
+    nonisolated private static let pagePositiveTTL: TimeInterval = 14 * 24 * 3600
+    nonisolated private static let pageNegativeTTL: TimeInterval = 30 * 60
     nonisolated private static let maxEntries = 128
+    nonisolated private static let maxPageEntries = 64
     nonisolated private static let maxIconBytes = 16 * 1024
+    nonisolated private static let maxPreviewHeadBytes = 131_072
+    nonisolated private static let maxPreviewImageBytes = 4 * 1024 * 1024
+    nonisolated private static let maxPagePreviewStoredBytes = 96 * 1024
     nonisolated private static let maxFileBytes = 4 * 1024 * 1024
+    nonisolated private static let maxPagePreviewFileBytes = 9 * 1024 * 1024
+    nonisolated private static let currentProfilePreviewVersion = 2
     nonisolated private static let persistQueue = DispatchQueue(label: "com.hanstree.HttpsDown.bookmark-appearance-cache", qos: .utility)
 
     private struct StoredEntry: Codable {
@@ -1169,10 +1174,27 @@ final class BookmarkAppearanceManager: ObservableObject {
         var entries: [StoredEntry]
     }
 
+    private struct StoredPagePreviewEntry: Codable {
+        var key: String
+        var fetchedAt: TimeInterval
+        var lastAccessedAt: TimeInterval
+        var imageData: Data
+        var fromVisit: Bool?
+        var profileVersion: Int?
+    }
+
+    private struct StoredPagePreviewCache: Codable {
+        var version: Int
+        var entries: [StoredPagePreviewEntry]
+    }
+
     private var records: [String: StoredEntry] = [:]
     private var persistenceURL: URL?
+    private var pagePreviewRecords: [String: StoredPagePreviewEntry] = [:]
+    private var pagePreviewPersistenceURL: URL?
     /// Incremented by cleanup and by a changed cache location: results of fetches started under an older value are dropped.
     private var generation = 0
+    var cacheGeneration: Int { generation }
 
     private let session: URLSession
 
@@ -1186,33 +1208,44 @@ final class BookmarkAppearanceManager: ObservableObject {
         self.session = URLSession(configuration: config)
     }
 
-    /// Points the cache at the current configuration's file and loads the still-fresh entries from it.
-    func configurePersistence(fileURL: URL) {
-        if persistenceURL == fileURL { return }
+    private func resetInMemoryState() {
         generation += 1
         for task in inFlight.values { task.cancel() }
         inFlight.removeAll()
         lastRefreshAttempt.removeAll()
+        for task in pageInFlight.values { task.cancel() }
+        pageInFlight.removeAll()
         appearances.removeAll()
         records.removeAll()
+        pagePreviewEntries.removeAll()
+        pagePreviewRecords.removeAll()
+    }
+
+    /// Points the cache at the current configuration's file and loads the still-fresh entries from it.
+    func configurePersistence(fileURL: URL) {
+        let previewURL = fileURL.deletingLastPathComponent().appendingPathComponent(Self.pagePreviewCacheFileName)
+        if persistenceURL == fileURL && pagePreviewPersistenceURL == previewURL { return }
+        resetInMemoryState()
         persistenceURL = fileURL
+        pagePreviewPersistenceURL = previewURL
         loadPersisted(from: fileURL)
+        loadPersistedPagePreviews(from: previewURL)
     }
 
     /// Cleanup: forgets everything in memory and on disk, cancels running fetches and invalidates their results.
     /// Returns how many sites had a cached appearance.
     @discardableResult
     func clearCachedAppearances() -> Int {
-        generation += 1
-        for task in inFlight.values { task.cancel() }
-        inFlight.removeAll()
-        lastRefreshAttempt.removeAll()
-        let count = appearances.count
-        appearances.removeAll()
-        records.removeAll()
-        if let url = persistenceURL {
+        let count = appearances.count + pagePreviewRecords.count
+        resetInMemoryState()
+        let url = persistenceURL
+        let previewURL = pagePreviewPersistenceURL
+        if url != nil || previewURL != nil {
             // Same serial queue as saves: a save queued before this point runs first, a later one carries newer data.
-            Self.persistQueue.async { try? FileManager.default.removeItem(at: url) }
+            Self.persistQueue.async {
+                if let url { try? FileManager.default.removeItem(at: url) }
+                if let previewURL { try? FileManager.default.removeItem(at: previewURL) }
+            }
         }
         return count
     }
@@ -1280,9 +1313,276 @@ final class BookmarkAppearanceManager: ObservableObject {
         }
     }
 
+    private func loadPersistedPagePreviews(from url: URL) {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = attrs[.size] as? NSNumber, size.intValue > 0, size.intValue <= Self.maxPagePreviewFileBytes,
+              let data = try? Data(contentsOf: url),
+              let stored = try? JSONDecoder().decode(StoredPagePreviewCache.self, from: data),
+              stored.version == 1 else { return }
+
+        let now = Date().timeIntervalSince1970
+        let sorted = stored.entries.sorted { $0.lastAccessedAt > $1.lastAccessedAt }
+        for entry in sorted {
+            if pagePreviewRecords.count >= Self.maxPageEntries { break }
+            guard pageCacheKey(for: entry.key) == entry.key, pagePreviewRecords[entry.key] == nil else { continue }
+            if Self.profilePhotoKind(for: entry.key) != nil && entry.profileVersion != Self.currentProfilePreviewVersion { continue }
+            let age = now - entry.fetchedAt
+            guard age >= -300 && age <= Self.pagePositiveTTL else { continue }
+            guard entry.imageData.count <= Self.maxPagePreviewStoredBytes,
+                  let image = Self.decodeThumbnailSafely(
+                    from: entry.imageData,
+                    maxSourceDimension: 512,
+                    maxSourcePixels: 262_144,
+                    maxThumbnailPixelSize: 200
+                  ) else { continue }
+            pagePreviewEntries[entry.key] = PagePreviewEntry(
+                image: image,
+                fetchedAt: entry.fetchedAt,
+                lastAccessedAt: min(now, max(entry.fetchedAt, entry.lastAccessedAt))
+            )
+            pagePreviewRecords[entry.key] = entry
+        }
+    }
+
+    private func savePersistedPagePreviews() {
+        guard let url = pagePreviewPersistenceURL else { return }
+        let snapshot = StoredPagePreviewCache(version: 1, entries: Array(pagePreviewRecords.values))
+        Self.persistQueue.async {
+            guard let data = try? JSONEncoder().encode(snapshot) else { return }
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                                     attributes: [.posixPermissions: 0o700])
+            try? data.write(to: url, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        }
+    }
+
+    private static func encodePageThumbnailData(from image: NSImage) -> Data? {
+        guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              cg.width >= 24, cg.height >= 24 else { return nil }
+
+        func encode(_ targetCG: CGImage, asPNG: Bool, compression: Double) -> Data? {
+            let rep = NSBitmapImageRep(cgImage: targetCG)
+            if asPNG {
+                return rep.representation(using: .png, properties: [:])
+            }
+            return rep.representation(using: .jpeg, properties: [.compressionFactor: compression])
+        }
+
+        if let png = encode(cg, asPNG: true, compression: 1.0), png.count <= Self.maxPagePreviewStoredBytes {
+            return png
+        }
+        if let jpeg = encode(cg, asPNG: false, compression: 0.82), jpeg.count <= Self.maxPagePreviewStoredBytes {
+            return jpeg
+        }
+        if let scaled = downscaleCGImage(cg, maxPixelSize: 128),
+           let jpeg = encode(scaled, asPNG: false, compression: 0.78),
+           jpeg.count <= Self.maxPagePreviewStoredBytes {
+            return jpeg
+        }
+        return nil
+    }
+
+    private static func downscaleCGImage(_ cgImage: CGImage, maxPixelSize: Int) -> CGImage? {
+        let maxSide = max(cgImage.width, cgImage.height)
+        guard maxSide > 0 else { return nil }
+        if maxSide <= maxPixelSize { return cgImage }
+        let scale = Double(maxPixelSize) / Double(maxSide)
+        let w = max(1, Int((Double(cgImage.width) * scale).rounded()))
+        let h = max(1, Int((Double(cgImage.height) * scale).rounded()))
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let context = CGContext(
+            data: nil,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        context.interpolationQuality = .high
+        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return context.makeImage()
+    }
+
+    private static func isLikelyNonBlankThumbnail(_ cgImage: CGImage) -> Bool {
+        let sampleSize = 12
+        guard cgImage.width >= 24, cgImage.height >= 24 else { return false }
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        var rawData = [UInt8](repeating: 0, count: sampleSize * sampleSize * 4)
+        guard let context = CGContext(
+            data: &rawData,
+            width: sampleSize,
+            height: sampleSize,
+            bitsPerComponent: 8,
+            bytesPerRow: sampleSize * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return false }
+        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: sampleSize, height: sampleSize))
+        var minR = 255, maxR = 0, minG = 255, maxG = 0, minB = 255, maxB = 0
+        var visiblePixels = 0
+        for i in stride(from: 0, to: rawData.count, by: 4) {
+            let a = Int(rawData[i + 3])
+            guard a > 20 else { continue }
+            visiblePixels += 1
+            let r = Int(rawData[i])
+            let g = Int(rawData[i + 1])
+            let b = Int(rawData[i + 2])
+            minR = min(minR, r); maxR = max(maxR, r)
+            minG = min(minG, g); maxG = max(maxG, g)
+            minB = min(minB, b); maxB = max(maxB, b)
+        }
+        guard visiblePixels >= 8 else { return false }
+        return (maxR - minR) >= 12 || (maxG - minG) >= 12 || (maxB - minB) >= 12
+    }
+
     func appearance(for urlString: String) -> Appearance? {
         guard let key = originKey(for: urlString) else { return nil }
         return appearances[key]
+    }
+
+    func pagePreview(for urlString: String) -> NSImage? {
+        guard let key = pageCacheKey(for: urlString),
+              let entry = pagePreviewEntries[key],
+              let image = entry.image else { return nil }
+        let age = Date().timeIntervalSince1970 - entry.fetchedAt
+        guard age >= -300 && age <= Self.pagePositiveTTL else { return nil }
+        return image
+    }
+
+    func hasFreshVisitedPagePreview(for key: String) -> Bool {
+        guard let record = pagePreviewRecords[key], record.fromVisit == true, pagePreview(for: key) != nil else {
+            return false
+        }
+        if Self.profilePhotoKind(for: key) != nil {
+            return record.profileVersion == Self.currentProfilePreviewVersion
+        }
+        return true
+    }
+
+    @discardableResult
+    func decodeAndStoreVisitedPagePreview(imageData: Data, forBookmarkKey key: String, expectedGeneration: Int) -> Bool {
+        guard generation == expectedGeneration,
+              pageCacheKey(for: key) == key,
+              imageData.count <= Self.maxPreviewImageBytes,
+              let image = Self.decodeThumbnailSafely(
+                from: imageData,
+                maxSourceDimension: 4096,
+                maxSourcePixels: 16_777_216,
+                maxThumbnailPixelSize: 200
+              ),
+              image.size.width >= 24, image.size.height >= 24,
+              let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              Self.isLikelyNonBlankThumbnail(cg) else {
+            return false
+        }
+        storePagePreview(image, forKey: key, fromVisit: true)
+        return true
+    }
+
+    func visitedPreviewData(from imageURLString: String, pageURL: URL, session: URLSession) async -> Data? {
+        guard let resolved = URL(string: imageURLString),
+              LoungeLinkPolicy.publicURL(resolved.absoluteString) != nil,
+              let pageOrigin = Self.effectiveOrigin(for: pageURL),
+              Self.isSameOrigin(resolved, matching: pageOrigin) || Self.isVettedPublicHTTPSURL(resolved),
+              let imageOrigin = Self.effectiveOrigin(for: resolved) else { return nil }
+        return await Self.readBoundedResponse(from: resolved, session: session, maxBytes: Self.maxPreviewImageBytes,
+                                              stopAtHeadClosing: false, expectedOrigin: imageOrigin)?.data
+    }
+
+    func loadTileIfNeeded(for urlString: String) {
+        loadIfNeeded(for: urlString)
+
+        guard let pageKey = pageCacheKey(for: urlString) else { return }
+        if pageInFlight[pageKey] != nil { return }
+
+        let now = Date().timeIntervalSince1970
+        if let existing = pagePreviewEntries[pageKey] {
+            let ttl = existing.image != nil ? Self.pagePositiveTTL : Self.pageNegativeTTL
+            let age = now - existing.fetchedAt
+            if age >= -300 && age <= ttl {
+                pagePreviewEntries[pageKey]?.lastAccessedAt = now
+                if existing.image != nil, pagePreviewRecords[pageKey] != nil {
+                    pagePreviewRecords[pageKey]?.lastAccessedAt = now
+                }
+                return
+            }
+        }
+
+        if Self.profilePhotoKind(for: pageKey) != nil { return }
+        let startedGeneration = generation
+        let task = Task { [weak self, session] () -> NSImage? in
+            let res = await Self.fetchPagePreview(pageKey: pageKey, session: session)
+            await MainActor.run { [weak self] in
+                guard let self = self, self.generation == startedGeneration else { return }
+                self.pageInFlight.removeValue(forKey: pageKey)
+                if Task.isCancelled { return }
+                self.storePagePreview(res, forKey: pageKey)
+            }
+            return res
+        }
+        pageInFlight[pageKey] = task
+    }
+
+    private func storePagePreview(_ image: NSImage?, forKey key: String, fromVisit: Bool = false) {
+        if !fromVisit && (Self.profilePhotoKind(for: key) != nil || hasFreshVisitedPagePreview(for: key)) { return }
+        let now = Date().timeIntervalSince1970
+        pruneExpiredPagePreviews(now: now)
+
+        if image == nil, let existing = pagePreviewEntries[key], existing.image != nil {
+            let age = now - existing.fetchedAt
+            if age >= -300 && age <= Self.pagePositiveTTL {
+                return
+            }
+        }
+
+        pagePreviewEntries[key] = PagePreviewEntry(image: image, fetchedAt: now, lastAccessedAt: now)
+        var recordsChanged = false
+        if let image, let encoded = Self.encodePageThumbnailData(from: image) {
+            recordsChanged = true
+            pagePreviewRecords[key] = StoredPagePreviewEntry(
+                key: key,
+                fetchedAt: now,
+                lastAccessedAt: now,
+                imageData: encoded,
+                fromVisit: fromVisit,
+                profileVersion: (fromVisit && Self.profilePhotoKind(for: key) != nil) ? Self.currentProfilePreviewVersion : nil
+            )
+        } else {
+            recordsChanged = pagePreviewRecords.removeValue(forKey: key) != nil
+        }
+
+        // Visits take precedence over background previews, then failed lookups.
+        if pagePreviewEntries.count > Self.maxPageEntries {
+            func priority(_ entry: (key: String, value: PagePreviewEntry)) -> (Int, TimeInterval) {
+                let visited = pagePreviewRecords[entry.key]?.fromVisit == true
+                let rank = visited ? 2 : (entry.value.image == nil ? 0 : 1)
+                return (rank, entry.value.lastAccessedAt)
+            }
+            if let oldest = pagePreviewEntries.min(by: { priority($0) < priority($1) })?.key {
+                pagePreviewEntries.removeValue(forKey: oldest)
+                if pagePreviewRecords.removeValue(forKey: oldest) != nil { recordsChanged = true }
+            }
+        }
+        if recordsChanged { savePersistedPagePreviews() }
+    }
+
+    private func pruneExpiredPagePreviews(now: TimeInterval) {
+        let expiredKeys = pagePreviewEntries.compactMap { key, entry -> String? in
+            let ttl = entry.image != nil ? Self.pagePositiveTTL : Self.pageNegativeTTL
+            let age = now - entry.fetchedAt
+            return (age < -300 || age > ttl) ? key : nil
+        }
+        var removedRecord = false
+        for key in expiredKeys {
+            pagePreviewEntries.removeValue(forKey: key)
+            if pagePreviewRecords.removeValue(forKey: key) != nil {
+                removedRecord = true
+            }
+        }
+        if removedRecord {
+            savePersistedPagePreviews()
+        }
     }
 
     func loadIfNeeded(for urlString: String) {
@@ -1313,7 +1613,7 @@ final class BookmarkAppearanceManager: ObservableObject {
         inFlight[key] = task
     }
 
-    private func originKey(for urlString: String) -> String? {
+    private func parsedWebComponents(for urlString: String) -> (origin: String, components: URLComponents)? {
         guard let comps = URLComponents(string: urlString),
               let scheme = comps.scheme?.lowercased(),
               scheme == "http" || scheme == "https",
@@ -1333,7 +1633,40 @@ final class BookmarkAppearanceManager: ObservableObject {
         }
 
         let formattedHost = lowerHost.contains(":") && !lowerHost.hasPrefix("[") ? "[\(lowerHost)]" : lowerHost
-        return "\(scheme)://\(formattedHost)\(portPart)"
+        return ("\(scheme)://\(formattedHost)\(portPart)", comps)
+    }
+
+    private func originKey(for urlString: String) -> String? {
+        parsedWebComponents(for: urlString)?.origin
+    }
+
+    nonisolated static func profilePhotoKind(for key: String) -> String? {
+        guard let url = URL(string: key), let host = url.host?.lowercased() else { return nil }
+        let path = url.path.split(separator: "/")
+        if host == "beeg.com" || host.hasSuffix(".beeg.com") {
+            guard path.count == 1, let slug = path.first,
+                  slug.first?.isLetter == true,
+                  !["search", "categories", "tags", "channels", "models", "videos", "top", "new", "login", "signup"].contains(slug.lowercased()) else { return nil }
+            return "carousel"
+        }
+        if host == "pornhub.com" || host.hasSuffix(".pornhub.com"),
+           path.count == 2, ["model", "channels", "channel", "pornstar", "users"].contains(path[0].lowercased()) {
+            return "model"
+        }
+        return nil
+    }
+
+    func pageCacheKey(for urlString: String) -> String? {
+        guard let (origin, comps) = parsedWebComponents(for: urlString) else { return nil }
+        let rawPath = comps.percentEncodedPath
+        let rawQuery = comps.percentEncodedQuery
+        let hasQuery = !(rawQuery?.isEmpty ?? true)
+
+        let normalizedPath = rawPath.isEmpty ? "/" : rawPath
+        let queryPart = hasQuery ? "?\(rawQuery!)" : ""
+        let candidate = "\(origin)\(normalizedPath)\(queryPart)"
+        guard LoungeLinkPolicy.publicURL(candidate) != nil else { return nil }
+        return candidate
     }
 
     private final class StrictSameOriginDelegate: NSObject, URLSessionTaskDelegate {
@@ -1386,13 +1719,21 @@ final class BookmarkAppearanceManager: ObservableObject {
                actual.effectivePort == expected.effectivePort
     }
 
-    private static func readBoundedBytes(
+    private static func isVettedPublicHTTPSURL(_ url: URL) -> Bool {
+        guard let origin = effectiveOrigin(for: url),
+              origin.scheme == "https",
+              origin.effectivePort == 443 else { return false }
+
+        return LoungeLinkPolicy.publicURL(url.absoluteString) != nil
+    }
+
+    nonisolated private static func readBoundedResponse(
         from url: URL,
         session: URLSession,
         maxBytes: Int,
         stopAtHeadClosing: Bool,
         expectedOrigin: (scheme: String, host: String, effectivePort: Int)
-    ) async -> Data? {
+    ) async -> (data: Data, finalURL: URL)? {
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.timeoutInterval = 4.0
@@ -1438,7 +1779,7 @@ final class BookmarkAppearanceManager: ObservableObject {
 
                 if stopAtHeadClosing && buffer.count >= 7 {
                     let tailWindow = buffer.suffix(16)
-                    if let tailStr = String(data: tailWindow, encoding: .ascii)?.lowercased(),
+                    if let tailStr = String(data: tailWindow, encoding: .isoLatin1)?.lowercased(),
                        tailStr.contains("</head>") {
                         break
                     }
@@ -1448,10 +1789,15 @@ final class BookmarkAppearanceManager: ObservableObject {
             return nil
         }
 
-        return buffer
+        return (buffer, respURL)
     }
 
-    private static func decodeThumbnailSafely(from data: Data) -> NSImage? {
+    private static func decodeThumbnailSafely(
+        from data: Data,
+        maxSourceDimension: Int = 1024,
+        maxSourcePixels: Int = 1_048_576,
+        maxThumbnailPixelSize: Int = 64
+    ) -> NSImage? {
         guard data.count >= 4 else { return nil }
 
         let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
@@ -1471,7 +1817,7 @@ final class BookmarkAppearanceManager: ObservableObject {
                let pixelHeight = properties[kCGImagePropertyPixelHeight] as? NSNumber {
                 let w = pixelWidth.intValue
                 let h = pixelHeight.intValue
-                if w >= 8 && w <= 1024 && h >= 8 && h <= 1024 && (w * h) <= 1_048_576 {
+                if w >= 8 && w <= maxSourceDimension && h >= 8 && h <= maxSourceDimension && (w * h) <= maxSourcePixels {
                     selectedValidatedIndex = idx
                     break
                 }
@@ -1484,7 +1830,7 @@ final class BookmarkAppearanceManager: ObservableObject {
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 64
+            kCGImageSourceThumbnailMaxPixelSize: maxThumbnailPixelSize
         ]
 
         guard let cgThumb = CGImageSourceCreateThumbnailAtIndex(source, targetIndex, thumbOptions as CFDictionary) else {
@@ -1506,13 +1852,13 @@ final class BookmarkAppearanceManager: ObservableObject {
         var themeColor: Color? = nil
         var iconRelativePath: String? = nil
 
-        if let htmlData = await readBoundedBytes(
+        if let htmlData = await readBoundedResponse(
             from: rootURL,
             session: session,
             maxBytes: 32768,
             stopAtHeadClosing: true,
             expectedOrigin: rootOrigin
-        ) {
+        )?.data {
             let boundedData = htmlData.prefix(32768)
             if let html = String(data: boundedData, encoding: .utf8) ?? String(data: boundedData, encoding: .ascii) {
                 let headPortion: String
@@ -1538,13 +1884,13 @@ final class BookmarkAppearanceManager: ObservableObject {
 
         var fetchedFavicon: NSImage? = nil
         if let iconURL = targetIconURL {
-            if let iconData = await readBoundedBytes(
+            if let iconData = await readBoundedResponse(
                 from: iconURL,
                 session: session,
                 maxBytes: 256 * 1024,
                 stopAtHeadClosing: false,
                 expectedOrigin: rootOrigin
-            ) {
+            )?.data {
                 fetchedFavicon = decodeThumbnailSafely(from: iconData)
             }
         }
@@ -1559,6 +1905,134 @@ final class BookmarkAppearanceManager: ObservableObject {
         }
 
         return Appearance(favicon: fetchedFavicon, siteColor: finalColor)
+    }
+
+    private static func fetchPagePreview(pageKey: String, session: URLSession) async -> NSImage? {
+        guard let pageURL = URL(string: pageKey),
+              let pageOrigin = effectiveOrigin(for: pageURL),
+              let htmlResult = await readBoundedResponse(
+                from: pageURL,
+                session: session,
+                maxBytes: maxPreviewHeadBytes,
+                stopAtHeadClosing: true,
+                expectedOrigin: pageOrigin
+              ) else {
+            return nil
+        }
+
+        let boundedData = htmlResult.data.prefix(maxPreviewHeadBytes)
+        guard let html = String(data: boundedData, encoding: .utf8)
+            ?? String(data: boundedData, encoding: .ascii)
+            ?? String(data: boundedData, encoding: .isoLatin1) else {
+            return nil
+        }
+
+        let headPortion: String
+        if let headEndRange = html.range(of: "</head>", options: .caseInsensitive) {
+            headPortion = String(html[..<headEndRange.upperBound])
+        } else {
+            headPortion = html
+        }
+
+        let candidates = parseSocialPreviewImageURLs(from: headPortion)
+        var attempts = 0
+        for rawCandidate in candidates {
+            guard attempts < 2 else { break }
+            guard let resolved = URL(string: rawCandidate, relativeTo: htmlResult.finalURL)?.absoluteURL else {
+                continue
+            }
+            guard ProfileSafety.isShareableURL(resolved.absoluteString),
+                  isSameOrigin(resolved, matching: pageOrigin) || isVettedPublicHTTPSURL(resolved),
+                  let imageOrigin = effectiveOrigin(for: resolved) else {
+                continue
+            }
+
+            attempts += 1
+            if let imageData = await readBoundedResponse(
+                from: resolved,
+                session: session,
+                maxBytes: maxPreviewImageBytes,
+                stopAtHeadClosing: false,
+                expectedOrigin: imageOrigin
+            )?.data,
+               let image = decodeThumbnailSafely(
+                from: imageData,
+                maxSourceDimension: 4096,
+                maxSourcePixels: 16_777_216,
+                maxThumbnailPixelSize: 200
+               ) {
+                return image
+            }
+        }
+
+        return nil
+    }
+
+    private static func parseSocialPreviewImageURLs(from html: String) -> [String] {
+        guard let tagRegex = try? NSRegularExpression(pattern: "<meta\\b[^>]*>", options: [.caseInsensitive]),
+              let attrRegex = try? NSRegularExpression(pattern: "([a-zA-Z_:][-a-zA-Z0-9_:.]*)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')", options: []) else {
+            return []
+        }
+
+        let priorityOrder = ["og:image", "og:image:secure_url", "og:image:url", "twitter:image", "twitter:image:src"]
+        var buckets: [String: [String]] = [:]
+
+        let htmlRange = NSRange(html.startIndex..<html.endIndex, in: html)
+        for tagMatch in tagRegex.matches(in: html, options: [], range: htmlRange) {
+            guard let tagSwiftRange = Range(tagMatch.range, in: html) else { continue }
+            let tag = String(html[tagSwiftRange])
+            let tagRange = NSRange(tag.startIndex..<tag.endIndex, in: tag)
+
+            var key: String? = nil
+            var content: String? = nil
+
+            for attrMatch in attrRegex.matches(in: tag, options: [], range: tagRange) {
+                guard let nameRange = Range(attrMatch.range(at: 1), in: tag) else { continue }
+                let attrName = tag[nameRange].lowercased()
+                let valueRange = attrMatch.range(at: 2).location != NSNotFound
+                    ? Range(attrMatch.range(at: 2), in: tag)
+                    : Range(attrMatch.range(at: 3), in: tag)
+                guard let valRange = valueRange else { continue }
+                let attrVal = String(tag[valRange])
+
+                if attrName == "property" || attrName == "name" {
+                    let normalized = attrVal.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if priorityOrder.contains(normalized), (key == nil || attrName == "property") {
+                        key = normalized
+                    }
+                } else if attrName == "content" {
+                    content = decodeBasicHTMLEntities(attrVal).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            }
+
+            if let key, let content, !content.isEmpty {
+                buckets[key, default: []].append(content)
+            }
+        }
+
+        var ordered: [String] = []
+        var seen = Set<String>()
+        for key in priorityOrder {
+            for candidate in buckets[key] ?? [] {
+                if seen.insert(candidate).inserted {
+                    ordered.append(candidate)
+                }
+            }
+        }
+        return ordered
+    }
+
+    private static func decodeBasicHTMLEntities(_ raw: String) -> String {
+        guard raw.contains("&") else { return raw }
+        return raw
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&#38;", with: "&")
+            .replacingOccurrences(of: "&#x26;", with: "&")
+            .replacingOccurrences(of: "&#X26;", with: "&")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#34;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&apos;", with: "'")
     }
 
     private static func parseThemeColor(from html: String) -> Color? {

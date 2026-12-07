@@ -319,9 +319,16 @@ final class BrowserDoubleTapShortcut: ObservableObject {
                 EmbeddedBrowser.openAssistant()
             }
         } else if isBrowserKey {
-            // 한브라 전용 키: 브라우저가 이미 앞에 있으면 보던 페이지 ↔ 라운지, 그 밖에는 기존대로 열고 주소줄에 포커스
-            if !HanstreePlaygroundStore.shared.isConnected || !UnifiedBrowserManager.shared.toggleLoungeIfBrowserFrontmost() {
-                EmbeddedBrowser.open()
+            if modifier == .shift {
+                if !HanstreePlaygroundStore.shared.isConnected || !UnifiedBrowserManager.shared.openLoungeIfAddressEditorFocused() {
+                    EmbeddedBrowser.open()
+                    UnifiedBrowserManager.shared.prepareBrowserForAddressEditing()
+                }
+            } else {
+                // 한브라 전용 키: 브라우저가 이미 앞에 있으면 보던 페이지 ↔ 라운지, 그 밖에는 기존대로 열고 주소줄에 포커스
+                if !HanstreePlaygroundStore.shared.isConnected || !UnifiedBrowserManager.shared.toggleLoungeIfBrowserFrontmost() {
+                    EmbeddedBrowser.open()
+                }
             }
         } else if isAssistantKey {
             // 다른 키: 비서 키 누를 때 활성 한브라에 비서 패널이 실제 보이면 비서만 닫고 주소줄 포커스, 아니면 기존 openAssistant()로 열기

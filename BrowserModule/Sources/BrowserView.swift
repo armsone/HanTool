@@ -353,6 +353,9 @@ struct BrowserPane: View {
         }
         .background(palette.cardColor)
         .onAppear {
+            if plannerSession == nil && isPaneActive {
+                appModel.activeAddressFieldAnchor = addressFieldAnchor
+            }
             model.activate()
             webPageAgent.syncContext(tab: model)
             syncExtensionProblemBanner(extensions.problemText)
@@ -366,9 +369,20 @@ struct BrowserPane: View {
         }
         // A 길찾기 lookup belongs to the tab it was started in: leaving that tab or this screen drops it.
         .onChange(of: model.tabID) { _, _ in
+            if plannerSession == nil && isPaneActive {
+                appModel.activeAddressFieldAnchor = addressFieldAnchor
+            }
             model.activate()
             addressFlow.cancel()
             webPageAgent.syncContext(tab: model)
+        }
+        .onChange(of: isPaneActive) { _, active in
+            guard plannerSession == nil else { return }
+            if active {
+                appModel.activeAddressFieldAnchor = addressFieldAnchor
+            } else if appModel.activeAddressFieldAnchor === addressFieldAnchor {
+                appModel.activeAddressFieldAnchor = nil
+            }
         }
         .onChange(of: appModel.selectedTab) { _, selection in
             if !isPaneActive {
@@ -408,6 +422,9 @@ struct BrowserPane: View {
             }
         }
         .onDisappear {
+            if plannerSession == nil && appModel.activeAddressFieldAnchor === addressFieldAnchor {
+                appModel.activeAddressFieldAnchor = nil
+            }
             addressFlow.cancel()
             webPageAgent.teardown()
             extensionProblemDismissTask?.cancel()
@@ -2692,7 +2709,7 @@ struct BrowserAdManagementSheet: View {
 // MARK: - Address bar search picker
 
 /// Remembers the AppKit view laid out behind the address field.
-private final class AddressFieldAnchorBox {
+final class AddressFieldAnchorBox {
     weak var view: NSView?
 
     /// Whether `editor` is the field editor of the text field that sits on this anchor.

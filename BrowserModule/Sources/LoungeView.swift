@@ -692,12 +692,11 @@ private struct LoungeCommunityColumn: View {
         let refs = list.map(\.ref)
         return VStack(alignment: .leading, spacing: 10) {
             LoungeSectionTitle(title: "즐겨찾기 공유", symbol: "bookmark")
-                .overlay(alignment: .bottomTrailing) { recommendControls }
             if store.recommendation != nil { recommendationComposer }
             shelf
             promoCategory
             if list.isEmpty {
-                Text("아직 나눈 즐겨찾기가 없습니다. 보던 페이지나 내 분류를 올리면 이름과 함께 보입니다.")
+                Text("아직 나눈 즐겨찾기가 없습니다. 내 분류를 올리면 이름과 함께 보입니다.")
                     .font(.callout).foregroundColor(palette.mutedColor).fixedSize(horizontal: false, vertical: true)
             }
             ForEach(list) { thread in
@@ -739,15 +738,6 @@ private struct LoungeCommunityColumn: View {
             .disabled(!store.savesCollectionLayout || index == 0)
         Button("아래로 이동") { store.moveCollection(ref, by: 1, visible: visible) }
             .disabled(!store.savesCollectionLayout || index == visible.count - 1)
-    }
-
-    @ViewBuilder
-    private var recommendControls: some View {
-        if let page = currentPage {
-            Button("보던 페이지 추천") { store.recommend(title: page.title, url: page.url) }
-                .controlSize(.small)
-                .help(page.title)
-        }
     }
 
     private var recommendationComposer: some View {
@@ -957,17 +947,14 @@ private struct LoungeCommunityColumn: View {
         }
     }
 
-    /// 내가 올린 모음이 계속 반영되는지, 올린 시점 그대로인지 보인다.
+    /// 내가 올린 모음의 공개 승인·재연결 동작만 보인다(수동 상태 설명과 9개 한도 대기 줄은 숨김).
     @ViewBuilder
     private func connection(_ thread: LoungeThread) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            if store.isShelfShare(thread) {
-                Text("라운지 공유 분류와 연결됨 · 넣고 빼면 반영됩니다.")
-            } else if let status = store.linkStatus(thread) {
-                Text("내 분류 ‘\(status.categoryName ?? "삭제됨")’와 연결됨 · 바꾸면 반영됩니다.\(status.pending ? " (반영 대기)" : "")")
-                ForEach(status.overflow) { item in
-                    Text("\(item.title) · 9개 한도로 대기 중 (앞 항목을 빼면 공개됨)").fixedSize(horizontal: false, vertical: true)
-                }
+        if store.isShelfShare(thread) {
+            EmptyView()
+        } else if let status = store.linkStatus(thread),
+                  !status.waiting.isEmpty || status.blocked > 0 {
+            VStack(alignment: .leading, spacing: 4) {
                 ForEach(status.waiting) { item in
                     HStack {
                         Text("\(item.title) · 이 Mac에서 공개 확인 필요").fixedSize(horizontal: false, vertical: true)
@@ -976,17 +963,15 @@ private struct LoungeCommunityColumn: View {
                     }
                 }
                 if status.blocked > 0 { Text("내부망 주소 등 \(status.blocked)개는 공개하지 않습니다.") }
-            } else {
-                Text("올린 시점 그대로입니다. 즐겨찾기를 바꿔도 반영하지 않습니다.")
-                if let category = store.relinkableCategory(thread) {
-                    Button("‘\(category.name)’ 분류를 계속 반영으로 다시 올리기") { store.recommendCategory(categoryID: category.id) }
-                        .buttonStyle(.link)
-                }
             }
+            .font(.caption)
+            .foregroundColor(palette.mutedColor)
+            .fixedSize(horizontal: false, vertical: true)
+        } else if store.linkStatus(thread) == nil, let category = store.relinkableCategory(thread) {
+            Button("‘\(category.name)’ 분류를 계속 반영으로 다시 올리기") { store.recommendCategory(categoryID: category.id) }
+                .buttonStyle(.link)
+                .font(.caption)
         }
-        .font(.caption)
-        .foregroundColor(palette.mutedColor)
-        .fixedSize(horizontal: false, vertical: true)
     }
 
     private var promoCategory: some View {
@@ -1397,7 +1382,7 @@ private enum LoungePromoAssets {
             id: "hantong-store",
             title: "한통스토어",
             subtitle: "5찬 보온식판 보기",
-            url: "https://smartstore.naver.com/hantongbox/products/11618736725",
+            url: "https://smartstore.naver.com/hantongbox/products/11618841373",
             resource: "tray",
             ext: "jpg"
         ),
@@ -1424,6 +1409,22 @@ private enum LoungePromoAssets {
             url: "https://smartstore.naver.com/hantongbox/products/4934557164",
             resource: "ttukbaegi",
             ext: "png"
+        ),
+        LoungePromoCardItem(
+            id: "hantong-youtube",
+            title: "한통도시락 유튜브",
+            subtitle: "@hantongbox",
+            url: "https://www.youtube.com/@hantongbox",
+            resource: "youtube",
+            ext: "png"
+        ),
+        LoungePromoCardItem(
+            id: "hantong-instagram",
+            title: "한통도시락 인스타그램",
+            subtitle: "@hantongbox",
+            url: "https://www.instagram.com/hantongbox/",
+            resource: "instagram",
+            ext: "png"
         )
     ]
 
@@ -1441,6 +1442,19 @@ private enum LoungePromoAssets {
     static func image(for item: LoungePromoCardItem) -> NSImage? {
         cachedImages[item.id]
     }
+}
+
+@MainActor
+var loungePromoBookmarkURLs: [String] { LoungePromoAssets.items.map(\.url) }
+
+@MainActor
+func loungeAccountPhoto(for rawURL: String) -> NSImage? {
+    guard let url = URL(string: rawURL),
+          let host = url.host?.lowercased(),
+          ["www.instagram.com", "instagram.com"].contains(host),
+          url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased() == "hantongbox",
+          let account = LoungePromoAssets.items.first(where: { $0.id == "hantong-instagram" }) else { return nil }
+    return LoungePromoAssets.image(for: account)
 }
 
 // MARK: - 공유 모음 끌어 옮기기

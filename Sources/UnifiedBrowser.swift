@@ -197,6 +197,18 @@ public final class UnifiedBrowserManager {
         return HTDHostExport.shared.toggleLoungeIfBrowserFrontmost()
     }
 
+    /// 활성 한브라 브라우저의 실제 주소 입력창이 키보드 입력을 가지고 있을 때만 라운지를 연다.
+    public func openLoungeIfAddressEditorFocused() -> Bool {
+        guard isInitialized else { return false }
+        return HTDHostExport.shared.openLoungeIfAddressEditorFocused()
+    }
+
+    /// Shift 두 번 누르기 폴백: 라운지·오버레이·모아보기를 닫고 현재 보이는 브라우저의 주소줄 포커스를 준비한다.
+    public func prepareBrowserForAddressEditing() {
+        guard isInitialized else { return }
+        HTDHostExport.shared.prepareBrowserForAddressEditing()
+    }
+
     /// 브라우저 창에서 비서를 열고 입력 포커스를 부여한다.
     @discardableResult
     public func showAssistantInBrowser() -> Bool {

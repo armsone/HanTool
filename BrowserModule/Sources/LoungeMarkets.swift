@@ -60,21 +60,27 @@ enum LoungeFXCurrency: String, CaseIterable, Identifiable {
 }
 
 enum LoungeFXPeriod: String, CaseIterable, Identifiable {
-    case week, month, year
+    case week, month, halfYear, year
 
     var id: String { rawValue }
     var title: String {
         switch self {
         case .week: return "주간"
         case .month: return "월간"
+        case .halfYear: return "반년"
         case .year: return "연간"
         }
     }
 
     /// 마지막 관측일에서 거슬러 올라간 시작일.
     func start(endingAt end: Date) -> Date {
-        let component: Calendar.Component = self == .week ? .day : self == .month ? .month : .year
-        return LoungeFXDates.calendar.date(byAdding: component, value: self == .week ? -7 : -1, to: end) ?? end
+        let (component, value): (Calendar.Component, Int) = switch self {
+        case .week: (.day, -7)
+        case .month: (.month, -1)
+        case .halfYear: (.month, -6)
+        case .year: (.year, -1)
+        }
+        return LoungeFXDates.calendar.date(byAdding: component, value: value, to: end) ?? end
     }
 }
 

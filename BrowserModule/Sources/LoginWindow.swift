@@ -1,3 +1,4 @@
+import Network
 import SwiftUI
 import HTTThemeCore
 import AppKit
@@ -396,6 +397,8 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
     /// Per-tab ticket of the pending (not yet started) main-frame load in loadWhenAllowed/startLoadWhenAllowed. Bumped by
     /// every new logical navigation, Home/Stop/teardown and top-level delegate decision, so a stale async continuation never loads.
     private var loadTicket = 0
+    /// Bumped on every new document, navigation stop, home transition or teardown to drop stale bookmark thumbnail work.
+    private var bookmarkThumbnailTicket = 0
 
     private var activeEditorOrCapture: Bool {
         BrowserAdHideManager.shared.isEditing || BrowserScreenshotManager.shared.captureStatus != nil
@@ -440,6 +443,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
     /// The global ad-block preference changed (already stored by the caller): back to the normal stage for this tab.
     func setAdBlockingEnabled(_ enabled: Bool) {
         resetAdWall()
+        bookmarkThumbnailTicket += 1
         refreshAdBlock()
     }
 
@@ -461,6 +465,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
     private func adWallWillNavigate(to url: URL) {
         adWallTicket += 1
         loadTicket += 1
+        bookmarkThumbnailTicket += 1
         if adBlockStage != .full, Self.originKey(url) != adWallOrigin {
             resetAdWall()
             refreshAdBlock()
@@ -612,6 +617,157 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         }
     }
 
+    // MARK: Visited Bookmark Thumbnail Extraction
+
+    private static let bookmarkThumbnailRetryGaps: [UInt64] = [400_000_000, 1_400_000_000, 3_000_000_000]
+
+    private static func trailingSlashTrimmedKey(_ key: String) -> String {
+        guard var comps = URLComponents(string: key) else { return key }
+        while comps.path.count > 1 && comps.path.hasSuffix("/") {
+            comps.path.removeLast()
+        }
+        return comps.string ?? key
+    }
+
+    private func matchedPublicBookmarkKey(for loadedURL: URL) -> String? {
+        let appearanceManager = BookmarkAppearanceManager.shared
+        guard let loadedKey = appearanceManager.pageCacheKey(for: loadedURL.absoluteString),
+              !Self.looksLikeAuthPage(loadedURL),
+              let app = appModel else { return nil }
+
+        var scopeKeys: [String] = []
+        var seen = Set<String>()
+        for bookmark in app.preferences.bookmarks {
+            if let key = appearanceManager.pageCacheKey(for: bookmark.url), seen.insert(key).inserted {
+                scopeKeys.append(key)
+            }
+        }
+        if let lounge = app.lounge {
+            scopeKeys.append(contentsOf: loungePromoBookmarkURLs.compactMap { appearanceManager.pageCacheKey(for: $0) })
+            for thread in lounge.threads where thread.kind == .collection {
+                for link in LoungeLinkPolicy.openable(thread.links) {
+                    if let key = appearanceManager.pageCacheKey(for: link.url), seen.insert(key).inserted {
+                        scopeKeys.append(key)
+                    }
+                }
+            }
+        }
+
+        if let exact = scopeKeys.first(where: { $0 == loadedKey }) {
+            return exact
+        }
+        let normalizedLoaded = Self.trailingSlashTrimmedKey(loadedKey)
+        return scopeKeys.first(where: { Self.trailingSlashTrimmedKey($0) == normalizedLoaded })
+    }
+
+    private static let bookmarkThumbnailExtractScript = #"""
+    const isVisible = el => {
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < innerHeight && getComputedStyle(el).visibility !== 'hidden';
+    };
+    if (Array.from(document.querySelectorAll('input[type="password"],input[autocomplete="one-time-code"],input[autocomplete^="cc-"]')).some(isVisible)) return [];
+    const urls = [];
+    function add(raw) {
+        if (!raw) return;
+        try {
+            const u = new URL(raw, document.baseURI);
+            if (u.protocol === 'https:' && !urls.includes(u.href)) urls.push(u.href);
+        } catch (_) {}
+    }
+    if (profileKind === 'model') {
+        const photo = document.querySelector('#avatarPicture #getAvatar, .topProfileHeader #getAvatar');
+        if (photo?.complete && photo.naturalWidth >= 24) add(photo.currentSrc || photo.src);
+        return urls;
+    }
+    if (profileKind === 'carousel') {
+        // The account header stacks the current and next photo in the same avatar button.
+        const photos = Array.from(document.querySelectorAll('button img[src*="/photos/"]')).filter(img => {
+            const button = img.closest('button');
+            const avatar = button?.parentElement?.nextElementSibling;
+            const account = document.title.split('|')[0].trim().toLowerCase();
+            const box = img.getBoundingClientRect();
+            return account && avatar?.textContent.trim().toLowerCase().startsWith(account) &&
+                img.complete && img.naturalWidth >= 48 && box.width >= 48 && box.height >= 48 &&
+                getComputedStyle(img).visibility !== 'hidden' && Number(getComputedStyle(img).opacity) > 0.5;
+        });
+        // On a cross-fade the later sibling is painted over the opaque base.
+        const photo = photos.pop();
+        if (photo) add(photo.currentSrc || photo.src);
+        return urls;
+    }
+    const images = Array.from(document.images);
+    for (const key of ['og:image', 'og:image:secure_url', 'og:image:url', 'twitter:image', 'twitter:image:src']) {
+        const tag = document.querySelector('meta[property="' + key + '"],meta[name="' + key + '"]');
+        if (tag) add(tag.content);
+    }
+    add(document.querySelector('link[rel~="image_src"]')?.href);
+    add(document.querySelector('meta[itemprop="image"],meta[itemprop="thumbnailUrl"]')?.content);
+    const ranked = [];
+    for (const img of images) {
+        if (!img.complete || img.naturalWidth < 48 || img.naturalHeight < 48) continue;
+        if (img.closest('nav,footer,aside,[role="navigation"],[class*="comment"],[class*="reply"],[aria-hidden="true"]')) continue;
+        const hint = [img.alt, img.className, img.id, img.parentElement?.className, img.getAttribute("data-testid")].join(' ');
+        if (/favicon|wordmark|sprite|logo|tracking|banner-ad/i.test(hint)) continue;
+        const profile = /profile|avatar|user[-_]?pic|channel[-_]?icon|author[-_]?photo/i.test(hint);
+        const main = img.closest('article,main,[role="main"],#content,[class*="profile"],[class*="channel"]');
+        if (!profile && !main) continue;
+        const rect = img.getBoundingClientRect();
+        if (rect.width < 32 || rect.height < 32 || getComputedStyle(img).visibility === 'hidden') continue;
+        ranked.push({img, score:(profile ? 1e7 : 0) + Math.min(rect.width * rect.height, 1e6)});
+    }
+    ranked.sort((a,b) => b.score - a.score);
+    if (ranked.length) add(ranked[0].img.currentSrc || ranked[0].img.src);
+    const video = document.querySelector('main video[poster],article video[poster],video[poster]');
+    if (video) add(video.poster);
+    return urls.slice(0, 4);
+    """#
+
+    private func scheduleBookmarkThumbnailExtraction(for wv: WKWebView) {
+        guard isOrdinaryBrowsingTab, !isShowingHome, !isUnseenPreview, webView === wv,
+              let url = wv.url, let key = matchedPublicBookmarkKey(for: url) else { return }
+        let manager = BookmarkAppearanceManager.shared
+        let profileKind = BookmarkAppearanceManager.profilePhotoKind(for: key)
+        let isKnownProfile = profileKind != nil
+        guard isKnownProfile || !manager.hasFreshVisitedPagePreview(for: key) else { return }
+        bookmarkThumbnailTicket += 1
+        let ticket = bookmarkThumbnailTicket
+        let cacheGeneration = manager.cacheGeneration
+        Task { @MainActor [weak self, weak wv] in
+            guard let self, let wv else { return }
+            @MainActor func isCurrent() -> Bool {
+                self.bookmarkThumbnailTicket == ticket && self.webView === wv && wv.url == url
+                    && !self.isShowingHome && !self.isUnseenPreview && !wv.isLoading
+                    && manager.cacheGeneration == cacheGeneration && self.matchedPublicBookmarkKey(for: url) == key
+            }
+            let config = URLSessionConfiguration.ephemeral
+            config.urlCredentialStorage = nil
+            config.httpCookieStorage = nil
+            config.httpShouldSetCookies = false
+            config.proxyConfigurations = wv.configuration.websiteDataStore.proxyConfigurations
+            config.timeoutIntervalForResource = 6
+            let imageSession = URLSession(configuration: config)
+            defer { imageSession.invalidateAndCancel() }
+            var tried = Set<String>()
+            for gap in Self.bookmarkThumbnailRetryGaps {
+                try? await Task.sleep(nanoseconds: gap)
+                if !isKnownProfile, manager.hasFreshVisitedPagePreview(for: key) { return }
+                if !isCurrent() { continue }
+                let urls: [String] = await withCheckedContinuation { continuation in
+                    wv.callAsyncJavaScript(Self.bookmarkThumbnailExtractScript, arguments: ["profileKind": profileKind ?? ""], in: nil, in: .defaultClient) { result in
+                        continuation.resume(returning: (try? result.get()) as? [String] ?? [])
+                    }
+                }
+                guard isCurrent() else { continue }
+                for candidate in urls where tried.insert(candidate).inserted {
+                    guard isCurrent() else { return }
+                    if let data = await manager.visitedPreviewData(from: candidate, pageURL: url, session: imageSession),
+                       isCurrent(), manager.decodeAndStoreVisitedPagePreview(imageData: data,
+                           forBookmarkKey: key, expectedGeneration: cacheGeneration) { return }
+                }
+            }
+        }
+    }
+
     /// Label of the tab strip: page title, else host, else a blank tab.
     var tabTitle: String {
         if isShowingHome { return "새 탭" }
@@ -638,6 +794,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         isUnseenPreview = false
         startUp()
         if wasUnseen { showUnseenPreview() }
+        else if let webView, previewPageReady { scheduleBookmarkThumbnailExtraction(for: webView) }
     }
 
     /// 아직 보지 않은 탭을 선택·화면 이동 없이 보통 탭과 같은 방식으로 불러온다.
@@ -656,7 +813,10 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         webView.setAllMediaPlaybackSuspended(false, completionHandler: nil)
         guard popupCommittedURL != nil else { return }   // 아직 열리는 중이면 didCommit 이 기록한다.
         recordVisitIfNeeded(for: webView.url, title: webView.title ?? pageTitle)
-        if previewPageReady { armGoogleFill() }
+        if previewPageReady {
+            armGoogleFill()
+            scheduleBookmarkThumbnailExtraction(for: webView)
+        }
     }
 
     /// 화면에 띄울 수 없는 응답(파일 저장)은 보기 전 상태로 되돌린다. 탭을 고르면 보통 탭처럼 연다.
@@ -792,6 +952,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         install(wv, mode: mode, route: route, primary: primary)
         // A new view starts at the normal stage; rules go onto this tab's own controller before its first load.
         resetAdWall()
+        bookmarkThumbnailTicket += 1
         refreshAdBlock()
         if let url = pendingURL {
             let asDownload = pendingAsDownload
@@ -1176,6 +1337,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         policyTicket += 1
         loadTicket += 1
         adWallTicket += 1
+        bookmarkThumbnailTicket += 1
         currentNavigation = nil
         safeRetryRequest = nil
         clearDirectRetryOffer()
@@ -1463,7 +1625,10 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
                             }
                         }
                     }
-                    if !m.isLoading, old != nil, Self.withoutFragment(old) != Self.withoutFragment(u) { m.newDocument() }
+                    if !m.isLoading, old != nil, Self.withoutFragment(old) != Self.withoutFragment(u) {
+                        m.newDocument()
+                        m.scheduleBookmarkThumbnailExtraction(for: current)
+                    }
                     m.syncHistoryState()   // pushState changes the back list without always firing a canGoBack change
                 }
             }
@@ -1729,6 +1894,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         policyTicket += 1
         loadTicket += 1
         adWallTicket += 1
+        bookmarkThumbnailTicket += 1
         cancelScheduledRecovery()
         startNewLogicalAttempt()
         currentNavigation = nil
@@ -1848,6 +2014,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             wv.setAllMediaPlaybackSuspended(true) { _ = wv }
         }
         resetAdWall()
+        bookmarkThumbnailTicket += 1
         ownedUCC?.removeAllScriptMessageHandlers()
         ownedUCC?.removeAllUserScripts()
         ownedUCC = nil
@@ -1887,6 +2054,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
 
     private func newDocument() {
         generation += 1
+        bookmarkThumbnailTicket += 1
         candidates = []
         queuedJobs = [:]
         reportingFrames = []
@@ -2918,6 +3086,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         scheduleAdWallChecks(for: webView)
         BrowserAdHideManager.shared.reapply(for: self)
         handleMLBPARKPageFinished(webView)
+        scheduleBookmarkThumbnailExtraction(for: webView)
     }
 
     private func handleMLBPARKNavigationAction(_ webView: WKWebView, _ navigationAction: WKNavigationAction, url: URL) -> WKNavigationActionPolicy? {
@@ -3440,6 +3609,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         let wv = LinkMenuWebView(frame: .zero, configuration: configuration)
         install(wv, mode: mode, route: route, primary: primaryStore)
         resetAdWall()
+        bookmarkThumbnailTicket += 1
         refreshAdBlock()
         if let url = targetURL { address = url.absoluteString }
         // Also for an about:blank start: the first real http(s) request waits for its own exact allow + acknowledgement

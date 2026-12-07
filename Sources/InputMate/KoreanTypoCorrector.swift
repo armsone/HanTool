@@ -24,6 +24,8 @@ final class KoreanTypoCorrector {
         manualTask = nil
         manualRequestID &+= 1
         pendingManualQuote = nil
+        pendingSelfWKManualTrigger = nil
+        selfWKFocusCache = nil
         generation &+= 1
         asyncSelection?.aborted = true
         asyncSelection = nil
@@ -130,6 +132,28 @@ final class KoreanTypoCorrector {
     private var inputSourceObserver: NSObjectProtocol?
     private var defaultsObserver: NSObjectProtocol?
     private var appObserver: NSObjectProtocol?
+    private var appResignObserver: NSObjectProtocol?
+    private var windowKeyObserver: NSObjectProtocol?
+    private var windowResignKeyObserver: NSObjectProtocol?
+
+    private struct SelfWKFocusCache {
+        weak var window: NSWindow?
+        weak var responder: NSResponder?
+        let element: AXUIElement
+    }
+    private struct PendingSelfWKManualTrigger {
+        let trigger: ManualTrigger
+        let pid: pid_t
+        let sourceID: String
+        let generation: Int
+        let keystrokeAt: Date
+        weak var window: NSWindow?
+        weak var responder: NSResponder?
+    }
+    private let selfWKAXQueue = DispatchQueue(label: "com.armsone.TrackpadGuard.SelfWKAX", qos: .userInteractive)
+    private var selfWKFocusCache: SelfWKFocusCache?
+    private var isSelfWKFocusResolving = false
+    private var pendingSelfWKManualTrigger: PendingSelfWKManualTrigger?
     // 실시간 전환 상태. 입력 중인 한 단어의 키만 메모리에 두며 로그·저장·전송하지 않는다.
     private var liveMode = LiveMode.idle
     private var liveWord: LiveWord?
@@ -257,6 +281,40 @@ final class KoreanTypoCorrector {
             Task { @MainActor in
                 guard let self, self.isEnabled else { return }
                 self.refreshReplacements()
+                self.prefetchSelfWKFocusIfNeeded()
+            }
+        }
+        appResignObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.selfWKFocusCache = nil
+                self.pendingSelfWKManualTrigger = nil
+            }
+        }
+        windowKeyObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeKeyNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.isEnabled else { return }
+                self.selfWKFocusCache = nil
+                self.prefetchSelfWKFocusIfNeeded()
+            }
+        }
+        windowResignKeyObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didResignKeyNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.selfWKFocusCache = nil
+                self.pendingSelfWKManualTrigger = nil
             }
         }
     }
@@ -274,6 +332,15 @@ final class KoreanTypoCorrector {
         if let appObserver {
             NotificationCenter.default.removeObserver(appObserver)
         }
+        if let appResignObserver {
+            NotificationCenter.default.removeObserver(appResignObserver)
+        }
+        if let windowKeyObserver {
+            NotificationCenter.default.removeObserver(windowKeyObserver)
+        }
+        if let windowResignKeyObserver {
+            NotificationCenter.default.removeObserver(windowResignKeyObserver)
+        }
     }
 
     func reset() {
@@ -288,6 +355,7 @@ final class KoreanTypoCorrector {
     // 수동 변환 대기 상태와 진행 중인 번역을 모두 무효로 한다.
     private func invalidateManual() {
         pendingManualQuote = nil
+        pendingSelfWKManualTrigger = nil
         manualRequestID &+= 1
         manualTask?.cancel()
         manualTask = nil
@@ -298,7 +366,9 @@ final class KoreanTypoCorrector {
         uncertainSelection = nil
         asyncSelection?.aborted = true
         asyncSelection = nil
+        selfWKFocusCache = nil
         reset()
+        prefetchSelfWKFocusIfNeeded()
     }
 
     // 비동기 선택 교체 중에는 읽기 값이 늦게 갱신될 수 있어 읽기로 판단하지 않고, 선택을 지울 수 있는 키를 그대로 막는다.
@@ -615,8 +685,22 @@ final class KoreanTypoCorrector {
 
     // 첫 트리거 키 입력 시점: 입력창·커서를 기록한다. 이전 엔진 상태를 먼저 비운 뒤 기록하며, true면 이 키는 그대로 통과시킨다.
     private func recordPendingManualQuote(trigger: ManualTrigger) -> Bool {
-        guard !IsSecureEventInputEnabled(), !focusedElementIsSecureTextField,
+        guard !IsSecureEventInputEnabled(),
               let pid = frontmostPID(),
+              currentInputSourceID != nil else { return false }
+        if isOwnWKContext(pid: pid), verifiedSelfWKFocusedElement() == nil {
+            guard let sourceID = currentInputSourceID,
+                  let window = NSApp.keyWindow,
+                  let responder = window.firstResponder else { return false }
+            reset()
+            pendingSelfWKManualTrigger = PendingSelfWKManualTrigger(
+                trigger: trigger, pid: pid, sourceID: sourceID, generation: generation,
+                keystrokeAt: Date(), window: window, responder: responder
+            )
+            prefetchSelfWKFocusIfNeeded()
+            return true
+        }
+        guard !focusedElementIsSecureTextField,
               let sourceID = currentInputSourceID,
               let element = editableFocusedElement(),
               belongs(element, to: pid),
@@ -998,10 +1082,11 @@ final class KoreanTypoCorrector {
             logger.info("Correction skipped: secure text field")
             return false
         }
+        let isOwnWK = frontmostPID().map(isOwnWKContext(pid:)) == true
         // 입력기 이름만으로 판단하면 앱 안에서 영문을 입력하는 경우도 막힌다.
-        // 한글 입력기에서는 커서 앞에 실제로 영문 후보가 있는 경우에만 교정한다.
-        guard !isKoreanInputSourceActive || textMatchesBuffer(in: element) else {
-            logger.info("Correction skipped: Korean input source active without matching visible text")
+        // 한글 입력기 또는 자체 WebKit에서는 커서 앞에 실제로 영문 후보가 있는 경우에만 교정한다.
+        guard (!isKoreanInputSourceActive && !isOwnWK) || textMatchesBuffer(in: element) else {
+            logger.info("Correction skipped: \(isOwnWK ? "own WebKit" : "Korean input source active") without matching visible text")
             return false
         }
         return true
@@ -1017,16 +1102,7 @@ final class KoreanTypoCorrector {
 
     private func currentFocusedElement() -> AXUIElement? {
         guard let pid = frontmostPID() else { return nil }
-        let application = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(application, Self.liveAXTimeout)
-        var focused: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(
-            application, kAXFocusedUIElementAttribute as CFString, &focused
-        ) == .success,
-              let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return nil }
-        let element = focused as! AXUIElement
-        AXUIElementSetMessagingTimeout(element, Self.liveAXTimeout)
-        return element
+        return focusedElement(of: pid, requireSamePID: false)
     }
 
     private func hasSameFocus(as element: AXUIElement) -> Bool {
@@ -1189,6 +1265,10 @@ final class KoreanTypoCorrector {
         let keystrokeAt = lastKeystrokeAt
         let expectedGeneration = generation
         let focusedElement = currentFocusedElement()
+        let isOwnWK = applicationPID.map(isOwnWKContext(pid:)) == true
+        let expectedWindow = isOwnWK ? NSApp.keyWindow : nil
+        let expectedResponder = isOwnWK ? expectedWindow?.firstResponder : nil
+        let expectedSource = undo.map { String($0.original.dropLast()) }
         let text: String
         if let delimiter, delimiter != "\r" {
             text = replacement + String(delimiter)
@@ -1202,26 +1282,41 @@ final class KoreanTypoCorrector {
                   NSWorkspace.shared.frontmostApplication?.processIdentifier == applicationPID,
                   !IsSecureEventInputEnabled(), !self.focusedElementIsSecureTextField else { return }
             if let focusedElement, !self.hasSameFocus(as: focusedElement) { return }
+            if isOwnWK {
+                guard let focusedElement, let expectedWindow, let expectedResponder,
+                      NSApp.isActive, NSApp.keyWindow === expectedWindow,
+                      expectedWindow.firstResponder === expectedResponder,
+                      let cached = self.selfWKFocusCache,
+                      cached.window === expectedWindow, cached.responder === expectedResponder,
+                      CFEqual(cached.element, focusedElement) else { return }
+                if let expectedSource, !self.textMatches(expectedSource, in: focusedElement) { return }
+            }
+            let verifiedASCIICorrection: Bool
+            if self.isKoreanInputSourceActive, let focusedElement, let expectedSource, expectedSource.allSatisfy(\.isASCII) {
+                verifiedASCIICorrection = self.hasSameFocus(as: focusedElement)
+                    && self.textMatches(expectedSource, in: focusedElement)
+            } else {
+                verifiedASCIICorrection = false
+            }
             let source = CGEventSource(stateID: .hidSystemState)
             for _ in 0..<deletionCount {
                 self.postKey(51, source: source)
             }
             self.postText(text, source: source)
-            // 표시를 확인하지 못했거나 다음 키 입력으로 확인이 끊겨도, 같은 앱·포커스·보안 상태가 유지되면 입력기만 넘긴다.
-            @MainActor func handOffToKorean() {
-                guard self.isEnabled, self.generation == expectedGeneration,
-                      NSWorkspace.shared.frontmostApplication?.processIdentifier == applicationPID,
-                      !IsSecureEventInputEnabled(), !self.focusedElementIsSecureTextField else { return }
-                if let focusedElement, !self.hasSameFocus(as: focusedElement) { return }
-                self.selectKoreanInputSourceIfAvailable()
+            // 이벤트 게시 직후 바로 한국어 입력기로 전환해 다음 물리 키가 영문으로 들어가는 경합을 줄인다.
+            let previousSource = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue()
+            let switchedSourceID = self.selectKoreanInputSourceIfAvailable(
+                reselectIfAlreadySelected: verifiedASCIICorrection
+            )
+            if let switchedSourceID, previousSource.flatMap({ self.inputSourceID(of: $0) }) != switchedSourceID {
+                self.selfSwitch = (switchedSourceID, Date().addingTimeInterval(1.0))
+                self.logger.info("Requested Korean input source handoff: target=\(switchedSourceID, privacy: .public), current=\(self.currentInputSourceID ?? "nil", privacy: .public)")
             }
             guard let focusedElement else {
-                handOffToKorean()
                 if delimiter == "\r" { self.postKey(36, source: source) }
                 return
             }
-            var handedOff = false
-            // 이벤트 게시와 실제 입력창 반영은 시점이 다르므로 표시를 확인한 뒤 전환한다.
+            // 이벤트 게시와 실제 입력창 반영은 시점이 다르므로 표시를 확인한 뒤 되돌리기 기록을 확정한다.
             for _ in 0..<10 {
                 try? await Task.sleep(nanoseconds: 20_000_000)
                 guard self.isEnabled,
@@ -1230,21 +1325,22 @@ final class KoreanTypoCorrector {
                       self.lastKeystrokeAt == keystrokeAt, self.generation == expectedGeneration,
                       !IsSecureEventInputEnabled(), !self.focusedElementIsSecureTextField else { break }
                 if self.focusedTextMatches(text) {
-                    let previousSource = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue()
                     if let undo, delimiter != "\r" {
-                        self.recordCorrectionSwitchingToKorean(AppliedCorrection(
+                        var correction = AppliedCorrection(
                             element: focusedElement, applicationPID: applicationPID, displayed: text,
                             original: undo.original, wordKey: undo.wordKey,
                             previousInputSource: previousSource, at: Date()
-                        ))
-                    } else {
-                        self.selectKoreanInputSourceIfAvailable()
+                        )
+                        if let switchedSourceID, self.selfSwitch?.id == switchedSourceID {
+                            self.pendingCorrection = correction
+                        } else {
+                            correction.inputSourceID = self.currentInputSourceID
+                            self.lastCorrection = correction
+                        }
                     }
-                    handedOff = true
                     break
                 }
             }
-            if !handedOff { handOffToKorean() }
             if delimiter == "\r",
                self.isEnabled, self.lastKeystrokeAt == keystrokeAt,
                NSWorkspace.shared.frontmostApplication?.processIdentifier == applicationPID,
@@ -1926,7 +2022,7 @@ final class KoreanTypoCorrector {
 
     // 실제로 전환을 요청했을 때만 대상 입력기 ID를 돌려준다.
     @discardableResult
-    private func selectKoreanInputSourceIfAvailable() -> String? {
+    private func selectKoreanInputSourceIfAvailable(reselectIfAlreadySelected: Bool = false) -> String? {
         guard let listRef = TISCreateInputSourceList(nil, false)?.takeRetainedValue() else { return nil }
         var koreanSources: [TISInputSource] = []
         for item in listRef as NSArray {
@@ -1940,7 +2036,8 @@ final class KoreanTypoCorrector {
         guard let target = preferred ?? koreanSources.first, let id = inputSourceID(of: target) else { return nil }
 
         // 이미 같은 한국어 입력기이면 전환하지 않는다(ASCII 경유 순환 없음).
-        guard id != currentInputSourceID else { return nil }
+        // 단, AX로 영문 버퍼·접힌 커서 불일치가 확인된 교정 직후에는 대상 입력기만 다시 선택한다.
+        guard id != currentInputSourceID || reselectIfAlreadySelected else { return nil }
         guard TISSelectInputSource(target) == noErr else { return nil }
         return id
     }
@@ -2601,8 +2698,114 @@ extension KoreanTypoCorrector {
         }
     }
 
+    func prefetchSelfWKFocusIfNeeded() {
+        guard isEnabled,
+              NSApp.isActive,
+              let window = NSApp.keyWindow,
+              let responder = window.firstResponder,
+              isSelfFocusInWKWebView() else {
+            return
+        }
+        if let cached = selfWKFocusCache,
+           cached.window === window,
+           cached.responder === responder {
+            return
+        }
+        selfWKFocusCache = nil
+        guard !isSelfWKFocusResolving else { return }
+        isSelfWKFocusResolving = true
+        let pid = ProcessInfo.processInfo.processIdentifier
+        selfWKAXQueue.async { [weak self] in
+            let application = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(application, Self.liveAXTimeout)
+            var focused: CFTypeRef?
+            let resolved: AXUIElement?
+            if AXUIElementCopyAttributeValue(application, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
+               let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() {
+                let element = focused as! AXUIElement
+                AXUIElementSetMessagingTimeout(element, Self.liveAXTimeout)
+                resolved = element
+            } else {
+                resolved = nil
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isSelfWKFocusResolving = false
+                let pendingTrigger = self.pendingSelfWKManualTrigger
+                self.pendingSelfWKManualTrigger = nil
+                guard self.isEnabled,
+                      NSApp.isActive,
+                      NSApp.keyWindow === window,
+                      window.firstResponder === responder,
+                      self.isSelfFocusInWKWebView(),
+                      let resolved else {
+                    return
+                }
+                self.selfWKFocusCache = SelfWKFocusCache(window: window, responder: responder, element: resolved)
+                if let pending = pendingTrigger {
+                    self.completePendingSelfWKManualTrigger(pending)
+                }
+            }
+        }
+    }
+
+    private func completePendingSelfWKManualTrigger(_ pending: PendingSelfWKManualTrigger) {
+        guard isEnabled,
+              Date().timeIntervalSince(pending.keystrokeAt) <= 2.5,
+              generation == pending.generation,
+              frontmostPID() == pending.pid,
+              currentInputSourceID == pending.sourceID,
+              !IsSecureEventInputEnabled(),
+              NSApp.isActive,
+              let window = pending.window, NSApp.keyWindow === window,
+              let responder = pending.responder, window.firstResponder === responder,
+              let element = verifiedSelfWKFocusedElement(),
+              !isSecureTextField(element),
+              isEditableTextElement(element),
+              let caret = collapsedCaret(of: element), caret >= 1,
+              let lastChar = precedingText(of: element, caret: caret, length: 1)?.first,
+              pending.trigger.matches(lastChar) else { return }
+        pendingManualQuote = PendingManualQuote(
+            element: element, pid: pending.pid, sourceID: pending.sourceID, generation: pending.generation,
+            keystrokeAt: pending.keystrokeAt, trigger: pending.trigger, caret: caret - 1
+        )
+    }
+
+    private func isOwnWKContext(pid: pid_t) -> Bool {
+        pid == ProcessInfo.processInfo.processIdentifier && isSelfFocusInWKWebView()
+    }
+
+    private func verifiedSelfWKFocusedElement() -> AXUIElement? {
+        guard NSApp.isActive,
+              let window = NSApp.keyWindow,
+              let responder = window.firstResponder,
+              isSelfFocusInWKWebView() else {
+            selfWKFocusCache = nil
+            return nil
+        }
+        guard let cached = selfWKFocusCache,
+              cached.window === window,
+              cached.responder === responder else {
+            selfWKFocusCache = nil
+            prefetchSelfWKFocusIfNeeded()
+            return nil
+        }
+        var focusedAttr: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(cached.element, kAXFocusedAttribute as CFString, &focusedAttr) == .success,
+              (focusedAttr as? Bool) == true else {
+            selfWKFocusCache = nil
+            prefetchSelfWKFocusIfNeeded()
+            return nil
+        }
+        return cached.element
+    }
+
     // 앱 요소에서 포커스를 묻고 응답 대기 시간을 제한해 이벤트 탭이 오래 멈추지 않게 한다.
-    private func focusedElement(of pid: pid_t) -> AXUIElement? {
+    private func focusedElement(of pid: pid_t, requireSamePID: Bool = true) -> AXUIElement? {
+        if isOwnWKContext(pid: pid) {
+            guard let element = verifiedSelfWKFocusedElement() else { return nil }
+            return !requireSamePID || belongs(element, to: pid) ? element : nil
+        }
         let application = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(application, Self.liveAXTimeout)
         var focused: CFTypeRef?
@@ -2610,7 +2813,7 @@ extension KoreanTypoCorrector {
               let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return nil }
         let element = focused as! AXUIElement
         AXUIElementSetMessagingTimeout(element, Self.liveAXTimeout)
-        return belongs(element, to: pid) ? element : nil
+        return !requireSamePID || belongs(element, to: pid) ? element : nil
     }
 
     private static func isWordBoundary(_ character: Character) -> Bool {

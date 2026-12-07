@@ -9,6 +9,13 @@ private struct AssistantPlannerEntryBar: View {
     let onManual: () -> Void
     @Environment(\.bkPalette) private var palette
 
+    @State private var acknowledgedStatus: AssistantWebStatus?
+
+    private static let idleGuide = "페이지 질문 한 번은 /질문 · 계속은 //질문 · 마칠 땐 //"
+    private static let activeGuide = "이 페이지에 계속 질문하세요 · 마칠 땐 //"
+    private static let plannerLabel = "플래너에게 넘기기"
+    private static let plannerHelp = "지금 열린 대화를 읽어 새 플래너 프로젝트로 넘깁니다. 입력창 내용은 바꾸지 않습니다."
+
     /// Title of the page that would be read right now (the visible active browser tab).
     private var currentPageTitle: String {
         if browser.isShowingHome || browser.currentURL == nil { return "열린 페이지 없음" }
@@ -16,47 +23,83 @@ private struct AssistantPlannerEntryBar: View {
         return browser.currentURL?.host ?? "웹 페이지"
     }
 
-    private var modeLabel: String { "브라우저 모드 · \(currentPageTitle) · //로 해제" }
+    private var activeTooltip: String {
+        "\(currentPageTitle) · \(Self.activeGuide)"
+    }
 
     private var activeFeedback: String? {
         let status = session.status
+        if session.pageModeOn && status == acknowledgedStatus { return nil }
         if status.kind == .accepted || status.kind == .refused || status.kind == .pending {
             return status.message
         }
         return nil
     }
 
-    var body: some View {
-        HStack(spacing: 6) {
-            if let feedback = activeFeedback {
-                Text(feedback)
-                    .font(.caption)
-                    .lineLimit(2)
-                    .help(feedback)
-            } else if session.pageModeOn {
-                Text(modeLabel)
-                    .font(.caption)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .help(modeLabel)
-                    .accessibilityLabel(modeLabel)
-            } else if session.binding != nil {
-                Text("/질문: 현재 페이지 · //: 브라우저 모드")
-                    .font(.caption)
-                    .lineLimit(1)
-                    .opacity(0.6)
-            }
-            Spacer(minLength: 4)
-            Button("플래너에게 넘기기", action: onManual)
-                .disabled(session.binding == nil || session.status.kind == .pending)
+    private var isPlannerDisabled: Bool {
+        session.binding == nil || session.status.kind == .pending
+    }
+
+    @ViewBuilder
+    private var leadingContent: some View {
+        if let feedback = activeFeedback {
+            Text(feedback)
                 .font(.caption)
+                .lineLimit(2)
+                .help(feedback)
+        } else if session.pageModeOn {
+            Text(Self.activeGuide)
+                .font(.caption)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .help(activeTooltip)
+                .accessibilityLabel(activeTooltip)
+        } else if session.binding != nil {
+            Text(Self.idleGuide)
+                .font(.caption)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .help(Self.idleGuide)
+                .accessibilityLabel(Self.idleGuide)
+        }
+    }
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6) {
+                leadingContent
+                Spacer(minLength: 4)
+                Button(Self.plannerLabel, action: onManual)
+                    .disabled(isPlannerDisabled)
+                    .font(.caption)
+                    .buttonStyle(.plain)
+                    .help(Self.plannerHelp)
+            }
+            HStack(spacing: 6) {
+                leadingContent
+                Spacer(minLength: 4)
+                Button(action: onManual) {
+                    Image(systemName: "arrow.forward.square")
+                        .font(.caption)
+                }
+                .disabled(isPlannerDisabled)
                 .buttonStyle(.plain)
-                .help("지금 열린 대화를 읽어 새 플래너 프로젝트로 넘깁니다. 입력창 내용은 바꾸지 않습니다.")
+                .accessibilityLabel(Self.plannerLabel)
+                .help(Self.plannerHelp)
+            }
         }
         .foregroundColor(palette.textColor)
         .padding(.horizontal, 10)
         .frame(height: BrowserView.footerHeight)
         .background(activeFeedback != nil ? palette.accentSoftColor : palette.cardColor)
+        .task(id: session.status) {
+            acknowledgedStatus = nil
+            let status = session.status
+            guard status.kind == .accepted, session.pageModeOn, !status.draftPreserved else { return }
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled else { return }
+            acknowledgedStatus = status
+        }
         .task(id: refreshToken) { await session.refreshCapability() }
     }
 }

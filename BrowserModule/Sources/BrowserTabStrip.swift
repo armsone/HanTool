@@ -13,6 +13,7 @@ public struct BrowserTabStrip: View {
     /// 창 좌표 기준: 사이드바 오른쪽 경계(탭 시작 x)와 우측 기존 컨트롤 시작 x(탭 끝 한계)
     let sidebarEdgeX: CGFloat
     let rightLimitX: CGFloat
+    let usesMeasuredContainerWidth: Bool
     @State private var itemMinX: CGFloat = 0
     @Environment(\.bkPalette) private var palette
     @ObservedObject private var audioController = PageAudioController.shared
@@ -20,10 +21,16 @@ public struct BrowserTabStrip: View {
     @ObservedObject private var loungePlayer = LoungePpabangPlayerController.shared
     @ObservedObject private var playgroundStore = HanstreePlaygroundStore.shared
 
-    public init(appModel: AppModel, sidebarEdgeX: CGFloat = 0, rightLimitX: CGFloat = 0) {
+    public init(
+        appModel: AppModel,
+        sidebarEdgeX: CGFloat = 0,
+        rightLimitX: CGFloat = 0,
+        usesMeasuredContainerWidth: Bool = false
+    ) {
         self.appModel = appModel
         self.sidebarEdgeX = sidebarEdgeX
         self.rightLimitX = rightLimitX
+        self.usesMeasuredContainerWidth = usesMeasuredContainerWidth
     }
 
     /// 툴바가 배치한 위치가 사이드바 경계보다 왼쪽이면 그만큼만 오른쪽으로 밀어 사이드바 위로 침범하지 않게 한다.
@@ -34,8 +41,10 @@ public struct BrowserTabStrip: View {
     }
 
     public var body: some View {
-        HStack(alignment: .center, spacing: 4) {
-            Color.clear.frame(width: leadingInset, height: 1)
+        let strip = HStack(alignment: .center, spacing: 4) {
+            if !usesMeasuredContainerWidth {
+                Color.clear.frame(width: leadingInset, height: 1)
+            }
             if playgroundStore.isConnected && appModel.lounge != nil {
                 loungeButton
             }
@@ -54,12 +63,21 @@ public struct BrowserTabStrip: View {
                     }
                 }
             }
+            .frame(height: Self.tabStripHeight)
         }
-        // 남은 폭 안에서만 스크롤/축소해 우측 기존 컨트롤이 » 오버플로로 밀리지 않게 한다.
-        .frame(width: stripWidth)
-        .frame(minWidth: stripWidth == nil ? 240 : nil, idealWidth: stripWidth == nil ? 720 : nil, maxWidth: stripWidth == nil ? .infinity : nil)
-        .frame(height: Self.titlebarHeight, alignment: .center)
-        .background(WindowMinXReader(minX: $itemMinX).allowsHitTesting(false))
+
+        if usesMeasuredContainerWidth {
+            strip
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(height: Self.titlebarHeight, alignment: .center)
+        } else {
+            strip
+                // 남은 폭 안에서만 스크롤/축소해 우측 기존 컨트롤이 » 오버플로로 밀리지 않게 한다.
+                .frame(width: stripWidth)
+                .frame(minWidth: stripWidth == nil ? 240 : nil, idealWidth: stripWidth == nil ? 720 : nil, maxWidth: stripWidth == nil ? .infinity : nil)
+                .frame(height: Self.titlebarHeight, alignment: .center)
+                .background(WindowMinXReader(minX: $itemMinX).allowsHitTesting(false))
+        }
     }
 
     private var tabOverviewButton: some View {
@@ -79,6 +97,7 @@ public struct BrowserTabStrip: View {
                     RoundedRectangle(cornerRadius: 6)
                         .stroke(isActive ? palette.accentColor.opacity(0.45) : Color.clear, lineWidth: 0.75)
                 )
+                .contentShape(RoundedRectangle(cornerRadius: 6))
         }
         .buttonStyle(.plain)
         .help(isActive ? "탭 전체보기 닫기 (Esc)" : "열린 탭 전체보기 (\(appModel.pageTabs.count)개)")
@@ -121,6 +140,7 @@ public struct BrowserTabStrip: View {
                 RoundedRectangle(cornerRadius: 6)
                     .stroke(isActive ? palette.accentColor.opacity(0.45) : Color.clear, lineWidth: 0.75)
             )
+            .contentShape(RoundedRectangle(cornerRadius: 6))
         }
         .buttonStyle(.plain)
         .help((isActive ? (appModel.pageTabs.isEmpty ? "라운지" : "라운지 닫고 페이지로 돌아가기") : "라운지 열기") + (isPlaying ? " · 재생 중" : ""))
@@ -141,6 +161,7 @@ public struct BrowserTabStrip: View {
                 .frame(width: 24, height: 24)
                 .background(RoundedRectangle(cornerRadius: 6)
                     .fill(active ? palette.accentSoftColor : palette.surfaceColor.opacity(0.6)))
+                .contentShape(RoundedRectangle(cornerRadius: 6))
         }
         .buttonStyle(.plain)
         .help(active ? "즐겨찾기 홈 · 새 탭 열기 (⌘T)" : label)
@@ -216,6 +237,7 @@ private struct BrowserTabItem: View {
                                 Circle()
                                     .fill(isCloseHovering ? palette.surfaceColor : Color.clear)
                             )
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
                     .onHover { isCloseHovering = $0 }

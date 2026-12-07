@@ -161,6 +161,38 @@ public final class HTDHostExport: ObservableObject {
         return true
     }
 
+    /// Shift 두 번 누르기 폴백: 라운지·오버레이·모아보기를 닫고 현재 보이는 브라우저의 주소줄 포커스를 준비합니다.
+    public func prepareBrowserForAddressEditing() {
+        assistantFocusGeneration += 1
+        appModel.cancelAwaitsFirstBrowserScreen()
+        appModel.closeLounge()
+        if appModel.isTabOverviewPresented {
+            appModel.setTabOverviewPresented(false)
+        }
+        if appModel.isMediaCandidatePresented {
+            appModel.isMediaCandidatePresented = false
+        }
+        appModel.requestAddressFocus(for: appModel.displayedBrowser, isExplicit: true)
+    }
+
+    /// 활성 한브라 브라우저의 실제 주소 입력창이 키보드 입력을 가지고 있을 때만 라운지를 엽니다.
+    public func openLoungeIfAddressEditorFocused() -> Bool {
+        guard let window = cachedController?.view.window, window.isVisible, !window.isMiniaturized,
+              window.isKeyWindow, window.attachedSheet == nil, NSApp.isActive, !NSApp.isHidden,
+              hostedToolID == nil, appModel.selectedTab == .browser,
+              UnifiedNavigationModel.shared.destination == .browser,
+              !appModel.isLoungePresented, !appModel.isTabOverviewPresented,
+              !appModel.isMediaCandidatePresented, appModel.lounge != nil,
+              let editor = window.firstResponder as? NSTextView,
+              let anchor = appModel.activeAddressFieldAnchor,
+              anchor.isEditing(editor) else {
+            return false
+        }
+        assistantFocusGeneration += 1
+        appModel.toggleLounge()
+        return true
+    }
+
     /// 메뉴의 닫기: 앞의 브라우저 창에 라운지가 보일 때만 라운지를 닫습니다. 아니면 아무것도 하지 않고 false.
     public func closeLoungeIfShown(in key: NSWindow) -> Bool {
         guard let window = cachedController?.view.window, window === key, window.attachedSheet == nil,

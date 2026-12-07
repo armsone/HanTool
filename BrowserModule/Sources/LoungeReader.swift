@@ -574,6 +574,11 @@ final class LoungeReaderHost: NSObject, ObservableObject {
     private static let promoBannerScript: String = {
         let photoSrc = bannerPhotoDataURL ?? ""
         let logoSrc = logoPromoDataURL ?? ""
+        let packagePhoto = promoDataURL(resource: "package", extension: "jpg", mimeType: "image/jpeg") ?? ""
+        let potPhoto = promoDataURL(resource: "pot", extension: "jpg", mimeType: "image/jpeg") ?? ""
+        let greyPhoto = promoDataURL(resource: "grey", extension: "jpg", mimeType: "image/jpeg") ?? ""
+        let rotation = Bundle.main.url(forResource: "rotation", withExtension: "js", subdirectory: "LoungePromo")
+            .flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
         return """
         (() => {
             if (document.getElementById('hanbraLoungePromoBanner')) return;
@@ -704,6 +709,10 @@ final class LoungeReaderHost: NSObject, ObservableObject {
             } else {
                 mainView.insertBefore(banner, mainView.firstChild);
             }
+            const packagePhoto = '\(packagePhoto)';
+            const potPhoto = '\(potPhoto)';
+            const greyPhoto = '\(greyPhoto)';
+            \(rotation)
         })();
         """
     }()

@@ -239,6 +239,7 @@ public final class AppModel: ObservableObject {
         }
     }
     @Published private(set) var addressFocusRequest: AddressFocusRequest?
+    weak var activeAddressFieldAnchor: AddressFieldAnchorBox?
     func requestAddressFocus(for tab: LoginBrowserModel, isNewTab: Bool = false, isExplicit: Bool = false) {
         addressFocusRequest = AddressFocusRequest(tabID: tab.tabID, attemptId: tab.logicalAttemptId, isNewTab: isNewTab, isExplicit: isExplicit)
     }
@@ -704,6 +705,10 @@ public final class AppModel: ObservableObject {
 
     /// 실행 뒤 처음 보이는 한브라 화면은 라운지다(되살린 탭은 뒤에 그대로 있다). 한 번만 정한다.
     private var awaitsFirstBrowserScreen = true
+
+    func cancelAwaitsFirstBrowserScreen() {
+        awaitsFirstBrowserScreen = false
+    }
 
     /// 한브라 화면이 보일 때마다 부른다. 그보다 먼저 사용자가 주소·탭을 직접 골랐으면 그 선택을 덮지 않는다.
     func browserScreenDidAppear() {

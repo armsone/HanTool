@@ -3,8 +3,9 @@ import SwiftUI
 import WebKit
 import Charts
 import Combine
+import Security
 
-private struct LoungeSalesPoint: Identifiable {
+private struct LoungeSalesPoint: Identifiable, Codable {
     let date: Date
     let amount: Double
     var id: Date { date }
@@ -46,6 +47,11 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
     @Published private(set) var needsLogin = false
     @Published private(set) var loading = false
     @Published private(set) var failed = false
+    @Published private(set) var dailyLoading = false
+    @Published private(set) var monthlyLoading = false
+    @Published private(set) var dailyFailed = false
+    @Published private(set) var monthlyFailed = false
+    @Published private(set) var cachedSnapshotDate: Date?
 
     @Published private(set) var webView: WKWebView?
     private var scrapeGeneration = 0
@@ -60,8 +66,95 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
     private var loungeCancellable: AnyCancellable?
     private var observedLoungeID: ObjectIdentifier?
     private var confirmTask: Task<Void, Never>?
+    private var confirmToken: UUID?
     /// 지금 보이는 결과를 읽을 때의 놀이터 세션 번호. 달라지면(만료·재로그인·계정 변경) 결과를 버린다.
     private var dataSessionRevision: Int?
+    private weak var activeSourceWebView: WKWebView?
+    private weak var activeSourceStore: WKWebsiteDataStore?
+
+    // 직전 메모리 캐시 및 현재 표시·갱신 상태
+    private struct CachedSalesSnapshot {
+        let accountKey: String
+        let sessionRevision: Int
+        let htomsSessionID: String
+        let dataStoreID: ObjectIdentifier
+        let fetchedAt: Date
+        let weekPoints: [LoungeSalesPoint]
+        let monthPoints: [LoungeSalesPoint]
+        let yearPoints: [LoungeSalesPoint]
+        let month: Date?
+        let todayAmount: Double?
+        let monthTotal: Double?
+        let hasYearData: Bool
+        let dailyMonthTotal: Double?
+        let parsedMonthly: [String: Double]?
+    }
+
+    private struct PersistedSalesSnapshot: Codable {
+        let accountKey: String
+        let htomsSessionID: String
+        let fetchedAt: Date
+        let weekPoints: [LoungeSalesPoint]
+        let monthPoints: [LoungeSalesPoint]
+        let yearPoints: [LoungeSalesPoint]
+        let month: Date?
+        let todayAmount: Double?
+        let monthTotal: Double?
+        let hasYearData: Bool
+        let dailyMonthTotal: Double?
+        let parsedMonthly: [String: Double]?
+    }
+
+    private static let keychainService = "com.hanstree.hantool.lounge-private-sales"
+    private static let keychainAccount = "latest-sales-snapshot"
+    private static let maxPersistedSnapshotBytes = 64 * 1024
+
+    private struct ConfirmedPlaygroundSession {
+        let accountKey: String
+        let sessionRevision: Int
+    }
+
+    private var cachedSnapshot: CachedSalesSnapshot?
+    private var confirmedSession: ConfirmedPlaygroundSession?
+    private var canTreatSignedOutAsConfirmed = false
+    private var displayedAccountKey: String?
+    private var displayedSessionRevision: Int?
+    private var displayedDataStoreID: ObjectIdentifier?
+    private var activeHTOMSSessionID: String?
+    private var dailySessionID: String?
+    private var monthlySessionID: String?
+    private var activeAppearanceToken: UUID?
+    private var appearanceHTOMSVerified = false
+    private var verifyingHTOMSSession = false
+    private var hasFreshDailyData = false
+    private var hasFreshMonthlyData = false
+
+    // 일별/월별 독립 요청 및 부분 결과 병합 상태
+    private var awaitingNavigation = false
+    private var pendingFetchDaily = false
+    private var pendingFetchMonthly = false
+    private var dailyMonthTotal: Double?
+    private var parsedMonthly: [String: Double]?
+
+    private var dailyLoaded: Bool { dailyMonthTotal != nil }
+    private var monthlyLoaded: Bool { parsedMonthly != nil }
+    var hasPartialFailure: Bool { dailyFailed || monthlyFailed }
+    var cachedReferenceDate: Date? {
+        guard let date = cachedSnapshotDate, !hasFreshDailyData || !hasFreshMonthlyData else { return nil }
+        return date
+    }
+
+    private enum SalesEndpoint {
+        case daily
+        case monthly
+
+        var path: String {
+            switch self {
+            case .daily: "/api/data-view/sales-chart-data/30"
+            case .monthly: "/api/dynamic-crud/v_monthly_sales_amount/all"
+            }
+        }
+    }
 
     private override init() { super.init() }
 
@@ -75,6 +168,7 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
         observeAccess(appModel)
         // 놀이터 세션이 확인되어 있지 않으면 한통 매출 요청도, 남은 결과도 없다.
         guard LoungeSalesAccess.isAllowed(appModel: appModel) else {
+            deletePersistedSnapshotIfConfirmedSessionEnded(appModel: appModel)
             revoke()
             return
         }
@@ -84,12 +178,24 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
         }
         guard !loading || presentLogin else { return }
         // 요청 직전에 놀이터 서버가 지금 이 계정의 세션을 확인해 줄 때만 시작한다(저장값·이전 결과는 쓰지 않는다).
+        confirmAndRun(appModel: appModel) { [weak self] appModel in
+            self?.performConnect(appModel: appModel, presentLogin: presentLogin)
+        }
+    }
+
+    private func confirmAndRun(appModel: AppModel, onConfirmed: @escaping @MainActor (AppModel) -> Void) {
+        let token = UUID()
+        confirmToken = token
         confirmTask?.cancel()
-        loading = true
         confirmTask = Task { @MainActor [weak self, weak appModel] in
             let confirmedKey = await HanstreePlaygroundStore.shared.confirmCurrentSession()
-            guard let self, !Task.isCancelled else { return }
+            guard let self, self.confirmToken == token else { return }
             self.confirmTask = nil
+            self.confirmToken = nil
+            guard !Task.isCancelled else {
+                self.syncStatus()
+                return
+            }
             guard let appModel, let confirmedKey,
                   LoungeSalesAccess.isAllowed(appModel: appModel),
                   HanstreePlaygroundStore.shared.accountKey == confirmedKey else {
@@ -98,13 +204,55 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
                 self.failed = true
                 return
             }
-            self.performConnect(appModel: appModel, presentLogin: presentLogin)
+            onConfirmed(appModel)
+        }
+        syncStatus()
+    }
+
+    private func recordConfirmedAccessIfAllowed(_ appModel: AppModel) {
+        if let lounge = appModel.lounge, lounge.session != .signedOut {
+            canTreatSignedOutAsConfirmed = true
+        }
+        guard LoungeSalesAccess.isAllowed(appModel: appModel),
+              let accountKey = HanstreePlaygroundStore.shared.accountKey else { return }
+        confirmedSession = ConfirmedPlaygroundSession(
+            accountKey: accountKey,
+            sessionRevision: HanstreePlaygroundStore.shared.sessionRevision
+        )
+        canTreatSignedOutAsConfirmed = true
+    }
+
+    private func deletePersistedSnapshotIfConfirmedSessionEnded(appModel: AppModel?) {
+        if appModel?.lounge?.session == .signedOut {
+            if canTreatSignedOutAsConfirmed || confirmedSession != nil {
+                Self.deletePersistedSnapshot()
+                confirmedSession = nil
+                canTreatSignedOutAsConfirmed = false
+            }
+            return
+        }
+        if let lounge = appModel?.lounge, lounge.session != .signedOut {
+            canTreatSignedOutAsConfirmed = true
+        }
+        guard let confirmed = confirmedSession else { return }
+        let playground = HanstreePlaygroundStore.shared
+        let centralEndedOrChanged = !playground.isConnected
+            || playground.accountKey != confirmed.accountKey
+            || playground.sessionRevision != confirmed.sessionRevision
+        var loungeAccountChanged = false
+        if let loungeKey = appModel?.lounge?.account?.key, loungeKey != confirmed.accountKey {
+            loungeAccountChanged = true
+        }
+        if centralEndedOrChanged || loungeAccountChanged {
+            Self.deletePersistedSnapshot()
+            confirmedSession = nil
         }
     }
 
     /// 놀이터 세션 또는 라운지 계정이 달라지는 즉시 한통 매출을 숨기고 결과를 비운다.
     private func observeAccess(_ appModel: AppModel) {
         gateAppModel = appModel
+        recordConfirmedAccessIfAllowed(appModel)
         if playgroundCancellable == nil {
             let playground = HanstreePlaygroundStore.shared
             playgroundCancellable = Publishers.CombineLatest3(playground.$isConnected, playground.$accountKey, playground.$sessionRevision)
@@ -127,8 +275,19 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
 
     private func accessMayHaveChanged() {
         guard accessAllowed else {
+            deletePersistedSnapshotIfConfirmedSessionEnded(appModel: gateAppModel)
             revoke()
             return
+        }
+        if let confirmed = confirmedSession {
+            let playground = HanstreePlaygroundStore.shared
+            if playground.accountKey != confirmed.accountKey || playground.sessionRevision != confirmed.sessionRevision {
+                Self.deletePersistedSnapshot()
+                confirmedSession = nil
+            }
+        }
+        if let appModel = gateAppModel {
+            recordConfirmedAccessIfAllowed(appModel)
         }
         // 계속 허용되더라도 다른 세션·계정으로 바뀌었다면 이전 결과는 버리고 새로 확인한 뒤 다시 읽는다.
         if let read = dataSessionRevision, read != HanstreePlaygroundStore.shared.sessionRevision, let appModel = gateAppModel {
@@ -137,14 +296,34 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
         }
     }
 
+    private func resetFetchState(stopWebView: Bool) {
+        scrapeGeneration += 1
+        activeSourceWebView = nil
+        activeSourceStore = nil
+        activeHTOMSSessionID = nil
+        verifyingHTOMSSession = false
+        awaitingNavigation = false
+        pendingFetchDaily = false
+        pendingFetchMonthly = false
+        dailyLoading = false
+        monthlyLoading = false
+        dailyFailed = false
+        monthlyFailed = false
+        if stopWebView {
+            webView?.stopLoading()
+            webView = nil
+        }
+    }
+
     /// 요청을 멈추고 화면·메모리의 한통 매출 결과를 모두 비운다. 한통(HTOMS) 로그인 자체는 건드리지 않는다.
     private func revoke() {
         confirmTask?.cancel()
         confirmTask = nil
-        scrapeGeneration += 1
+        confirmToken = nil
+        appearanceHTOMSVerified = false
         dataSessionRevision = nil
-        webView?.stopLoading()
-        webView = nil
+        resetFetchState(stopWebView: true)
+        discardCachedSales()
         clearDisplayedSales()
         month = nil
         loading = false
@@ -154,70 +333,164 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
 
     private func performConnect(appModel: AppModel, presentLogin: Bool) {
         guard !appModel.session.isClearing else {
-            loading = false
+            syncStatus()
             return
         }
-        dataSessionRevision = HanstreePlaygroundStore.shared.sessionRevision
+        recordConfirmedAccessIfAllowed(appModel)
+        let accountKey = HanstreePlaygroundStore.shared.accountKey
+        let sessionRevision = HanstreePlaygroundStore.shared.sessionRevision
+        dataSessionRevision = sessionRevision
         guard let dataStore = salesDataStore(appModel: appModel) else {
-            loading = false
-            failed = true
+            scrapeGeneration += 1
+            discardCachedSales()
+            clearDisplayedSales()
+            month = nil
+            activeSourceWebView = nil
+            activeSourceStore = nil
+            activeHTOMSSessionID = nil
+            verifyingHTOMSSession = false
+            dailyFailed = !presentLogin
+            monthlyFailed = !presentLogin
+            failed = presentLogin
+            syncStatus()
             return
         }
-        loading = true
-        connected = false
-        failed = false
+        let dataStoreID = ObjectIdentifier(dataStore)
+        if presentLogin {
+            appearanceHTOMSVerified = false
+            resetFetchState(stopWebView: true)
+            needsLogin = false
+            failed = false
+            discardCachedSales()
+            clearDisplayedSales()
+            month = nil
+            syncStatus()
+            openSalesCalendarTab(appModel: appModel, dataStore: dataStore)
+            return
+        }
+        let matchesDisplayedIdentity = displayedAccountKey == accountKey
+            && displayedSessionRevision == sessionRevision
+            && displayedDataStoreID == dataStoreID
+        if !matchesDisplayedIdentity {
+            clearDisplayedSales()
+            month = nil
+        }
+        if let cachedSnapshot,
+           !(cachedSnapshot.accountKey == accountKey
+             && cachedSnapshot.sessionRevision == sessionRevision
+             && cachedSnapshot.dataStoreID == dataStoreID) {
+            discardCachedSales()
+        }
+        activeHTOMSSessionID = nil
+        verifyingHTOMSSession = false
+        hasFreshDailyData = false
+        hasFreshMonthlyData = false
         needsLogin = false
-        weekPoints = []
-        monthPoints = []
-        yearPoints = []
-        todayAmount = nil
-        monthTotal = nil
-        hasYearData = false
+        failed = false
+        dailyFailed = false
+        monthlyFailed = false
+        awaitingNavigation = false
+        pendingFetchDaily = false
+        pendingFetchMonthly = false
+        dailyLoading = false
+        monthlyLoading = false
         scrapeGeneration += 1
         let generation = scrapeGeneration
-        let source = appModel.allBrowserTabs
+
+        if let source = existingSourceTab(appModel: appModel, dataStore: dataStore) {
+            if let sourceView = source.webView {
+                verifyHTOMSSessionAndStartFetches(in: sourceView, generation: generation,
+                                                   fetchDaily: true, fetchMonthly: true)
+            } else {
+                activeSourceWebView = nil
+                activeSourceStore = nil
+                clearDisplayedSales()
+                month = nil
+                dailyFailed = true
+                monthlyFailed = true
+                syncStatus()
+            }
+            return
+        }
+        guard let view = makeWebView(dataStore: dataStore) else {
+            activeSourceWebView = nil
+            activeSourceStore = nil
+            clearDisplayedSales()
+            month = nil
+            dailyFailed = true
+            monthlyFailed = true
+            syncStatus()
+            return
+        }
+        if view.url == nil {
+            clearDisplayedSales()
+            month = nil
+            activeSourceWebView = view
+            activeSourceStore = dataStore
+            pendingFetchDaily = true
+            pendingFetchMonthly = true
+            awaitingNavigation = true
+            syncStatus()
+            view.load(URLRequest(url: salesURL))
+        } else {
+            verifyHTOMSSessionAndStartFetches(in: view, generation: generation,
+                                               fetchDaily: true, fetchMonthly: true)
+        }
+    }
+
+    private func existingSourceTab(appModel: AppModel, dataStore: WKWebsiteDataStore) -> LoginBrowserModel? {
+        appModel.allBrowserTabs
             .sorted { left, right in
                 let leftPreferred = left.isCurrentActiveBrowser || left.webView?.url?.path == "/data-calendar"
                 let rightPreferred = right.isCurrentActiveBrowser || right.webView?.url?.path == "/data-calendar"
                 return leftPreferred && !rightPreferred
             }
-            .filter { $0.webView?.url?.host == salesURL.host }
+            .filter { Self.isExactSalesOrigin($0.webView?.url) }
             .first { $0.webView?.configuration.websiteDataStore === dataStore }
-        if let source {
-            if presentLogin, let view = makeWebView(dataStore: dataStore) {
-                if view.url?.host == salesURL.host {
-                    readSales(in: view, generation: generation, attempt: 0)
-                } else {
-                    view.load(URLRequest(url: salesURL))
-                }
-            } else if let sourceView = source.webView {
-                readSales(in: sourceView, generation: generation, attempt: 0)
-            } else {
-                loading = false
-                failed = true
-            }
-            return
-        }
-        guard let view = makeWebView(dataStore: dataStore) else {
-            loading = false
-            failed = true
-            return
-        }
-        if view.url == nil || (presentLogin && view.url?.path != salesURL.path) {
-            view.load(URLRequest(url: salesURL))
-        } else {
-            readSales(in: view, generation: generation, attempt: 0)
-        }
     }
 
-    func loginSheetClosed() {
-        if loading && webView?.isLoading == false { loading = false }
+    private func reusableCalendarTab(in appModel: AppModel, dataStore: WKWebsiteDataStore) -> LoginBrowserModel? {
+        appModel.tabs
+            .filter { tab in
+                if let webView = tab.webView {
+                    guard webView.configuration.websiteDataStore === dataStore,
+                          let url = webView.url, url.host == salesURL.host else { return false }
+                    return url.path == salesURL.path || url.path.localizedCaseInsensitiveContains("login")
+                }
+                guard let url = tab.currentURL, url.host == salesURL.host else { return false }
+                return url.path == salesURL.path
+            }
+            .sorted { left, right in
+                let leftCalendar = (left.webView?.url ?? left.currentURL)?.path == salesURL.path
+                let rightCalendar = (right.webView?.url ?? right.currentURL)?.path == salesURL.path
+                if leftCalendar != rightCalendar { return leftCalendar }
+                return left.isCurrentActiveBrowser && !right.isCurrentActiveBrowser
+            }
+            .first
+    }
+
+    private func openSalesCalendarTab(appModel: AppModel, dataStore: WKWebsiteDataStore) {
+        if let existing = reusableCalendarTab(in: appModel, dataStore: dataStore) {
+            appModel.selectedTab = .browser
+            appModel.selectTab(existing.tabID)
+            return
+        }
+        let result = appModel.openExternalURLs([salesURL.absoluteString])
+        if result.opened == 0 {
+            failed = true
+        }
     }
 
     func sessionClearingChanged(_ isClearing: Bool, appModel: AppModel) {
         sessionIsClearing = isClearing
         guard !isClearing else {
-            scrapeGeneration += 1
+            confirmTask?.cancel()
+            confirmTask = nil
+            confirmToken = nil
+            appearanceHTOMSVerified = false
+            resetFetchState(stopWebView: false)
+            Self.deletePersistedSnapshot()
+            discardCachedSales()
             clearDisplayedSales()
             loading = false
             needsLogin = false
@@ -240,6 +513,10 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
             }
     }
 
+    private func discardCachedSales() {
+        cachedSnapshot = nil
+    }
+
     private func clearDisplayedSales() {
         connected = false
         weekPoints = []
@@ -248,6 +525,34 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
         todayAmount = nil
         monthTotal = nil
         hasYearData = false
+        cachedSnapshotDate = nil
+        dailyMonthTotal = nil
+        parsedMonthly = nil
+        dailySessionID = nil
+        monthlySessionID = nil
+        displayedAccountKey = nil
+        displayedSessionRevision = nil
+        displayedDataStoreID = nil
+        hasFreshDailyData = false
+        hasFreshMonthlyData = false
+    }
+
+    private func syncStatus() {
+        connected = dailyLoaded || monthlyLoaded
+        loading = confirmTask != nil || awaitingNavigation || verifyingHTOMSSession || dailyLoading || monthlyLoading
+        failed = !connected && !needsLogin && !loading && (dailyFailed || monthlyFailed)
+    }
+
+    func canDisplaySales(for appModel: AppModel, appearanceToken: UUID?) -> Bool {
+        guard let appearanceToken,
+              appearanceToken == activeAppearanceToken,
+              appearanceHTOMSVerified,
+              connected,
+              !appModel.session.isClearing,
+              LoungeSalesAccess.isAllowed(appModel: appModel) else { return false }
+        let playground = HanstreePlaygroundStore.shared
+        return displayedAccountKey == playground.accountKey
+            && displayedSessionRevision == playground.sessionRevision
     }
 
     private func isCurrentSessionStore(_ candidate: WKWebsiteDataStore) -> Bool {
@@ -281,9 +586,110 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
         return view
     }
 
+    func viewAppeared(token: UUID, appModel: AppModel) {
+        activeAppearanceToken = token
+        appearanceHTOMSVerified = false
+        clearDisplayedSales()
+        month = nil
+        loadIfNeeded(appModel: appModel)
+    }
+
+    func viewDisappeared(token: UUID?) {
+        guard let token, token == activeAppearanceToken else { return }
+        activeAppearanceToken = nil
+        appearanceHTOMSVerified = false
+        confirmTask?.cancel()
+        confirmTask = nil
+        confirmToken = nil
+        resetFetchState(stopWebView: true)
+        clearDisplayedSales()
+        month = nil
+        loading = false
+        needsLogin = false
+        failed = false
+    }
+
     func loadIfNeeded(appModel: AppModel) {
+        let playground = HanstreePlaygroundStore.shared
+        if connected,
+           (!LoungeSalesAccess.isAllowed(appModel: appModel)
+            || displayedAccountKey != playground.accountKey
+            || displayedSessionRevision != playground.sessionRevision) {
+            revoke()
+        }
         guard !loading else { return }
         connect(appModel: appModel)
+    }
+
+    private func resolveSourceWebView(appModel: AppModel, dataStore: WKWebsiteDataStore) -> WKWebView? {
+        if let tabView = existingSourceTab(appModel: appModel, dataStore: dataStore)?.webView {
+            return tabView
+        }
+        if let webView, webView.configuration.websiteDataStore === dataStore, Self.isExactSalesOrigin(webView.url) {
+            return webView
+        }
+        return nil
+    }
+
+    func retryFailed(appModel: AppModel) {
+        observeSessionClearing(appModel)
+        observeAccess(appModel)
+        guard LoungeSalesAccess.isAllowed(appModel: appModel) else {
+            deletePersistedSnapshotIfConfirmedSessionEnded(appModel: appModel)
+            revoke()
+            return
+        }
+        if appModel.session.isClearing {
+            sessionClearingChanged(true, appModel: appModel)
+            return
+        }
+        guard confirmTask == nil else { return }
+        let needDaily = dailyFailed && !dailyLoading
+        let needMonthly = monthlyFailed && !monthlyLoading
+        guard needDaily || needMonthly else {
+            if !loading { connect(appModel: appModel) }
+            return
+        }
+        let expectedGeneration = scrapeGeneration
+        let expectedRevision = dataSessionRevision
+        confirmAndRun(appModel: appModel) { [weak self] appModel in
+            self?.performRetryFailed(appModel: appModel,
+                                     expectedGeneration: expectedGeneration,
+                                     expectedRevision: expectedRevision)
+        }
+    }
+
+    private func performRetryFailed(appModel: AppModel, expectedGeneration: Int, expectedRevision: Int?) {
+        guard !appModel.session.isClearing else {
+            sessionClearingChanged(true, appModel: appModel)
+            return
+        }
+        let needDaily = dailyFailed && !dailyLoading
+        let needMonthly = monthlyFailed && !monthlyLoading
+        guard needDaily || needMonthly else {
+            if !needsLogin && !loading && !(dailyLoaded && monthlyLoaded) {
+                performConnect(appModel: appModel, presentLogin: false)
+            } else {
+                syncStatus()
+            }
+            return
+        }
+        if scrapeGeneration == expectedGeneration,
+           let expectedRevision,
+           expectedRevision == HanstreePlaygroundStore.shared.sessionRevision,
+           let dataStore = salesDataStore(appModel: appModel),
+           activeSourceStore === dataStore,
+           let sourceView = resolveSourceWebView(appModel: appModel, dataStore: dataStore),
+           sourceView === activeSourceWebView,
+           sourceView.configuration.websiteDataStore === dataStore,
+           Self.isExactSalesOrigin(sourceView.url),
+           !sourceView.isLoading,
+           !awaitingNavigation {
+            verifyHTOMSSessionAndStartFetches(in: sourceView, generation: expectedGeneration,
+                                               fetchDaily: needDaily, fetchMonthly: needMonthly)
+            return
+        }
+        performConnect(appModel: appModel, presentLogin: false)
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
@@ -312,139 +718,554 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard webView === self.webView, awaitingNavigation else { return }
         guard accessAllowed, dataSessionRevision == HanstreePlaygroundStore.shared.sessionRevision,
-              !sessionIsClearing, isCurrentSessionStore(webView.configuration.websiteDataStore),
-              webView.url?.host == salesURL.host else { return }
-        loading = true
-        failed = false
-        scrapeGeneration += 1
-        readSales(in: webView, generation: scrapeGeneration, attempt: 0)
+              !sessionIsClearing else { return }
+        guard isCurrentSessionStore(webView.configuration.websiteDataStore),
+              Self.isExactSalesOrigin(webView.url) else {
+            handleNavigationFailure(webView)
+            return
+        }
+        let fetchDaily = pendingFetchDaily
+        let fetchMonthly = pendingFetchMonthly
+        awaitingNavigation = false
+        pendingFetchDaily = false
+        pendingFetchMonthly = false
+        guard fetchDaily || fetchMonthly else {
+            syncStatus()
+            return
+        }
+        verifyHTOMSSessionAndStartFetches(in: webView, generation: scrapeGeneration,
+                                           fetchDaily: fetchDaily, fetchMonthly: fetchMonthly)
     }
 
-    /// Fetches Cafe24's own per-day and per-month summaries with the account already logged in to this WebView.
-    private func readSales(in source: WKWebView, generation: Int, attempt: Int) {
-        guard accessAllowed, dataSessionRevision == HanstreePlaygroundStore.shared.sessionRevision,
-              !sessionIsClearing, generation == scrapeGeneration,
-              isCurrentSessionStore(source.configuration.websiteDataStore),
-              source.url?.host == salesURL.host else { return }
-        let now = Date()
-        let calendar = Calendar.autoupdatingCurrent
-        let monthFormatter = DateFormatter()
-        monthFormatter.calendar = calendar
-        monthFormatter.timeZone = .autoupdatingCurrent
-        monthFormatter.locale = Locale(identifier: "en_US_POSIX")
-        monthFormatter.dateFormat = "yyyy-MM"
-        let currentMonth = monthFormatter.string(from: now)
+    private static let expectedSalesOrigin = "https://htoms.cafe24.com"
+
+    private static func isExactSalesOrigin(_ url: URL?) -> Bool {
+        guard let url,
+              url.scheme?.lowercased() == "https",
+              url.host?.lowercased() == "htoms.cafe24.com",
+              url.port == nil || url.port == 443 else { return false }
+        return true
+    }
+
+    private static let htomsTokenHashJSSnippet = """
+    if (window.location.origin !== '\(expectedSalesOrigin)') {
+      return { wrongOrigin: true };
+    }
+    const token = (localStorage.getItem('keep-signed-in') === 'true'
+      ? localStorage.getItem('token') : null) || sessionStorage.getItem('token');
+    let tokenHash = null;
+    if (token && globalThis.crypto && globalThis.crypto.subtle) {
+      const digest = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(token));
+      tokenHash = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+    }
+    """
+
+    private func fetchHTOMSSessionID(in source: WKWebView, completion: @escaping @MainActor (String?) -> Void) {
+        guard Self.isExactSalesOrigin(source.url) else {
+            completion(nil)
+            return
+        }
         let script = """
-        const getJSON = async path => {
-          const headers = { Accept: 'application/json' };
-          const token = (localStorage.getItem('keep-signed-in') === 'true'
-            ? localStorage.getItem('token') : null) || sessionStorage.getItem('token');
-          if (token) headers.Authorization = 'Bearer ' + token;
-          try {
-            const response = await fetch(path, { credentials: 'include', headers });
-            const body = response.ok ? await response.json().catch(() => null) : null;
-            return { status: response.status, redirected: response.redirected,
-                     responsePath: new URL(response.url).pathname,
-                     contentType: response.headers.get('content-type') || '', body };
-          } catch (_) {
-            return { status: 0, responsePath: '', contentType: '', body: null };
-          }
-        };
-        const results = await Promise.all([
-          getJSON('/api/data-view/sales-chart-data/30'),
-          getJSON('/api/dynamic-crud/v_monthly_sales_amount/all')
-        ]);
-        return { path: location.pathname, currentDaily: results[0], monthly: results[1] };
+        \(Self.htomsTokenHashJSSnippet)
+        return { wrongOrigin: false, tokenHash };
         """
-        source.callAsyncJavaScript(script, arguments: [:], in: nil, in: .page) { [weak self] result in
+        source.callAsyncJavaScript(script, arguments: [:], in: nil, in: .page) { result in
             Task { @MainActor in
-                // 응답이 돌아온 시점에도 놀이터 세션이 같은 계정으로 확인되어 있을 때만 결과를 받아들인다.
-                guard let self, self.accessAllowed,
-                      self.dataSessionRevision == HanstreePlaygroundStore.shared.sessionRevision,
-                      !self.sessionIsClearing, generation == self.scrapeGeneration,
-                      self.isCurrentSessionStore(source.configuration.websiteDataStore) else { return }
-                guard let payload = (try? result.get()) as? [String: Any] else {
-                    self.clearDisplayedSales()
-                    self.loading = false
-                    self.failed = true
+                guard let payload = (try? result.get()) as? [String: Any],
+                      payload["wrongOrigin"] as? Bool != true,
+                      let tokenHash = payload["tokenHash"] as? String,
+                      !tokenHash.isEmpty else {
+                    completion(nil)
                     return
                 }
-                let path = payload["path"] as? String ?? ""
-                let currentResponse = payload["currentDaily"] as? [String: Any]
-                let currentStatus = currentResponse?["status"] as? Int
-                let currentPath = currentResponse?["responsePath"] as? String ?? ""
-                let monthStart = calendar.date(from: calendar.dateComponents([.year, .month], from: now)) ?? now
-                let currentRecords = Self.records(payload["currentDaily"])
-                let allDailyPoints = currentRecords.flatMap(Self.chartPoints)
-                // A surviving login-page URL can coexist with a valid authenticated API response.
-                // Trust usable current-month data first; only treat the page URL as a login state
-                // when it did not yield valid sales records.
-                self.needsLogin = currentPath.localizedCaseInsensitiveContains("login")
-                    || currentStatus == 401 || currentStatus == 403
-                    || (path.localizedCaseInsensitiveContains("login") && allDailyPoints == nil)
-                guard !self.needsLogin else {
-                    self.clearDisplayedSales()
-                    self.loading = false
-                    return
-                }
-
-                guard let allDailyPoints else {
-                    if attempt < 8 {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.75) { [weak self] in
-                            self?.readSales(in: source, generation: generation, attempt: attempt + 1)
-                        }
-                        return
-                    }
-                    self.clearDisplayedSales()
-                    self.loading = false
-                    self.failed = true
-                    return
-                }
-
-                let current = Self.dailyPoints(allDailyPoints, month: monthStart, now: now)
-                let dailyMonthTotal = current.reduce(0) { $0 + $1.amount }
-                let monthlyRecords = Self.records(payload["monthly"])
-                let parsedMonthly = monthlyRecords.flatMap(Self.monthlyAmountsByKey)
-                var seoulCalendar = Calendar(identifier: .gregorian)
-                seoulCalendar.timeZone = TimeZone(identifier: "Asia/Seoul") ?? .autoupdatingCurrent
-                let isKoreanDay31 = seoulCalendar.component(.day, from: now) == 31
-                let resolvedMonthTotal = isKoreanDay31
-                    ? (parsedMonthly?[currentMonth] ?? dailyMonthTotal)
-                    : dailyMonthTotal
-                let yearly = parsedMonthly.map {
-                    Self.yearPoints($0, monthStart: monthStart, yearMonth: currentMonth,
-                                    currentMonthTotal: resolvedMonthTotal)
-                } ?? []
-                let today = calendar.startOfDay(for: now)
-                self.weekPoints = Self.rollingDailyPoints(allDailyPoints, endingAt: today, days: 7, calendar: calendar)
-                self.monthPoints = Self.rollingDailyPoints(allDailyPoints, endingAt: today, days: 30, calendar: calendar)
-                self.yearPoints = yearly
-                self.hasYearData = !yearly.isEmpty
-                self.month = monthStart
-                self.todayAmount = current.first(where: { calendar.isDate($0.date, inSameDayAs: today) })?.amount ?? 0
-                self.monthTotal = resolvedMonthTotal
-                self.loading = false
-                self.connected = true
-                self.failed = false
+                completion("token:\(tokenHash)")
             }
         }
     }
 
+    private static var keychainQuery: [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: keychainAccount,
+            kSecAttrSynchronizable as String: kCFBooleanFalse as Any
+        ]
+    }
+
+    private static func loadPersistedSnapshot() -> PersistedSalesSnapshot? {
+        var query = keychainQuery
+        query[kSecReturnData as String] = kCFBooleanTrue
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess, let data = item as? Data else {
+            return nil
+        }
+        guard data.count <= maxPersistedSnapshotBytes else {
+            deletePersistedSnapshot()
+            return nil
+        }
+        do {
+            let snapshot = try JSONDecoder().decode(PersistedSalesSnapshot.self, from: data)
+            guard !snapshot.accountKey.isEmpty,
+                  !snapshot.htomsSessionID.isEmpty,
+                  snapshot.weekPoints.count <= 31,
+                  snapshot.monthPoints.count <= 62,
+                  snapshot.yearPoints.count <= 24,
+                  (snapshot.parsedMonthly?.count ?? 0) <= 60 else {
+                deletePersistedSnapshot()
+                return nil
+            }
+            return snapshot
+        } catch {
+            deletePersistedSnapshot()
+            return nil
+        }
+    }
+
+    private static func savePersistedSnapshot(_ snapshot: PersistedSalesSnapshot) {
+        guard !snapshot.accountKey.isEmpty,
+              !snapshot.htomsSessionID.isEmpty,
+              let data = try? JSONEncoder().encode(snapshot),
+              data.count <= maxPersistedSnapshotBytes else {
+            return
+        }
+        let attributesToUpdate: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        ]
+        let updateStatus = SecItemUpdate(keychainQuery as CFDictionary, attributesToUpdate as CFDictionary)
+        if updateStatus == errSecItemNotFound {
+            var addQuery = keychainQuery
+            addQuery[kSecValueData as String] = data
+            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            _ = SecItemAdd(addQuery as CFDictionary, nil)
+        }
+    }
+
+    private static func deletePersistedSnapshot() {
+        _ = SecItemDelete(keychainQuery as CFDictionary)
+    }
+
+    private func restoreCachedSales(_ snapshot: CachedSalesSnapshot) {
+        let now = Date()
+        let calendar = Calendar.autoupdatingCurrent
+        let isSameDay = calendar.isDate(snapshot.fetchedAt, inSameDayAs: now)
+        let isSameMonth = calendar.isDate(snapshot.fetchedAt, equalTo: now, toGranularity: .month)
+
+        weekPoints = snapshot.weekPoints
+        monthPoints = snapshot.monthPoints
+        yearPoints = snapshot.yearPoints
+        month = isSameMonth ? snapshot.month : nil
+        todayAmount = isSameDay ? snapshot.todayAmount : nil
+        monthTotal = isSameMonth ? snapshot.monthTotal : nil
+        hasYearData = snapshot.hasYearData
+        cachedSnapshotDate = snapshot.fetchedAt
+        dailyMonthTotal = isSameMonth ? snapshot.dailyMonthTotal : nil
+        parsedMonthly = snapshot.parsedMonthly
+        dailySessionID = (isSameMonth && snapshot.dailyMonthTotal != nil) ? snapshot.htomsSessionID : nil
+        monthlySessionID = snapshot.parsedMonthly != nil ? snapshot.htomsSessionID : nil
+        displayedAccountKey = snapshot.accountKey
+        displayedSessionRevision = snapshot.sessionRevision
+        displayedDataStoreID = snapshot.dataStoreID
+        hasFreshDailyData = false
+        hasFreshMonthlyData = false
+    }
+
+    private func markDisplayedOwnership(dataStore: WKWebsiteDataStore) {
+        guard let accountKey = HanstreePlaygroundStore.shared.accountKey,
+              let sessionRevision = dataSessionRevision,
+              sessionRevision == HanstreePlaygroundStore.shared.sessionRevision,
+              dailyLoaded || monthlyLoaded else { return }
+        displayedAccountKey = accountKey
+        displayedSessionRevision = sessionRevision
+        displayedDataStoreID = ObjectIdentifier(dataStore)
+        if activeAppearanceToken != nil {
+            appearanceHTOMSVerified = true
+        }
+    }
+
+    private func saveCachedSalesIfEligible(htomsSessionID: String?, dataStore: WKWebsiteDataStore) {
+        guard let accountKey = HanstreePlaygroundStore.shared.accountKey,
+              let sessionRevision = dataSessionRevision,
+              sessionRevision == HanstreePlaygroundStore.shared.sessionRevision,
+              let htomsSessionID, !htomsSessionID.isEmpty,
+              dailyLoaded || monthlyLoaded else { return }
+        let now = Date()
+        let fetchedAt = (hasFreshDailyData && hasFreshMonthlyData)
+            ? now
+            : (cachedSnapshot?.fetchedAt ?? now)
+        let dataStoreID = ObjectIdentifier(dataStore)
+        let boundedWeek = Array(weekPoints.suffix(7))
+        let boundedMonth = Array(monthPoints.suffix(31))
+        let boundedYear = Array(yearPoints.suffix(12))
+        let boundedMonthly = parsedMonthly.map { dict in
+            Dictionary(uniqueKeysWithValues: dict.sorted { $0.key > $1.key }.prefix(24).map { ($0.key, $0.value) })
+        }
+        cachedSnapshot = CachedSalesSnapshot(
+            accountKey: accountKey,
+            sessionRevision: sessionRevision,
+            htomsSessionID: htomsSessionID,
+            dataStoreID: dataStoreID,
+            fetchedAt: fetchedAt,
+            weekPoints: boundedWeek,
+            monthPoints: boundedMonth,
+            yearPoints: boundedYear,
+            month: month,
+            todayAmount: todayAmount,
+            monthTotal: monthTotal,
+            hasYearData: hasYearData,
+            dailyMonthTotal: dailyMonthTotal,
+            parsedMonthly: boundedMonthly
+        )
+        Self.savePersistedSnapshot(PersistedSalesSnapshot(
+            accountKey: accountKey,
+            htomsSessionID: htomsSessionID,
+            fetchedAt: fetchedAt,
+            weekPoints: boundedWeek,
+            monthPoints: boundedMonth,
+            yearPoints: boundedYear,
+            month: month,
+            todayAmount: todayAmount,
+            monthTotal: monthTotal,
+            hasYearData: hasYearData,
+            dailyMonthTotal: dailyMonthTotal,
+            parsedMonthly: boundedMonthly
+        ))
+    }
+
+    private func verifyHTOMSSessionAndStartFetches(in source: WKWebView, generation: Int,
+                                                  fetchDaily: Bool, fetchMonthly: Bool) {
+        guard Self.isExactSalesOrigin(source.url) else {
+            if fetchDaily { dailyFailed = true }
+            if fetchMonthly { monthlyFailed = true }
+            syncStatus()
+            return
+        }
+        verifyingHTOMSSession = true
+        syncStatus()
+        fetchHTOMSSessionID(in: source) { [weak self] htomsSessionID in
+            guard let self, generation == self.scrapeGeneration else { return }
+            self.verifyingHTOMSSession = false
+            guard self.accessAllowed,
+                  self.dataSessionRevision == HanstreePlaygroundStore.shared.sessionRevision,
+                  !self.sessionIsClearing,
+                  self.isCurrentSessionStore(source.configuration.websiteDataStore),
+                  Self.isExactSalesOrigin(source.url) else {
+                if !self.accessAllowed {
+                    self.revoke()
+                } else {
+                    if fetchDaily { self.dailyFailed = true }
+                    if fetchMonthly { self.monthlyFailed = true }
+                    self.syncStatus()
+                }
+                return
+            }
+            let accountKey = HanstreePlaygroundStore.shared.accountKey
+            let sessionRevision = HanstreePlaygroundStore.shared.sessionRevision
+            let dataStoreID = ObjectIdentifier(source.configuration.websiteDataStore)
+            var matchedCache: CachedSalesSnapshot?
+            if let htomsSessionID,
+               let cached = self.cachedSnapshot,
+               cached.accountKey == accountKey,
+               cached.sessionRevision == sessionRevision,
+               cached.dataStoreID == dataStoreID,
+               cached.htomsSessionID == htomsSessionID {
+                matchedCache = cached
+            } else if let accountKey,
+                      let persisted = Self.loadPersistedSnapshot() {
+                if persisted.accountKey != accountKey {
+                    Self.deletePersistedSnapshot()
+                } else if let htomsSessionID {
+                    if persisted.htomsSessionID == htomsSessionID {
+                        let rebound = CachedSalesSnapshot(
+                            accountKey: accountKey,
+                            sessionRevision: sessionRevision,
+                            htomsSessionID: htomsSessionID,
+                            dataStoreID: dataStoreID,
+                            fetchedAt: persisted.fetchedAt,
+                            weekPoints: persisted.weekPoints,
+                            monthPoints: persisted.monthPoints,
+                            yearPoints: persisted.yearPoints,
+                            month: persisted.month,
+                            todayAmount: persisted.todayAmount,
+                            monthTotal: persisted.monthTotal,
+                            hasYearData: persisted.hasYearData,
+                            dailyMonthTotal: persisted.dailyMonthTotal,
+                            parsedMonthly: persisted.parsedMonthly
+                        )
+                        self.cachedSnapshot = rebound
+                        matchedCache = rebound
+                    } else {
+                        Self.deletePersistedSnapshot()
+                    }
+                }
+            }
+
+            if let htomsSessionID, let cached = matchedCache {
+                self.activeHTOMSSessionID = htomsSessionID
+                if !self.connected {
+                    self.restoreCachedSales(cached)
+                }
+                if self.activeAppearanceToken != nil {
+                    self.appearanceHTOMSVerified = true
+                }
+                self.syncStatus()
+                self.startIndependentFetches(in: source, generation: generation,
+                                             fetchDaily: fetchDaily, fetchMonthly: fetchMonthly)
+            } else {
+                self.activeHTOMSSessionID = htomsSessionID
+                self.appearanceHTOMSVerified = false
+                self.discardCachedSales()
+                self.clearDisplayedSales()
+                self.month = nil
+                self.startIndependentFetches(in: source, generation: generation,
+                                             fetchDaily: true, fetchMonthly: true)
+            }
+        }
+    }
+
+    private func startIndependentFetches(in source: WKWebView, generation: Int,
+                                         fetchDaily: Bool, fetchMonthly: Bool) {
+        activeSourceWebView = source
+        activeSourceStore = source.configuration.websiteDataStore
+        if fetchDaily {
+            dailyLoading = true
+            dailyFailed = false
+        }
+        if fetchMonthly {
+            monthlyLoading = true
+            monthlyFailed = false
+        }
+        syncStatus()
+        if fetchDaily {
+            fetchEndpoint(.daily, in: source, generation: generation, attempt: 0)
+        }
+        if fetchMonthly {
+            fetchEndpoint(.monthly, in: source, generation: generation, attempt: 0)
+        }
+    }
+
+    private func isValidEndpointContext(source: WKWebView, generation: Int, endpoint: SalesEndpoint) -> Bool {
+        guard generation == scrapeGeneration else { return false }
+        guard accessAllowed,
+              dataSessionRevision == HanstreePlaygroundStore.shared.sessionRevision,
+              !sessionIsClearing else {
+            if !accessAllowed {
+                revoke()
+            }
+            return false
+        }
+        guard isCurrentSessionStore(source.configuration.websiteDataStore),
+              Self.isExactSalesOrigin(source.url) else {
+            markEndpointFailed(endpoint)
+            return false
+        }
+        return true
+    }
+
+    /// Fetches Cafe24's daily or monthly summary independently and updates the UI as soon as each responds.
+    private func fetchEndpoint(_ endpoint: SalesEndpoint, in source: WKWebView, generation: Int, attempt: Int) {
+        guard isValidEndpointContext(source: source, generation: generation, endpoint: endpoint) else { return }
+        let script = """
+        const headers = { Accept: 'application/json' };
+        \(Self.htomsTokenHashJSSnippet)
+        if (token) headers.Authorization = 'Bearer ' + token;
+        try {
+          const response = await fetch(path, { credentials: 'include', headers });
+          const body = response.ok ? await response.json().catch(() => null) : null;
+          return { path: location.pathname, status: response.status, redirected: response.redirected,
+                   responsePath: new URL(response.url).pathname,
+                   contentType: response.headers.get('content-type') || '', tokenHash, body };
+        } catch (_) {
+          return { path: location.pathname, status: 0, responsePath: '', contentType: '', tokenHash, body: null };
+        }
+        """
+        source.callAsyncJavaScript(script, arguments: ["path": endpoint.path], in: nil, in: .page) { [weak self] result in
+            Task { @MainActor in
+                // 응답이 돌아온 시점에도 놀이터 세션·사용자·세대·호스트가 일치할 때만 결과를 받아들인다.
+                guard let self,
+                      self.isValidEndpointContext(source: source, generation: generation, endpoint: endpoint) else { return }
+                guard let payload = (try? result.get()) as? [String: Any],
+                      payload["wrongOrigin"] as? Bool != true else {
+                    self.markEndpointFailed(endpoint)
+                    return
+                }
+                let path = payload["path"] as? String ?? ""
+                let status = payload["status"] as? Int
+                let responsePath = payload["responsePath"] as? String ?? ""
+                let responseTokenHash = (payload["tokenHash"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                let responseSessionID = responseTokenHash.map { "token:\($0)" }
+                let records = Self.records(payload)
+
+                let dailyPointsResult = endpoint == .daily ? records.flatMap(Self.chartPoints) : nil
+                let monthlyResult = endpoint == .monthly ? records.flatMap(Self.monthlyAmountsByKey) : nil
+                let hasValidData = endpoint == .daily ? (dailyPointsResult != nil) : (monthlyResult != nil)
+
+                let sessionMismatch = self.activeHTOMSSessionID != nil && responseSessionID != self.activeHTOMSSessionID
+                // A surviving login-page URL can coexist with a valid authenticated API response.
+                // Treat actual auth failure as invalidating all displayed sales and ignoring late responses.
+                let isAuthFailure = sessionMismatch
+                    || responsePath.localizedCaseInsensitiveContains("login")
+                    || status == 401 || status == 403
+                    || (path.localizedCaseInsensitiveContains("login") && !hasValidData)
+                if isAuthFailure {
+                    self.scrapeGeneration += 1
+                    self.activeHTOMSSessionID = nil
+                    self.appearanceHTOMSVerified = false
+                    Self.deletePersistedSnapshot()
+                    self.discardCachedSales()
+                    self.clearDisplayedSales()
+                    self.needsLogin = true
+                    self.dailyLoading = false
+                    self.monthlyLoading = false
+                    self.dailyFailed = false
+                    self.monthlyFailed = false
+                    self.syncStatus()
+                    return
+                }
+
+                if !hasValidData {
+                    if attempt < 8 {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.75) { [weak self] in
+                            self?.fetchEndpoint(endpoint, in: source, generation: generation, attempt: attempt + 1)
+                        }
+                        return
+                    }
+                    self.markEndpointFailed(endpoint)
+                    return
+                }
+
+                let now = Date()
+                let calendar = Calendar.autoupdatingCurrent
+                let monthStart = calendar.date(from: calendar.dateComponents([.year, .month], from: now)) ?? now
+                self.month = monthStart
+
+                switch endpoint {
+                case .daily:
+                    if let allDailyPoints = dailyPointsResult {
+                        if self.monthlyLoaded && self.monthlySessionID != responseSessionID {
+                            self.parsedMonthly = nil
+                            self.monthlySessionID = nil
+                            self.hasFreshMonthlyData = false
+                            self.monthlyFailed = false
+                            self.discardCachedSales()
+                        }
+                        let current = Self.dailyPoints(allDailyPoints, month: monthStart, now: now)
+                        let today = calendar.startOfDay(for: now)
+                        self.weekPoints = Self.rollingDailyPoints(allDailyPoints, endingAt: today, days: 7, calendar: calendar)
+                        self.monthPoints = Self.rollingDailyPoints(allDailyPoints, endingAt: today, days: 30, calendar: calendar)
+                        self.todayAmount = current.first(where: { calendar.isDate($0.date, inSameDayAs: today) })?.amount ?? 0
+                        self.dailyMonthTotal = current.reduce(0) { $0 + $1.amount }
+                        self.dailySessionID = responseSessionID
+                        self.hasFreshDailyData = true
+                        self.dailyLoading = false
+                        self.dailyFailed = false
+                    }
+                case .monthly:
+                    if let parsedMonthly = monthlyResult {
+                        if self.dailyLoaded && self.dailySessionID != responseSessionID {
+                            self.weekPoints = []
+                            self.monthPoints = []
+                            self.todayAmount = nil
+                            self.dailyMonthTotal = nil
+                            self.dailySessionID = nil
+                            self.hasFreshDailyData = false
+                            self.dailyFailed = false
+                            self.discardCachedSales()
+                        }
+                        self.parsedMonthly = parsedMonthly
+                        self.monthlySessionID = responseSessionID
+                        self.hasFreshMonthlyData = true
+                        self.monthlyLoading = false
+                        self.monthlyFailed = false
+                    }
+                }
+                if self.activeHTOMSSessionID == nil, let responseSessionID {
+                    self.activeHTOMSSessionID = responseSessionID
+                }
+                self.reconcileMonthAndYear(now: now, calendar: calendar)
+                self.markDisplayedOwnership(dataStore: source.configuration.websiteDataStore)
+                self.saveCachedSalesIfEligible(htomsSessionID: responseSessionID,
+                                               dataStore: source.configuration.websiteDataStore)
+                self.syncStatus()
+            }
+        }
+    }
+
+    private func markEndpointFailed(_ endpoint: SalesEndpoint) {
+        switch endpoint {
+        case .daily:
+            dailyLoading = false
+            dailyFailed = true
+        case .monthly:
+            monthlyLoading = false
+            monthlyFailed = true
+        }
+        syncStatus()
+    }
+
+    private func reconcileMonthAndYear(now: Date, calendar: Calendar) {
+        let monthStart = calendar.date(from: calendar.dateComponents([.year, .month], from: now)) ?? now
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.timeZone = .autoupdatingCurrent
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM"
+        let currentMonth = formatter.string(from: now)
+
+        var seoulCalendar = Calendar(identifier: .gregorian)
+        seoulCalendar.timeZone = TimeZone(identifier: "Asia/Seoul") ?? .autoupdatingCurrent
+        let isKoreanDay31 = seoulCalendar.component(.day, from: now) == 31
+
+        let monthlyCurrent = parsedMonthly?[currentMonth]
+        let resolvedMonthTotal: Double?
+        if hasFreshDailyData != hasFreshMonthlyData {
+            resolvedMonthTotal = hasFreshDailyData
+                ? (dailyMonthTotal ?? monthlyCurrent)
+                : (monthlyCurrent ?? dailyMonthTotal)
+        } else {
+            resolvedMonthTotal = isKoreanDay31
+                ? (monthlyCurrent ?? dailyMonthTotal)
+                : (dailyMonthTotal ?? monthlyCurrent)
+        }
+        monthTotal = resolvedMonthTotal
+
+        if let parsedMonthly {
+            let yearly = Self.yearPoints(parsedMonthly, monthStart: monthStart, yearMonth: currentMonth,
+                                         currentMonthTotal: resolvedMonthTotal)
+            yearPoints = yearly
+            hasYearData = !yearly.isEmpty
+        } else {
+            yearPoints = []
+            hasYearData = false
+        }
+    }
+
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        guard webView === self.webView, accessAllowed else { return }
-        scrapeGeneration += 1
-        clearDisplayedSales()
-        loading = false
-        failed = true
+        handleNavigationFailure(webView)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        guard webView === self.webView, accessAllowed else { return }
+        handleNavigationFailure(webView)
+    }
+
+    private func handleNavigationFailure(_ webView: WKWebView) {
+        guard webView === self.webView, awaitingNavigation, accessAllowed else { return }
         scrapeGeneration += 1
-        clearDisplayedSales()
-        loading = false
-        failed = true
+        awaitingNavigation = false
+        dailyLoading = false
+        monthlyLoading = false
+        if pendingFetchDaily { dailyFailed = true }
+        if pendingFetchMonthly { monthlyFailed = true }
+        pendingFetchDaily = false
+        pendingFetchMonthly = false
+        if !connected {
+            clearDisplayedSales()
+        }
+        syncStatus()
     }
 
     private static func amount(_ value: Any?) -> Double? {
@@ -543,7 +1364,7 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
     }
 
     private static func yearPoints(_ parsedMonthly: [String: Double], monthStart: Date,
-                                   yearMonth: String, currentMonthTotal: Double) -> [LoungeSalesPoint] {
+                                   yearMonth: String, currentMonthTotal: Double?) -> [LoungeSalesPoint] {
         let calendar = Calendar.autoupdatingCurrent
         let formatter = DateFormatter()
         formatter.calendar = calendar
@@ -551,7 +1372,9 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM"
         var byMonth = parsedMonthly
-        byMonth[yearMonth] = currentMonthTotal
+        if let currentMonthTotal {
+            byMonth[yearMonth] = currentMonthTotal
+        }
         return (-11...0).compactMap { offset in
             guard let date = calendar.date(byAdding: .month, value: offset, to: monthStart) else { return nil }
             let start = calendar.startOfDay(for: date)
@@ -569,7 +1392,7 @@ func refreshLoungeSales(appModel: AppModel) {
 struct LoungePrivateSalesCard: View {
     @ObservedObject private var store = LoungeSalesStore.shared
     @Environment(\.bkPalette) private var palette
-    @State private var showingLogin = false
+    @State private var appearanceToken: UUID?
 
     let period: LoungeFXPeriod
     let appModel: AppModel
@@ -578,6 +1401,7 @@ struct LoungePrivateSalesCard: View {
         switch period {
         case .week: store.weekPoints
         case .month: store.monthPoints
+        case .halfYear: Array(store.yearPoints.suffix(6))
         case .year: store.yearPoints
         }
     }
@@ -586,6 +1410,7 @@ struct LoungePrivateSalesCard: View {
         switch period {
         case .week: "최근 7일 · 날짜별 매출"
         case .month: "최근 30일 · 날짜별 매출"
+        case .halfYear: "최근 6개월 · 월별 매출"
         case .year: "최근 12개월 · 월별 매출"
         }
     }
@@ -596,16 +1421,30 @@ struct LoungePrivateSalesCard: View {
                 Image(systemName: "chart.bar.xaxis").accessibilityHidden(true)
                 Text("한통 매출").font(.system(size: 12, weight: .semibold))
                 Spacer(minLength: 2)
+                if let refDate = store.cachedReferenceDate {
+                    Text("\(Self.referenceDateLabel(refDate)) 기준")
+                        .font(.system(size: 9))
+                        .foregroundColor(palette.mutedColor)
+                }
                 Text("만원").font(.caption2).monospacedDigit().foregroundColor(palette.mutedColor)
             }
             .lineLimit(1)
             .accessibilityElement(children: .combine)
             .accessibilityAddTraits(.isHeader)
 
-            if store.connected {
+            if store.canDisplaySales(for: appModel, appearanceToken: appearanceToken) {
                 metric(label: "이번 달", value: store.monthTotal)
                 metric(label: "오늘", value: store.todayAmount)
-                Text(periodCaption).font(.system(size: 9)).foregroundColor(palette.mutedColor).lineLimit(1)
+                HStack(spacing: 4) {
+                    Text(periodCaption).font(.system(size: 9)).foregroundColor(palette.mutedColor).lineLimit(1)
+                    Spacer(minLength: 2)
+                    if store.loading {
+                        Text("매출 불러오는 중").font(.system(size: 9)).foregroundColor(palette.mutedColor).lineLimit(1)
+                    } else if store.hasPartialFailure {
+                        Button("일부 재시도") { store.retryFailed(appModel: appModel) }
+                            .controlSize(.mini)
+                    }
+                }
                 Spacer(minLength: 0)
                 if !chartPoints.isEmpty {
                     LoungeMarketGraph(
@@ -615,9 +1454,17 @@ struct LoungePrivateSalesCard: View {
                     HStack(spacing: 4) {
                         Text(emptyChartMessage).font(.system(size: 9)).foregroundColor(palette.mutedColor)
                         Spacer(minLength: 0)
-                        Button("재시도") { store.connect(appModel: appModel) }.controlSize(.mini)
+                        if !isCurrentPeriodLoading {
+                            Button("재시도") { store.retryFailed(appModel: appModel) }.controlSize(.mini)
+                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading).frame(height: 40)
+                }
+            } else if store.loading {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text("매출 불러오는 중").font(.system(size: 10)).foregroundColor(palette.mutedColor)
+                    Spacer(minLength: 2)
                 }
             } else {
                 HStack(spacing: 8) {
@@ -625,7 +1472,6 @@ struct LoungePrivateSalesCard: View {
                         .font(.system(size: 10)).foregroundColor(palette.mutedColor)
                     Spacer(minLength: 2)
                     Button(store.needsLogin ? "계속 로그인" : "한통 연결") {
-                        showingLogin = true
                         store.connect(appModel: appModel, presentLogin: true)
                     }
                         .controlSize(.small)
@@ -637,20 +1483,14 @@ struct LoungePrivateSalesCard: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardColor))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 1))
-        .onAppear { store.loadIfNeeded(appModel: appModel) }
-        .sheet(isPresented: $showingLogin, onDismiss: { store.loginSheetClosed() }) {
-            VStack(spacing: 0) {
-                HStack {
-                    Text("한통 매출 연결").font(.headline)
-                    Spacer()
-                    Button("완료") { showingLogin = false }
-                }.padding(10)
-                if let webView = store.webView {
-                    LoungeSalesWebView(webView: webView).frame(minWidth: 620, minHeight: 440)
-                } else {
-                    ProgressView("한통 연결을 준비하고 있습니다…").frame(minWidth: 620, minHeight: 440)
-                }
-            }
+        .onAppear {
+            let token = UUID()
+            appearanceToken = token
+            store.viewAppeared(token: token, appModel: appModel)
+        }
+        .onDisappear {
+            store.viewDisappeared(token: appearanceToken)
+            appearanceToken = nil
         }
     }
 
@@ -668,15 +1508,39 @@ struct LoungePrivateSalesCard: View {
     /// 화면 표시 전용: 원 단위 값을 만원 단위(500만원 = 500)로 환산한다. 저장·계산 값은 원 그대로 둔다.
     private static func manwon(_ won: Double) -> Double { (won / 10_000).rounded() }
 
+    private static let referenceDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.calendar = .autoupdatingCurrent
+        formatter.timeZone = .autoupdatingCurrent
+        formatter.locale = Locale(identifier: "ko_KR")
+        formatter.dateFormat = "M/d"
+        return formatter
+    }()
+
+    private static func referenceDateLabel(_ date: Date) -> String {
+        referenceDateFormatter.string(from: date)
+    }
+
+    private var isCurrentPeriodLoading: Bool {
+        switch period {
+        case .week, .month: store.dailyLoading
+        case .halfYear, .year: store.monthlyLoading
+        }
+    }
+
     private var emptyChartMessage: String {
-        if period == .week { return "주간 매출 자료가 부족합니다" }
-        if period == .year && !store.hasYearData { return "연간 매출 자료를 읽지 못했습니다" }
+        if isCurrentPeriodLoading {
+            return "그래프 자료를 불러오는 중입니다"
+        }
+        if period == .week {
+            return store.dailyFailed ? "\(period.title) 매출 자료를 읽지 못했습니다" : "주간 매출 자료가 부족합니다"
+        }
+        if period == .month {
+            return store.dailyFailed ? "\(period.title) 매출 자료를 읽지 못했습니다" : "그래프 자료를 불러오는 중입니다"
+        }
+        if (period == .halfYear || period == .year) && !store.hasYearData {
+            return "\(period.title) 매출 자료를 읽지 못했습니다"
+        }
         return "그래프 자료를 불러오는 중입니다"
     }
-}
-
-private struct LoungeSalesWebView: NSViewRepresentable {
-    let webView: WKWebView
-    func makeNSView(context: Context) -> WKWebView { webView }
-    func updateNSView(_ view: WKWebView, context: Context) {}
 }

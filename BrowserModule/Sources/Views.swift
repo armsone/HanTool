@@ -221,7 +221,9 @@ public struct MainView: View {
     @State private var sidebarEdgeX: CGFloat = 0
     @State private var collapsedRailWidth: CGFloat = 60
     @State private var expandedSidebarWidth: CGFloat = 220
+    #if !HTT_HOST
     @State private var controlBarWidth: CGFloat = 0
+    #endif
     #if HTT_HOST
     @AppStorage("hantool.sidebar.isExpanded") private var isSidebarExpanded: Bool = true
     @State private var isSidebarHovered: Bool = false
@@ -380,24 +382,18 @@ public struct MainView: View {
         }, preferredWidth: preferredSidebarWidth > 0 ? preferredSidebarWidth : nil, onSavedWidth: { width in
             preferredSidebarWidth = width
         }).frame(width: 0, height: 0).allowsHitTesting(false).accessibilityHidden(true))
-        .modifier(HideToolbarTitle())
-        .toolbar {
-            if #available(macOS 26.0, *) {
-                ToolbarItem(placement: .navigation) { browserTabRow }
-                    .sharedBackgroundVisibility(.hidden)
-                ToolbarSpacer(.flexible)
-                ToolbarItem(placement: .automatic) { browserControlBar }
-                    .sharedBackgroundVisibility(.hidden)
-            } else {
-                ToolbarItem(placement: .navigation) { browserTabRow }
-                ToolbarItem(placement: .automatic) { browserControlBar }
-            }
-        }
         .background(
-            ToolbarCustomizationConfigurator()
-                .frame(width: 0, height: 0)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
+            HTTNativeTitlebarToolbarInstaller(
+                appModel: appModel,
+                showsBrowserTabs: navModel.destination == .browser && hostedToolID == nil,
+                sidebarEdgeX: sidebarEdgeX,
+                isNarrowToolbar: isNarrowToolbar,
+                appearance: appearance,
+                palette: palette
+            )
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
         )
         .sheet(isPresented: $navModel.isSpeedTestPresented) {
             SpeedTestView(appModel: appModel, connection: appModel.connection) {
@@ -867,6 +863,7 @@ public struct MainView: View {
         actualRootWidth <= 1200
     }
 
+    #if !HTT_HOST
     /// 컨트롤이 실제로 보였던 검증된 원래 탭 폭 여유(-56). 남는 폭은 표준 flexibleSpace가 받아 컨트롤을 오른쪽 끝에 둔다.
     private let toolbarItemChrome: CGFloat = 56
 
@@ -882,6 +879,35 @@ public struct MainView: View {
     }
 
     private var browserControlBar: some View {
+        BrowserControlBarContent(appModel: appModel, isNarrowToolbar: isNarrowToolbar)
+            .background(
+                GeometryReader { geo in
+                    Color.clear
+                        .onAppear { controlBarWidth = geo.size.width }
+                        .onChange(of: geo.size.width) { controlBarWidth = $0 }
+                }
+            )
+    }
+    #endif
+}
+
+fileprivate struct BrowserControlBarContent: View {
+    @ObservedObject var appModel: AppModel
+    let isNarrowToolbar: Bool
+    @EnvironmentObject private var appearance: AppearanceStore
+    @Environment(\.bkPalette) private var palette
+    @ObservedObject private var adHide = BrowserAdHideManager.shared
+    @ObservedObject private var rateDisplay = NetworkRateDisplayStore.shared
+    @ObservedObject private var navModel = UnifiedNavigationModel.shared
+
+    #if HTT_HOST
+    @ObservedObject private var hostExport = HTDHostExport.shared
+    private var hostedToolID: String? { hostExport.hostedToolID }
+    #else
+    private var hostedToolID: String? { nil }
+    #endif
+
+    var body: some View {
         HStack(spacing: 2) {
             if isNarrowToolbar {
                 // Narrow layout: [현재 context 단일 번역/AI Menu+Toggle/Theme/명시 도구 Menu]
@@ -1056,18 +1082,13 @@ public struct MainView: View {
             }
         }
         .padding(.vertical, 4)
-        .padding(.horizontal, 2)
+        .padding(.leading, 2)
+        .padding(.trailing, 4)
         .modifier(BrowserControlBarBackground())
+        .padding(.trailing, 5)
         .fixedSize()
         // 좌측 탭 줄과 같은 높이·중앙선을 쓴다(둘 다 툴바 행 안에 들어가 주소줄과 겹치지 않게).
         .frame(height: BrowserTabStrip.titlebarHeight, alignment: .center)
-        .background(
-            GeometryReader { geo in
-                Color.clear
-                    .onAppear { controlBarWidth = geo.size.width }
-                    .onChange(of: geo.size.width) { controlBarWidth = $0 }
-            }
-        )
     }
 
     private func selectDestinationFolder() {
@@ -1084,6 +1105,438 @@ public struct MainView: View {
         }
     }
 }
+
+#if HTT_HOST
+private enum HTTTitlebarToolbarID {
+    static let toolbar = NSToolbar.Identifier("com.hanstree.htt.mainTitlebarToolbar")
+    static let tabStrip = NSToolbarItem.Identifier("com.hanstree.htt.browserTabs")
+    static let controlBar = NSToolbarItem.Identifier("com.hanstree.htt.browserControls")
+}
+
+private final class ToolbarHostingView<Content: View>: NSHostingView<Content> {
+    override var safeAreaInsets: NSEdgeInsets { NSEdgeInsets() }
+    override var mouseDownCanMoveWindow: Bool { false }
+}
+
+private final class TitlebarTabStripContainerView: NSView {
+    let hostingView: ToolbarHostingView<AnyView>
+    private(set) var widthConstraint: NSLayoutConstraint!
+    private(set) var leadingConstraint: NSLayoutConstraint!
+    var onLayoutMetricsInvalidated: (() -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        self.hostingView = ToolbarHostingView(rootView: AnyView(EmptyView()))
+        let initialFrame = NSRect(x: 0, y: 0, width: 400, height: BrowserTabStrip.titlebarHeight)
+        super.init(frame: frameRect.isEmpty ? initialFrame : frameRect)
+        translatesAutoresizingMaskIntoConstraints = false
+
+        if #available(macOS 13.0, *) {
+            hostingView.sizingOptions = []
+        }
+        hostingView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(hostingView)
+
+        let width = widthAnchor.constraint(equalToConstant: 400)
+        width.priority = NSLayoutConstraint.Priority(999)
+        self.widthConstraint = width
+
+        let leading = hostingView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 0)
+        self.leadingConstraint = leading
+
+        let height = heightAnchor.constraint(equalToConstant: BrowserTabStrip.titlebarHeight)
+        height.priority = .required
+
+        NSLayoutConstraint.activate([
+            height,
+            width,
+            leading,
+            hostingView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            hostingView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            hostingView.heightAnchor.constraint(equalToConstant: BrowserTabStrip.titlebarHeight)
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var mouseDownCanMoveWindow: Bool { true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard superview != nil else { return nil }
+        let localPoint = convert(point, from: superview)
+        guard bounds.contains(localPoint), hostingView.frame.contains(localPoint) else {
+            return nil
+        }
+        return hostingView.hitTest(localPoint)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil {
+            onLayoutMetricsInvalidated?()
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        if window != nil {
+            onLayoutMetricsInvalidated?()
+        }
+    }
+}
+
+private final class TitlebarControlBarContainerView: NSView {
+    let hostingView: ToolbarHostingView<AnyView>
+    var onLayoutMetricsInvalidated: (() -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        self.hostingView = ToolbarHostingView(rootView: AnyView(EmptyView()))
+        let initialFrame = NSRect(x: 0, y: 0, width: 200, height: BrowserTabStrip.titlebarHeight)
+        super.init(frame: frameRect.isEmpty ? initialFrame : frameRect)
+        translatesAutoresizingMaskIntoConstraints = false
+
+        if #available(macOS 13.0, *) {
+            hostingView.sizingOptions = [.intrinsicContentSize]
+        }
+        hostingView.translatesAutoresizingMaskIntoConstraints = false
+        hostingView.setContentHuggingPriority(.required, for: .horizontal)
+        hostingView.setContentCompressionResistancePriority(.required, for: .horizontal)
+        addSubview(hostingView)
+
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+        setContentHuggingPriority(.required, for: .vertical)
+        setContentCompressionResistancePriority(.required, for: .vertical)
+
+        let height = heightAnchor.constraint(equalToConstant: BrowserTabStrip.titlebarHeight)
+        height.priority = .required
+
+        NSLayoutConstraint.activate([
+            height,
+            hostingView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            hostingView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            hostingView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            hostingView.heightAnchor.constraint(equalToConstant: BrowserTabStrip.titlebarHeight)
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil {
+            onLayoutMetricsInvalidated?()
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        if window != nil {
+            onLayoutMetricsInvalidated?()
+        }
+    }
+}
+
+fileprivate struct HTTNativeTitlebarToolbarInstaller: NSViewRepresentable {
+    @ObservedObject var appModel: AppModel
+    let showsBrowserTabs: Bool
+    let sidebarEdgeX: CGFloat
+    let isNarrowToolbar: Bool
+    let appearance: AppearanceStore
+    let palette: Palette
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeNSView(context: Context) -> BridgeView {
+        let view = BridgeView()
+        view.coordinator = context.coordinator
+        context.coordinator.updateContent(
+            appModel: appModel,
+            showsBrowserTabs: showsBrowserTabs,
+            sidebarEdgeX: sidebarEdgeX,
+            isNarrowToolbar: isNarrowToolbar,
+            environment: context.environment,
+            appearance: appearance,
+            palette: palette
+        )
+        return view
+    }
+
+    func updateNSView(_ nsView: BridgeView, context: Context) {
+        nsView.coordinator = context.coordinator
+        context.coordinator.updateContent(
+            appModel: appModel,
+            showsBrowserTabs: showsBrowserTabs,
+            sidebarEdgeX: sidebarEdgeX,
+            isNarrowToolbar: isNarrowToolbar,
+            environment: context.environment,
+            appearance: appearance,
+            palette: palette
+        )
+        context.coordinator.attachIfNeeded(to: nsView.window)
+    }
+
+    final class BridgeView: NSView {
+        weak var coordinator: Coordinator?
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            coordinator?.attachIfNeeded(to: window)
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSToolbarDelegate {
+        let toolbar: NSToolbar
+        let tabStripItem: NSToolbarItem
+        let controlBarItem: NSToolbarItem
+        let tabStripContainer = TitlebarTabStripContainerView()
+        let controlBarContainer = TitlebarControlBarContainerView()
+
+        private weak var attachedWindow: NSWindow?
+        private var showsBrowserTabs: Bool = true
+        private var sidebarEdgeX: CGFloat = 0
+        private var isNarrowToolbar: Bool = false
+        private var isMetricsUpdateScheduled = false
+
+        override init() {
+            self.toolbar = NSToolbar(identifier: HTTTitlebarToolbarID.toolbar)
+            self.tabStripItem = NSToolbarItem(itemIdentifier: HTTTitlebarToolbarID.tabStrip)
+            self.controlBarItem = NSToolbarItem(itemIdentifier: HTTTitlebarToolbarID.controlBar)
+            super.init()
+
+            toolbar.delegate = self
+            toolbar.displayMode = .iconOnly
+            toolbar.allowsUserCustomization = false
+            if #available(macOS 15.0, *) {
+                toolbar.allowsDisplayModeCustomization = false
+            }
+
+            tabStripItem.label = "브라우저 탭"
+            tabStripItem.paletteLabel = "브라우저 탭"
+            tabStripItem.isBordered = false
+            tabStripItem.view = tabStripContainer
+
+            controlBarItem.label = "브라우저 도구"
+            controlBarItem.paletteLabel = "브라우저 도구"
+            controlBarItem.isBordered = false
+            controlBarItem.visibilityPriority = .high
+            controlBarItem.view = controlBarContainer
+
+            tabStripContainer.onLayoutMetricsInvalidated = { [weak self] in
+                self?.scheduleMetricsUpdate()
+            }
+            controlBarContainer.onLayoutMetricsInvalidated = { [weak self] in
+                self?.scheduleMetricsUpdate()
+            }
+        }
+
+        deinit {
+            NotificationCenter.default.removeObserver(self)
+        }
+
+        func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+            showsBrowserTabs
+                ? [HTTTitlebarToolbarID.tabStrip, .flexibleSpace, HTTTitlebarToolbarID.controlBar]
+                : [.flexibleSpace, HTTTitlebarToolbarID.controlBar]
+        }
+
+        func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+            [HTTTitlebarToolbarID.tabStrip, .flexibleSpace, HTTTitlebarToolbarID.controlBar]
+        }
+
+        func toolbar(
+            _ toolbar: NSToolbar,
+            itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier,
+            willBeInsertedIntoToolbar flag: Bool
+        ) -> NSToolbarItem? {
+            switch itemIdentifier {
+            case HTTTitlebarToolbarID.tabStrip:
+                return tabStripItem
+            case HTTTitlebarToolbarID.controlBar:
+                return controlBarItem
+            default:
+                return nil
+            }
+        }
+
+        func attachIfNeeded(to window: NSWindow?) {
+            guard let window else {
+                NotificationCenter.default.removeObserver(self)
+                attachedWindow = nil
+                return
+            }
+            if attachedWindow !== window {
+                NotificationCenter.default.removeObserver(self)
+                attachedWindow = window
+                let names: [Notification.Name] = [
+                    NSWindow.didResizeNotification,
+                    NSWindow.didEndLiveResizeNotification,
+                    NSWindow.didBecomeKeyNotification,
+                    NSWindow.didEnterFullScreenNotification,
+                    NSWindow.didExitFullScreenNotification
+                ]
+                for name in names {
+                    NotificationCenter.default.addObserver(
+                        self,
+                        selector: #selector(windowMetricsDidChange(_:)),
+                        name: name,
+                        object: window
+                    )
+                }
+            }
+            if window.titleVisibility != .hidden {
+                window.titleVisibility = .hidden
+            }
+            if window.toolbarStyle != .unified {
+                window.toolbarStyle = .unified
+            }
+            if window.toolbar !== toolbar {
+                window.toolbar = toolbar
+            }
+            syncToolbarItems()
+            recomputeToolbarMetrics()
+        }
+
+        func updateContent(
+            appModel: AppModel,
+            showsBrowserTabs: Bool,
+            sidebarEdgeX: CGFloat,
+            isNarrowToolbar: Bool,
+            environment: EnvironmentValues,
+            appearance: AppearanceStore,
+            palette: Palette
+        ) {
+            let wasShowingTabs = self.showsBrowserTabs
+            self.showsBrowserTabs = showsBrowserTabs
+            self.sidebarEdgeX = sidebarEdgeX
+            self.isNarrowToolbar = isNarrowToolbar
+
+            controlBarContainer.hostingView.rootView = AnyView(
+                BrowserControlBarContent(
+                    appModel: appModel,
+                    isNarrowToolbar: isNarrowToolbar
+                )
+                .environmentObject(appearance)
+                .environment(\.bkPalette, palette)
+                .transformEnvironment(\.self) { $0 = environment }
+            )
+
+            if showsBrowserTabs {
+                tabStripContainer.hostingView.rootView = AnyView(
+                    BrowserTabStrip(
+                        appModel: appModel,
+                        usesMeasuredContainerWidth: true
+                    )
+                    .environmentObject(appearance)
+                    .environment(\.bkPalette, palette)
+                    .transformEnvironment(\.self) { $0 = environment }
+                )
+            } else if wasShowingTabs {
+                tabStripContainer.hostingView.rootView = AnyView(EmptyView())
+            }
+
+            if attachedWindow != nil {
+                syncToolbarItems()
+                scheduleMetricsUpdate()
+            }
+        }
+
+        private func syncToolbarItems() {
+            let identifiers = toolbar.items.map(\.itemIdentifier)
+            if showsBrowserTabs {
+                if !identifiers.contains(HTTTitlebarToolbarID.tabStrip) {
+                    toolbar.insertItem(withItemIdentifier: HTTTitlebarToolbarID.tabStrip, at: 0)
+                }
+            } else if let idx = identifiers.firstIndex(of: HTTTitlebarToolbarID.tabStrip) {
+                toolbar.removeItem(at: idx)
+            }
+
+            let updatedIdentifiers = toolbar.items.map(\.itemIdentifier)
+            if !updatedIdentifiers.contains(.flexibleSpace) {
+                let insertIndex = showsBrowserTabs ? 1 : 0
+                toolbar.insertItem(withItemIdentifier: .flexibleSpace, at: min(insertIndex, toolbar.items.count))
+            }
+            if !updatedIdentifiers.contains(HTTTitlebarToolbarID.controlBar) {
+                toolbar.insertItem(withItemIdentifier: HTTTitlebarToolbarID.controlBar, at: toolbar.items.count)
+            }
+        }
+
+        @objc private func windowMetricsDidChange(_ notification: Notification) {
+            recomputeToolbarMetrics()
+        }
+
+        private func scheduleMetricsUpdate() {
+            guard !isMetricsUpdateScheduled else { return }
+            isMetricsUpdateScheduled = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.isMetricsUpdateScheduled = false
+                self.recomputeToolbarMetrics()
+            }
+        }
+
+        private func recomputeToolbarMetrics() {
+            guard showsBrowserTabs, let window = attachedWindow else { return }
+            let windowWidth = window.contentView?.bounds.width ?? window.frame.width
+            guard windowWidth > 0 else { return }
+
+            let tabStartX: CGFloat = {
+                if tabStripContainer.window === window,
+                   tabStripContainer.superview != nil,
+                   tabStripContainer.bounds.width > 0 {
+                    let placedMinX = tabStripContainer.convert(tabStripContainer.bounds, to: nil).minX
+                    if placedMinX > 0 && placedMinX < windowWidth {
+                        return placedMinX
+                    }
+                }
+                if let zoomButton = window.standardWindowButton(.zoomButton) {
+                    return zoomButton.convert(zoomButton.bounds, to: nil).maxX + 16
+                }
+                return 88
+            }()
+
+            let measuredControlWidth = controlBarContainer.hostingView.fittingSize.width
+            let controlWidth = measuredControlWidth > 1
+                ? measuredControlWidth
+                : max(controlBarContainer.bounds.width, isNarrowToolbar ? 180 : 560)
+
+            let trailingInset: CGFloat = {
+                if controlBarContainer.window === window,
+                   controlBarContainer.superview != nil,
+                   controlBarContainer.bounds.width > 0 {
+                    let controlMaxX = controlBarContainer.convert(controlBarContainer.bounds, to: nil).maxX
+                    let rawInset = windowWidth - controlMaxX
+                    if rawInset >= 4 && rawInset <= 40 {
+                        return rawInset
+                    }
+                }
+                return 16
+            }()
+
+            let interItemGap: CGFloat = 12
+            let maxTabStripRightX = windowWidth - controlWidth - trailingInset - interItemGap
+            let availableWidth = max(0, floor(maxTabStripRightX - tabStartX))
+            let rawLeadingOffset = max(0, sidebarEdgeX - tabStartX)
+            let leadingOffset = min(rawLeadingOffset, availableWidth)
+
+            if abs(tabStripContainer.widthConstraint.constant - availableWidth) > 0.5 {
+                tabStripContainer.widthConstraint.constant = availableWidth
+            }
+            if abs(tabStripContainer.leadingConstraint.constant - leadingOffset) > 0.5 {
+                tabStripContainer.leadingConstraint.constant = leadingOffset
+            }
+        }
+    }
+}
+#endif
 
 // MARK: - Compact sidebar rail
 
@@ -1744,40 +2197,6 @@ fileprivate struct RightClickBlockerView: NSViewRepresentable {
 
         deinit {
             teardownMonitor()
-        }
-    }
-}
-
-fileprivate struct ToolbarCustomizationConfigurator: NSViewRepresentable {
-    /// macOS 26 uses SwiftUI's ToolbarSpacer(.flexible); older systems get the same standard flexible space between the two items.
-    private static func ensureFlexibleSpace(_ toolbar: NSToolbar) {
-        if #unavailable(macOS 26.0) {
-            guard toolbar.items.count == 2,
-                  toolbar.items.contains(where: { $0.itemIdentifier == .flexibleSpace }) == false else { return }
-            toolbar.insertItem(withItemIdentifier: .flexibleSpace, at: 1)
-        }
-    }
-
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView()
-        DispatchQueue.main.async { [weak view] in
-            guard let toolbar = view?.window?.toolbar else { return }
-            toolbar.allowsUserCustomization = false
-            if #available(macOS 15.0, *) {
-                toolbar.allowsDisplayModeCustomization = false
-            }
-            Self.ensureFlexibleSpace(toolbar)
-        }
-        return view
-    }
-
-    func updateNSView(_ nsView: NSView, context: Context) {
-        if let toolbar = nsView.window?.toolbar {
-            toolbar.allowsUserCustomization = false
-            if #available(macOS 15.0, *) {
-                toolbar.allowsDisplayModeCustomization = false
-            }
-            Self.ensureFlexibleSpace(toolbar)
         }
     }
 }
@@ -3196,6 +3615,7 @@ extension Optional where Wrapped == String {
     }
 }
 
+#if !HTT_HOST
 private struct HideToolbarTitle: ViewModifier {
     func body(content: Content) -> some View {
         if #available(macOS 14.0, *) {
@@ -3205,3 +3625,4 @@ private struct HideToolbarTitle: ViewModifier {
         }
     }
 }
+#endif
