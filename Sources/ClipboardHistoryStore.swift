@@ -23,6 +23,7 @@ public struct ClipboardItem: Identifiable, Codable, Equatable {
     public var copiedAt: Date
     public var sourceAppBundleID: String?
     public var sourceAppName: String?
+    public var isPinned: Bool
 
     public init(
         id: UUID = UUID(),
@@ -35,7 +36,8 @@ public struct ClipboardItem: Identifiable, Codable, Equatable {
         sha256: String,
         copiedAt: Date = Date(),
         sourceAppBundleID: String? = nil,
-        sourceAppName: String? = nil
+        sourceAppName: String? = nil,
+        isPinned: Bool = false
     ) {
         self.id = id
         self.type = type
@@ -48,6 +50,28 @@ public struct ClipboardItem: Identifiable, Codable, Equatable {
         self.copiedAt = copiedAt
         self.sourceAppBundleID = sourceAppBundleID
         self.sourceAppName = sourceAppName
+        self.isPinned = isPinned
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, type, textContent, imageFileName, imageWidth, imageHeight
+        case fileSize, sha256, copiedAt, sourceAppBundleID, sourceAppName, isPinned
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        type = try container.decode(ClipboardItemType.self, forKey: .type)
+        textContent = try container.decodeIfPresent(String.self, forKey: .textContent)
+        imageFileName = try container.decodeIfPresent(String.self, forKey: .imageFileName)
+        imageWidth = try container.decodeIfPresent(Int.self, forKey: .imageWidth)
+        imageHeight = try container.decodeIfPresent(Int.self, forKey: .imageHeight)
+        fileSize = try container.decodeIfPresent(Int64.self, forKey: .fileSize)
+        sha256 = try container.decode(String.self, forKey: .sha256)
+        copiedAt = try container.decode(Date.self, forKey: .copiedAt)
+        sourceAppBundleID = try container.decodeIfPresent(String.self, forKey: .sourceAppBundleID)
+        sourceAppName = try container.decodeIfPresent(String.self, forKey: .sourceAppName)
+        isPinned = try container.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
     }
 
     /// 미리보기용 한 줄 제목.
@@ -546,16 +570,16 @@ public final class ClipboardHistoryStore: ObservableObject {
         var currentItems = items
         var removedItems: [ClipboardItem] = []
 
-        // 1. 기간 만료 검사 (retentionDays > 0)
+        // 1. 기간 만료 검사 (retentionDays > 0, 고정 항목은 자동 정리에서 보호)
         if config.retentionDays > 0 {
             let cutoffDate = Calendar.current.date(byAdding: .day, value: -config.retentionDays, to: Date()) ?? Date.distantPast
-            let expired = currentItems.filter { $0.copiedAt < cutoffDate }
+            let expired = currentItems.filter { !$0.isPinned && $0.copiedAt < cutoffDate }
             removedItems.append(contentsOf: expired)
-            currentItems.removeAll { $0.copiedAt < cutoffDate }
+            currentItems.removeAll { !$0.isPinned && $0.copiedAt < cutoffDate }
         }
 
-        // 2. 텍스트 개수 제한
-        let textItems = currentItems.filter { $0.type == .text }
+        // 2. 텍스트 개수 제한 (고정 항목 제외)
+        let textItems = currentItems.filter { $0.type == .text && !$0.isPinned }
         if textItems.count > config.maxTextCount {
             let overflow = textItems.dropFirst(config.maxTextCount)
             let overflowIDs = Set(overflow.map { $0.id })
@@ -563,8 +587,8 @@ public final class ClipboardHistoryStore: ObservableObject {
             currentItems.removeAll { overflowIDs.contains($0.id) }
         }
 
-        // 3. 이미지 개수 제한
-        let imageItems = currentItems.filter { $0.type == .image }
+        // 3. 이미지 개수 제한 (고정 항목 제외)
+        let imageItems = currentItems.filter { $0.type == .image && !$0.isPinned }
         if imageItems.count > config.maxImageCount {
             let overflow = imageItems.dropFirst(config.maxImageCount)
             let overflowIDs = Set(overflow.map { $0.id })
@@ -572,13 +596,13 @@ public final class ClipboardHistoryStore: ObservableObject {
             currentItems.removeAll { overflowIDs.contains($0.id) }
         }
 
-        // 4. 전체 디스크 용량 제한 (오래된 이미지부터 FIFO 정리)
+        // 4. 전체 디스크 용량 제한 (오래된 비고정 이미지부터 FIFO 정리)
         let maxBytes = Int64(config.maxDiskUsageMB) * 1024 * 1024
         var currentBytes: Int64 = currentItems.compactMap { $0.fileSize }.reduce(0, +)
 
         if currentBytes > maxBytes {
             // 오래된 이미지부터 역순으로 제거
-            for it in currentItems.reversed() where it.type == .image {
+            for it in currentItems.reversed() where it.type == .image && !it.isPinned {
                 if currentBytes <= maxBytes { break }
                 // 크기를 확인할 수 없는 항목은 지워도 용량이 줄지 않으므로 용량 사유로 삭제하지 않음
                 guard let sz = it.fileSize else { continue }
@@ -723,6 +747,55 @@ public final class ClipboardHistoryStore: ObservableObject {
         } else {
             items.insert(item, at: idx)
         }
+    }
+
+    /// 항목 고정/고정 해제 토글
+    public func togglePin(id: UUID) {
+        guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
+        let previous = items[idx].isPinned
+        items[idx].isPinned.toggle()
+        if !persistMetadataAtomic() {
+            items[idx].isPinned = previous
+        }
+    }
+
+    /// 사용자가 직접 입력한 문구를 시스템 클립보드 변경 없이 고정 항목으로 저장한다.
+    /// 공백만 있는 입력은 거부하며, 동일 SHA-256 텍스트가 이미 있으면 고정 상태로 승격·상단 이동한다.
+    @discardableResult
+    public func addPinnedText(_ text: String) -> ClipboardItem? {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+
+        let hash = sha256String(for: text.data(using: .utf8) ?? Data())
+        let previousItems = items
+        let resultItem: ClipboardItem
+
+        if let existingIndex = items.firstIndex(where: { $0.type == .text && $0.sha256 == hash }) {
+            var item = items.remove(at: existingIndex)
+            item.copiedAt = Date()
+            item.isPinned = true
+            items.insert(item, at: 0)
+            resultItem = item
+        } else {
+            let newItem = ClipboardItem(
+                type: .text,
+                textContent: text,
+                sha256: hash,
+                copiedAt: Date(),
+                sourceAppBundleID: Bundle.main.bundleIdentifier,
+                sourceAppName: NSRunningApplication.current.localizedName ?? "HanTool",
+                isPinned: true
+            )
+            items.insert(newItem, at: 0)
+            resultItem = newItem
+        }
+
+        guard persistMetadataAtomic() else {
+            items = previousItems
+            return nil
+        }
+        return resultItem
     }
 
     // MARK: - Persistence (Atomic Generation Snapshots)

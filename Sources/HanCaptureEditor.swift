@@ -2010,6 +2010,7 @@ final class HanCaptureZoomScrollView: NSScrollView {
     private var lastReportedZoomScale: CGFloat = -1
     private var lastReportedMinZoomScale: CGFloat = -1
     private var lastReportedFitToWindow: Bool?
+    private var needsCanvasFocus: Bool = false
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -2038,6 +2039,7 @@ final class HanCaptureZoomScrollView: NSScrollView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         recalculateLayoutIfNeeded(preserveCenterAnchor: false)
+        focusCanvasIfNeeded()
     }
 
     override func viewDidChangeBackingProperties() {
@@ -2109,6 +2111,7 @@ final class HanCaptureZoomScrollView: NSScrollView {
             lastReportedMinZoomScale = -1
             lastReportedFitToWindow = nil
             isFitToWindow = true
+            needsCanvasFocus = (state.baseImage != nil)
             applyFitLayout(resetScroll: true)
         } else if lastGeometryRevision != state.imageGeometryRevision {
             lastGeometryRevision = state.imageGeometryRevision
@@ -2131,6 +2134,41 @@ final class HanCaptureZoomScrollView: NSScrollView {
         }
 
         canvasView.needsDisplay = true
+        focusCanvasIfNeeded()
+    }
+
+    private func focusCanvasIfNeeded() {
+        guard needsCanvasFocus,
+              let window,
+              let state,
+              state.baseImage != nil,
+              state.pendingTextNormalizedPoint == nil,
+              window.attachedSheet == nil,
+              !canvasView.isHiddenOrHasHiddenAncestor,
+              !canvasView.isTextInputActive else {
+            return
+        }
+        let expectedSession = lastSessionRevision
+        DispatchQueue.main.async { [weak self, weak window] in
+            guard let self,
+                  let window,
+                  let state = self.state,
+                  self.lastSessionRevision == expectedSession,
+                  state.baseImage != nil,
+                  state.pendingTextNormalizedPoint == nil,
+                  window.isVisible,
+                  window.attachedSheet == nil,
+                  !self.canvasView.isHiddenOrHasHiddenAncestor,
+                  !self.canvasView.isTextInputActive else {
+                return
+            }
+            if window.firstResponder !== self.canvasView {
+                window.makeFirstResponder(self.canvasView)
+            }
+            if window.firstResponder === self.canvasView {
+                self.needsCanvasFocus = false
+            }
+        }
     }
 
     private func currentPixelSize() -> CGSize? {

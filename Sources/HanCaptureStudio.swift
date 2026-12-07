@@ -203,6 +203,11 @@ final class HanCaptureStudioWindow: NSWindow {
         super.sendEvent(event)
     }
 
+    func visibleEditorCanvasView() -> HanCaptureCanvasNSView? {
+        guard let root = contentView else { return nil }
+        return visibleEditorCanvasView(in: root)
+    }
+
     private func visibleEditorCanvasView(in view: NSView) -> HanCaptureCanvasNSView? {
         if let canvas = view as? HanCaptureCanvasNSView,
            !canvas.isHiddenOrHasHiddenAncestor,
@@ -402,6 +407,7 @@ final class HanCaptureStudio: NSObject, NSWindowDelegate {
     private var windowController: NSWindowController?
     private var studioViewModel: HanCaptureStudioViewModel?
     private var recordingPicker: HanRecordingModePickerController?
+    private var presentationGeneration: Int = 0
 
     private override init() {
         super.init()
@@ -562,6 +568,7 @@ final class HanCaptureStudio: NSObject, NSWindowDelegate {
             self?.windowController?.window?.isVisible == true
         }
         vm.onHideWindowForCapture = { [weak self] in
+            self?.presentationGeneration &+= 1
             self?.windowController?.window?.orderOut(nil)
         }
         vm.onRestoreWindowAfterCapture = { [weak self] in
@@ -573,33 +580,86 @@ final class HanCaptureStudio: NSObject, NSWindowDelegate {
 
     @MainActor
     private func presentStudioWindowOnMain() {
-        if let window = windowController?.window {
+        presentationGeneration &+= 1
+        let generation = presentationGeneration
+
+        let window: NSWindow
+        if let existing = windowController?.window {
+            window = existing
+            if window.isMiniaturized {
+                window.deminiaturize(nil)
+            }
+            window.makeMain()
             window.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+        } else {
+            let vm = ensureViewModel()
+            let rootView = HanCaptureStudioView(viewModel: vm)
+            let hostingController = NSHostingController(rootView: rootView)
+
+            let newWindow = HanCaptureStudioWindow(contentViewController: hostingController)
+            newWindow.title = "HanTool 화면 캡처·녹화"
+            newWindow.setContentSize(NSSize(width: 980, height: 680))
+            newWindow.minSize = NSSize(width: 820, height: 560)
+            newWindow.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+            newWindow.collectionBehavior.insert(.moveToActiveSpace)
+            newWindow.center()
+            newWindow.isReleasedWhenClosed = false
+            newWindow.delegate = self
+            newWindow.onEscapePressed = { [weak self, weak vm] in
+                guard let self, let vm else { return false }
+                return self.handleEscapeInStudio(viewModel: vm)
+            }
+
+            let controller = NSWindowController(window: newWindow)
+            self.windowController = controller
+            controller.showWindow(nil)
+            newWindow.makeMain()
+            newWindow.makeKeyAndOrderFront(nil)
+            window = newWindow
+        }
+
+        requestAppFrontAndWindowFocus(window: window, generation: generation, attempt: 0)
+    }
+
+    @MainActor
+    private func requestAppFrontAndWindowFocus(window: NSWindow, generation: Int, attempt: Int) {
+        guard generation == presentationGeneration,
+              windowController?.window === window,
+              window.attachedSheet == nil else {
             return
         }
+        let vm = studioViewModel
+        let needsCanvas = vm?.selectedTab == .screenshot && vm?.editorState.baseImage != nil
+        let canvas = (window as? HanCaptureStudioWindow)?.visibleEditorCanvasView()
+        let isEditingText = vm?.editorState.pendingTextNormalizedPoint != nil
+        let canvasReady = !needsCanvas || isEditingText || (canvas != nil && window.firstResponder === canvas)
+        let isFrontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier
+        let focused = isFrontmost && NSApp.isActive && window.isKeyWindow && canvasReady
 
-        let vm = ensureViewModel()
-        let rootView = HanCaptureStudioView(viewModel: vm)
-        let hostingController = NSHostingController(rootView: rootView)
-
-        let window = HanCaptureStudioWindow(contentViewController: hostingController)
-        window.title = "HanTool 화면 캡처·녹화"
-        window.setContentSize(NSSize(width: 980, height: 680))
-        window.minSize = NSSize(width: 820, height: 560)
-        window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
-        window.center()
-        window.isReleasedWhenClosed = false
-        window.delegate = self
-        window.onEscapePressed = { [weak self, weak vm] in
-            guard let self, let vm else { return false }
-            return self.handleEscapeInStudio(viewModel: vm)
+        if attempt > 0 {
+            guard window.isVisible, !window.isMiniaturized else { return }
+            if focused { return }
+        }
+        if !focused {
+            if !isFrontmost || !NSApp.isActive {
+                NSRunningApplication.current.activate(options: [.activateIgnoringOtherApps])
+            }
+            window.makeKeyAndOrderFront(nil)
+            window.makeMain()
+            if needsCanvas, !isEditingText, let canvas, window.firstResponder !== canvas {
+                window.makeFirstResponder(canvas)
+            }
         }
 
-        let controller = NSWindowController(window: window)
-        self.windowController = controller
-        controller.showWindow(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        // The system region picker can restore the previous app after its process exits.
+        // Recheck the first handoff even when it initially appears to have succeeded.
+        let maxAttempts = 7
+        guard attempt < maxAttempts else { return }
+        let delay: TimeInterval = attempt == 0 ? 0.18 : 0.08
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak window] in
+            guard let self, let window else { return }
+            self.requestAppFrontAndWindowFocus(window: window, generation: generation, attempt: attempt + 1)
+        }
     }
 
     @MainActor
@@ -626,6 +686,7 @@ final class HanCaptureStudio: NSObject, NSWindowDelegate {
             }
         }
         // Hide rather than closing/cleaning up so any unsaved recording draft or active video session is preserved.
+        presentationGeneration &+= 1
         windowController?.window?.orderOut(nil)
         return true
     }
@@ -641,6 +702,7 @@ final class HanCaptureStudio: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         MainActor.assumeIsolated {
+            presentationGeneration &+= 1
             studioViewModel?.cleanupOnClose()
             studioViewModel = nil
             windowController = nil
@@ -1049,9 +1111,8 @@ final class HanCaptureStudioViewModel: ObservableObject {
             .appendingPathComponent("hantool-shot-\(UUID().uuidString).png")
 
         // 숨김 옵션이 켜져 있고 창이 떠 있을 때만 임시로 숨기고 끝나면 복원한다.
-        // 꺼져 있으면(기본) 떠 있던 창은 건드리지 않고, 닫혀 있던 경우만 기존처럼 결과를 보여준다.
+        // 성공하면 숨김 옵션과 관계없이 편집 창을 앞으로 가져온다.
         let currentlyVisible = (isStudioWindowVisible?() ?? false) && hideStudioDuringCapture
-        let wasClosed = !(isStudioWindowVisible?() ?? false)
         if currentlyVisible {
             onHideWindowForCapture?()
         }
@@ -1157,9 +1218,7 @@ final class HanCaptureStudioViewModel: ObservableObject {
                     )
                     self.editorState.copyOriginalPixelsToClipboard(image: image, pngURL: tempURL)
                     self.selectedTab = .screenshot
-                    if currentlyVisible || wasClosed {
-                        self.onRestoreWindowAfterCapture?()
-                    }
+                    self.onRestoreWindowAfterCapture?()
                 }
             }
         }

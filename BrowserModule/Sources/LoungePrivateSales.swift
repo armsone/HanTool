@@ -42,6 +42,9 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
     @Published private(set) var month: Date?
     @Published private(set) var todayAmount: Double?
     @Published private(set) var monthTotal: Double?
+    @Published private(set) var yearTotal: Double?
+    @Published private(set) var monthTarget: Double?
+    @Published private(set) var yearTarget: Double?
     @Published private(set) var connected = false
     @Published private(set) var hasYearData = false
     @Published private(set) var needsLogin = false
@@ -85,9 +88,11 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
         let month: Date?
         let todayAmount: Double?
         let monthTotal: Double?
+        let yearTotal: Double?
         let hasYearData: Bool
         let dailyMonthTotal: Double?
         let parsedMonthly: [String: Double]?
+        let parsedTargets: [String: Double]?
     }
 
     private struct PersistedSalesSnapshot: Codable {
@@ -100,9 +105,11 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
         let month: Date?
         let todayAmount: Double?
         let monthTotal: Double?
+        let yearTotal: Double?
         let hasYearData: Bool
         let dailyMonthTotal: Double?
         let parsedMonthly: [String: Double]?
+        let parsedTargets: [String: Double]?
     }
 
     private static let keychainService = "com.hanstree.hantool.lounge-private-sales"
@@ -123,18 +130,24 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
     private var activeHTOMSSessionID: String?
     private var dailySessionID: String?
     private var monthlySessionID: String?
+    private var targetSessionID: String?
     private var activeAppearanceToken: UUID?
     private var appearanceHTOMSVerified = false
     private var verifyingHTOMSSession = false
     private var hasFreshDailyData = false
     private var hasFreshMonthlyData = false
+    private var hasFreshTargetData = false
 
-    // 일별/월별 독립 요청 및 부분 결과 병합 상태
+    // 일별/월별/목표 독립 요청 및 부분 결과 병합 상태
     private var awaitingNavigation = false
     private var pendingFetchDaily = false
     private var pendingFetchMonthly = false
+    private var pendingFetchTarget = false
+    private var targetLoading = false
+    private var targetFailed = false
     private var dailyMonthTotal: Double?
     private var parsedMonthly: [String: Double]?
+    private var parsedTargets: [String: Double]?
 
     private var dailyLoaded: Bool { dailyMonthTotal != nil }
     private var monthlyLoaded: Bool { parsedMonthly != nil }
@@ -147,11 +160,13 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
     private enum SalesEndpoint {
         case daily
         case monthly
+        case target
 
         var path: String {
             switch self {
             case .daily: "/api/data-view/sales-chart-data/30"
             case .monthly: "/api/dynamic-crud/v_monthly_sales_amount/all"
+            case .target: "/api/data-view/sales-target/\(LoungeSalesStore.koreanCurrentYear())"
             }
         }
     }
@@ -305,10 +320,13 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
         awaitingNavigation = false
         pendingFetchDaily = false
         pendingFetchMonthly = false
+        pendingFetchTarget = false
         dailyLoading = false
         monthlyLoading = false
+        targetLoading = false
         dailyFailed = false
         monthlyFailed = false
+        targetFailed = false
         if stopWebView {
             webView?.stopLoading()
             webView = nil
@@ -385,22 +403,26 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
         verifyingHTOMSSession = false
         hasFreshDailyData = false
         hasFreshMonthlyData = false
+        hasFreshTargetData = false
         needsLogin = false
         failed = false
         dailyFailed = false
         monthlyFailed = false
+        targetFailed = false
         awaitingNavigation = false
         pendingFetchDaily = false
         pendingFetchMonthly = false
+        pendingFetchTarget = false
         dailyLoading = false
         monthlyLoading = false
+        targetLoading = false
         scrapeGeneration += 1
         let generation = scrapeGeneration
 
         if let source = existingSourceTab(appModel: appModel, dataStore: dataStore) {
             if let sourceView = source.webView {
                 verifyHTOMSSessionAndStartFetches(in: sourceView, generation: generation,
-                                                   fetchDaily: true, fetchMonthly: true)
+                                                   fetchDaily: true, fetchMonthly: true, fetchTarget: true)
             } else {
                 activeSourceWebView = nil
                 activeSourceStore = nil
@@ -429,12 +451,13 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
             activeSourceStore = dataStore
             pendingFetchDaily = true
             pendingFetchMonthly = true
+            pendingFetchTarget = true
             awaitingNavigation = true
             syncStatus()
             view.load(URLRequest(url: salesURL))
         } else {
             verifyHTOMSSessionAndStartFetches(in: view, generation: generation,
-                                               fetchDaily: true, fetchMonthly: true)
+                                               fetchDaily: true, fetchMonthly: true, fetchTarget: true)
         }
     }
 
@@ -524,22 +547,28 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
         yearPoints = []
         todayAmount = nil
         monthTotal = nil
+        yearTotal = nil
+        monthTarget = nil
+        yearTarget = nil
         hasYearData = false
         cachedSnapshotDate = nil
         dailyMonthTotal = nil
         parsedMonthly = nil
+        parsedTargets = nil
         dailySessionID = nil
         monthlySessionID = nil
+        targetSessionID = nil
         displayedAccountKey = nil
         displayedSessionRevision = nil
         displayedDataStoreID = nil
         hasFreshDailyData = false
         hasFreshMonthlyData = false
+        hasFreshTargetData = false
     }
 
     private func syncStatus() {
         connected = dailyLoaded || monthlyLoaded
-        loading = confirmTask != nil || awaitingNavigation || verifyingHTOMSSession || dailyLoading || monthlyLoading
+        loading = confirmTask != nil || awaitingNavigation || verifyingHTOMSSession || dailyLoading || monthlyLoading || targetLoading
         failed = !connected && !needsLogin && !loading && (dailyFailed || monthlyFailed)
     }
 
@@ -646,7 +675,8 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
         guard confirmTask == nil else { return }
         let needDaily = dailyFailed && !dailyLoading
         let needMonthly = monthlyFailed && !monthlyLoading
-        guard needDaily || needMonthly else {
+        let needTarget = targetFailed && !targetLoading
+        guard needDaily || needMonthly || needTarget else {
             if !loading { connect(appModel: appModel) }
             return
         }
@@ -666,7 +696,8 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
         }
         let needDaily = dailyFailed && !dailyLoading
         let needMonthly = monthlyFailed && !monthlyLoading
-        guard needDaily || needMonthly else {
+        let needTarget = targetFailed && !targetLoading
+        guard needDaily || needMonthly || needTarget else {
             if !needsLogin && !loading && !(dailyLoaded && monthlyLoaded) {
                 performConnect(appModel: appModel, presentLogin: false)
             } else {
@@ -686,7 +717,7 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
            !sourceView.isLoading,
            !awaitingNavigation {
             verifyHTOMSSessionAndStartFetches(in: sourceView, generation: expectedGeneration,
-                                               fetchDaily: needDaily, fetchMonthly: needMonthly)
+                                               fetchDaily: needDaily, fetchMonthly: needMonthly, fetchTarget: needTarget)
             return
         }
         performConnect(appModel: appModel, presentLogin: false)
@@ -728,15 +759,17 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
         }
         let fetchDaily = pendingFetchDaily
         let fetchMonthly = pendingFetchMonthly
+        let fetchTarget = pendingFetchTarget
         awaitingNavigation = false
         pendingFetchDaily = false
         pendingFetchMonthly = false
-        guard fetchDaily || fetchMonthly else {
+        pendingFetchTarget = false
+        guard fetchDaily || fetchMonthly || fetchTarget else {
             syncStatus()
             return
         }
         verifyHTOMSSessionAndStartFetches(in: webView, generation: scrapeGeneration,
-                                           fetchDaily: fetchDaily, fetchMonthly: fetchMonthly)
+                                           fetchDaily: fetchDaily, fetchMonthly: fetchMonthly, fetchTarget: fetchTarget)
     }
 
     private static let expectedSalesOrigin = "https://htoms.cafe24.com"
@@ -814,7 +847,8 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
                   snapshot.weekPoints.count <= 31,
                   snapshot.monthPoints.count <= 62,
                   snapshot.yearPoints.count <= 24,
-                  (snapshot.parsedMonthly?.count ?? 0) <= 60 else {
+                  (snapshot.parsedMonthly?.count ?? 0) <= 60,
+                  (snapshot.parsedTargets?.count ?? 0) <= 60 else {
                 deletePersistedSnapshot()
                 return nil
             }
@@ -851,9 +885,10 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
 
     private func restoreCachedSales(_ snapshot: CachedSalesSnapshot) {
         let now = Date()
-        let calendar = Calendar.autoupdatingCurrent
+        let calendar = Self.koreanCalendar()
         let isSameDay = calendar.isDate(snapshot.fetchedAt, inSameDayAs: now)
         let isSameMonth = calendar.isDate(snapshot.fetchedAt, equalTo: now, toGranularity: .month)
+        let isSameYear = calendar.isDate(snapshot.fetchedAt, equalTo: now, toGranularity: .year)
 
         weekPoints = snapshot.weekPoints
         monthPoints = snapshot.monthPoints
@@ -861,17 +896,22 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
         month = isSameMonth ? snapshot.month : nil
         todayAmount = isSameDay ? snapshot.todayAmount : nil
         monthTotal = isSameMonth ? snapshot.monthTotal : nil
+        yearTotal = isSameYear ? snapshot.yearTotal : nil
         hasYearData = snapshot.hasYearData
         cachedSnapshotDate = snapshot.fetchedAt
         dailyMonthTotal = isSameMonth ? snapshot.dailyMonthTotal : nil
         parsedMonthly = snapshot.parsedMonthly
+        parsedTargets = snapshot.parsedTargets
         dailySessionID = (isSameMonth && snapshot.dailyMonthTotal != nil) ? snapshot.htomsSessionID : nil
         monthlySessionID = snapshot.parsedMonthly != nil ? snapshot.htomsSessionID : nil
+        targetSessionID = snapshot.parsedTargets != nil ? snapshot.htomsSessionID : nil
         displayedAccountKey = snapshot.accountKey
         displayedSessionRevision = snapshot.sessionRevision
         displayedDataStoreID = snapshot.dataStoreID
+        reconcileTargets(now: now)
         hasFreshDailyData = false
         hasFreshMonthlyData = false
+        hasFreshTargetData = false
     }
 
     private func markDisplayedOwnership(dataStore: WKWebsiteDataStore) {
@@ -882,6 +922,7 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
         displayedAccountKey = accountKey
         displayedSessionRevision = sessionRevision
         displayedDataStoreID = ObjectIdentifier(dataStore)
+        reconcileTargets()
         if activeAppearanceToken != nil {
             appearanceHTOMSVerified = true
         }
@@ -904,6 +945,9 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
         let boundedMonthly = parsedMonthly.map { dict in
             Dictionary(uniqueKeysWithValues: dict.sorted { $0.key > $1.key }.prefix(24).map { ($0.key, $0.value) })
         }
+        let boundedTargets = parsedTargets.map { dict in
+            Dictionary(uniqueKeysWithValues: dict.sorted { $0.key > $1.key }.prefix(24).map { ($0.key, $0.value) })
+        }
         cachedSnapshot = CachedSalesSnapshot(
             accountKey: accountKey,
             sessionRevision: sessionRevision,
@@ -916,9 +960,11 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
             month: month,
             todayAmount: todayAmount,
             monthTotal: monthTotal,
+            yearTotal: yearTotal,
             hasYearData: hasYearData,
             dailyMonthTotal: dailyMonthTotal,
-            parsedMonthly: boundedMonthly
+            parsedMonthly: boundedMonthly,
+            parsedTargets: boundedTargets
         )
         Self.savePersistedSnapshot(PersistedSalesSnapshot(
             accountKey: accountKey,
@@ -930,17 +976,20 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
             month: month,
             todayAmount: todayAmount,
             monthTotal: monthTotal,
+            yearTotal: yearTotal,
             hasYearData: hasYearData,
             dailyMonthTotal: dailyMonthTotal,
-            parsedMonthly: boundedMonthly
+            parsedMonthly: boundedMonthly,
+            parsedTargets: boundedTargets
         ))
     }
 
     private func verifyHTOMSSessionAndStartFetches(in source: WKWebView, generation: Int,
-                                                  fetchDaily: Bool, fetchMonthly: Bool) {
+                                                  fetchDaily: Bool, fetchMonthly: Bool, fetchTarget: Bool) {
         guard Self.isExactSalesOrigin(source.url) else {
             if fetchDaily { dailyFailed = true }
             if fetchMonthly { monthlyFailed = true }
+            if fetchTarget { targetFailed = true }
             syncStatus()
             return
         }
@@ -959,6 +1008,7 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
                 } else {
                     if fetchDaily { self.dailyFailed = true }
                     if fetchMonthly { self.monthlyFailed = true }
+                    if fetchTarget { self.targetFailed = true }
                     self.syncStatus()
                 }
                 return
@@ -992,9 +1042,11 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
                             month: persisted.month,
                             todayAmount: persisted.todayAmount,
                             monthTotal: persisted.monthTotal,
+                            yearTotal: persisted.yearTotal,
                             hasYearData: persisted.hasYearData,
                             dailyMonthTotal: persisted.dailyMonthTotal,
-                            parsedMonthly: persisted.parsedMonthly
+                            parsedMonthly: persisted.parsedMonthly,
+                            parsedTargets: persisted.parsedTargets
                         )
                         self.cachedSnapshot = rebound
                         matchedCache = rebound
@@ -1014,7 +1066,7 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
                 }
                 self.syncStatus()
                 self.startIndependentFetches(in: source, generation: generation,
-                                             fetchDaily: fetchDaily, fetchMonthly: fetchMonthly)
+                                             fetchDaily: fetchDaily, fetchMonthly: fetchMonthly, fetchTarget: fetchTarget)
             } else {
                 self.activeHTOMSSessionID = htomsSessionID
                 self.appearanceHTOMSVerified = false
@@ -1022,13 +1074,13 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
                 self.clearDisplayedSales()
                 self.month = nil
                 self.startIndependentFetches(in: source, generation: generation,
-                                             fetchDaily: true, fetchMonthly: true)
+                                             fetchDaily: true, fetchMonthly: true, fetchTarget: true)
             }
         }
     }
 
     private func startIndependentFetches(in source: WKWebView, generation: Int,
-                                         fetchDaily: Bool, fetchMonthly: Bool) {
+                                         fetchDaily: Bool, fetchMonthly: Bool, fetchTarget: Bool) {
         activeSourceWebView = source
         activeSourceStore = source.configuration.websiteDataStore
         if fetchDaily {
@@ -1039,12 +1091,19 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
             monthlyLoading = true
             monthlyFailed = false
         }
+        if fetchTarget {
+            targetLoading = true
+            targetFailed = false
+        }
         syncStatus()
         if fetchDaily {
             fetchEndpoint(.daily, in: source, generation: generation, attempt: 0)
         }
         if fetchMonthly {
             fetchEndpoint(.monthly, in: source, generation: generation, attempt: 0)
+        }
+        if fetchTarget {
+            fetchEndpoint(.target, in: source, generation: generation, attempt: 0)
         }
     }
 
@@ -1102,7 +1161,13 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
 
                 let dailyPointsResult = endpoint == .daily ? records.flatMap(Self.chartPoints) : nil
                 let monthlyResult = endpoint == .monthly ? records.flatMap(Self.monthlyAmountsByKey) : nil
-                let hasValidData = endpoint == .daily ? (dailyPointsResult != nil) : (monthlyResult != nil)
+                let targetResult = endpoint == .target ? records.flatMap(Self.targetsByMonth) : nil
+                let hasValidData: Bool
+                switch endpoint {
+                case .daily: hasValidData = dailyPointsResult != nil
+                case .monthly: hasValidData = monthlyResult != nil
+                case .target: hasValidData = targetResult != nil
+                }
 
                 let sessionMismatch = self.activeHTOMSSessionID != nil && responseSessionID != self.activeHTOMSSessionID
                 // A surviving login-page URL can coexist with a valid authenticated API response.
@@ -1121,8 +1186,10 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
                     self.needsLogin = true
                     self.dailyLoading = false
                     self.monthlyLoading = false
+                    self.targetLoading = false
                     self.dailyFailed = false
                     self.monthlyFailed = false
+                    self.targetFailed = false
                     self.syncStatus()
                     return
                 }
@@ -1139,20 +1206,15 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
                 }
 
                 let now = Date()
-                let calendar = Calendar.autoupdatingCurrent
+                let calendar = Self.koreanCalendar()
                 let monthStart = calendar.date(from: calendar.dateComponents([.year, .month], from: now)) ?? now
                 self.month = monthStart
+
+                self.clearMismatchedSessions(for: endpoint, responseSessionID: responseSessionID)
 
                 switch endpoint {
                 case .daily:
                     if let allDailyPoints = dailyPointsResult {
-                        if self.monthlyLoaded && self.monthlySessionID != responseSessionID {
-                            self.parsedMonthly = nil
-                            self.monthlySessionID = nil
-                            self.hasFreshMonthlyData = false
-                            self.monthlyFailed = false
-                            self.discardCachedSales()
-                        }
                         let current = Self.dailyPoints(allDailyPoints, month: monthStart, now: now)
                         let today = calendar.startOfDay(for: now)
                         self.weekPoints = Self.rollingDailyPoints(allDailyPoints, endingAt: today, days: 7, calendar: calendar)
@@ -1166,32 +1228,64 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
                     }
                 case .monthly:
                     if let parsedMonthly = monthlyResult {
-                        if self.dailyLoaded && self.dailySessionID != responseSessionID {
-                            self.weekPoints = []
-                            self.monthPoints = []
-                            self.todayAmount = nil
-                            self.dailyMonthTotal = nil
-                            self.dailySessionID = nil
-                            self.hasFreshDailyData = false
-                            self.dailyFailed = false
-                            self.discardCachedSales()
-                        }
                         self.parsedMonthly = parsedMonthly
                         self.monthlySessionID = responseSessionID
                         self.hasFreshMonthlyData = true
                         self.monthlyLoading = false
                         self.monthlyFailed = false
                     }
+                case .target:
+                    if let parsedTargets = targetResult {
+                        self.parsedTargets = parsedTargets
+                        self.targetSessionID = responseSessionID
+                        self.hasFreshTargetData = true
+                        self.targetLoading = false
+                        self.targetFailed = false
+                    }
                 }
                 if self.activeHTOMSSessionID == nil, let responseSessionID {
                     self.activeHTOMSSessionID = responseSessionID
                 }
                 self.reconcileMonthAndYear(now: now, calendar: calendar)
+                self.reconcileTargets(now: now)
                 self.markDisplayedOwnership(dataStore: source.configuration.websiteDataStore)
                 self.saveCachedSalesIfEligible(htomsSessionID: responseSessionID,
                                                dataStore: source.configuration.websiteDataStore)
                 self.syncStatus()
             }
+        }
+    }
+
+    private func clearMismatchedSessions(for endpoint: SalesEndpoint, responseSessionID: String?) {
+        var cleared = false
+        if endpoint != .daily, dailyLoaded, dailySessionID != responseSessionID {
+            weekPoints = []
+            monthPoints = []
+            todayAmount = nil
+            dailyMonthTotal = nil
+            dailySessionID = nil
+            hasFreshDailyData = false
+            dailyFailed = false
+            cleared = true
+        }
+        if endpoint != .monthly, monthlyLoaded, monthlySessionID != responseSessionID {
+            parsedMonthly = nil
+            monthlySessionID = nil
+            hasFreshMonthlyData = false
+            monthlyFailed = false
+            cleared = true
+        }
+        if endpoint != .target, parsedTargets != nil, targetSessionID != responseSessionID {
+            parsedTargets = nil
+            targetSessionID = nil
+            monthTarget = nil
+            yearTarget = nil
+            hasFreshTargetData = false
+            targetFailed = false
+            cleared = true
+        }
+        if cleared {
+            discardCachedSales()
         }
     }
 
@@ -1203,6 +1297,11 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
         case .monthly:
             monthlyLoading = false
             monthlyFailed = true
+        case .target:
+            targetLoading = false
+            targetFailed = true
+            monthTarget = nil
+            yearTarget = nil
         }
         syncStatus()
     }
@@ -1211,14 +1310,12 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
         let monthStart = calendar.date(from: calendar.dateComponents([.year, .month], from: now)) ?? now
         let formatter = DateFormatter()
         formatter.calendar = calendar
-        formatter.timeZone = .autoupdatingCurrent
+        formatter.timeZone = calendar.timeZone
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM"
         let currentMonth = formatter.string(from: now)
 
-        var seoulCalendar = Calendar(identifier: .gregorian)
-        seoulCalendar.timeZone = TimeZone(identifier: "Asia/Seoul") ?? .autoupdatingCurrent
-        let isKoreanDay31 = seoulCalendar.component(.day, from: now) == 31
+        let isKoreanDay31 = calendar.component(.day, from: now) == 31
 
         let monthlyCurrent = parsedMonthly?[currentMonth]
         let resolvedMonthTotal: Double?
@@ -1238,9 +1335,12 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
                                          currentMonthTotal: resolvedMonthTotal)
             yearPoints = yearly
             hasYearData = !yearly.isEmpty
+            yearTotal = Self.calendarYearTotal(parsedMonthly, now: now, calendar: calendar,
+                                               currentMonth: currentMonth, currentMonthTotal: resolvedMonthTotal)
         } else {
             yearPoints = []
             hasYearData = false
+            yearTotal = nil
         }
     }
 
@@ -1258,10 +1358,13 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
         awaitingNavigation = false
         dailyLoading = false
         monthlyLoading = false
+        targetLoading = false
         if pendingFetchDaily { dailyFailed = true }
         if pendingFetchMonthly { monthlyFailed = true }
+        if pendingFetchTarget { targetFailed = true }
         pendingFetchDaily = false
         pendingFetchMonthly = false
+        pendingFetchTarget = false
         if !connected {
             clearDisplayedSales()
         }
@@ -1297,10 +1400,10 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
     }
 
     private static func chartPoints(_ records: [[String: Any]]) -> [LoungeSalesPoint]? {
-        let calendar = Calendar.autoupdatingCurrent
+        let calendar = koreanCalendar()
         let formatter = DateFormatter()
         formatter.calendar = calendar
-        formatter.timeZone = .autoupdatingCurrent
+        formatter.timeZone = calendar.timeZone
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd"
         var byDate: [Date: Double] = [:]
@@ -1317,7 +1420,7 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
     }
 
     private static func dailyPoints(_ points: [LoungeSalesPoint], month: Date, now: Date) -> [LoungeSalesPoint] {
-        let calendar = Calendar.autoupdatingCurrent
+        let calendar = koreanCalendar()
         let byDate = Dictionary(uniqueKeysWithValues: points
             .filter { calendar.isDate($0.date, equalTo: month, toGranularity: .month) }
             .map { ($0.date, $0.amount) })
@@ -1345,10 +1448,10 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
     }
 
     private static func monthlyAmountsByKey(_ records: [[String: Any]]) -> [String: Double]? {
-        let calendar = Calendar.autoupdatingCurrent
+        let calendar = koreanCalendar()
         let formatter = DateFormatter()
         formatter.calendar = calendar
-        formatter.timeZone = .autoupdatingCurrent
+        formatter.timeZone = calendar.timeZone
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM"
         var byMonth: [String: Double] = [:]
@@ -1365,10 +1468,10 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
 
     private static func yearPoints(_ parsedMonthly: [String: Double], monthStart: Date,
                                    yearMonth: String, currentMonthTotal: Double?) -> [LoungeSalesPoint] {
-        let calendar = Calendar.autoupdatingCurrent
+        let calendar = koreanCalendar()
         let formatter = DateFormatter()
         formatter.calendar = calendar
-        formatter.timeZone = .autoupdatingCurrent
+        formatter.timeZone = calendar.timeZone
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM"
         var byMonth = parsedMonthly
@@ -1381,6 +1484,74 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
             let key = formatter.string(from: start)
             return LoungeSalesPoint(date: start, amount: byMonth[key] ?? 0)
         }
+    }
+
+    private static func calendarYearTotal(_ parsedMonthly: [String: Double], now: Date, calendar: Calendar,
+                                          currentMonth: String, currentMonthTotal: Double?) -> Double {
+        let currentYear = calendar.component(.year, from: now)
+        let currentMonthNum = calendar.component(.month, from: now)
+        var sum: Double = 0
+        if currentMonthNum > 1 {
+            for m in 1..<currentMonthNum {
+                let key = String(format: "%04d-%02d", currentYear, m)
+                sum += parsedMonthly[key] ?? 0
+            }
+        }
+        if let currentMonthTotal {
+            sum += currentMonthTotal
+        } else if let monthlyCurrent = parsedMonthly[currentMonth] {
+            sum += monthlyCurrent
+        }
+        return sum
+    }
+
+    nonisolated private static func koreanCalendar() -> Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Seoul") ?? .autoupdatingCurrent
+        return calendar
+    }
+
+    nonisolated private static func koreanCurrentYear(now: Date = Date()) -> Int {
+        koreanCalendar().component(.year, from: now)
+    }
+
+    private static func targetsByMonth(_ records: [[String: Any]]) -> [String: Double]? {
+        let formatter = DateFormatter()
+        formatter.calendar = koreanCalendar()
+        formatter.timeZone = formatter.calendar.timeZone
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM"
+        var byMonth: [String: Double] = [:]
+        for record in records {
+            guard let rawDate = record["date"] as? String else { continue }
+            let key = String(rawDate.prefix(7))
+            guard formatter.date(from: key) != nil,
+                  let target = amount(record["sales_target"]) else { continue }
+            byMonth[key] = target
+        }
+        if !records.isEmpty && byMonth.isEmpty { return nil }
+        return byMonth
+    }
+
+    private func reconcileTargets(now: Date = Date()) {
+        guard let parsedTargets else {
+            monthTarget = nil
+            yearTarget = nil
+            return
+        }
+        let calendar = Self.koreanCalendar()
+        let year = calendar.component(.year, from: now)
+        let month = calendar.component(.month, from: now)
+        let monthKey = String(format: "%04d-%02d", year, month)
+        let yearPrefix = String(format: "%04d-", year)
+
+        let mVal = parsedTargets[monthKey]
+        monthTarget = (mVal ?? 0) > 0 ? mVal : nil
+
+        let ySum = parsedTargets
+            .filter { $0.key.hasPrefix(yearPrefix) }
+            .reduce(0.0) { $0 + $1.value }
+        yearTarget = ySum > 0 ? ySum : nil
     }
 }
 
@@ -1406,81 +1577,88 @@ struct LoungePrivateSalesCard: View {
         }
     }
 
-    private var periodCaption: String {
+    private var periodCaption: String? {
         switch period {
         case .week: "최근 7일 · 날짜별 매출"
         case .month: "최근 30일 · 날짜별 매출"
         case .halfYear: "최근 6개월 · 월별 매출"
-        case .year: "최근 12개월 · 월별 매출"
+        case .year: nil
         }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .trailing, spacing: 3) {
             HStack(spacing: 5) {
                 Image(systemName: "chart.bar.xaxis").accessibilityHidden(true)
                 Text("한통 매출").font(.system(size: 12, weight: .semibold))
+                Text("만원").font(.caption2).monospacedDigit().foregroundColor(palette.mutedColor)
                 Spacer(minLength: 2)
                 if let refDate = store.cachedReferenceDate {
                     Text("\(Self.referenceDateLabel(refDate)) 기준")
                         .font(.system(size: 9))
                         .foregroundColor(palette.mutedColor)
                 }
-                Text("만원").font(.caption2).monospacedDigit().foregroundColor(palette.mutedColor)
             }
             .lineLimit(1)
             .accessibilityElement(children: .combine)
             .accessibilityAddTraits(.isHeader)
 
             if store.canDisplaySales(for: appModel, appearanceToken: appearanceToken) {
-                metric(label: "이번 달", value: store.monthTotal)
-                metric(label: "오늘", value: store.todayAmount)
-                HStack(spacing: 4) {
-                    Text(periodCaption).font(.system(size: 9)).foregroundColor(palette.mutedColor).lineLimit(1)
-                    Spacer(minLength: 2)
-                    if store.loading {
-                        Text("매출 불러오는 중").font(.system(size: 9)).foregroundColor(palette.mutedColor).lineLimit(1)
-                    } else if store.hasPartialFailure {
-                        Button("일부 재시도") { store.retryFailed(appModel: appModel) }
-                            .controlSize(.mini)
+                let labels = Self.periodHeaderLabels()
+                metric(label: labels.day, value: store.todayAmount)
+                metricWithTarget(label: labels.month, value: store.monthTotal, target: store.monthTarget)
+                metricWithTarget(label: labels.year, value: store.yearTotal, target: store.yearTarget)
+                if store.loading || store.hasPartialFailure {
+                    HStack(spacing: 4) {
+                        Spacer(minLength: 2)
+                        if store.loading {
+                            Text("매출 불러오는 중").font(.system(size: 9)).foregroundColor(palette.mutedColor).lineLimit(1)
+                        } else if store.hasPartialFailure {
+                            Button("일부 재시도") { store.retryFailed(appModel: appModel) }
+                                .controlSize(.mini)
+                        }
                     }
                 }
                 Spacer(minLength: 0)
                 if !chartPoints.isEmpty {
                     LoungeMarketGraph(
                         points: chartPoints.map { LoungeMarketGraphPoint(date: $0.date, value: $0.amount / 10_000) },
-                        label: "한통 \(period.title) 매출 그래프 (만원 단위)", color: palette.accentColor)
+                        label: "한통 \(period.title) 매출 그래프 (만원 단위)", color: palette.accentColor,
+                        formatDate: { Self.hoverDateLabel($0, isMonthly: period == .halfYear || period == .year) },
+                        formatValue: { "\($0.formatted(.number.precision(.fractionLength(0)).locale(Locale(identifier: "ko_KR"))))만원" })
                 } else {
                     HStack(spacing: 4) {
-                        Text(emptyChartMessage).font(.system(size: 9)).foregroundColor(palette.mutedColor)
                         Spacer(minLength: 0)
                         if !isCurrentPeriodLoading {
                             Button("재시도") { store.retryFailed(appModel: appModel) }.controlSize(.mini)
                         }
+                        Text(emptyChartMessage).font(.system(size: 9)).foregroundColor(palette.mutedColor)
+                            .multilineTextAlignment(.trailing)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading).frame(height: 40)
+                    .frame(maxWidth: .infinity, alignment: .trailing).frame(height: 40)
                 }
             } else if store.loading {
                 HStack(spacing: 6) {
+                    Spacer(minLength: 2)
                     ProgressView().controlSize(.mini)
                     Text("매출 불러오는 중").font(.system(size: 10)).foregroundColor(palette.mutedColor)
-                    Spacer(minLength: 2)
                 }
             } else {
                 HStack(spacing: 8) {
-                    Text(store.needsLogin ? "한통 로그인 후 매출을 불러옵니다" : (store.failed ? "한통 매출 자료를 읽지 못했습니다" : "로그인한 계정의 매출만 이 Mac에서 표시합니다"))
-                        .font(.system(size: 10)).foregroundColor(palette.mutedColor)
                     Spacer(minLength: 2)
                     Button(store.needsLogin ? "계속 로그인" : "한통 연결") {
                         store.connect(appModel: appModel, presentLogin: true)
                     }
                         .controlSize(.small)
+                    Text(store.needsLogin ? "한통 로그인 후 매출을 불러옵니다" : (store.failed ? "한통 매출 자료를 읽지 못했습니다" : "로그인한 계정의 매출만 이 Mac에서 표시합니다"))
+                        .font(.system(size: 10)).foregroundColor(palette.mutedColor)
+                        .multilineTextAlignment(.trailing)
                 }
             }
         }
         .foregroundColor(palette.textColor)
         .padding(.horizontal, 8).padding(.vertical, 6)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
         .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardColor))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 1))
         .onAppear {
@@ -1505,6 +1683,33 @@ struct LoungePrivateSalesCard: View {
         }
     }
 
+    private func metricWithTarget(label: String, value: Double?, target: Double?) -> some View {
+        let rateText: String? = {
+            guard let value, let target, target > 0 else { return nil }
+            let pct = ((value / target) * 100).rounded()
+            guard pct.isFinite else { return nil }
+            return "\(pct.formatted(.number.precision(.fractionLength(0))))%"
+        }()
+
+        return HStack(alignment: .firstTextBaseline, spacing: 4) {
+            Text(label).font(.system(size: 9)).foregroundColor(palette.mutedColor)
+            if let rateText {
+                Text(rateText)
+                    .font(.system(size: 9, weight: .medium)).monospacedDigit()
+                    .foregroundColor(palette.accentColor)
+            } else {
+                Text("–")
+                    .font(.system(size: 9)).monospacedDigit()
+                    .foregroundColor(palette.mutedColor)
+            }
+            Spacer(minLength: 2)
+            Text(value.map { Self.manwon($0).formatted(.number.precision(.fractionLength(0))) } ?? "—")
+                .font(.system(size: 13, weight: .semibold)).monospacedDigit()
+                .lineLimit(1).minimumScaleFactor(0.75)
+                .accessibilityLabel("\(label) 매출 \(value.map { String(Int(Self.manwon($0))) } ?? "자료 없음")\(value == nil ? "" : "만원")\(rateText.map { ", 달성률 \($0)" } ?? ", 목표 없음")")
+        }
+    }
+
     /// 화면 표시 전용: 원 단위 값을 만원 단위(500만원 = 500)로 환산한다. 저장·계산 값은 원 그대로 둔다.
     private static func manwon(_ won: Double) -> Double { (won / 10_000).rounded() }
 
@@ -1519,6 +1724,42 @@ struct LoungePrivateSalesCard: View {
 
     private static func referenceDateLabel(_ date: Date) -> String {
         referenceDateFormatter.string(from: date)
+    }
+
+    private static let seoulCalendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Seoul") ?? .autoupdatingCurrent
+        return calendar
+    }()
+
+    private static func periodHeaderLabels(now: Date = Date()) -> (day: String, month: String, year: String) {
+        let components = seoulCalendar.dateComponents([.year, .month, .day], from: now)
+        let day = components.day ?? 1
+        let month = components.month ?? 1
+        let year = (components.year ?? 2000) % 100
+        return ("\(day)일", "\(month)월", String(format: "%02d년", year))
+    }
+
+    private static let hoverDayFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = TimeZone(identifier: "Asia/Seoul") ?? .autoupdatingCurrent
+        formatter.locale = Locale(identifier: "ko_KR")
+        formatter.dateFormat = "yyyy.M.d"
+        return formatter
+    }()
+
+    private static let hoverMonthFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = TimeZone(identifier: "Asia/Seoul") ?? .autoupdatingCurrent
+        formatter.locale = Locale(identifier: "ko_KR")
+        formatter.dateFormat = "yyyy.M"
+        return formatter
+    }()
+
+    private static func hoverDateLabel(_ date: Date, isMonthly: Bool) -> String {
+        (isMonthly ? hoverMonthFormatter : hoverDayFormatter).string(from: date)
     }
 
     private var isCurrentPeriodLoading: Bool {

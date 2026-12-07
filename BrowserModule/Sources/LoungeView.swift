@@ -977,45 +977,49 @@ private struct LoungeCommunityColumn: View {
     private var promoCategory: some View {
         let items = LoungePromoAssets.items
         let links = items.map(\.link)
-        return DisclosureGroup(isExpanded: $isPromoCategoryExpanded) {
+        let visibleItems = isPromoCategoryExpanded ? items : Array(items.prefix(3))
+        return VStack(alignment: .leading, spacing: 8) {
+            DisclosureGroup(isExpanded: $isPromoCategoryExpanded) {
+                EmptyView()
+            } label: {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    // 고정 분류도 일반 모음의 15pt 손잡이 자리 뒤에서 제목을 시작한다.
+                    Color.clear.frame(width: 15, height: 18).accessibilityHidden(true)
+                    Button { isPromoCategoryExpanded.toggle() } label: {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Text("한통도시락")
+                                .font(LoungeType.serif(13.5).weight(.bold))
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text("\(items.count)곳")
+                                .font(.caption2.bold())
+                                .foregroundColor(palette.mutedColor)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(palette.surfaceColor))
+                                .fixedSize()
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("한통도시락, 사이트 \(items.count)곳")
+                    .accessibilityValue(isPromoCategoryExpanded ? "펼침" : "접힘")
+
+                    Button("한 번에 열기") { openLinks(links) }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                        .fixedSize()
+                        .help("이 모음을 올린 순서대로 새 탭에 열고 첫 글을 보입니다")
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
             LazyVGrid(columns: Self.sharedCollectionColumns, alignment: .leading, spacing: 10) {
-                ForEach(items) { item in
+                ForEach(visibleItems) { item in
                     siteCard(item.link, subtitle: item.subtitle, icon: LoungePromoAssets.image(for: item))
                 }
             }
-            .padding(.top, 8)
-        } label: {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                // 고정 분류도 일반 모음의 15pt 손잡이 자리 뒤에서 제목을 시작한다.
-                Color.clear.frame(width: 15, height: 18).accessibilityHidden(true)
-                Button { isPromoCategoryExpanded.toggle() } label: {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text("한통도시락")
-                            .font(LoungeType.serif(13.5).weight(.bold))
-                            .multilineTextAlignment(.leading)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Text("\(items.count)곳")
-                            .font(.caption2.bold())
-                            .foregroundColor(palette.mutedColor)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1)
-                            .background(Capsule().fill(palette.surfaceColor))
-                            .fixedSize()
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("한통도시락, 사이트 \(items.count)곳")
-                .accessibilityValue(isPromoCategoryExpanded ? "펼침" : "접힘")
-
-                Button("한 번에 열기") { openLinks(links) }
-                    .buttonStyle(.link)
-                    .font(.caption)
-                    .fixedSize()
-                    .help("이 모음을 올린 순서대로 새 탭에 열고 첫 글을 보입니다")
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.bottom, 4)
     }
@@ -1387,27 +1391,11 @@ private enum LoungePromoAssets {
             ext: "jpg"
         ),
         LoungePromoCardItem(
-            id: "nasfinder",
-            title: "나스파인더",
-            subtitle: "NAS 파일 관리 기능 보기",
-            url: "https://hanstree.com/apps/nasfinder",
-            resource: "nasfinder",
-            ext: "png"
-        ),
-        LoungePromoCardItem(
-            id: "armsone-github",
-            title: "GitHub · armsone",
-            subtitle: "공개 프로젝트 둘러보기",
-            url: "https://github.com/armsone",
-            resource: "armsone",
-            ext: "png"
-        ),
-        LoungePromoCardItem(
-            id: "hantong-ttukbaegi",
-            title: "한통뚝배기",
-            subtitle: "20세트 · 1박스",
-            url: "https://smartstore.naver.com/hantongbox/products/4934557164",
-            resource: "ttukbaegi",
+            id: "hantong-instagram",
+            title: "한통도시락 인스타그램",
+            subtitle: "@hantongbox",
+            url: "https://www.instagram.com/hantongbox/",
+            resource: "instagram",
             ext: "png"
         ),
         LoungePromoCardItem(
@@ -1419,11 +1407,27 @@ private enum LoungePromoAssets {
             ext: "png"
         ),
         LoungePromoCardItem(
-            id: "hantong-instagram",
-            title: "한통도시락 인스타그램",
-            subtitle: "@hantongbox",
-            url: "https://www.instagram.com/hantongbox/",
-            resource: "instagram",
+            id: "hantong-ttukbaegi",
+            title: "한통뚝배기",
+            subtitle: "20세트 · 1박스",
+            url: "https://smartstore.naver.com/hantongbox/products/4934557164",
+            resource: "ttukbaegi",
+            ext: "png"
+        ),
+        LoungePromoCardItem(
+            id: "armsone-github",
+            title: "GitHub · armsone",
+            subtitle: "앱 만드는 비법, 여기 다 풀었어요",
+            url: "https://github.com/armsone",
+            resource: "armsone",
+            ext: "png"
+        ),
+        LoungePromoCardItem(
+            id: "hanstree",
+            title: "한스트리",
+            subtitle: "갓 지은 앱, 하나 맛보세요",
+            url: "https://hanstree.com/",
+            resource: "hanstree",
             ext: "png"
         )
     ]
@@ -1440,7 +1444,7 @@ private enum LoungePromoAssets {
     }()
 
     static func image(for item: LoungePromoCardItem) -> NSImage? {
-        cachedImages[item.id]
+        cachedImages[item.id] ?? (item.id == "hanstree" ? NSImage(systemSymbolName: "globe", accessibilityDescription: nil) : nil)
     }
 }
 

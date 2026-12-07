@@ -14,6 +14,20 @@ struct LoungeMarketGraph: View {
     let points: [LoungeMarketGraphPoint]
     let label: String
     let color: Color
+    var formatDate: (Date) -> String = { LoungeFXDates.label($0) }
+    var formatValue: (Double) -> String = {
+        $0.formatted(.number.precision(.fractionLength(2)).locale(Locale(identifier: "ko_KR")))
+    }
+
+    @State private var hoveredDate: Date?
+    @Environment(\.bkPalette) private var palette
+
+    private var hoveredPoint: LoungeMarketGraphPoint? {
+        guard let hoveredDate else { return nil }
+        return points.min {
+            abs($0.date.timeIntervalSince(hoveredDate)) < abs($1.date.timeIntervalSince(hoveredDate))
+        }
+    }
 
     var body: some View {
         if let first = points.first, let last = points.last {
@@ -23,29 +37,103 @@ struct LoungeMarketGraph: View {
             let inset = max(max((high - low) * 0.12, abs(high) * 0.001), 0.01)
             let xStart = points.count > 1 ? first.date : first.date.addingTimeInterval(-86_400)
             let xEnd = points.count > 1 ? last.date : last.date.addingTimeInterval(86_400)
-            Chart(points) { point in
-                if points.count > 1 {
-                    AreaMark(x: .value("날짜", point.date), y: .value("값", point.value),
-                             series: .value("구간", point.segment))
-                        .foregroundStyle(color.opacity(0.12))
-                    LineMark(x: .value("날짜", point.date), y: .value("값", point.value),
-                             series: .value("구간", point.segment))
+            let segmentCounts = Dictionary(grouping: points, by: \.segment).mapValues(\.count)
+            let tickHalfSpan = max(xEnd.timeIntervalSince(xStart) * 0.025, 1_800)
+            let active = hoveredPoint
+            Chart {
+                ForEach(points) { point in
+                    if points.count > 1 {
+                        AreaMark(x: .value("날짜", point.date), y: .value("값", point.value),
+                                 series: .value("구간", point.segment))
+                            .foregroundStyle(color.opacity(0.12))
+                        LineMark(x: .value("날짜", point.date), y: .value("값", point.value),
+                                 series: .value("구간", point.segment))
+                            .foregroundStyle(color)
+                            .lineStyle(StrokeStyle(lineWidth: 1.5))
+                    }
+                    if points.count == 1 || segmentCounts[point.segment, default: 0] == 1 {
+                        RuleMark(
+                            xStart: .value("시작", point.date.addingTimeInterval(-tickHalfSpan)),
+                            xEnd: .value("끝", point.date.addingTimeInterval(tickHalfSpan)),
+                            y: .value("값", point.value)
+                        )
                         .foregroundStyle(color)
-                        .lineStyle(StrokeStyle(lineWidth: 1.5))
-                } else {
-                    PointMark(x: .value("날짜", point.date), y: .value("값", point.value))
-                        .foregroundStyle(color)
-                        .symbolSize(18)
+                        .lineStyle(StrokeStyle(lineWidth: 1.5, lineCap: .round))
+                    }
+                }
+                if let active {
+                    RuleMark(x: .value("선택", active.date))
+                        .foregroundStyle(color.opacity(0.45))
+                        .lineStyle(StrokeStyle(lineWidth: 1, dash: [2, 2]))
                 }
             }
             .chartXScale(domain: xStart...xEnd)
             .chartYScale(domain: (low - inset)...(high + inset))
             .chartXAxis(.hidden).chartYAxis(.hidden)
+            .chartOverlay { proxy in
+                GeometryReader { geo in
+                    let plotRect = proxy.plotFrame.map { geo[$0] } ?? geo.frame(in: .local)
+                    ZStack(alignment: badgeAlignment(for: active, in: xStart...xEnd)) {
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .onContinuousHover { phase in
+                                switch phase {
+                                case .active(let location):
+                                    if points.count == 1 {
+                                        hoveredDate = first.date
+                                        return
+                                    }
+                                    let clampedX = min(max(location.x - plotRect.origin.x, 0), max(plotRect.width, 1))
+                                    if let date: Date = proxy.value(atX: clampedX),
+                                       let nearest = points.min(by: {
+                                           abs($0.date.timeIntervalSince(date)) < abs($1.date.timeIntervalSince(date))
+                                       }) {
+                                        hoveredDate = nearest.date
+                                    }
+                                case .ended:
+                                    hoveredDate = nil
+                                }
+                            }
+                        if let active {
+                            ViewThatFits(in: .horizontal) {
+                                Text("\(formatDate(active.date)) · \(formatValue(active.value))")
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                VStack(alignment: .leading, spacing: 0) {
+                                    Text(formatDate(active.date))
+                                        .lineLimit(1)
+                                    Text(formatValue(active.value))
+                                        .lineLimit(1)
+                                }
+                                .minimumScaleFactor(0.85)
+                            }
+                            .font(.system(size: 9, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundColor(palette.textColor)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(RoundedRectangle(cornerRadius: 4).fill(palette.cardColor.opacity(0.92)))
+                            .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(palette.borderColor, lineWidth: 0.5))
+                            .padding(2)
+                            .allowsHitTesting(false)
+                        }
+                    }
+                }
+            }
             .frame(height: 40).clipped()
+            .onChange(of: points.map(\.date)) { _, _ in hoveredDate = nil }
             .accessibilityLabel(label)
         } else {
             Color.clear.frame(height: 40).accessibilityLabel(label)
         }
+    }
+
+    private func badgeAlignment(for active: LoungeMarketGraphPoint?, in range: ClosedRange<Date>) -> Alignment {
+        guard let active else { return .topLeading }
+        let span = range.upperBound.timeIntervalSince(range.lowerBound)
+        guard span > 0 else { return .topLeading }
+        let ratio = active.date.timeIntervalSince(range.lowerBound) / span
+        return ratio > 0.5 ? .topLeading : .topTrailing
     }
 }
 
@@ -199,6 +287,8 @@ private enum LoungeIndexDates {
     }
 
     static let wire = formatter("yyyyMMddHHmmss")
+    static let dayWire = formatter("yyyyMMdd")
+    static let queryParam = formatter("yyyyMMddHHmm")
     static let stamp = formatter("yyyy.M.d HH:mm")
     static let day = formatter("M/d")
     static let time = formatter("HH:mm")
@@ -212,9 +302,9 @@ private enum LoungeIndexClient {
         let localTradedAt: String
     }
 
-    private struct Minute: Decodable {
-        let localDateTime: String
-        let currentPrice: Double
+    private struct DayCandle: Decodable {
+        let localDate: String
+        let closePrice: Double
     }
 
     private static let session: URLSession = {
@@ -258,19 +348,17 @@ private enum LoungeIndexClient {
         return LoungeIndexQuote(value: value, changePercent: change, tradedAt: tradedAt)
     }
 
-    /// 응답에서 가장 최근 거래일의 분 단위 값만 시각순으로 돌려준다.
-    static func intraday(code: String) async throws -> [LoungeMarketGraphPoint] {
-        let payload = try await data("https://api.stock.naver.com/chart/domestic/index/\(code)/minute?periodType=day")
-        let rows = try JSONDecoder().decode([Minute].self, from: payload)
-        let valid = rows.filter {
-            $0.localDateTime.count == 14 && $0.currentPrice.isFinite && $0.currentPrice > 0
-        }
-        guard let day = valid.map({ $0.localDateTime.prefix(8) }).max() else {
-            throw URLError(.cannotParseResponse)
-        }
+    /// 최근 약 1년간의 일봉 종가를 날짜순으로 돌려준다.
+    static func daily(code: String, now: Date = Date()) async throws -> [LoungeMarketGraphPoint] {
+        let start = LoungeIndexDates.queryParam.string(from: now.addingTimeInterval(-380 * 86_400))
+        let end = LoungeIndexDates.queryParam.string(from: now.addingTimeInterval(86_400))
+        let payload = try await data("https://api.stock.naver.com/chart/domestic/index/\(code)/day?startDateTime=\(start)&endDateTime=\(end)")
+        let rows = try JSONDecoder().decode([DayCandle].self, from: payload)
         var byDate: [Date: Double] = [:]
-        for row in valid where row.localDateTime.prefix(8) == day {
-            if let date = LoungeIndexDates.wire.date(from: row.localDateTime) { byDate[date] = row.currentPrice }
+        for row in rows where row.localDate.count == 8 && row.closePrice.isFinite && row.closePrice > 0 {
+            if let date = LoungeIndexDates.dayWire.date(from: row.localDate) {
+                byDate[date] = row.closePrice
+            }
         }
         guard !byDate.isEmpty else { throw URLError(.cannotParseResponse) }
         return byDate.sorted { $0.key < $1.key }.map { LoungeMarketGraphPoint(date: $0.key, value: $0.value) }
@@ -393,46 +481,56 @@ struct LoungeMarketBenchmarkCard: View {
     var period: LoungeFXPeriod = .month
     @Environment(\.bkPalette) private var palette
     @ObservedObject private var fx = LoungeFXStore.shared
-    @ObservedObject private var indices = LoungeMarketIndexStore.shared
     @State private var quote: LoungeMarketQuote?
     @State private var goldPoints: [LoungeGoldPoint] = []
     @State private var failed = false
     @State private var historyFetchedAt: Date?
     @State private var historyFailed = false
     @State private var indexQuote: LoungeIndexQuote?
-    @State private var intraday: [LoungeMarketGraphPoint] = []
+    @State private var dailyPoints: [LoungeMarketGraphPoint] = []
     @State private var quoteFailed = false
-    @State private var intradayFailed = false
+    @State private var dailyFailed = false
+    @State private var dailyFetchedAt: Date?
     @State private var indexLoading = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 5) {
+        VStack(alignment: .trailing, spacing: 3) {
+            HStack(spacing: 4) {
                 Image(systemName: kind == .gold ? "scalemass" : "chart.line.uptrend.xyaxis").accessibilityHidden(true)
-                Text(title).font(.system(size: 12, weight: .semibold))
+                Text(title).font(.system(size: 12, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.85)
                 Spacer(minLength: 2)
-                Text(kind == .gold ? "24K · 원/돈" : "지수").font(.caption2).foregroundColor(palette.mutedColor)
+                if kind == .gold {
+                    Link("XAUS", destination: URL(string: "https://xaus.com/api/")!)
+                        .font(.system(size: 9)).foregroundColor(palette.mutedColor).lineLimit(1)
+                        .accessibilityLabel("XAUS 금 시세 출처")
+                } else {
+                    Link("네이버 증권", destination: URL(string: "https://m.stock.naver.com/domestic/index/\(indexCode)/total")!)
+                        .font(.system(size: 9)).foregroundColor(palette.mutedColor).lineLimit(1)
+                        .accessibilityLabel("네이버 증권에서 \(title) 보기")
+                }
             }
-            .accessibilityElement(children: .combine)
+            .accessibilityElement(children: .contain)
             .accessibilityAddTraits(.isHeader)
             if kind == .gold {
                 if let quote {
-                    Text("\(quote.value.formatted(.number.precision(.fractionLength(0)).locale(Locale(identifier: "ko_KR"))))원")
-                        .font(.system(size: 18, weight: .semibold)).monospacedDigit()
-                    Text("\(quote.asOf.formatted(date: .numeric, time: .shortened)) · 24K 현물 · \(quote.delayedMinutes)분 지연")
+                    HStack(alignment: .firstTextBaseline, spacing: 2) {
+                        Text(quote.value.formatted(.number.precision(.fractionLength(0)).locale(Locale(identifier: "ko_KR"))))
+                            .font(.system(size: 18, weight: .semibold)).monospacedDigit()
+                        Text("원/돈").font(.system(size: 11)).foregroundColor(palette.text2Color)
+                    }
+                    .lineLimit(1).minimumScaleFactor(0.65)
+                    Text(LoungeIndexDates.stamp.string(from: quote.asOf))
                         .font(.caption2).foregroundColor(palette.mutedColor)
-                        .help("국제 금 현물 환산 참고값입니다. 매장 판매가에는 세금과 매장별 수수료가 더해질 수 있습니다.")
+                        .lineLimit(1).minimumScaleFactor(0.8)
+                        .multilineTextAlignment(.trailing)
+                        .help("국제 금 현물 24K 환산 참고값입니다. 매장 판매가에는 세금과 매장별 수수료가 더해질 수 있습니다.")
                 } else {
                     Text(failed ? "시세를 불러올 수 없습니다" : "시세 불러오는 중…").font(.caption)
+                        .multilineTextAlignment(.trailing)
                 }
                 if failed {
-                    Button("다시 시도") { Task { await refreshGold() } }.controlSize(.small)
+                    Button("다시 시도") { Task { await refreshGold() } }.controlSize(.mini)
                 }
-                HStack(spacing: 3) {
-                    Spacer(minLength: 0)
-                    Link("XAUS", destination: URL(string: "https://xaus.com/api/")!)
-                }
-                .font(.system(size: 9)).foregroundColor(palette.mutedColor).lineLimit(1)
                 Spacer(minLength: 0)
                 goldChart
             } else {
@@ -441,13 +539,12 @@ struct LoungeMarketBenchmarkCard: View {
         }
         .foregroundColor(palette.textColor)
         .padding(.horizontal, 8).padding(.vertical, 6)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
         .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardColor))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 1))
         .task {
             if kind != .gold {
                 while !Task.isCancelled {
-                    if kind == .kosdaq { indices.refresh() }
                     await refreshIndex()
                     try? await Task.sleep(nanoseconds: 60_000_000_000)
                 }
@@ -478,85 +575,83 @@ struct LoungeMarketBenchmarkCard: View {
         if let current = indexQuote {
             let change = current.changePercent
             let percent = abs(change).formatted(.number.precision(.fractionLength(2)))
-            HStack(alignment: .firstTextBaseline, spacing: 4) {
-                Text(current.value.formatted(.number.precision(.fractionLength(2)).locale(Locale(identifier: "ko_KR"))))
-                    .font(.system(size: 18, weight: .semibold)).monospacedDigit()
-                Text("\(change > 0 ? "▲" : change < 0 ? "▼" : "―")\(percent)%")
-                    .font(.system(size: 11, weight: .semibold)).monospacedDigit()
-                    .foregroundColor(change > 0 ? palette.dangerColor
-                        : change < 0 ? Palette.color(palette.isDark ? 0x8ab4ff : 0x2f5f9e) : palette.mutedColor)
-                    .accessibilityLabel("전일 대비 \(percent)퍼센트 \(change > 0 ? "상승" : change < 0 ? "하락" : "변동 없음")")
+            let priceText = Text(current.value.formatted(.number.precision(.fractionLength(2)).locale(Locale(identifier: "ko_KR"))))
+                .font(.system(size: 18, weight: .semibold)).monospacedDigit()
+                .lineLimit(1).minimumScaleFactor(0.65)
+            let changeText = Text("\(change > 0 ? "▲" : change < 0 ? "▼" : "―")\(percent)%")
+                .font(.system(size: 11, weight: .semibold)).monospacedDigit()
+                .foregroundColor(change > 0 ? palette.dangerColor
+                    : change < 0 ? Palette.color(palette.isDark ? 0x8ab4ff : 0x2f5f9e) : palette.mutedColor)
+                .lineLimit(1)
+                .accessibilityLabel("전일 대비 \(percent)퍼센트 \(change > 0 ? "상승" : change < 0 ? "하락" : "변동 없음")")
+            VStack(alignment: .trailing, spacing: 1) {
+                priceText
+                changeText
             }
-            .lineLimit(1).minimumScaleFactor(0.7)
-            indexNote("\(LoungeIndexDates.stamp.string(from: current.tradedAt)) 기준\(quoteFailed ? " · 갱신 지연" : "")")
+            indexNote("\(LoungeIndexDates.stamp.string(from: current.tradedAt))\(quoteFailed ? " · 지연" : "")")
         } else {
             indexNote(quoteFailed ? "지수를 불러오지 못했습니다" : "지수를 불러오는 중…")
         }
-        if kind == .kosdaq { periodReturn }
-        if let first = intraday.first, let last = intraday.last {
-            indexNote("\(LoungeIndexDates.day.string(from: first.date)) 분봉 \(LoungeIndexDates.time.string(from: first.date))–\(LoungeIndexDates.time.string(from: last.date))\(intradayFailed ? " · 갱신 지연" : "")")
+        let end = dailyPoints.last?.date ?? Date()
+        let visibleDaily = dailyPoints.filter { $0.date >= period.start(endingAt: end) }
+        if quoteFailed || dailyFailed {
+            Button("다시 시도") { dailyFetchedAt = nil; Task { await refreshIndex() } }
+                .controlSize(.mini).disabled(indexLoading)
         }
-        HStack(spacing: 4) {
-            if quoteFailed || intradayFailed {
-                Button("다시 시도") { Task { await refreshIndex() } }
-                    .controlSize(.mini).disabled(indexLoading)
-            }
-            Spacer(minLength: 0)
-            Link("네이버 증권", destination: URL(string: "https://m.stock.naver.com/domestic/index/\(indexCode)/total")!)
-        }
-        .font(.system(size: 9)).foregroundColor(palette.mutedColor).lineLimit(1)
         Spacer(minLength: 0)
-        if let first = intraday.first {
+        if visibleDaily.count > 1 {
             LoungeMarketGraph(
-                points: intraday,
-                label: "\(title) \(LoungeIndexDates.day.string(from: first.date)) 하루 중 지수 그래프",
-                color: palette.accentColor)
+                points: visibleDaily,
+                label: "\(title) \(period.title) 일봉 그래프",
+                color: palette.accentColor,
+                formatDate: { LoungeIndexDates.day.string(from: $0) },
+                formatValue: { "\($0.formatted(.number.precision(.fractionLength(2)).locale(Locale(identifier: "ko_KR"))))p" })
         } else {
-            indexNote(intradayFailed ? "분봉 그래프를 불러오지 못했습니다" : "분봉 그래프를 불러오는 중…")
+            indexNote(dailyFailed ? "\(period.title) 일봉 그래프를 불러오지 못했습니다" : "\(period.title) 일봉 그래프를 불러오는 중…")
+                .frame(maxWidth: .infinity, alignment: .trailing)
                 .frame(height: 40)
-        }
-    }
-
-    /// 선택한 기간의 코스닥 등락률. 현재값과 출처·기준일이 달라 따로 적는다.
-    @ViewBuilder private var periodReturn: some View {
-        let end = indices.kosdaq.last?.date ?? Date()
-        let visible = indices.kosdaq.filter { $0.date >= period.start(endingAt: end) }
-        if let first = visible.first, let last = visible.last, visible.count >= 2, first.normalized > 0 {
-            let change = (last.normalized / first.normalized - 1) * 100
-            indexNote("\(period.title) \(change >= 0 ? "+" : "")\(change.formatted(.number.precision(.fractionLength(2))))% · \(LoungeFXDates.short(indices.asOf ?? last.date))까지")
-            Link("K-Export Stars · CC BY 4.0", destination: URL(string: "https://kexportstars.com/tools/")!)
-                .font(.system(size: 9)).foregroundColor(palette.mutedColor).lineLimit(1)
-        } else {
-            indexNote(indices.failed ? "\(period.title) 등락률을 불러오지 못했습니다" : "\(period.title) 등락률 불러오는 중…")
         }
     }
 
     private func indexNote(_ text: String) -> some View {
         Text(text).font(.system(size: 9)).foregroundColor(palette.mutedColor)
             .lineLimit(1).minimumScaleFactor(0.8)
+            .multilineTextAlignment(.trailing)
     }
 
-    /// 현재값과 분봉은 따로 받아, 한쪽이 실패해도 다른 쪽과 이전 값은 남긴다.
+    /// 현재값과 일봉은 따로 받아, 한쪽이 실패해도 다른 쪽과 이전 값은 남긴다.
     @MainActor private func refreshIndex() async {
         guard kind != .gold, !indexLoading else { return }
         indexLoading = true
         defer { indexLoading = false }
         let code = indexCode
+        let needsDaily = dailyPoints.isEmpty || Date().timeIntervalSince(dailyFetchedAt ?? .distantPast) > 6 * 3600
         async let latest = LoungeIndexClient.quote(code: code)
-        async let points = LoungeIndexClient.intraday(code: code)
-        do {
-            let received = try await latest
-            indexQuote = received
-            quoteFailed = false
-        } catch {
-            if !Task.isCancelled { quoteFailed = true }
-        }
-        do {
-            let received = try await points
-            intraday = received
-            intradayFailed = false
-        } catch {
-            if !Task.isCancelled { intradayFailed = true }
+        if needsDaily {
+            async let points = LoungeIndexClient.daily(code: code)
+            do {
+                let received = try await latest
+                indexQuote = received
+                quoteFailed = false
+            } catch {
+                if !Task.isCancelled { quoteFailed = true }
+            }
+            do {
+                let received = try await points
+                dailyPoints = received
+                dailyFetchedAt = Date()
+                dailyFailed = false
+            } catch {
+                if !Task.isCancelled { dailyFailed = true }
+            }
+        } else {
+            do {
+                let received = try await latest
+                indexQuote = received
+                quoteFailed = false
+            } catch {
+                if !Task.isCancelled { quoteFailed = true }
+            }
         }
     }
 
@@ -577,13 +672,18 @@ struct LoungeMarketBenchmarkCard: View {
         if visible.count > 1 {
             LoungeMarketGraph(
                 points: visible.map { LoungeMarketGraphPoint(date: $0.date, value: $0.krwPerDon) },
-                label: "금 1돈 원화 현물환산 \(period.title) 그래프", color: palette.accentColor)
+                label: "금 1돈 원화 현물환산 \(period.title) 그래프",
+                color: palette.accentColor,
+                formatDate: { LoungeFXDates.label($0) },
+                formatValue: { "\($0.formatted(.number.precision(.fractionLength(0)).locale(Locale(identifier: "ko_KR"))))원" })
         } else {
             HStack(spacing: 4) {
+                Spacer(minLength: 0)
+                if historyFailed { Button("재시도") { historyFetchedAt = nil; Task { await refreshGoldHistory() } }.controlSize(.mini) }
                 Text(historyFailed ? "금 그래프를 불러오지 못했습니다" : (goldPoints.isEmpty ? "\(period.title) 그래프를 불러오는 중…" : "\(period.title) 그래프 자료 부족"))
                     .font(.system(size: 9)).foregroundColor(palette.mutedColor)
-                if historyFailed { Button("재시도") { historyFetchedAt = nil; Task { await refreshGoldHistory() } }.controlSize(.mini) }
-            }.frame(height: 40)
+                    .multilineTextAlignment(.trailing)
+            }.frame(maxWidth: .infinity, alignment: .trailing).frame(height: 40)
         }
     }
 
@@ -597,6 +697,302 @@ struct LoungeMarketBenchmarkCard: View {
             historyFailed = false
         } catch {
             if !Task.isCancelled { historyFailed = true }
+        }
+    }
+}
+
+// MARK: - 가상자산 (업비트)
+
+enum LoungeCryptoCoin: String, CaseIterable, Identifiable, Codable {
+    case btc, eth
+
+    var id: String { rawValue }
+    var market: String {
+        switch self {
+        case .btc: "KRW-BTC"
+        case .eth: "KRW-ETH"
+        }
+    }
+    var title: String {
+        switch self {
+        case .btc: "비트코인"
+        case .eth: "이더리움"
+        }
+    }
+    var unit: String {
+        switch self {
+        case .btc: "BTC · KRW"
+        case .eth: "ETH · KRW"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .btc: "bitcoinsign.circle"
+        case .eth: "e.circle"
+        }
+    }
+    var upbitURL: URL {
+        URL(string: "https://upbit.com/exchange?code=CRIX.UPBIT.\(market)")!
+    }
+}
+
+struct LoungeCryptoQuote: Codable, Sendable {
+    let price: Double
+    let changeRate: Double
+    let tradedAt: Date
+}
+
+struct LoungeCryptoPoint: Codable, Identifiable, Sendable {
+    let date: Date
+    let price: Double
+    var id: Date { date }
+}
+
+private enum LoungeCryptoClient {
+    private struct TickerRow: Decodable {
+        let market: String
+        let trade_price: Double
+        let signed_change_rate: Double
+        let trade_timestamp: Int64
+    }
+
+    private struct CandleRow: Decodable {
+        let candle_date_time_utc: String
+        let trade_price: Double
+    }
+
+    private static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = 12
+        config.timeoutIntervalForResource = 30
+        config.httpAdditionalHeaders = ["User-Agent": "market-client", "Accept": "application/json"]
+        return URLSession(configuration: config)
+    }()
+
+    private static func fetch(_ address: String) async throws -> Data {
+        guard let url = URL(string: address) else { throw URLError(.badURL) }
+        let (data, response) = try await session.data(from: url)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+              http.url == url, data.count <= 512 * 1024 else { throw URLError(.badServerResponse) }
+        return data
+    }
+
+    static func tickers() async throws -> [LoungeCryptoCoin: LoungeCryptoQuote] {
+        let data = try await fetch("https://api.upbit.com/v1/ticker?markets=KRW-BTC,KRW-ETH")
+        let rows = try JSONDecoder().decode([TickerRow].self, from: data)
+        var result: [LoungeCryptoCoin: LoungeCryptoQuote] = [:]
+        for row in rows {
+            guard let coin = LoungeCryptoCoin.allCases.first(where: { $0.market == row.market }),
+                  row.trade_price.isFinite, row.trade_price > 0, row.signed_change_rate.isFinite else { continue }
+            result[coin] = LoungeCryptoQuote(
+                price: row.trade_price,
+                changeRate: row.signed_change_rate,
+                tradedAt: Date(timeIntervalSince1970: Double(row.trade_timestamp) / 1000)
+            )
+        }
+        guard !result.isEmpty else { throw URLError(.cannotParseResponse) }
+        return result
+    }
+
+    /// 업비트 일봉은 1회 최대 200개이므로 2페이지를 받아 약 1년치를 합친다.
+    static func candles(market: String) async throws -> [LoungeCryptoPoint] {
+        let firstData = try await fetch("https://api.upbit.com/v1/candles/days?market=\(market)&count=200")
+        let firstRows = try JSONDecoder().decode([CandleRow].self, from: firstData)
+        var allRows = firstRows
+        if let oldest = firstRows.last?.candle_date_time_utc, !oldest.isEmpty {
+            let toParam = oldest.hasSuffix("Z") ? oldest : "\(oldest)Z"
+            if let encoded = toParam.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+               let secondData = try? await fetch("https://api.upbit.com/v1/candles/days?market=\(market)&count=200&to=\(encoded)"),
+               let secondRows = try? JSONDecoder().decode([CandleRow].self, from: secondData) {
+                allRows.append(contentsOf: secondRows)
+            }
+        }
+        var byDate: [Date: Double] = [:]
+        for row in allRows where row.trade_price.isFinite && row.trade_price > 0 {
+            if let date = LoungeFXDates.wire.date(from: String(row.candle_date_time_utc.prefix(10))) {
+                byDate[date] = row.trade_price
+            }
+        }
+        guard !byDate.isEmpty else { throw URLError(.cannotParseResponse) }
+        return byDate.sorted { $0.key < $1.key }.map { LoungeCryptoPoint(date: $0.key, price: $0.value) }
+    }
+}
+
+@MainActor
+final class LoungeCryptoStore: ObservableObject {
+    static let shared = LoungeCryptoStore()
+
+    private struct Snapshot: Codable {
+        let quotes: [String: LoungeCryptoQuote]
+        let candles: [String: [LoungeCryptoPoint]]
+        let quoteFetchedAt: Date?
+        let candleFetchedAt: Date?
+    }
+
+    private static let cacheKey = "lounge.market.crypto.v1"
+    @Published private(set) var quotes: [LoungeCryptoCoin: LoungeCryptoQuote] = [:]
+    @Published private(set) var candles: [LoungeCryptoCoin: [LoungeCryptoPoint]] = [:]
+    @Published private(set) var quoteFailed = false
+    @Published private(set) var candleFailed = false
+    @Published private(set) var isLoading = false
+    private var quoteFetchedAt: Date?
+    private var candleFetchedAt: Date?
+    private var attemptedAt: Date?
+
+    private init() {
+        if let data = HTDBrowserDefaults.standard.data(forKey: Self.cacheKey),
+           let saved = try? JSONDecoder().decode(Snapshot.self, from: data) {
+            for coin in LoungeCryptoCoin.allCases {
+                if let q = saved.quotes[coin.rawValue] { quotes[coin] = q }
+                if let c = saved.candles[coin.rawValue] { candles[coin] = c }
+            }
+            quoteFetchedAt = saved.quoteFetchedAt
+            candleFetchedAt = saved.candleFetchedAt
+        }
+    }
+
+    func refresh(force: Bool = false) {
+        let now = Date()
+        guard !isLoading else { return }
+        if force, let attemptedAt, now.timeIntervalSince(attemptedAt) < 15 { return }
+        let needsQuote = force || quotes.count < LoungeCryptoCoin.allCases.count
+            || now.timeIntervalSince(quoteFetchedAt ?? .distantPast) >= 60
+        let needsCandles = force || LoungeCryptoCoin.allCases.contains(where: { (candles[$0] ?? []).isEmpty })
+            || now.timeIntervalSince(candleFetchedAt ?? .distantPast) >= 6 * 3600
+        guard needsQuote || needsCandles else { return }
+
+        attemptedAt = now
+        isLoading = true
+        Task {
+            if needsQuote {
+                do {
+                    let received = try await LoungeCryptoClient.tickers()
+                    for (coin, quote) in received { quotes[coin] = quote }
+                    quoteFetchedAt = Date()
+                    quoteFailed = false
+                } catch {
+                    quoteFailed = true
+                }
+            }
+            if needsCandles {
+                do {
+                    async let btc = LoungeCryptoClient.candles(market: LoungeCryptoCoin.btc.market)
+                    async let eth = LoungeCryptoClient.candles(market: LoungeCryptoCoin.eth.market)
+                    candles[.btc] = try await btc
+                    candles[.eth] = try await eth
+                    candleFetchedAt = Date()
+                    candleFailed = false
+                } catch {
+                    candleFailed = true
+                }
+            }
+            save()
+            isLoading = false
+        }
+    }
+
+    private func save() {
+        let snapshot = Snapshot(
+            quotes: Dictionary(uniqueKeysWithValues: quotes.map { ($0.key.rawValue, $0.value) }),
+            candles: Dictionary(uniqueKeysWithValues: candles.map { ($0.key.rawValue, $0.value) }),
+            quoteFetchedAt: quoteFetchedAt,
+            candleFetchedAt: candleFetchedAt
+        )
+        if let data = try? JSONEncoder().encode(snapshot) {
+            HTDBrowserDefaults.standard.set(data, forKey: Self.cacheKey)
+        }
+    }
+}
+
+struct LoungeCryptoCard: View {
+    let coin: LoungeCryptoCoin
+    var period: LoungeFXPeriod = .month
+    @ObservedObject private var store = LoungeCryptoStore.shared
+    @Environment(\.bkPalette) private var palette
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 3) {
+            HStack(spacing: 4) {
+                Image(systemName: coin.symbol).accessibilityHidden(true)
+                Text(coin.title).font(.system(size: 12, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.85)
+                Spacer(minLength: 2)
+                Link("업비트", destination: coin.upbitURL)
+                    .font(.system(size: 9)).foregroundColor(palette.mutedColor).lineLimit(1)
+                    .accessibilityLabel("업비트에서 \(coin.title) 보기")
+            }
+            .lineLimit(1)
+            .accessibilityElement(children: .contain)
+            .accessibilityAddTraits(.isHeader)
+
+            if let quote = store.quotes[coin] {
+                let change = quote.changeRate * 100
+                let percent = abs(change).formatted(.number.precision(.fractionLength(2)))
+                let priceText = Text("\(quote.price.formatted(.number.precision(.fractionLength(0)).locale(Locale(identifier: "ko_KR"))))원")
+                    .font(.system(size: 18, weight: .semibold)).monospacedDigit()
+                    .lineLimit(1).minimumScaleFactor(0.6)
+                let changeText = Text("\(change > 0 ? "▲" : change < 0 ? "▼" : "―")\(percent)%")
+                    .font(.system(size: 11, weight: .semibold)).monospacedDigit()
+                    .foregroundColor(change > 0 ? palette.dangerColor
+                        : change < 0 ? Palette.color(palette.isDark ? 0x8ab4ff : 0x2f5f9e) : palette.mutedColor)
+                    .lineLimit(1)
+                VStack(alignment: .trailing, spacing: 1) {
+                    priceText
+                    changeText
+                }
+                Text("\(LoungeIndexDates.stamp.string(from: quote.tradedAt))\(store.quoteFailed ? " · 지연" : "")")
+                    .font(.system(size: 9)).foregroundColor(palette.mutedColor)
+                    .lineLimit(1).minimumScaleFactor(0.8)
+                    .multilineTextAlignment(.trailing)
+            } else {
+                Text(store.quoteFailed ? "시세를 불러오지 못했습니다" : "시세를 불러오는 중…")
+                    .font(.system(size: 9)).foregroundColor(palette.mutedColor)
+                    .lineLimit(1).minimumScaleFactor(0.8)
+                    .multilineTextAlignment(.trailing)
+            }
+
+            if store.quoteFailed || store.candleFailed {
+                Button("다시 시도") { store.refresh(force: true) }
+                    .controlSize(.mini).disabled(store.isLoading)
+            }
+
+            Spacer(minLength: 0)
+            chart
+        }
+        .foregroundColor(palette.textColor)
+        .padding(.horizontal, 8).padding(.vertical, 6)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+        .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardColor))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 1))
+        .task {
+            while !Task.isCancelled {
+                store.refresh()
+                try? await Task.sleep(nanoseconds: 60_000_000_000)
+            }
+        }
+    }
+
+    @ViewBuilder private var chart: some View {
+        let points = store.candles[coin] ?? []
+        let end = points.last?.date ?? Date()
+        let visible = points.filter { $0.date >= period.start(endingAt: end) }
+        if visible.count > 1 {
+            LoungeMarketGraph(
+                points: visible.map { LoungeMarketGraphPoint(date: $0.date, value: $0.price) },
+                label: "\(coin.title) \(period.title) 원화 시세 그래프",
+                color: palette.accentColor,
+                formatDate: { LoungeFXDates.label($0) },
+                formatValue: { "\($0.formatted(.number.precision(.fractionLength(0)).locale(Locale(identifier: "ko_KR"))))원" })
+        } else {
+            Text(store.candleFailed ? "\(period.title) 그래프를 불러오지 못했습니다" : "\(period.title) 그래프를 불러오는 중…")
+                .font(.system(size: 9)).foregroundColor(palette.mutedColor)
+                .multilineTextAlignment(.trailing)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .frame(height: 40)
         }
     }
 }

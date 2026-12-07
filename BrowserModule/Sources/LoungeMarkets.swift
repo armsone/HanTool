@@ -32,11 +32,11 @@ enum LoungeFXCurrency: String, CaseIterable, Identifiable {
         case .cny: "중국 위안"
         }
     }
-    var unit: String {
+    var denominator: String? {
         switch self {
-        case .usd, .eur, .cny: "\(rawValue.uppercased()) 1"
-        case .jpy: "JPY 100"
-        case .php: "PHP 100"
+        case .jpy: "100엔"
+        case .php: "100페소"
+        case .usd, .eur, .cny: nil
         }
     }
     var symbol: String {
@@ -273,22 +273,27 @@ struct LoungeMarketPanel: View {
     @AppStorage("lounge.market.period", store: HTDBrowserDefaults.standard)
     private var period = LoungeFXPeriod.month
     @AppStorage("lounge.market.selected", store: HTDBrowserDefaults.standard)
-    private var selectedRaw = "usd,jpy,gold,sales,kospi,kosdaq"
+    private var selectedRaw = "usd,jpy,gold,sales,kospi,kosdaq,btc,eth,pp"
     @AppStorage("lounge.market.order.v1", store: HTDBrowserDefaults.standard)
     private var orderRaw = ""
     @AppStorage("lounge.market.indices.defaulted.v1", store: HTDBrowserDefaults.standard)
     private var didDefaultIndices = false
     @AppStorage("lounge.market.sales.defaulted.v1", store: HTDBrowserDefaults.standard)
     private var didDefaultSales = false
+    @AppStorage("lounge.market.crypto.defaulted.v1", store: HTDBrowserDefaults.standard)
+    private var didDefaultCrypto = false
+    @AppStorage("lounge.market.pp.defaulted.v1", store: HTDBrowserDefaults.standard)
+    private var didDefaultPP = false
     @State private var showingSettings = false
     @State private var reorder = LoungeMarketReorderController()
 
     private var selected: Set<String> { Set(selectedRaw.split(separator: ",").map(String.init)) }
-    private let marketOrder = ["usd", "jpy", "gold", "sales", "php", "eur", "cny", "kospi", "kosdaq"]
+    private let marketOrder = ["usd", "jpy", "gold", "sales", "php", "eur", "cny", "kospi", "kosdaq", "btc", "eth", "pp"]
     private let choices: [(String, String)] = [
         ("usd", "미국 달러"), ("jpy", "일본 엔"), ("gold", "금 (원/돈)"),
         ("sales", "한통 매출"), ("php", "필리핀 페소"), ("eur", "유로"), ("cny", "중국 위안"),
-        ("kospi", "코스피"), ("kosdaq", "코스닥")
+        ("kospi", "코스피"), ("kosdaq", "코스닥"), ("btc", "비트코인"), ("eth", "이더리움"),
+        ("pp", "폴리프로필렌")
     ]
 
     /// 숨긴 카드까지 포함한 전체 순서. 저장값에 없는 카드는 기본 순서대로 뒤에 둔다.
@@ -341,6 +346,17 @@ struct LoungeMarketPanel: View {
             LoungeMarketBenchmarkCard(kind: .kospi, period: period)
         } else if id == "kosdaq" {
             LoungeMarketBenchmarkCard(kind: .kosdaq, period: period)
+        } else if id == "btc" {
+            LoungeCryptoCard(coin: .btc, period: period)
+        } else if id == "eth" {
+            LoungeCryptoCard(coin: .eth, period: period)
+        } else if id == "pp" {
+            LoungePolypropyleneCard(period: period) {
+                let opened = appModel.openExternalURLs([LoungePolypropyleneStore.sourceURL.absoluteString])
+                if opened.opened > 0 {
+                    appModel.setLoungePresented(false)
+                }
+            }
         } else if id == "sales", salesAllowed {
             LoungePrivateSalesCard(period: period, appModel: appModel)
         }
@@ -402,6 +418,14 @@ struct LoungeMarketPanel: View {
             if !didDefaultIndices {
                 updated.formUnion(["kospi", "kosdaq"])
                 didDefaultIndices = true
+            }
+            if !didDefaultCrypto {
+                updated.formUnion(["btc", "eth"])
+                didDefaultCrypto = true
+            }
+            if !didDefaultPP {
+                updated.insert("pp")
+                didDefaultPP = true
             }
             let normalized = marketOrder.filter(updated.contains).joined(separator: ",")
             if selectedRaw != normalized { selectedRaw = normalized }
@@ -584,6 +608,14 @@ private struct LoungeMarketReorder: ViewModifier {
     /// 카드 위 여백과 제목 한 줄의 높이.
     private static let handleHeight: CGFloat = 23
 
+    private static func trailingActionWidth(for id: String) -> CGFloat {
+        switch id {
+        case "pp", "gold", "btc", "eth": 48
+        case "kospi", "kosdaq", "usd", "jpy", "php", "eur", "cny": 60
+        default: 0
+        }
+    }
+
     func body(content: Content) -> some View {
         content
             .opacity(controller.source == id ? 0.6 : 1)
@@ -592,6 +624,7 @@ private struct LoungeMarketReorder: ViewModifier {
                 LoungeMarketGrip(controller: controller, id: id, title: title, move: move, step: step)
                     .frame(maxWidth: .infinity)
                     .frame(height: Self.handleHeight)
+                    .padding(.trailing, Self.trailingActionWidth(for: id))
             }
             .overlay {
                 if controller.target == id {
@@ -617,7 +650,8 @@ private struct LoungeMarketRowLayout: Layout {
         let fallbackWidth = CGFloat(fallbackColumns) * Self.fallbackCardWidth
             + CGFloat(max(0, fallbackColumns - 1)) * Self.spacing
         let width = proposed.flatMap { $0.isFinite ? $0 : nil } ?? fallbackWidth
-        let columns = min(itemCount, Self.maximumColumns)
+        let maxFittingColumns = max(1, Int((width + Self.spacing) / (Self.fallbackCardWidth + Self.spacing)))
+        let columns = min(itemCount, Self.maximumColumns, maxFittingColumns)
         let cardWidth = (width - CGFloat(columns - 1) * Self.spacing) / CGFloat(columns)
         let heights = subviews.map { $0.sizeThatFits(ProposedViewSize(width: cardWidth, height: nil)).height }
         let cardHeight = max(heights.max() ?? 0, Self.minimumCardHeight)
@@ -665,15 +699,21 @@ private struct LoungeFXCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 5) {
+        VStack(alignment: .trailing, spacing: 3) {
+            HStack(spacing: 4) {
                 Image(systemName: currency.symbol).accessibilityHidden(true)
                 Text(currency.title).font(.system(size: 12, weight: .semibold))
+                    .minimumScaleFactor(0.85)
                 Spacer(minLength: 2)
-                Text(currency.unit).font(.caption2).monospacedDigit().foregroundColor(palette.mutedColor)
+                if currency != .php, let denominator = currency.denominator {
+                    Text(denominator).font(.caption2).monospacedDigit().foregroundColor(palette.mutedColor)
+                }
+                Link("Frankfurter", destination: URL(string: "https://\(LoungeFXClient.host)")!)
+                    .font(.system(size: 9)).foregroundColor(palette.mutedColor).lineLimit(1)
+                    .accessibilityLabel("Frankfurter 환율 출처")
             }
             .lineLimit(1)
-            .accessibilityElement(children: .combine)
+            .accessibilityElement(children: .contain)
             .accessibilityAddTraits(.isHeader)
 
             if let latest = store.points.last {
@@ -685,7 +725,7 @@ private struct LoungeFXCard: View {
         // 날씨 카드와 같은 바탕·테두리·모서리.
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
         .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardColor))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 1))
         .accessibilityElement(children: .contain)
@@ -693,10 +733,10 @@ private struct LoungeFXCard: View {
     }
 
     private var placeholder: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .trailing, spacing: 5) {
             Text("—").font(.system(size: 20, weight: .semibold)).foregroundColor(palette.mutedColor)
                 .accessibilityLabel("환율 값 없음")
-            VStack(spacing: 8) {
+            VStack(alignment: .trailing, spacing: 8) {
                 if store.isLoading || !store.failed {
                     ProgressView().controlSize(.small)
                     note("환율을 불러오는 중입니다")
@@ -706,7 +746,7 @@ private struct LoungeFXCard: View {
                         .help("마지막 시도 1분 뒤부터 다시 받습니다")
                 }
             }
-            .frame(maxWidth: .infinity)
+            .frame(maxWidth: .infinity, alignment: .trailing)
             .frame(height: Self.chartHeight + 12)
         }
     }
@@ -731,21 +771,22 @@ private struct LoungeFXCard: View {
         .lineLimit(1)
         .minimumScaleFactor(0.7)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(currency.unit)당 \(number(value))원, \(LoungeFXDates.speech(latest.date)) 관측")
+        .accessibilityLabel("\(currency.denominator ?? currency.title) \(number(value))원, \(LoungeFXDates.speech(latest.date)) 관측")
 
-        note("\(LoungeFXDates.label(latest.date)) 일별 참고환율")
+        note(currency == .php ? "\(LoungeFXDates.short(latest.date)) 100페소 기준" : LoungeFXDates.short(latest.date))
+            .help("Frankfurter 가 제공하는 일별 참고환율입니다. 실시간 거래 시세가 아닙니다.")
 
         if visible.count >= 2, let first = visible.first, let last = visible.last {
             // 휴일을 넘는 여유보다 늦게 시작하면 기간 일부만 있다고 알린다.
             if first.date.timeIntervalSince(start) > 7 * 86_400 {
-                note("일부 기간 · \(LoungeFXDates.label(first.date))부터")
+                note("일부 · \(LoungeFXDates.short(first.date))~")
             }
             Spacer(minLength: 0)
             chart(visible)
         } else {
             Spacer(minLength: 0)
             note("\(period.title) 그래프에 필요한 관측값이 부족합니다")
-                .frame(maxWidth: .infinity)
+                .frame(maxWidth: .infinity, alignment: .trailing)
                 .frame(height: Self.chartHeight)
         }
     }
@@ -755,7 +796,7 @@ private struct LoungeFXCard: View {
         let delayed = store.failed || age > 24 * 3600
         // 주말·연휴보다 오래된 관측일도 지연으로 알린다.
         let old = Date().timeIntervalSince(latest.date) > 7 * 86_400
-        return VStack(alignment: .leading, spacing: 2) {
+        return VStack(alignment: .trailing, spacing: 2) {
             note("\(LoungeFXDates.label(latest.date)) 일별 참고환율")
             if delayed || old {
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
@@ -793,8 +834,10 @@ private struct LoungeFXCard: View {
         let last = samples.last?.date ?? first
         return LoungeMarketGraph(
             points: samples.map { LoungeMarketGraphPoint(date: $0.date, value: $0.value, segment: $0.segment) },
-            label: "\(currency.unit)당 원화 \(period.title) 그래프, \(LoungeFXDates.speech(first))부터 \(LoungeFXDates.speech(last))까지",
-            color: palette.accentColor)
+            label: "\(currency.title) \(period.title) 그래프, \(LoungeFXDates.speech(first))부터 \(LoungeFXDates.speech(last))까지",
+            color: palette.accentColor,
+            formatDate: { LoungeFXDates.label($0) },
+            formatValue: { "\(number($0))원" })
     }
 
     private func samples(from start: Date) -> [Sample] {
@@ -813,6 +856,8 @@ private struct LoungeFXCard: View {
     }
 
     private func note(_ text: String) -> some View {
-        Text(text).font(.caption2).foregroundColor(palette.mutedColor).fixedSize(horizontal: false, vertical: true)
+        Text(text).font(.caption2).foregroundColor(palette.mutedColor)
+            .fixedSize(horizontal: false, vertical: true)
+            .multilineTextAlignment(.trailing)
     }
 }

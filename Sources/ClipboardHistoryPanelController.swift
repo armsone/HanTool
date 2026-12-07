@@ -105,6 +105,9 @@ final class ClipboardHistoryPanel: NSPanel {
     var onReturnKey: (() -> Void)?
     var onUpKey: (() -> Void)?
     var onDownKey: (() -> Void)?
+    /// Left/Right: 수정자 없는 화살표로 최근/고정됨 전환 시 true 반환, 검색어/IME 조합 중이면 false로 통과.
+    var onLeftKey: (() -> Bool)?
+    var onRightKey: (() -> Bool)?
     var onNumberShortcut: ((Int) -> Void)?
     /// Space: 목록 키보드 탐색 중이면 true를 반환해 확정으로 소비, 아니면 false(검색 필드의 공백 입력으로 통과).
     var onSpaceKey: (() -> Bool)?
@@ -138,6 +141,10 @@ final class ClipboardHistoryPanel: NSPanel {
             case 125: // Down Arrow
                 onDownKey?()
                 return
+            case 123 where modifiers.isEmpty: // Unmodified Left Arrow
+                if onLeftKey?() == true { return }
+            case 124 where modifiers.isEmpty: // Unmodified Right Arrow
+                if onRightKey?() == true { return }
             case 49 where modifiers.isDisjoint(with: [.command, .control, .option]): // Space
                 if onSpaceKey?() == true { return }
                 onTypingKey?()
@@ -150,6 +157,11 @@ final class ClipboardHistoryPanel: NSPanel {
         }
         super.sendEvent(event)
     }
+}
+
+enum ClipboardHistoryPane: String, CaseIterable {
+    case recent
+    case pinned
 }
 
 /// 클립보드 히스토리 플로팅 창 관리자.
@@ -171,6 +183,14 @@ public final class ClipboardHistoryPanelController: NSObject, ObservableObject {
     private enum CloseReason { case selection, escape, outsideClick, toggle, hotkeyToggle }
 
     // 뷰 모델 상태
+    @Published var activePane: ClipboardHistoryPane = .recent {
+        didSet {
+            guard oldValue != activePane else { return }
+            keyboardNavigating = false
+            selectedIndex = 0
+            clampSelectedIndex()
+        }
+    }
     @Published var searchQuery: String = "" {
         didSet {
             keyboardNavigating = false
@@ -224,6 +244,12 @@ public final class ClipboardHistoryPanelController: NSObject, ObservableObject {
         p.onDownKey = { [weak self] in
             self?.moveSelection(by: 1)
         }
+        p.onLeftKey = { [weak self] in
+            self?.switchPaneIfAllowed(.recent) ?? false
+        }
+        p.onRightKey = { [weak self] in
+            self?.switchPaneIfAllowed(.pinned) ?? false
+        }
         p.onSpaceKey = { [weak self] in
             guard let self, self.keyboardNavigating else { return false }
             self.confirmSelection()
@@ -264,7 +290,8 @@ public final class ClipboardHistoryPanelController: NSObject, ObservableObject {
             p.setFrame(NSRect(x: x, y: y, width: panelSize.width, height: panelSize.height), display: true)
         }
 
-        // 검색어 및 선택 초기화
+        // 검색어 및 선택 초기화 (항상 최근 항목 탭으로 열림)
+        activePane = .recent
         searchQuery = ""
         selectedIndex = 0
         keyboardNavigating = false
@@ -390,9 +417,24 @@ public final class ClipboardHistoryPanelController: NSObject, ObservableObject {
         }
     }
 
+    private func switchPaneIfAllowed(_ pane: ClipboardHistoryPane) -> Bool {
+        guard searchQuery.isEmpty else { return false }
+        if let inputClient = panel?.firstResponder as? NSTextInputClient, inputClient.hasMarkedText() {
+            return false
+        }
+        if activePane != pane {
+            activePane = pane
+            keyboardNavigating = true
+        }
+        return true
+    }
+
     /// 팝업 전용 검색 결과. 브라우저 화면은 같은 `filter`를 자체 검색어로 호출해 팝업 상태를 건드리지 않는다.
     public var filteredItems: [ClipboardItem] {
-        Self.filter(ClipboardHistoryStore.shared.items, query: searchQuery)
+        let base = activePane == .pinned
+            ? ClipboardHistoryStore.shared.items.filter { $0.isPinned }
+            : ClipboardHistoryStore.shared.items
+        return Self.filter(base, query: searchQuery)
     }
 
     static func filter(_ all: [ClipboardItem], query: String) -> [ClipboardItem] {
@@ -428,15 +470,36 @@ struct ClipboardHistoryContentView: View {
     @Environment(\.colorScheme) private var systemColorScheme
 
     // 브라우저 화면 전용 상태 (팝업은 controller의 상태를 사용)
+    @State private var embeddedPane: ClipboardHistoryPane = .recent
     @State private var embeddedQuery = ""
     @State private var embeddedSelectedID: UUID?
     @State private var copiedItemID: UUID?
     @State private var actionErrorMessage: String?
     @State private var revealRequest = 0
     @State private var listFocus = ClipboardListFocus()
+    @State private var isShowingAddPinnedSheet = false
+    @State private var newPinnedTextDraft = ""
+    @State private var newPinnedTextError: String?
+
+    private var currentPane: ClipboardHistoryPane {
+        embedded ? embeddedPane : controller.activePane
+    }
+
+    private func setPane(_ pane: ClipboardHistoryPane) {
+        if embedded {
+            embeddedPane = pane
+            copiedItemID = nil
+            actionErrorMessage = nil
+            revealRequest += 1
+        } else {
+            controller.activePane = pane
+        }
+    }
 
     private var visibleItems: [ClipboardItem] {
-        embedded ? ClipboardHistoryPanelController.filter(store.items, query: embeddedQuery) : controller.filteredItems
+        guard embedded else { return controller.filteredItems }
+        let base = embeddedPane == .pinned ? store.items.filter { $0.isPinned } : store.items
+        return ClipboardHistoryPanelController.filter(base, query: embeddedQuery)
     }
 
     private var query: String { embedded ? embeddedQuery : controller.searchQuery }
@@ -534,17 +597,23 @@ struct ClipboardHistoryContentView: View {
             // 2. 좌우 50:50 분할 본문 영역
             HStack(spacing: 0) {
                 // 좌측 목록 (~410pt)
-                itemListView
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background {
-                        if embedded {
-                            ClipboardListKeyCatcher(
-                                focus: listFocus,
-                                onMove: { moveEmbeddedSelection(by: $0) },
-                                onReturn: { copyEmbedded(embeddedSelectedItem) }
-                            )
-                        }
+                VStack(spacing: 0) {
+                    paneSwitcherView
+                    Divider()
+                        .background(palette.border)
+                    itemListView
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background {
+                    if embedded {
+                        ClipboardListKeyCatcher(
+                            focus: listFocus,
+                            onMove: { moveEmbeddedSelection(by: $0) },
+                            onReturn: { copyEmbedded(embeddedSelectedItem) }
+                        )
                     }
+                }
 
                 Rectangle()
                     .fill(palette.border)
@@ -568,6 +637,14 @@ struct ClipboardHistoryContentView: View {
                 .stroke(palette.border2.opacity(0.8), lineWidth: 1)
         )
         .preferredColorScheme(customScheme ?? appearanceStore.effectiveColorScheme(for: systemColorScheme))
+        .onChange(of: visibleItems.count) { _, _ in
+            if !embedded {
+                controller.clampSelectedIndex()
+            }
+        }
+        .sheet(isPresented: $isShowingAddPinnedSheet) {
+            addPinnedTextSheetView
+        }
     }
 
     // MARK: - Search Header
@@ -600,6 +677,137 @@ struct ClipboardHistoryContentView: View {
         }
     }
 
+    // MARK: - Pane Switcher (최근 / 고정)
+    private var paneSwitcherView: some View {
+        let pinnedCount = store.items.filter { $0.isPinned }.count
+
+        return HStack(spacing: 6) {
+            paneTabButton(title: "최근", systemImage: "clock", pane: .recent)
+            paneTabButton(
+                title: pinnedCount > 0 ? "고정 \(pinnedCount)" : "고정",
+                systemImage: "pin.fill",
+                pane: .pinned
+            )
+            Spacer(minLength: 0)
+            if embedded {
+                Button {
+                    newPinnedTextError = nil
+                    isShowingAddPinnedSheet = true
+                } label: {
+                    Label("문구 추가", systemImage: "plus")
+                        .font(.system(size: 11.5, weight: .semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .fixedSize()
+                .help("자주 쓰는 문구를 직접 입력해 고정 탭에 추가합니다")
+                .accessibilityLabel("문구 추가")
+            } else {
+                Text("← / →")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundColor(palette.muted)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(palette.surface2.opacity(0.6))
+                    .cornerRadius(4)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(palette.card.opacity(0.25))
+    }
+
+    private var addPinnedTextSheetView: some View {
+        let isSaveDisabled = newPinnedTextDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("고정 문구 추가")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundColor(palette.text)
+
+            Text("입력한 문구는 고정 탭에 바로 저장되며 시스템 클립보드는 변경되지 않습니다.")
+                .font(.system(size: 12))
+                .foregroundColor(palette.muted)
+
+            TextEditor(text: $newPinnedTextDraft)
+                .font(.system(size: 13))
+                .frame(minWidth: 380, minHeight: 160)
+                .padding(6)
+                .background(palette.card)
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(palette.border2, lineWidth: 1)
+                )
+
+            if let newPinnedTextError {
+                Text(newPinnedTextError)
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.red)
+            }
+
+            HStack {
+                Spacer()
+                Button("취소") {
+                    newPinnedTextError = nil
+                    isShowingAddPinnedSheet = false
+                }
+                .keyboardShortcut(.cancelAction)
+
+                Button("저장") {
+                    if let saved = store.addPinnedText(newPinnedTextDraft) {
+                        embeddedQuery = ""
+                        embeddedPane = .pinned
+                        embeddedSelectedID = saved.id
+                        copiedItemID = nil
+                        actionErrorMessage = nil
+                        revealRequest += 1
+                        newPinnedTextDraft = ""
+                        newPinnedTextError = nil
+                        isShowingAddPinnedSheet = false
+                    } else {
+                        newPinnedTextError = "문구를 저장하지 못했습니다. 입력한 내용은 유지됩니다."
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(isSaveDisabled)
+            }
+        }
+        .padding(16)
+        .frame(minWidth: 420)
+        .background(palette.bg)
+        .preferredColorScheme(customScheme ?? appearanceStore.effectiveColorScheme(for: systemColorScheme))
+    }
+
+    private func paneTabButton(title: String, systemImage: String, pane: ClipboardHistoryPane) -> some View {
+        let isActive = currentPane == pane
+
+        return Button {
+            setPane(pane)
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 11, weight: isActive ? .semibold : .regular))
+                Text(title)
+                    .font(.system(size: 12, weight: isActive ? .semibold : .regular))
+            }
+            .foregroundColor(isActive ? palette.text : palette.muted)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(isActive ? palette.accentSoft.opacity(0.6) : Color.clear)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .stroke(isActive ? palette.accent.opacity(0.75) : Color.clear, lineWidth: 1)
+            )
+        }
+        .buttonStyle(PlainButtonStyle())
+        .focusEffectDisabled()
+        .accessibilityAddTraits(isActive ? .isSelected : [])
+    }
+
     // MARK: - Left Item List
     private var itemListView: some View {
         let items = visibleItems
@@ -609,10 +817,14 @@ struct ClipboardHistoryContentView: View {
             if items.isEmpty {
                 VStack(spacing: 12) {
                     Spacer()
-                    Image(systemName: "doc.on.clipboard")
+                    Image(systemName: currentPane == .pinned && query.isEmpty ? "pin.slash" : "doc.on.clipboard")
                         .font(.system(size: 32, weight: .light))
                         .foregroundColor(palette.muted)
-                    Text(query.isEmpty ? "클립보드 기록이 없습니다." : "검색 결과가 없습니다.")
+                    Text(
+                        !query.isEmpty
+                            ? "검색 결과가 없습니다."
+                            : (currentPane == .pinned ? "고정된 항목이 없습니다." : "클립보드 기록이 없습니다.")
+                    )
                         .font(.system(size: 14))
                         .foregroundColor(palette.muted)
                     Spacer()
@@ -626,6 +838,14 @@ struct ClipboardHistoryContentView: View {
                                     .id(item.id)
                                     .onTapGesture { activateRow(item: item, index: index) }
                                     .contextMenu {
+                                        Button {
+                                            store.togglePin(id: item.id)
+                                        } label: {
+                                            Label(
+                                                item.isPinned ? "고정 해제" : "고정",
+                                                systemImage: item.isPinned ? "pin.slash" : "pin"
+                                            )
+                                        }
                                         if item.type == .image {
                                             Button {
                                                 openInCaptureEditor(item)

@@ -286,6 +286,11 @@ struct HierarchicalSidebarView: View {
                 .padding(.horizontal, 8)
             }
 
+            SidebarUsageSection(isCompact: isCompact) { url in
+                appModel.openExternalURLs([url.absoluteString])
+                navModel.navigateTo(destination: .browser, appModel: appModel,
+                                    selectTool: selectTool, clearTool: clearHostedTool)
+            }
             helpFooter
         }
         .frame(minWidth: contentWidth ?? 200, maxWidth: contentWidth ?? 260, alignment: .leading)
