@@ -145,6 +145,8 @@ struct BrowserPane: View {
     @State private var showGoogleAutofill = false
     @State private var showSiteCredentialSheet = false
     @ObservedObject var extensions: BrowserExtensionManager
+    @ObservedObject private var installedAppsIndex = InstalledAppsIndex.shared
+    @ObservedObject private var contactsIndex = LocalContactsIndex.shared
     @EnvironmentObject private var appearance: AppearanceStore
     @Environment(\.bkPalette) private var palette
     @ObservedObject private var screenshotManager = BrowserScreenshotManager.shared
@@ -171,6 +173,8 @@ struct BrowserPane: View {
     @State private var addressFieldAnchor = AddressFieldAnchorBox()
     /// Address text the highlighted row was moved on; the highlight returns to the first row for any other text.
     @State private var pickerSelectionText: String? = nil
+    @State private var pendingContactsPickerQuery: String? = nil
+    @State private var restoringContactsPickerFocus = false
     @State private var paneAvailableHeight: CGFloat = 400
     @StateObject private var webPageAgent = WebPageAgentCoordinator()
     let plannerSession: SAWProjectSession?
@@ -422,6 +426,7 @@ struct BrowserPane: View {
             }
         }
         .onDisappear {
+            pendingContactsPickerQuery = nil
             if plannerSession == nil && appModel.activeAddressFieldAnchor === addressFieldAnchor {
                 appModel.activeAddressFieldAnchor = nil
             }
@@ -598,6 +603,9 @@ struct BrowserPane: View {
                         pickerSelection = 0
                         pickerSelectionText = nil
                     }
+                    if newValue != pendingContactsPickerQuery {
+                        pendingContactsPickerQuery = nil
+                    }
                     if !newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                        model.notice == "클립보드에 주소가 없습니다." {
                         model.notice = nil
@@ -606,11 +614,24 @@ struct BrowserPane: View {
                 }
                 .onChange(of: addressFocused) { _, focused in
                     fieldFocused = focused
-                    if focused { pickerSuppressedText = model.address }
+                    if focused {
+                        if restoringContactsPickerFocus {
+                            restoringContactsPickerFocus = false
+                        } else {
+                            pickerSuppressedText = model.address
+                        }
+                    }
                 }
                 .onChange(of: model.currentURL) { _, _ in pickerSuppressedText = model.address }
                 .onChange(of: model.isShowingHome) { _, _ in pickerSuppressedText = model.address }
-                .onAppear { installPickerKeyMonitor(); consumeAddressFocusRequest() }
+                .onAppear {
+                    installPickerKeyMonitor()
+                    consumeAddressFocusRequest()
+                    installedAppsIndex.ensureLoaded()
+                    if addressStore.contactsSearchEnabled {
+                        contactsIndex.loadIfAuthorized(enabled: true)
+                    }
+                }
                 .onDisappear { removePickerKeyMonitor() }
                 // A tab switch reuses this view, while the monitor keeps the `model` it was installed with.
                 .onChange(of: ObjectIdentifier(model)) { _, _ in installPickerKeyMonitor() }
@@ -621,7 +642,19 @@ struct BrowserPane: View {
                 }
                 .onChange(of: appModel.addressFocusRequest) { _, _ in consumeAddressFocusRequest() }
                 .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in consumeAddressFocusRequest() }
-                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in consumeAddressFocusRequest() }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                    consumeAddressFocusRequest()
+                    if addressStore.contactsSearchEnabled {
+                        contactsIndex.refreshAuthorizationStatus()
+                        if contactsIndex.isAuthorized {
+                            contactsIndex.loadIfAuthorized(enabled: true)
+                        }
+                    }
+                    restorePendingContactsPickerIfNeeded()
+                }
+                .onChange(of: contactsIndex.authorizationStatus) { _, _ in
+                    restorePendingContactsPickerIfNeeded()
+                }
                 .overlay(alignment: .topLeading) {
                     if slashListVisible {
                         AddressSlashPicker(choices: slashChoices,
@@ -632,14 +665,19 @@ struct BrowserPane: View {
                             .offset(y: 28)
                             .frame(maxWidth: 420)
                     } else if addressPickerVisible {
-                        AddressSearchPicker(query: pickerQuery ?? "",
-                                            services: searchRecommendations,
-                                            maxAvailableHeight: max(60, paneAvailableHeight - 8),
-                                            selection: $pickerSelection,
-                                            showsSelection: isDefaultSearchSelection || pickerSelectionText == model.address,
-                                            allowHoverSelection: isDefaultSearchSelection,
-                                            onHover: { pickerHovering = $0 },
-                                            onChoose: { openSearch(serviceID: $0) })
+                        AddressLocalAndSearchPicker(query: pickerQuery ?? "",
+                                                    localTargets: localTargets,
+                                                    services: searchRecommendations,
+                                                    contactsState: contactsAffordanceState,
+                                                    maxAvailableHeight: max(60, paneAvailableHeight - 8),
+                                                    selection: $pickerSelection,
+                                                    showsSelection: !localTargets.isEmpty || isDefaultSearchSelection || pickerSelectionText == model.address,
+                                                    allowHoverSelection: !localTargets.isEmpty || isDefaultSearchSelection,
+                                                    onHover: { pickerHovering = $0 },
+                                                    onChooseLocal: { chooseLocalTarget($0) },
+                                                    onChooseSearch: { openSearch(serviceID: $0) },
+                                                    onEnableContacts: { enableContactsSearchFromPicker() },
+                                                    onOpenContactsPrivacy: { openContactsPrivacySettings() })
                             .offset(y: 28)
                             .frame(maxWidth: 420)
                     }
@@ -704,7 +742,10 @@ struct BrowserPane: View {
             }
             let normalized = AddressText.normalizedInput(model.address)
             return normalized.isEmpty ? nil : normalized
-        case .openApp, .openAI, .hana, .hanaWindow, .route, .empty, .open, .invalid:
+        case .openApp, .openFolder:
+            let normalized = AddressText.normalizedInput(model.address)
+            return normalized.isEmpty ? nil : normalized
+        case .openAI, .hana, .hanaWindow, .route, .empty, .open, .invalid:
             return nil
         }
     }
@@ -713,11 +754,92 @@ struct BrowserPane: View {
     private var searchRecommendations: [AddressService] { addressStore.recommendedSearches }
     private var searchRecommendationIDs: [String] { searchRecommendations.map { $0.id } }
 
+    private var localTargets: [AddressLocalTarget] {
+        guard let query = pickerQuery, !query.isEmpty, slashChoices.isEmpty else { return [] }
+        return AddressLocalMatcher.match(
+            query: query,
+            bookmarks: preferences.bookmarks,
+            store: addressStore,
+            installedApps: installedAppsIndex.apps,
+            contacts: contactsIndex.contacts,
+            contactsEnabled: addressStore.contactsSearchEnabled
+        )
+    }
+
+    private var contactsAffordanceState: AddressContactsAffordanceState {
+        guard let query = pickerQuery, slashChoices.isEmpty, Self.looksLikeNameQuery(query) else {
+            return .none
+        }
+        if !addressStore.contactsSearchEnabled {
+            return .optInPrompt
+        }
+        switch contactsIndex.authorizationStatus {
+        case .notDetermined:
+            return .optInPrompt
+        case .denied:
+            return .denied
+        case .restricted:
+            return .restricted
+        case .authorized:
+            if contactsIndex.isLoading && contactsIndex.contacts.isEmpty {
+                return .loading
+            }
+            return .none
+        @unknown default:
+            return .restricted
+        }
+    }
+
+    private var contactsAffordanceVisible: Bool {
+        contactsAffordanceState != .none
+    }
+
+    private static func looksLikeNameQuery(_ query: String) -> Bool {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= AddressText.maxNameLength else { return false }
+        guard !trimmed.hasPrefix("/"), !trimmed.hasPrefix("@") else { return false }
+        guard AddressInput.classify(trimmed) != .url else { return false }
+        return trimmed.unicodeScalars.contains { CharacterSet.letters.contains($0) }
+    }
+
+    private func enableContactsSearchFromPicker() {
+        if let err = addressStore.setContactsSearchEnabled(true) {
+            model.notice = err
+            return
+        }
+        pendingContactsPickerQuery = model.address
+        contactsIndex.requestAccessAndLoadIfNeeded()
+        addressFocused = true
+    }
+
+    private func openContactsPrivacySettings() {
+        pendingContactsPickerQuery = model.address
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Contacts") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    private func restorePendingContactsPickerIfNeeded() {
+        guard isPaneActive,
+              let pending = pendingContactsPickerQuery,
+              !pending.isEmpty,
+              pending == model.address else { return }
+        guard addressStore.contactsSearchEnabled, contactsIndex.isAuthorized else { return }
+        pendingContactsPickerQuery = nil
+        if pickerSuppressedText == model.address {
+            pickerSuppressedText = nil
+        }
+        if !addressFocused {
+            restoringContactsPickerFocus = true
+            addressFocused = true
+        }
+    }
+
     private var addressPickerVisible: Bool {
         guard fieldFocused || pickerHovering else { return false }
         guard !TorrentMagnet.looksLikeMagnetInput(model.address) else { return false }
         return model.address != pickerSuppressedText && pickerQuery != nil && slashChoices.isEmpty
-            && !searchRecommendations.isEmpty
+            && (!localTargets.isEmpty || !searchRecommendations.isEmpty || contactsAffordanceVisible)
     }
 
     /// Rows of the `/` command list for the current field text (empty when the text is not a `/` prefix).
@@ -742,9 +864,20 @@ struct BrowserPane: View {
     }
 
     private func submitAddressField() {
-        if addressPickerVisible && pickerSelectionText == model.address {
-            chooseSearch(pickerSelection)
-            return
+        if addressPickerVisible {
+            let locals = localTargets
+            if pickerSelectionText == model.address {
+                if pickerSelection < locals.count {
+                    chooseLocalTarget(locals[pickerSelection])
+                } else {
+                    chooseSearch(pickerSelection - locals.count)
+                }
+                return
+            }
+            if !locals.isEmpty, isDefaultSearchSelection {
+                chooseLocalTarget(locals[0])
+                return
+            }
         }
         runAddressCommand()
     }
@@ -843,6 +976,10 @@ struct BrowserPane: View {
             finishAddressEntry()
             model.address = model.isShowingHome ? "" : (model.currentURL?.absoluteString ?? "")
             launchAppShortcut(shortcut)
+        case .openFolder(let folder):
+            finishAddressEntry()
+            model.address = model.isShowingHome ? "" : (model.currentURL?.absoluteString ?? "")
+            openFolderShortcut(folder)
         case .hana(let question, let fresh):
             if let ps = plannerSession {
                 ps.composerDraft = question
@@ -882,6 +1019,7 @@ struct BrowserPane: View {
     }
 
     private func finishAddressEntry() {
+        pendingContactsPickerQuery = nil
         pickerSuppressedText = model.address
         pickerSelectionText = nil
         pickerHovering = false
@@ -1302,6 +1440,8 @@ struct BrowserPane: View {
             case 36, 76:
                 if slash {
                     chooseSlash(pickerSelection)
+                } else if addressPickerVisible {
+                    submitAddressField()
                 } else if case .pickEngine = addressCommand {
                     chooseSearch(pickerSelection)
                 } else {
@@ -1309,6 +1449,7 @@ struct BrowserPane: View {
                 }
                 return nil
             case 53:
+                pendingContactsPickerQuery = nil
                 pickerSuppressedText = model.address
                 pickerSelectionText = nil
                 return nil
@@ -1318,9 +1459,9 @@ struct BrowserPane: View {
     }
 
     private func movePickerSelection(down: Bool) {
-        let count = slashListVisible ? slashChoices.count : searchRecommendations.count
+        let count = slashListVisible ? slashChoices.count : (localTargets.count + searchRecommendations.count)
         guard count > 0 else { return }
-        if !slashListVisible, !isDefaultSearchSelection, pickerSelectionText != model.address {
+        if !slashListVisible, localTargets.isEmpty, !isDefaultSearchSelection, pickerSelectionText != model.address {
             pickerSelectionText = model.address
             pickerSelection = down ? 0 : count - 1
             return
@@ -1328,6 +1469,77 @@ struct BrowserPane: View {
         let current = (0..<count).contains(pickerSelection) ? pickerSelection : 0
         pickerSelectionText = model.address
         pickerSelection = (current + (down ? 1 : count - 1)) % count
+    }
+
+    private func openFolderShortcut(_ folder: FolderShortcut) {
+        let url = URL(fileURLWithPath: folder.folderPath)
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else {
+            model.notice = "폴더를 찾을 수 없습니다: \(folder.folderPath)"
+            return
+        }
+        let isPackage = (try? url.resourceValues(forKeys: [.isPackageKey]).isPackage) ?? false
+        guard !isPackage else {
+            model.notice = "폴더가 아닌 패키지입니다: \(folder.folderPath)"
+            return
+        }
+        NSWorkspace.shared.open(url)
+    }
+
+    private func chooseLocalTarget(_ target: AddressLocalTarget) {
+        if case .contactHeader = target {
+            // Keep picker open and address field focused; selection of person alone must not initiate a call.
+            addressFocused = true
+            return
+        }
+        if plannerSession == nil { appModel.dismissPageOverlays(for: model) }
+        finishAddressEntry()
+        switch target {
+        case .bookmark(_, _, let url):
+            model.open(url)
+        case .service(_, _, let homeURL):
+            model.open(homeURL)
+        case .appShortcut(let shortcut):
+            model.address = model.isShowingHome ? "" : (model.currentURL?.absoluteString ?? "")
+            launchAppShortcut(shortcut)
+        case .folderShortcut(let folder):
+            model.address = model.isShowingHome ? "" : (model.currentURL?.absoluteString ?? "")
+            openFolderShortcut(folder)
+        case .installedApp(let app):
+            model.address = model.isShowingHome ? "" : (model.currentURL?.absoluteString ?? "")
+            let url = URL(fileURLWithPath: app.path)
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            NSWorkspace.shared.openApplication(at: url, configuration: config) { _, error in
+                if let error {
+                    DispatchQueue.main.async {
+                        self.model.notice = "'\(app.displayName)' 앱을 실행하지 못했습니다: \(error.localizedDescription)"
+                    }
+                }
+            }
+        case .contactHeader:
+            // Selection of person alone must not initiate a call.
+            break
+        case .contactCall(_, _, _, _, let sanitized):
+            model.address = model.isShowingHome ? "" : (model.currentURL?.absoluteString ?? "")
+            if let url = LocalContactsIndex.telURL(for: sanitized) {
+                NSWorkspace.shared.open(url)
+            }
+        case .contactMessage(_, _, _, _, let sanitized):
+            model.address = model.isShowingHome ? "" : (model.currentURL?.absoluteString ?? "")
+            if let url = LocalContactsIndex.smsURL(for: sanitized) {
+                NSWorkspace.shared.open(url)
+            }
+        case .contactCard(_, let contactId, let name):
+            model.address = model.isShowingHome ? "" : (model.currentURL?.absoluteString ?? "")
+            if let url = LocalContactsIndex.contactCardURL(for: contactId) {
+                if !NSWorkspace.shared.open(url) {
+                    model.notice = "'\(name)' 연락처 카드를 열지 못했습니다."
+                }
+            } else {
+                model.notice = "'\(name)' 연락처 카드 주소를 만들지 못했습니다."
+            }
+        }
     }
 
     /// Focus the address field once, after the view is attached. A request for a newly created tab applies even when
@@ -2952,5 +3164,310 @@ private struct AddressSlashPicker: View {
             return NSWorkspace.shared.icon(forFile: url.path)
         }
         return nil
+    }
+}
+
+private enum AddressContactsAffordanceState: Equatable {
+    case none
+    case optInPrompt
+    case denied
+    case restricted
+    case loading
+}
+
+private struct AddressLocalAndSearchPicker: View {
+    let query: String
+    let localTargets: [AddressLocalTarget]
+    let services: [AddressService]
+    var contactsState: AddressContactsAffordanceState = .none
+    var maxAvailableHeight: CGFloat = 340
+    @Binding var selection: Int
+    var showsSelection: Bool = true
+    var allowHoverSelection: Bool = true
+    let onHover: (Bool) -> Void
+    let onChooseLocal: (AddressLocalTarget) -> Void
+    let onChooseSearch: (String) -> Void
+    let onEnableContacts: () -> Void
+    let onOpenContactsPrivacy: () -> Void
+    @Environment(\.bkPalette) private var palette
+    @State private var hoveredIndex: Int?
+
+    private static let localRowHeight: CGFloat = 42
+    private static let searchRowHeight: CGFloat = 28
+    private static let headerHeight: CGFloat = 20
+    private static let dividerHeight: CGFloat = 9
+    private static let contactsAffordanceHeight: CGFloat = 36
+    private static let verticalPadding: CGFloat = 12
+    private static let rowSpacing: CGFloat = 2
+
+    private var estimatedContentHeight: CGFloat {
+        var total = Self.verticalPadding
+        if !localTargets.isEmpty {
+            total += Self.headerHeight + Self.rowSpacing
+            total += CGFloat(localTargets.count) * (Self.localRowHeight + Self.rowSpacing)
+            if contactsState != .none || !services.isEmpty {
+                total += Self.dividerHeight + Self.rowSpacing
+            }
+        }
+        if contactsState != .none {
+            total += Self.contactsAffordanceHeight + Self.rowSpacing
+            if !services.isEmpty {
+                total += Self.dividerHeight + Self.rowSpacing
+            }
+        }
+        if !services.isEmpty {
+            total += Self.headerHeight + Self.rowSpacing
+            total += CGFloat(services.count) * (Self.searchRowHeight + Self.rowSpacing)
+        }
+        return total
+    }
+
+    private var pickerHeight: CGFloat {
+        let cap = min(360, max(60, maxAvailableHeight))
+        return min(estimatedContentHeight, cap)
+    }
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.vertical, showsIndicators: estimatedContentHeight > pickerHeight) {
+                VStack(alignment: .leading, spacing: Self.rowSpacing) {
+                    Color.clear
+                        .frame(height: 0)
+                        .id("top-anchor")
+
+                    if !localTargets.isEmpty {
+                        Text("로컬 결과")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 8)
+                            .padding(.top, 2)
+                        ForEach(Array(localTargets.enumerated()), id: \.element.id) { index, target in
+                            localRow(target, index: index)
+                                .id("local-\(index)")
+                        }
+                        if contactsState != .none || !services.isEmpty {
+                            Divider().padding(.vertical, 4)
+                        }
+                    }
+
+                    if contactsState != .none {
+                        contactsAffordanceRow
+                        if !services.isEmpty {
+                            Divider().padding(.vertical, 4)
+                        }
+                    }
+
+                    if !services.isEmpty {
+                        Text("추천 검색 · '\(query)'")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 8)
+                            .padding(.top, 2)
+                        ForEach(Array(services.enumerated()), id: \.element.id) { sIndex, service in
+                            let index = localTargets.count + sIndex
+                            searchRow(service, index: index)
+                                .id("search-\(index)")
+                        }
+                    }
+                }
+                .padding(6)
+            }
+            .frame(height: pickerHeight)
+            .background(
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(palette.cardColor)
+                    .shadow(color: Color.black.opacity(0.18), radius: 8, y: 4)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .stroke(palette.borderColor, lineWidth: 1)
+            )
+            .onHover { hovering in
+                onHover(hovering)
+                if !hovering { hoveredIndex = nil }
+            }
+            .onChange(of: query) { _, _ in
+                proxy.scrollTo("top-anchor", anchor: .top)
+            }
+            .onChange(of: selection) { _, newValue in
+                if newValue < localTargets.count {
+                    proxy.scrollTo("local-\(newValue)", anchor: .center)
+                } else {
+                    proxy.scrollTo("search-\(newValue)", anchor: .center)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var contactsAffordanceRow: some View {
+        switch contactsState {
+        case .none:
+            EmptyView()
+        case .optInPrompt:
+            Button(action: onEnableContacts) {
+                HStack(spacing: 8) {
+                    Image(systemName: "person.crop.circle.badge.plus")
+                        .foregroundColor(palette.accentColor)
+                        .frame(width: 18, height: 18)
+                    Text("연락처 검색 켜기")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundColor(palette.textColor)
+                    Spacer(minLength: 6)
+                    Text("허용 요청")
+                        .font(.caption2)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(RoundedRectangle(cornerRadius: 4).fill(palette.accentSoftColor))
+                        .foregroundColor(palette.accentColor)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 6).fill(palette.surface2Color.opacity(0.6)))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("연락처 검색 켜기")
+        case .denied:
+            Button(action: onOpenContactsPrivacy) {
+                HStack(spacing: 8) {
+                    Image(systemName: "lock.shield")
+                        .foregroundColor(palette.warnColor)
+                        .frame(width: 18, height: 18)
+                    Text("연락처 접근이 꺼져 있습니다")
+                        .font(.caption)
+                        .foregroundColor(palette.textColor)
+                        .lineLimit(1)
+                    Spacer(minLength: 6)
+                    Text("시스템 설정 열기")
+                        .font(.caption2.weight(.medium))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(RoundedRectangle(cornerRadius: 4).fill(palette.surface2Color))
+                        .foregroundColor(palette.accentColor)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("시스템 설정에서 연락처 접근 허용 열기")
+        case .restricted:
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle")
+                    .foregroundColor(palette.warnColor)
+                    .frame(width: 18, height: 18)
+                Text("이 Mac에서 연락처 접근이 제한되어 있습니다.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 6)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+        case .loading:
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                    .frame(width: 18, height: 18)
+                Text("연락처를 불러오는 중…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 6)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+        }
+    }
+
+    private func isHighlighted(_ index: Int) -> Bool {
+        if showsSelection && selection == index { return true }
+        if allowHoverSelection && hoveredIndex == index { return true }
+        return false
+    }
+
+    private func localRow(_ target: AddressLocalTarget, index: Int) -> some View {
+        Button {
+            onChooseLocal(target)
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: target.systemImage)
+                    .foregroundColor(palette.accentColor)
+                    .frame(width: 18, height: 18)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(target.title)
+                        .font(.subheadline)
+                        .foregroundColor(palette.textColor)
+                        .lineLimit(1)
+                    Text(target.subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer(minLength: 6)
+                Text(target.badge)
+                    .font(.caption2)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(RoundedRectangle(cornerRadius: 4).fill(palette.surface2Color))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.leading, target.isSubordinate ? 22 : 8)
+            .padding(.trailing, 8)
+            .padding(.vertical, 5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(isHighlighted(index) ? palette.accentSoftColor : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            if hovering {
+                hoveredIndex = index
+                if allowHoverSelection { selection = index }
+            } else if hoveredIndex == index {
+                hoveredIndex = nil
+            }
+        }
+    }
+
+    private func searchRow(_ service: AddressService, index: Int) -> some View {
+        Button {
+            onChooseSearch(service.id)
+        } label: {
+            HStack(spacing: 8) {
+                SiteFaviconView(homeURL: service.homeURL, size: 16)
+                Text(service.name)
+                    .font(.subheadline)
+                    .foregroundColor(palette.textColor)
+                    .lineLimit(1)
+                Spacer(minLength: 6)
+                Text("검색")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(isHighlighted(index) ? palette.accentSoftColor : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            if hovering {
+                hoveredIndex = index
+                if allowHoverSelection { selection = index }
+            } else if hoveredIndex == index {
+                hoveredIndex = nil
+            }
+        }
     }
 }

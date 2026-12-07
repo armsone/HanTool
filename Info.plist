@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>BarobogiBuildStamp</key>
-	<string>202612071814</string>
+	<string>202612072030</string>
 	<key>CFBundleDisplayName</key>
 	<string>한툴</string>
 	<key>CFBundleDocumentTypes</key>
@@ -80,7 +80,7 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.59.90</string>
+	<string>1.59.94</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
@@ -96,9 +96,9 @@
 		</dict>
 	</array>
 	<key>CFBundleVersion</key>
-	<string>202612071814</string>
+	<string>202612072030</string>
 	<key>HTDBuildStamp</key>
-	<string>202612071814</string>
+	<string>202612072030</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.utilities</string>
 	<key>LSMinimumSystemVersion</key>
@@ -112,6 +112,8 @@
 	</dict>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>'선택한 메일 번역' 기능 실행 시 Mail에서 선택된 메시지를 읽거나, 주소창의 터미널 관련 단축키(예: 홈브로) 실행 시 독립된 새 터미널 창을 안전하게 띄우기 위해 Apple Events를 사용합니다.</string>
+	<key>NSContactsUsageDescription</key>
+	<string>주소창에서 사용자가 직접 켠 경우에만 연락처 이름·전화번호를 검색해 전화 걸기나 메시지 보내기로 연결합니다.</string>
 	<key>NSDesktopFolderUsageDescription</key>
 	<string>요청하신 문서를 바탕화면에 저장하기 위해 접근합니다.</string>
 	<key>NSHighResolutionCapable</key>

@@ -292,11 +292,14 @@ private struct AddressSearchData: Codable {
     var directionsEnabled = true
     var departFromCurrentLocation = true
     var appShortcuts: [AppShortcut] = []
+    var folderShortcuts: [FolderShortcut] = []
+    var contactsSearchEnabled: Bool = false
     var homebrewInstalledMarker: Bool = false
+    var defaultFoldersSeededMarker: Bool = false
 
     init() {}
 
-    enum CodingKeys: String, CodingKey { case version, services, directionsEnabled, departFromCurrentLocation, appShortcuts, homebrewInstalledMarker }
+    enum CodingKeys: String, CodingKey { case version, services, directionsEnabled, departFromCurrentLocation, appShortcuts, folderShortcuts, contactsSearchEnabled, homebrewInstalledMarker, defaultFoldersSeededMarker }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -305,7 +308,10 @@ private struct AddressSearchData: Codable {
         directionsEnabled = try c.decodeIfPresent(Bool.self, forKey: .directionsEnabled) ?? true
         departFromCurrentLocation = try c.decodeIfPresent(Bool.self, forKey: .departFromCurrentLocation) ?? true
         appShortcuts = try c.decodeIfPresent([AppShortcut].self, forKey: .appShortcuts) ?? []
+        folderShortcuts = try c.decodeIfPresent([FolderShortcut].self, forKey: .folderShortcuts) ?? []
+        contactsSearchEnabled = try c.decodeIfPresent(Bool.self, forKey: .contactsSearchEnabled) ?? false
         homebrewInstalledMarker = try c.decodeIfPresent(Bool.self, forKey: .homebrewInstalledMarker) ?? false
+        defaultFoldersSeededMarker = try c.decodeIfPresent(Bool.self, forKey: .defaultFoldersSeededMarker) ?? false
     }
 }
 
@@ -322,7 +328,10 @@ final class AddressSearchStore: ObservableObject {
     @Published private(set) var directionsEnabled = true
     @Published private(set) var departFromCurrentLocation = true
     @Published private(set) var appShortcuts: [AppShortcut] = []
+    @Published private(set) var folderShortcuts: [FolderShortcut] = []
+    @Published private(set) var contactsSearchEnabled: Bool = false
     @Published private(set) var homebrewInstalledMarker: Bool = false
+    @Published private(set) var defaultFoldersSeededMarker: Bool = false
 
     /// Set when an existing address-search.json could not be read. The file is left untouched until the user's first
     /// explicit save, which must first make a fresh, uniquely named copy of that exact file.
@@ -597,19 +606,160 @@ final class AddressSearchStore: ObservableObject {
         commit(services: services, appShortcuts: appShortcuts.filter { $0.id != id })
     }
 
-    private func commit(services next: [AddressService], directions: Bool? = nil, depart: Bool? = nil, appShortcuts nextShortcuts: [AppShortcut]? = nil, homebrewMarker: Bool? = nil) -> String? {
+    static func defaultFolderShortcuts() -> [FolderShortcut] {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        return [
+            FolderShortcut(
+                id: "builtin-applications",
+                alias: "응용 프로그램",
+                aliases: ["어플리케이션", "응용프로그램", "앱", "어플", "프로그램", "Applications", "애플리케이션"],
+                folderPath: "/Applications",
+                displayName: "Applications"
+            ),
+            FolderShortcut(
+                id: "builtin-services",
+                alias: "서비스",
+                aliases: ["Services"],
+                folderPath: home.appendingPathComponent("Library/Services").path,
+                displayName: "Services"
+            ),
+            FolderShortcut(
+                id: "builtin-downloads",
+                alias: "다운로드",
+                aliases: ["Downloads"],
+                folderPath: home.appendingPathComponent("Downloads").path,
+                displayName: "Downloads"
+            ),
+            FolderShortcut(
+                id: "builtin-desktop",
+                alias: "바탕화면",
+                aliases: ["바탕 화면", "Desktop"],
+                folderPath: home.appendingPathComponent("Desktop").path,
+                displayName: "Desktop"
+            ),
+            FolderShortcut(
+                id: "builtin-library",
+                alias: "라이브러리",
+                aliases: ["Library"],
+                folderPath: home.appendingPathComponent("Library").path,
+                displayName: "Library"
+            )
+        ]
+    }
+
+    private static func mergeDefaultFolders(into existing: [FolderShortcut]) -> [FolderShortcut] {
+        var result = existing
+        var takenKeys = Set(result.flatMap { $0.allNames.map { AddressText.fold($0) } })
+
+        for def in defaultFolderShortcuts() {
+            let defPath = URL(fileURLWithPath: def.folderPath).standardizedFileURL.path
+            if let idx = result.firstIndex(where: { URL(fileURLWithPath: $0.folderPath).standardizedFileURL.path == defPath }) {
+                for name in def.allNames {
+                    let key = AddressText.fold(name)
+                    if !takenKeys.contains(key), result[idx].aliases.count < maxAliasesPerService {
+                        result[idx].aliases.append(name)
+                        takenKeys.insert(key)
+                    }
+                }
+            } else {
+                let available = def.allNames.filter { !takenKeys.contains(AddressText.fold($0)) }
+                guard !available.isEmpty else { continue }
+                let primary = available[0]
+                let extra = Array(available.dropFirst().prefix(maxAliasesPerService))
+                result.append(FolderShortcut(id: def.id, alias: primary, aliases: extra, folderPath: def.folderPath, displayName: def.displayName))
+                for name in [primary] + extra {
+                    takenKeys.insert(AddressText.fold(name))
+                }
+            }
+        }
+        return result
+    }
+
+    private func validateFolderAliases(alias: String, aliasesText: String, excludingID: String?) -> Result<(alias: String, aliases: [String]), ValidationError> {
+        let trimmedAlias = alias.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let problem = Self.aliasProblem(trimmedAlias) { return .failure(ValidationError(message: problem)) }
+        var aliases: [String] = []
+        var seen: Set<String> = [AddressText.fold(trimmedAlias)]
+        for raw in aliasesText.split(separator: ",", omittingEmptySubsequences: true) {
+            let a = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if a.isEmpty { continue }
+            if let problem = Self.aliasProblem(a) {
+                return .failure(ValidationError(message: "별칭 '\(a)': \(problem)"))
+            }
+            if seen.insert(AddressText.fold(a)).inserted {
+                aliases.append(a)
+            }
+        }
+        guard aliases.count <= Self.maxAliasesPerService else {
+            return .failure(ValidationError(message: "별칭은 \(Self.maxAliasesPerService)개까지 쓸 수 있습니다."))
+        }
+        for candidate in [trimmedAlias] + aliases {
+            let key = AddressText.fold(candidate)
+            if folderShortcuts.contains(where: { $0.id != excludingID && $0.allNames.contains { AddressText.fold($0) == key } }) {
+                return .failure(ValidationError(message: "'\(candidate)'는 이미 등록된 폴더 별명입니다."))
+            }
+        }
+        return .success((trimmedAlias, aliases))
+    }
+
+    func addFolderShortcut(alias: String, aliasesText: String = "", folderURL: URL) -> String? {
+        let parsed: (alias: String, aliases: [String])
+        switch validateFolderAliases(alias: alias, aliasesText: aliasesText, excludingID: nil) {
+        case .failure(let e): return e.message
+        case .success(let value): parsed = value
+        }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: folderURL.path, isDirectory: &isDir), isDir.boolValue else {
+            return "유효한 폴더가 아닙니다."
+        }
+        let shortcut = FolderShortcut(alias: parsed.alias, aliases: parsed.aliases, folderPath: folderURL.path)
+        return commit(services: services, folderShortcuts: folderShortcuts + [shortcut])
+    }
+
+    func updateFolderShortcut(id: String, alias: String, aliasesText: String = "", folderURL: URL) -> String? {
+        guard let index = folderShortcuts.firstIndex(where: { $0.id == id }) else {
+            return "폴더 바로가기를 찾을 수 없습니다."
+        }
+        let parsed: (alias: String, aliases: [String])
+        switch validateFolderAliases(alias: alias, aliasesText: aliasesText, excludingID: id) {
+        case .failure(let e): return e.message
+        case .success(let value): parsed = value
+        }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: folderURL.path, isDirectory: &isDir), isDir.boolValue else {
+            return "유효한 폴더가 아닙니다."
+        }
+        var next = folderShortcuts
+        next[index] = FolderShortcut(id: id, alias: parsed.alias, aliases: parsed.aliases, folderPath: folderURL.path)
+        return commit(services: services, folderShortcuts: next)
+    }
+
+    func deleteFolderShortcut(id: String) -> String? {
+        commit(services: services, folderShortcuts: folderShortcuts.filter { $0.id != id })
+    }
+
+    func setContactsSearchEnabled(_ enabled: Bool) -> String? {
+        commit(services: services, contactsSearchEnabled: enabled)
+    }
+
+    private func commit(services next: [AddressService], directions: Bool? = nil, depart: Bool? = nil, appShortcuts nextShortcuts: [AppShortcut]? = nil, folderShortcuts nextFolders: [FolderShortcut]? = nil, contactsSearchEnabled nextContacts: Bool? = nil, homebrewMarker: Bool? = nil) -> String? {
         var data = AddressSearchData()
         data.version = 2
         data.services = next
         data.directionsEnabled = directions ?? directionsEnabled
         data.departFromCurrentLocation = depart ?? departFromCurrentLocation
         data.appShortcuts = nextShortcuts ?? appShortcuts
+        data.folderShortcuts = nextFolders ?? folderShortcuts
+        data.contactsSearchEnabled = nextContacts ?? contactsSearchEnabled
         data.homebrewInstalledMarker = homebrewMarker ?? homebrewInstalledMarker
+        data.defaultFoldersSeededMarker = defaultFoldersSeededMarker
         if let error = persist(data) { return error }
         services = next
         directionsEnabled = data.directionsEnabled
         departFromCurrentLocation = data.departFromCurrentLocation
         appShortcuts = data.appShortcuts
+        folderShortcuts = data.folderShortcuts
+        contactsSearchEnabled = data.contactsSearchEnabled
         homebrewInstalledMarker = data.homebrewInstalledMarker
         return nil
     }
@@ -655,22 +805,27 @@ final class AddressSearchStore: ObservableObject {
 
     private func load() {
         guard FileManager.default.fileExists(atPath: storeURL.path) else {
-            // New store: auto-seed 홈브로 immediately with persisted marker
+            // New store: auto-seed 홈브로 and default folders immediately with persisted markers
             let initialServices = AddressServiceDefaults.all
             let initialHomebrew = Self.defaultHomebrewShortcut()
+            let initialFolders = Self.defaultFolderShortcuts()
             var data = AddressSearchData()
             data.version = 2
             data.services = initialServices
             data.directionsEnabled = true
             data.departFromCurrentLocation = true
             data.appShortcuts = [initialHomebrew]
+            data.folderShortcuts = initialFolders
             data.homebrewInstalledMarker = true
+            data.defaultFoldersSeededMarker = true
             _ = persist(data)
             services = initialServices
             directionsEnabled = true
             departFromCurrentLocation = true
             appShortcuts = [initialHomebrew]
+            folderShortcuts = initialFolders
             homebrewInstalledMarker = true
+            defaultFoldersSeededMarker = true
             syncHealth = .fresh
             return
         }
@@ -689,7 +844,10 @@ final class AddressSearchStore: ObservableObject {
             directionsEnabled = decoded.directionsEnabled
             departFromCurrentLocation = decoded.departFromCurrentLocation
             var shortcuts = decoded.appShortcuts
+            var folders = decoded.folderShortcuts
             var marker = decoded.homebrewInstalledMarker
+            var foldersMarker = decoded.defaultFoldersSeededMarker
+            var needsPersist = false
 
             // Auto-seed 홈브로 on migrated stores if not previously marked, preserving alias conflicts
             if !marker {
@@ -701,18 +859,35 @@ final class AddressSearchStore: ObservableObject {
                     shortcuts.append(Self.defaultHomebrewShortcut())
                 }
                 marker = true
+                needsPersist = true
+            }
+
+            // Once-only seeding of default folders on migrated stores, preserving existing ids/aliases/paths
+            if !foldersMarker {
+                folders = Self.mergeDefaultFolders(into: folders)
+                foldersMarker = true
+                needsPersist = true
+            }
+
+            if needsPersist {
                 var updatedData = AddressSearchData()
                 updatedData.version = 2
                 updatedData.services = services
                 updatedData.directionsEnabled = directionsEnabled
                 updatedData.departFromCurrentLocation = departFromCurrentLocation
                 updatedData.appShortcuts = shortcuts
-                updatedData.homebrewInstalledMarker = true
+                updatedData.folderShortcuts = folders
+                updatedData.contactsSearchEnabled = decoded.contactsSearchEnabled
+                updatedData.homebrewInstalledMarker = marker
+                updatedData.defaultFoldersSeededMarker = foldersMarker
                 _ = persist(updatedData)
             }
 
             appShortcuts = shortcuts
+            folderShortcuts = folders
+            contactsSearchEnabled = decoded.contactsSearchEnabled
             homebrewInstalledMarker = marker
+            defaultFoldersSeededMarker = foldersMarker
         } catch {
             // Unreadable file: run on the defaults and leave the file alone. persist() backs it up (uniquely) before
             // the first explicit save replaces it, and refuses to save if that backup fails.
@@ -824,6 +999,7 @@ enum AddressCommand: Equatable {
     case hanaWindow
     case openAI
     case openApp(AppShortcut)
+    case openFolder(FolderShortcut)
     case route(RouteRequest)
     /// Ordinary search words: the 추천 검색 choice.
     case pickEngine(String)
@@ -898,6 +1074,10 @@ enum AddressCommandResolver {
             return .openURL(url)
         }
 
+        if let folder = store.folderShortcuts.first(where: { $0.allNames.contains { AddressText.fold($0) == foldedKey } }) {
+            return .openFolder(folder)
+        }
+
         let prefix = servicePrefix(text, words: words, services: store.services)
 
         if store.directionsEnabled {
@@ -970,6 +1150,10 @@ enum AddressCommandResolver {
         // Group 4: Registered app shortcuts
         for app in store.appShortcuts where matches([app.alias]) {
             out.append(SlashChoice(id: "app-\(app.id)", name: app.alias, hint: "앱 실행", icon: .app(appPath: app.appPath, bundleIdentifier: app.bundleIdentifier)))
+        }
+        // Group 5: Folder shortcuts (including built-in /Applications fallback)
+        for folder in store.folderShortcuts where matches(folder.allNames) {
+            out.append(SlashChoice(id: "folder-\(folder.id)", name: folder.alias, hint: "폴더 열기", icon: .symbol("folder.fill")))
         }
         return out
     }
@@ -1561,6 +1745,9 @@ struct AddressSearchSettingsView: View {
     @State private var editing: AddressEditorTarget?
     @State private var showingAddApp = false
     @State private var editingShortcut: AppShortcut?
+    @State private var showingAddFolder = false
+    @State private var editingFolder: FolderShortcut?
+    @ObservedObject private var contactsIndex = LocalContactsIndex.shared
     @State private var message: String?
     @State private var confirmRestoreAll = false
     @State private var drag: SiteDrag?
@@ -1714,6 +1901,103 @@ struct AddressSearchSettingsView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
 
+            // 3-2. 폴더 바로가기
+            GroupBox("폴더 바로가기") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("주소창에 별명을 입력해 Finder에서 폴더를 바로 열 수 있습니다.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if store.folderShortcuts.isEmpty {
+                        Text("등록된 폴더 바로가기가 없습니다.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, 4)
+                    } else {
+                        ForEach(store.folderShortcuts) { folder in
+                            HStack(spacing: 8) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(folder.alias)
+                                        .font(.subheadline.bold())
+                                    if !folder.aliases.isEmpty {
+                                        Text(folder.aliases.joined(separator: ", "))
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    Text(folder.folderPath)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                                .frame(maxWidth: Self.appNameMaxWidth, alignment: .leading)
+                                Button("수정") {
+                                    editingFolder = folder
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                Button("삭제") {
+                                    message = store.deleteFolderShortcut(id: folder.id)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                Spacer(minLength: 0)
+                            }
+                            Divider()
+                        }
+                    }
+
+                    Button("폴더 추가") {
+                        editingFolder = nil
+                        showingAddFolder = true
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            // 3-3. 연락처 검색 (선택)
+            GroupBox("연락처 검색 (선택)") {
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("주소창에서 로컬 연락처 검색", isOn: Binding(
+                        get: { store.contactsSearchEnabled },
+                        set: { enabled in
+                            _ = store.setContactsSearchEnabled(enabled)
+                            if enabled {
+                                contactsIndex.requestAccessAndLoadIfNeeded()
+                            } else {
+                                contactsIndex.clearCache()
+                            }
+                        }
+                    ))
+                    Text("이름, 전화번호, 회사, 이메일로 검색해 전화 걸기 또는 메시지 보내기를 선택할 수 있습니다. 연락처 정보는 이 Mac 안에서만 쓰이며 외부로 전송되지 않습니다.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if store.contactsSearchEnabled {
+                        HStack(spacing: 8) {
+                            Text(contactsIndex.statusDescription)
+                                .font(.caption2)
+                                .foregroundColor(contactsIndex.isAuthorized ? palette.text2Color : palette.warnColor)
+                            if contactsIndex.authorizationStatus == .denied {
+                                Button("시스템 설정 열기") {
+                                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Contacts") {
+                                        NSWorkspace.shared.open(url)
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
             // 4. 입력 예시
             GroupBox("입력 예시") {
                 VStack(alignment: .leading, spacing: 4) {
@@ -1769,6 +2053,18 @@ struct AddressSearchSettingsView: View {
         .sheet(item: $editingShortcut) { shortcut in
             AddressAppEditorSheet(store: store, shortcut: shortcut) {
                 editingShortcut = nil
+            }
+            .byungkiThemed(palette)
+        }
+        .sheet(isPresented: $showingAddFolder) {
+            AddressFolderEditorSheet(store: store, shortcut: nil) {
+                showingAddFolder = false
+            }
+            .byungkiThemed(palette)
+        }
+        .sheet(item: $editingFolder) { folder in
+            AddressFolderEditorSheet(store: store, shortcut: folder) {
+                editingFolder = nil
             }
             .byungkiThemed(palette)
         }
@@ -2230,5 +2526,117 @@ struct AddressServiceEditorSheet: View {
     private func save() {
         let error = serviceID.map { store.update(id: $0, draft) } ?? store.add(draft)
         if let error { saveError = error } else { onClose() }
+    }
+}
+
+struct AddressFolderEditorSheet: View {
+    @ObservedObject var store: AddressSearchStore
+    let shortcut: FolderShortcut?
+    let onClose: () -> Void
+
+    @Environment(\.bkPalette) private var palette
+    @State private var alias: String = ""
+    @State private var aliasesText: String = ""
+    @State private var selectedFolderURL: URL?
+    @State private var errorMessage: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(shortcut == nil ? "폴더 바로가기 추가" : "폴더 바로가기 수정")
+                .font(.headline)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("주소창에서 부를 별명").font(.caption).foregroundStyle(.secondary)
+                TextField("예: 다운로드, 작업폴더", text: $alias)
+                    .textFieldStyle(.roundedBorder)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("추가 별칭 (선택, 쉼표로 구분)").font(.caption).foregroundStyle(.secondary)
+                TextField("별칭 (쉼표로 구분)", text: $aliasesText)
+                    .textFieldStyle(.roundedBorder)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("열 폴더").font(.caption).foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    if let url = selectedFolderURL {
+                        Text(url.path)
+                            .font(.subheadline)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    } else {
+                        Text("선택된 폴더 없음")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("폴더 선택…") {
+                        chooseFolder()
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .padding(8)
+                .background(RoundedRectangle(cornerRadius: 6).fill(palette.surface2Color))
+            }
+
+            if let error = errorMessage {
+                Text(error).font(.caption).foregroundColor(palette.dangerColor)
+            }
+
+            HStack {
+                Spacer()
+                Button("취소") { onClose() }
+                    .keyboardShortcut(.cancelAction)
+                Button("저장") {
+                    let trimmed = alias.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else {
+                        errorMessage = "별명이 비어 있습니다."
+                        return
+                    }
+                    guard let folderURL = selectedFolderURL else {
+                        errorMessage = "열 폴더를 선택해 주세요."
+                        return
+                    }
+                    let err: String?
+                    if let existing = shortcut {
+                        err = store.updateFolderShortcut(id: existing.id, alias: trimmed, aliasesText: aliasesText, folderURL: folderURL)
+                    } else {
+                        err = store.addFolderShortcut(alias: trimmed, aliasesText: aliasesText, folderURL: folderURL)
+                    }
+                    if let err {
+                        errorMessage = err
+                    } else {
+                        onClose()
+                    }
+                }
+                .buttonStyle(.bkProminent)
+            }
+        }
+        .padding(16)
+        .frame(width: 460)
+        .onAppear {
+            if let shortcut {
+                alias = shortcut.alias
+                aliasesText = shortcut.aliases.joined(separator: ", ")
+                selectedFolderURL = URL(fileURLWithPath: shortcut.folderPath)
+            }
+        }
+    }
+
+    private func chooseFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "선택"
+        panel.message = "주소창에서 Finder로 열 폴더를 선택하세요."
+        if panel.runModal() == .OK, let url = panel.url {
+            selectedFolderURL = url
+            if alias.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                alias = url.lastPathComponent
+            }
+            errorMessage = nil
+        }
     }
 }
