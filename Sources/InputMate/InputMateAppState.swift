@@ -44,7 +44,7 @@ final class InputMateAppState: ObservableObject {
 
         eventTap.onSpacePanKeyDown = { [weak self] event in
             guard let self, self.isStarted else { return false }
-            guard HanCaptureEditorPanIntent.isSpacePanEvent(event) else { return false }
+            guard HanCaptureEditorPanIntent.isSpacePanEvent(event) || HanCaptureStudio.shared.isSelectingScreenshot else { return false }
             self.unlock(reason: nil)
             return true
         }
@@ -428,7 +428,7 @@ final class InputMateAppState: ObservableObject {
             break
         }
 
-        guard isStarted, settings.preferences.trackpadProtectionEnabled, isLocked else { return false }
+        guard isStarted, settings.preferences.trackpadProtectionEnabled, isLocked, !HanCaptureStudio.shared.isSelectingScreenshot else { return false }
 
         let preferences = settings.preferences
         let isClickEvent: Bool = switch type {

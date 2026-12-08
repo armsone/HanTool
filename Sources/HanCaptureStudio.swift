@@ -408,6 +408,7 @@ final class HanCaptureStudio: NSObject, NSWindowDelegate {
     private var studioViewModel: HanCaptureStudioViewModel?
     private var recordingPicker: HanRecordingModePickerController?
     private var presentationGeneration: Int = 0
+    @MainActor var isSelectingScreenshot: Bool { studioViewModel?.isSelectingScreenshot ?? false }
 
     private override init() {
         super.init()
@@ -994,6 +995,10 @@ final class HanCaptureStudioViewModel: ObservableObject {
 
     @Published var screenshotPermissionMissing: Bool = false
     @Published var isCapturingScreenshot: Bool = false
+    private var activeScreenshotMode: ScreenshotCaptureMode?
+    var isSelectingScreenshot: Bool {
+        isCapturingScreenshot && (activeScreenshotMode == .region || activeScreenshotMode == .window)
+    }
     @Published var screenshotBannerMessage: String?
     /// 촬영 중 스튜디오 창을 임시로 숨길지 여부. 기본 꺼짐(보이던 창 그대로 유지).
     @Published var hideStudioDuringCapture: Bool = UserDefaults.standard.bool(forKey: "HanCaptureStudio.hideDuringCapture") {
@@ -1100,6 +1105,7 @@ final class HanCaptureStudioViewModel: ObservableObject {
 
         screenshotPermissionMissing = false
         screenshotBannerMessage = nil
+        activeScreenshotMode = mode
         isCapturingScreenshot = true
         refreshDisplays()
 

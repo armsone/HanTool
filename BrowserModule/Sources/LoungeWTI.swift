@@ -49,19 +49,19 @@ struct LoungeWTICard: View {
                     Text("USD/배럴")
                         .font(.system(size: 9)).foregroundColor(palette.mutedColor)
                         .lineLimit(1)
-                    Spacer(minLength: 2)
-                    if let change = quote.changePercent {
-                        let percent = abs(change).formatted(.number.precision(.fractionLength(2)))
-                        Text("\(change > 0 ? "▲" : change < 0 ? "▼" : "―")\(percent)%")
-                            .font(.system(size: 11, weight: .semibold)).monospacedDigit()
-                            .foregroundColor(change > 0 ? palette.dangerColor
-                                : change < 0 ? Palette.color(palette.isDark ? 0x8ab4ff : 0x2f5f9e) : palette.mutedColor)
-                            .lineLimit(1)
-                    }
                 }
-                Text("\(quote.time.map { "\(Self.stamp.string(from: $0)) 기준 · " } ?? "")Yahoo Finance(CL=F)\(error != nil ? " · 지연" : "")")
+                if let change = quote.changePercent {
+                    let percent = abs(change).formatted(.number.precision(.fractionLength(2)))
+                    Text("\(change > 0 ? "▲" : change < 0 ? "▼" : "―")\(percent)%")
+                        .font(.system(size: 11, weight: .semibold)).monospacedDigit()
+                        .foregroundColor(change > 0 ? palette.dangerColor
+                            : change < 0 ? Palette.color(palette.isDark ? 0x8ab4ff : 0x2f5f9e) : palette.mutedColor)
+                        .lineLimit(1)
+                }
+                Text("\(quote.time.map { "\(Self.stamp.string(from: $0)) 기준" } ?? "")\(error != nil ? (quote.time == nil ? "지연" : " · 지연") : "")")
                     .font(.system(size: 9)).foregroundColor(palette.mutedColor)
                     .lineLimit(1).minimumScaleFactor(0.8)
+                    .help("Yahoo Finance(CL=F)")
             } else if error == nil {
                 Text("시세를 불러오는 중…")
                     .font(.system(size: 9)).foregroundColor(palette.mutedColor)

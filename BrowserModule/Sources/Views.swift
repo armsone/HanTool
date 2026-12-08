@@ -1305,6 +1305,7 @@ fileprivate struct HTTNativeTitlebarToolbarInstaller: NSViewRepresentable {
         private var sidebarEdgeX: CGFloat = 0
         private var isNarrowToolbar: Bool = false
         private var isMetricsUpdateScheduled = false
+        private var pageTabCount = 0
 
         override init() {
             self.toolbar = NSToolbar(identifier: HTTTitlebarToolbarID.toolbar)
@@ -1415,6 +1416,7 @@ fileprivate struct HTTNativeTitlebarToolbarInstaller: NSViewRepresentable {
             palette: Palette
         ) {
             let wasShowingTabs = self.showsBrowserTabs
+            pageTabCount = appModel.pageTabs.count
             self.showsBrowserTabs = showsBrowserTabs
             self.sidebarEdgeX = sidebarEdgeX
             self.isNarrowToolbar = isNarrowToolbar
@@ -1489,14 +1491,6 @@ fileprivate struct HTTNativeTitlebarToolbarInstaller: NSViewRepresentable {
             guard windowWidth > 0 else { return }
 
             let tabStartX: CGFloat = {
-                if tabStripContainer.window === window,
-                   tabStripContainer.superview != nil,
-                   tabStripContainer.bounds.width > 0 {
-                    let placedMinX = tabStripContainer.convert(tabStripContainer.bounds, to: nil).minX
-                    if placedMinX > 0 && placedMinX < windowWidth {
-                        return placedMinX
-                    }
-                }
                 if let zoomButton = window.standardWindowButton(.zoomButton) {
                     return zoomButton.convert(zoomButton.bounds, to: nil).maxX + 16
                 }
@@ -1506,22 +1500,25 @@ fileprivate struct HTTNativeTitlebarToolbarInstaller: NSViewRepresentable {
             let measuredControlWidth = controlBarContainer.hostingView.fittingSize.width
             let controlWidth = measuredControlWidth > 1
                 ? measuredControlWidth
-                : max(controlBarContainer.bounds.width, isNarrowToolbar ? 180 : 560)
+                : (isNarrowToolbar ? 180 : 560)
 
-            // Use a fixed trailing inset to prevent jitter from feedback loops
-            let trailingInset: CGFloat = 16
-
+            let fixedControlsWidth: CGFloat = 104
             let interItemGap: CGFloat = 12
-            let maxTabStripRightX = windowWidth - controlWidth - trailingInset - interItemGap
-            let availableWidth = max(0, floor(maxTabStripRightX - tabStartX))
-            let rawLeadingOffset = max(0, sidebarEdgeX - tabStartX)
-            let leadingOffset = min(rawLeadingOffset, availableWidth)
+            let trailingReserve: CGFloat = 52
 
-            if abs(tabStripContainer.widthConstraint.constant - availableWidth) > 0.5 {
-                tabStripContainer.widthConstraint.constant = availableWidth
+            let availableWidthForTabs = max(0, floor(windowWidth - tabStartX - controlWidth - trailingReserve - interItemGap))
+            let remainingSpaceAfterControls = max(0, availableWidthForTabs - fixedControlsWidth)
+            let leadingOffset = min(max(0, sidebarEdgeX - tabStartX), remainingSpaceAfterControls)
+            let totalTabStripBudget = min(availableWidthForTabs, leadingOffset + fixedControlsWidth + CGFloat(pageTabCount) * 224)
+
+            let newTabStripWidth = max(0, floor(totalTabStripBudget))
+            if abs(tabStripContainer.widthConstraint.constant - newTabStripWidth) > 0.5 {
+                tabStripContainer.widthConstraint.constant = newTabStripWidth
             }
-            if abs(tabStripContainer.leadingConstraint.constant - leadingOffset) > 0.5 {
-                tabStripContainer.leadingConstraint.constant = leadingOffset
+
+            let newTabStripLeading = max(0, min(leadingOffset, availableWidthForTabs))
+            if abs(tabStripContainer.leadingConstraint.constant - newTabStripLeading) > 0.5 {
+                tabStripContainer.leadingConstraint.constant = newTabStripLeading
             }
         }
     }

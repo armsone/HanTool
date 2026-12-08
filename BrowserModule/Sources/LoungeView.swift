@@ -143,66 +143,93 @@ struct LoungeWorkspaceView: View {
             .background(fill)
     }
 
+    @ViewBuilder private var headerActionItems: some View {
+        if store.session == .signedIn, let account = store.account {
+            Text("\(account.name)님").font(.caption).foregroundColor(palette.mutedColor)
+        }
+
+        HStack(spacing: 6) {
+            LiveWidgetControl(display: $widgetDisplay)
+            if isEditing {
+                Button("완료") { isEditingWidgets = false }
+                    .buttonStyle(.bkProminent)
+                    .controlSize(.small)
+                    .help("배치 편집을 마칩니다 (Esc)")
+            } else if canEditWidgets {
+                Button("배치 편집") { isEditingWidgets = true }
+                    .controlSize(.small)
+                    .help("라이브위젯의 자리·순서·크기를 바꿉니다")
+            }
+        }
+
+        HStack(spacing: 6) {
+            Button {
+                reader.retryIfFailed()
+                LoungeFXStore.shared.refresh(force: true)
+                refreshLoungeSales(appModel: appModel)
+                Task { await store.refresh(force: true) }
+            } label: {
+                if store.isRefreshing {
+                    ProgressView().controlSize(.small).frame(width: 22, height: 22)
+                } else {
+                    Image(systemName: "arrow.clockwise").frame(width: 22, height: 22)
+                }
+            }
+            .buttonStyle(.plain)
+            .help("라운지 새로 고침")
+            .accessibilityLabel("라운지 새로 고침")
+            Button("라운지 닫기") { store.onUserClose?() }
+                .controlSize(.small)
+                .help("라운지를 닫고 보던 탭으로 돌아갑니다. 열린 탭이 없으면 새 탭을 엽니다 (Esc)")
+        }
+    }
+
+    @ViewBuilder private var weatherActions: some View {
+        ViewThatFits(in: .horizontal) { 
+            HStack(spacing: 8) {
+                headerActionItems
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            VStack(alignment: .trailing, spacing: 4) {
+                headerActionItems
+            }
+        }
+    }
+
     private var masthead: some View {
         VStack(spacing: 0) {
-            HStack(alignment: .lastTextBaseline, spacing: 12) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
+            ZStack(alignment: .trailing) {
+                HStack(spacing: 6) {
                     Image(systemName: "sofa")
-                        .font(LoungeType.serif(20).weight(.bold))
-                        .offset(y: -1)
+                        .font(LoungeType.serif(31).weight(.bold))
                         .accessibilityHidden(true)
                     Text("라운지")
-                        .font(LoungeType.serif(22).weight(.bold))
+                        .font(LoungeType.serif(28).weight(.bold))
                         .accessibilityAddTraits(.isHeader)
                 }
+                .frame(maxWidth: .infinity, alignment: .center)
+            
                 TimelineView(.periodic(from: .now, by: 60)) { context in
                     Text(LoungeType.longDate(context.date))
                         .font(LoungeType.serif(12))
                         .foregroundColor(palette.mutedColor)
-                        .lineLimit(1)
                 }
-                Spacer()
-                if store.session == .signedIn, let account = store.account {
-                    Text("\(account.name)님").font(.caption).foregroundColor(palette.mutedColor)
-                }
-                LiveWidgetControl(display: $widgetDisplay)
-                if isEditing {
-                    Button("완료") { isEditingWidgets = false }
-                        .buttonStyle(.bkProminent)
-                        .controlSize(.small)
-                        .help("배치 편집을 마칩니다 (Esc)")
-                } else if canEditWidgets {
-                    Button("배치 편집") { isEditingWidgets = true }
-                        .controlSize(.small)
-                        .help("라이브위젯의 자리·순서·크기를 바꿉니다")
-                }
-                Button {
-                    reader.retryIfFailed()
-                    LoungeFXStore.shared.refresh(force: true)
-                    refreshLoungeSales(appModel: appModel)
-                    Task { await store.refresh(force: true) }
-                } label: {
-                    if store.isRefreshing {
-                        ProgressView().controlSize(.small).frame(width: 22, height: 22)
-                    } else {
-                        Image(systemName: "arrow.clockwise").frame(width: 22, height: 22)
-                    }
-                }
-                .buttonStyle(.plain)
-                .help("라운지 새로 고침")
-                .accessibilityLabel("라운지 새로 고침")
-                Button("라운지 닫기") { store.onUserClose?() }
-                    .controlSize(.small)
-                    .help("라운지를 닫고 보던 탭으로 돌아갑니다. 열린 탭이 없으면 새 탭을 엽니다 (Esc)")
             }
             .padding(.horizontal, Self.sidePadding)
-            .frame(height: 44)
-            .background(palette.cardColor)
+            .frame(height: 52)
+        
+            if store.session != .signedIn {
+                weatherActions
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .padding(.trailing, Self.sidePadding)
+            }
+        
             Rectangle()
                 .fill(palette.borderColor)
                 .frame(height: 1)
                 .padding(.horizontal, Self.sidePadding)
         }
+        .background(palette.cardColor)
     }
 
     private func noticeBar(_ notice: LoungeStore.Notice) -> some View {
@@ -265,7 +292,6 @@ struct LoungeWorkspaceView: View {
                     splitHandle(width: readerWidth, total: width)
                     community(availableWidth: communityWidth, docking: docking)
                         .padding(.horizontal, Self.sidePadding)
-                        .padding(.top, Self.sideTopPadding)
                         .padding(.bottom, Self.bottomPadding)
                         .frame(width: communityWidth + Self.sidePadding * 2, alignment: .topLeading)
                 }
@@ -350,7 +376,7 @@ struct LoungeWorkspaceView: View {
     private func community(availableWidth: CGFloat, docking: LiveWidgetDocking) -> some View {
         LoungeCommunityColumn(store: store, preferences: preferences, playerController: playerController,
                               availableWidth: availableWidth, currentPage: currentPage, openLinks: openLinks,
-                              docking: docking)
+                              docking: docking, headerActions: { AnyView(self.weatherActions) })
     }
 
     private func statusContent<Content: View>(_ docking: LiveWidgetDocking, width: CGFloat,
@@ -372,7 +398,20 @@ struct LoungeWorkspaceView: View {
 }
 
 
-/// 구획 제목: 신문 지면처럼 가는 선 위에 명조 제목.
+extension View {
+    func loungeSectionHeader(palette: Palette) -> some View {
+        self
+            .frame(minHeight: 24)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(palette.borderColor)
+                    .frame(height: 1)
+            }
+    }
+}
+
+/// 구획 제목과 얇은 구분선.
 struct LoungeSectionTitle: View {
     let title: String
     var symbol: String? = nil
@@ -382,7 +421,6 @@ struct LoungeSectionTitle: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            if showsRule { Rectangle().fill(palette.textColor.opacity(0.55)).frame(height: 1) }
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
                     if let symbol {
@@ -393,6 +431,7 @@ struct LoungeSectionTitle: View {
                 Text(caption).font(.caption).foregroundColor(palette.mutedColor)
                 Spacer(minLength: 0)
             }
+            if showsRule { Rectangle().fill(palette.borderColor).frame(height: 1) }
         }
     }
 }
@@ -582,6 +621,7 @@ private struct LoungeCommunityColumn: View {
     var currentPage: LoungeLink?
     var openLinks: ([LoungeLink]) -> Void
     var docking: LiveWidgetDocking
+    var headerActions: () -> AnyView
 
     @Environment(\.bkPalette) private var palette
     @FocusState private var focus: Field?
@@ -604,14 +644,29 @@ private struct LoungeCommunityColumn: View {
 
         VStack(alignment: .leading, spacing: 18) {
             widgetDock(.sideTop)
-            topLayout {
-                LoungeWeatherCard(store: store, isStacked: isStacked)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                LoungePpabangPlayerCard(controller: playerController, isStacked: isStacked)
-                    .frame(width: isStacked ? nil : 230)
-                    .frame(maxWidth: isStacked ? .infinity : nil, alignment: .leading)
+            VStack(alignment: .leading, spacing: 8) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        LoungeSectionTitle(title: "날씨와 음악", symbol: "cloud.sun", showsRule: false)
+                            .fixedSize()
+                        Spacer(minLength: 6)
+                        headerActions().fixedSize()
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        LoungeSectionTitle(title: "날씨와 음악", symbol: "cloud.sun", showsRule: false)
+                        headerActions().frame(maxWidth: .infinity, alignment: .trailing)
+                    }
+                }
+                .loungeSectionHeader(palette: palette)
+                topLayout {
+                    LoungeWeatherCard(store: store, isStacked: isStacked)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    LoungePpabangPlayerCard(controller: playerController, isStacked: isStacked)
+                        .frame(width: isStacked ? nil : 230)
+                        .frame(maxWidth: isStacked ? .infinity : nil, alignment: .leading)
+                }
+                .fixedSize(horizontal: false, vertical: !isStacked)
             }
-            .fixedSize(horizontal: false, vertical: !isStacked)
             widgetDock(.belowWeather)
             switch store.community {
             case .ready:
@@ -1923,18 +1978,21 @@ private struct LoungeCategoryPopUpOverlay: NSViewRepresentable {
     }
 }
 
-private struct LoungeHeaderActionButtonStyle: ButtonStyle {
+struct LoungeHeaderActionButtonStyle: ButtonStyle {
     let palette: Palette
     let horizontalInset: CGFloat
+    var font: Font = .caption
+    var height: CGFloat? = nil
     @Environment(\.isEnabled) private var isEnabled
     @State private var isHovered = false
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(.caption)
+            .font(font)
             .foregroundColor(isEnabled ? palette.textColor : palette.mutedColor)
             .padding(.horizontal, horizontalInset)
-            .padding(.vertical, 3)
+            .padding(.vertical, height == nil ? 3 : 0)
+            .frame(height: height)
             .background(
                 RoundedRectangle(cornerRadius: 5)
                     .fill(backgroundColor(isPressed: configuration.isPressed))

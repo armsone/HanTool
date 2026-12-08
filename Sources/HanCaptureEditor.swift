@@ -279,8 +279,7 @@ final class CaptureEditorState: ObservableObject {
     @Published var baseImage: NSImage?
     @Published var metadata: CaptureImageMetadata?
 
-    @Published var selectedTool: CaptureAnnotationTool = .arrow
-    /// 편집 도구 펼침 여부. 접혀 있으면(기본) 캔버스 드래그로 주석이 그려지지 않는다. 기존 주석은 그대로 보존된다.
+    @Published var selectedTool: CaptureAnnotationTool = .crop
     @Published var isEditingEnabled: Bool = false
     @Published var selectedColor: CaptureColorPreset = CaptureColorPreset.presets[0]
     @Published var strokeWidth: CGFloat = 4.0
@@ -424,6 +423,7 @@ final class CaptureEditorState: ObservableObject {
             capturedAt: capturedAt
         )
 
+        self.selectedTool = .crop
         self.sourceURL = url
         self.originalBaseImage = image
         self.originalMetadata = meta
@@ -795,14 +795,49 @@ final class CaptureEditorState: ObservableObject {
         return false
     }
 
-    func saveWithPanel() {
+    private func exportPNGData() -> Data? {
         let exportPNG: Data?
         if !isEditedSinceLoad, let canonical = canonicalOriginalPNGData, !canonical.isEmpty {
             exportPNG = canonical
         } else {
             exportPNG = renderedPNGData()
         }
-        guard let pngData = exportPNG else {
+        return exportPNG
+    }
+
+    func makeDragFile() -> (URL, Data)? {
+        guard let pngData = exportPNGData() else {
+            errorMessage = "드래그할 이미지를 만들 수 없습니다."
+            return nil
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+        let uuid = UUID().uuidString
+        let subdirName = "HanTool-drag-\(uuid)"
+        let subdirURL = tempDir.appendingPathComponent(subdirName)
+
+        do {
+            try FileManager.default.createDirectory(at: subdirURL, withIntermediateDirectories: false, attributes: [FileAttributeKey.posixPermissions: 0o700])
+
+        } catch {
+            errorMessage = "드래그할 파일을 준비하지 못했습니다."
+            return nil
+        }
+        do {
+            let fileName = Self.defaultFileName()
+            let fileURL = subdirURL.appendingPathComponent(fileName)
+
+            try pngData.write(to: fileURL)
+            return (fileURL, pngData)
+        } catch {
+            errorMessage = "드래그할 PNG 파일을 쓰지 못했습니다."
+            try? FileManager.default.removeItem(at: subdirURL)
+            return nil
+        }
+    }
+
+    func saveWithPanel() {
+        guard let pngData = exportPNGData() else {
             errorMessage = "저장할 이미지를 렌더링할 수 없습니다. 편집 내용은 유지됩니다."
             return
         }
@@ -1646,6 +1681,16 @@ final class HanCaptureCanvasNSView: NSView {
     }
 
     override func keyDown(with event: NSEvent) {
+        if event.keyCode == 36 || event.keyCode == 76 {
+            if event.modifierFlags.intersection([.shift, .command, .option, .control]).isEmpty && window?.attachedSheet == nil && !isTextInputActive {
+                if let state, state.pendingCropRect != nil {
+                    state.commitPendingCrop()
+                    needsDisplay = true
+                    return
+                }
+            }
+        }
+
         if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "z" {
             Task { @MainActor [weak self] in
                 self?.state?.undo()
@@ -1693,8 +1738,7 @@ final class HanCaptureCanvasNSView: NSView {
             return
         }
 
-        // 편집이 접혀 있으면 의도치 않은 그리기·텍스트·자르기 입력을 막는다(이동·확대는 그대로).
-        guard state.isEditingEnabled else { return }
+        guard !CGEventSource.keyState(.combinedSessionState, key: 49) else { return }
 
         if state.selectedTool == .text {
             guard let norm = normalizedPoint(for: event, clamp: false) else { return }
@@ -2463,6 +2507,7 @@ struct HanCaptureEditorView: View {
     private func setEditing(_ enabled: Bool) {
         state.isEditingEnabled = enabled
         if !enabled {
+            state.selectedTool = .crop
             state.cancelPendingText()
             state.cancelPendingCrop()
         }
@@ -2741,17 +2786,79 @@ struct HanCaptureEditorView: View {
             .disabled(state.baseImage == nil)
             .help("클립보드에 복사")
 
-            Button {
-                state.saveWithPanel()
-            } label: {
-                Label("저장", systemImage: "square.and.arrow.down")
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(state.baseImage == nil)
-            .help("PNG로 저장")
+            CaptureSaveDragButton(
+                save: state.saveWithPanel,
+                makeFile: state.makeDragFile,
+                enabled: state.baseImage != nil
+            )
+            .fixedSize()
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .background(.bar)
+    }
+}
+
+private struct CaptureSaveDragButton: NSViewRepresentable {
+    let save: () -> Void
+    let makeFile: () -> (URL, Data)?
+    let enabled: Bool
+
+    func makeNSView(context: Context) -> CaptureSaveDragNSButton {
+        let button = CaptureSaveDragNSButton(frame: .zero)
+        button.title = "저장"
+        button.image = NSImage(systemSymbolName: "square.and.arrow.down", accessibilityDescription: nil)
+        button.imagePosition = .imageLeading
+        button.bezelStyle = .rounded
+        button.bezelColor = .controlAccentColor
+        button.target = button
+        button.action = #selector(CaptureSaveDragNSButton.saveClick)
+        button.toolTip = "클릭하여 PNG 저장 · 끌어서 이미지 파일 내보내기"
+        return button
+    }
+
+    func updateNSView(_ nsView: CaptureSaveDragNSButton, context: Context) {
+        nsView.save = save
+        nsView.makeFile = makeFile
+        nsView.isEnabled = enabled
+    }
+}
+
+private final class CaptureSaveDragNSButton: NSButton, NSDraggingSource {
+    var save: (() -> Void)?
+    var makeFile: () -> (URL, Data)? = { nil }
+
+    @objc func saveClick() {
+        save?()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard let window else { return }
+        let start = event.locationInWindow
+        while let next = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
+            let p = next.locationInWindow
+            if next.type == .leftMouseUp {
+                if bounds.contains(convert(p, from: nil)) {
+                    performClick(nil)
+                }
+                return
+            }
+            guard hypot(p.x - start.x, p.y - start.y) >= 4 else { continue }
+            guard let (url, data) = makeFile(), let image = NSImage(data: data) else { return }
+            let item = NSPasteboardItem()
+            item.setString(url.absoluteString, forType: .fileURL)
+            item.setData(data, forType: .png)
+            let dragItem = NSDraggingItem(pasteboardWriter: item)
+            let localPoint = convert(p, from: nil)
+            let scale = 80 / max(1, max(image.size.width, image.size.height))
+            let size = NSSize(width: image.size.width * scale, height: image.size.height * scale)
+            dragItem.setDraggingFrame(NSRect(origin: localPoint, size: size), contents: image)
+            beginDraggingSession(with: [dragItem], event: next, source: self)
+            return
+        }
+    }
+
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        return .copy
     }
 }

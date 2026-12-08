@@ -324,6 +324,27 @@ struct LoungeMarketPanel: View {
     @AppStorage("lounge.market.wti.defaulted.v1", store: HTDBrowserDefaults.standard)
     private var didDefaultWTI = false
     @State private var showingSettings = false
+    @AppStorage("lounge.market.collapsed", store: HTDBrowserDefaults.standard) private var collapsed = false
+
+    private func cardGrid(limit: Int = .max) -> some View {
+        LoungeMarketRowLayout {
+            ForEach(Array(shown(visibleOrder, reorder).prefix(limit)), id: \.self) { id in
+                card(id)
+                    .environment(\.loungeMarketGraphTint, LoungeMarketChartTint.color(for: id))
+                    .modifier(LoungeMarketReorder(
+                        id: id, controller: reorder,
+                        titleGrip: LoungeMarketGrip(
+                            controller: reorder, id: id,
+                            label: "\(title(for: id)) 카드 순서 이동",
+                            hint: "제목 줄을 끌어 순서를 바꿉니다. 키보드로는 설정의 손잡이를 쓰세요",
+                            order: visibleOrder, commit: commit,
+                            click: { openCard(id) },
+                            nudge: { nudge(id, by: $0, in: visibleOrder, reorder) })))
+            }
+        }
+        .animation(reflow, value: shown(visibleOrder, reorder))
+        .modifier(LoungeMarketReorderSpace(controller: reorder))
+    }
     /// 카드 순서 이동과 설정 목록 순서 이동은 같은 저장 순서를 쓰되 추적은 따로 한다.
     @StateObject private var reorder = LoungeMarketReorderController()
     @StateObject private var options = LoungeMarketReorderController()
@@ -447,9 +468,17 @@ struct LoungeMarketPanel: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .bottom) {
+            HStack {
                 LoungeSectionTitle(title: "시장 시세", symbol: "chart.line.uptrend.xyaxis", showsRule: false)
                 Spacer(minLength: 4)
+                Picker("시세 표시", selection: $collapsed) {
+                    Text("접기").tag(true)
+                    Text("펴기").tag(false)
+                }
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+                .labelsHidden()
+                .fixedSize()
                 Button { showingSettings.toggle() } label: {
                     Image(systemName: "gearshape").frame(width: 22, height: 22)
                 }
@@ -528,26 +557,19 @@ struct LoungeMarketPanel: View {
                     }
                     .pickerStyle(.segmented)
                     .controlSize(.small)
+                    .labelsHidden()
                     .fixedSize()
                     .help("시세 그래프 기간")
             }
-            LoungeMarketRowLayout {
-                ForEach(shown(visibleOrder, reorder), id: \.self) { id in
-                    card(id)
-                        .environment(\.loungeMarketGraphTint, LoungeMarketChartTint.color(for: id))
-                        .modifier(LoungeMarketReorder(
-                        id: id, controller: reorder,
-                        titleGrip: LoungeMarketGrip(
-                            controller: reorder, id: id,
-                            label: "\(title(for: id)) 카드 순서 이동",
-                            hint: "제목 줄을 끌어 순서를 바꿉니다. 키보드로는 설정의 손잡이를 쓰세요",
-                            order: visibleOrder, commit: commit,
-                            click: { openCard(id) },
-                            nudge: { nudge(id, by: $0, in: visibleOrder, reorder) })))
+            .loungeSectionHeader(palette: palette)
+            if collapsed && !visibleOrder.isEmpty {
+                GeometryReader { geo in
+                    cardGrid(limit: LoungeMarketRowLayout.capacity(geo.size.width))
                 }
+                .frame(height: LoungeMarketCardMetrics.height)
+            } else {
+                cardGrid()
             }
-            .animation(reflow, value: shown(visibleOrder, reorder))
-            .modifier(LoungeMarketReorderSpace(controller: reorder))
         }
         .onAppear {
             reorder.title = title(for:)
@@ -1036,8 +1058,7 @@ private struct LoungeMarketRowLayout: Layout {
         let fallbackWidth = CGFloat(fallbackColumns) * Self.fallbackCardWidth
             + CGFloat(max(0, fallbackColumns - 1)) * Self.spacing
         let width = proposed.flatMap { $0.isFinite ? $0 : nil } ?? fallbackWidth
-        let maxFittingColumns = max(1, Int((width + Self.spacing) / (Self.fallbackCardWidth + Self.spacing)))
-        let columns = min(itemCount, Self.maximumColumns, maxFittingColumns)
+        let columns = min(itemCount, Self.capacity(width))
         let cardWidth = (width - CGFloat(columns - 1) * Self.spacing) / CGFloat(columns)
         let cardHeight = LoungeMarketCardMetrics.height
         let rows = (itemCount + columns - 1) / columns
@@ -1050,6 +1071,11 @@ private struct LoungeMarketRowLayout: Layout {
         }
         let height = CGFloat(rows) * cardHeight + CGFloat(max(0, rows - 1)) * Self.spacing
         return (CGSize(width: width, height: height), frames)
+    }
+
+    static func capacity(_ width: CGFloat) -> Int {
+        let maxFittingColumns = max(1, Int((width + Self.spacing) / (Self.fallbackCardWidth + Self.spacing)))
+        return min(Self.maximumColumns, maxFittingColumns)
     }
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
