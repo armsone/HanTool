@@ -5,53 +5,111 @@ import Charts
 struct LoungeMarketGraphPoint: Identifiable {
     let date: Date
     let value: Double
-    var segment = 0
+    /// 값이 실제로 관측된 날. 달력 날짜와 다르면 직전 관측값을 이어 온 날이다.
+    var sourceDate: Date? = nil
     var id: Date { date }
+    var isCarried: Bool { sourceDate.map { $0 != date } ?? false }
+}
+
+/// 시세(가격) 차트 공용: 원본 일별 이력에서 구간의 모든 달력 날짜를 직전 관측값으로 채운다.
+enum LoungeDailyCarry {
+    /// 안전 상한. 12개월 구간은 최대 366일이다.
+    private static let maxDays = 367
+
+    /// - 날짜는 UTC 자정 달력일로 정규화하며 같은 날 중복은 뒤의 값을 쓴다.
+    /// - 구간 시작 이전 관측값이 있으면 첫날을 그 값으로 시작하고, 첫 관측 이전 날은 만들지 않는다.
+    /// - 관측일에는 관측값, 빈 날(휴일·주말·오늘까지의 최근 빈 날)은 직전 값을 잇는다.
+    static func series(_ observations: [(date: Date, value: Double)],
+                       in domain: ClosedRange<Date>) -> [LoungeMarketGraphPoint] {
+        let calendar = LoungeFXDates.calendar
+        var byDay: [Date: Double] = [:]
+        for observation in observations where observation.value.isFinite {
+            byDay[calendar.startOfDay(for: observation.date)] = observation.value
+        }
+        guard !byDay.isEmpty else { return [] }
+        let start = calendar.startOfDay(for: domain.lowerBound)
+        let end = calendar.startOfDay(for: domain.upperBound)
+        guard start <= end else { return [] }
+
+        var carry: (value: Double, source: Date)?
+        if let seed = byDay.keys.filter({ $0 < start }).max(), let value = byDay[seed] {
+            carry = (value, seed)
+        }
+        var result: [LoungeMarketGraphPoint] = []
+        var day = start
+        while day <= end, result.count < maxDays {
+            if let value = byDay[day] { carry = (value, day) }
+            if let carry {
+                result.append(LoungeMarketGraphPoint(date: day, value: carry.value, sourceDate: carry.source))
+            }
+            guard let next = calendar.date(byAdding: .day, value: 1, to: day) else { break }
+            day = next
+        }
+        return result
+    }
 }
 
 /// Shared compact graph treatment for all Lounge market cards.
 struct LoungeMarketGraph: View {
     let points: [LoungeMarketGraphPoint]
     let label: String
-    let color: Color
+    @Environment(\.loungeMarketGraphTint) private var color
     var formatDate: (Date) -> String = { LoungeFXDates.label($0) }
     var formatValue: (Double) -> String = {
         $0.formatted(.number.precision(.fractionLength(2)).locale(Locale(identifier: "ko_KR")))
     }
 
+    /// Optional shared date domain (keeps weekly layout); falls back to the data range.
+    var dateDomain: ClosedRange<Date>? = nil
+    /// When false the graph draws no hover overlay, so callers can supply their own.
+    var showsHover = true
+
     @State private var hoveredDate: Date?
     @Environment(\.bkPalette) private var palette
 
+    /// Only points inside the shared domain are drawn, hovered and scaled.
+    private var visiblePoints: [LoungeMarketGraphPoint] {
+        guard let dateDomain else { return points }
+        return points.filter { dateDomain.contains($0.date) }
+    }
+
     private var hoveredPoint: LoungeMarketGraphPoint? {
         guard let hoveredDate else { return nil }
-        return points.min {
+        return visiblePoints.min {
             abs($0.date.timeIntervalSince(hoveredDate)) < abs($1.date.timeIntervalSince(hoveredDate))
         }
     }
 
     var body: some View {
+        let points = visiblePoints
         if let first = points.first, let last = points.last {
             let values = points.map(\.value)
             let low = values.min() ?? first.value
             let high = values.max() ?? first.value
             let inset = max(max((high - low) * 0.12, abs(high) * 0.001), 0.01)
-            let xStart = points.count > 1 ? first.date : first.date.addingTimeInterval(-86_400)
-            let xEnd = points.count > 1 ? last.date : last.date.addingTimeInterval(86_400)
-            let segmentCounts = Dictionary(grouping: points, by: \.segment).mapValues(\.count)
+            let domain = dateDomain.flatMap { $0.lowerBound < $0.upperBound ? $0 : nil }
+            let xStart = domain?.lowerBound ?? (points.count > 1 ? first.date : first.date.addingTimeInterval(-86_400))
+            let xEnd = domain?.upperBound ?? (points.count > 1 ? last.date : last.date.addingTimeInterval(86_400))
+            let yFloor = low - inset
+            // The highest visible value sits exactly on top; flat series stay centered.
+            let yCeil = high > low ? high : high + inset
             let tickHalfSpan = max(xEnd.timeIntervalSince(xStart) * 0.025, 1_800)
             let active = hoveredPoint
             Chart {
                 ForEach(points) { point in
                     if points.count > 1 {
-                        AreaMark(x: .value("날짜", point.date), y: .value("값", point.value),
-                                 series: .value("구간", point.segment))
-                            .foregroundStyle(color.opacity(0.12))
-                        LineMark(x: .value("날짜", point.date), y: .value("값", point.value),
-                                 series: .value("구간", point.segment))
+                        AreaMark(x: .value("날짜", point.date),
+                                 yStart: .value("기준", yFloor),
+                                 yEnd: .value("값", point.value))
+                            .foregroundStyle(LinearGradient(
+                                colors: [color.opacity(0.40), color.opacity(0.035)],
+                                startPoint: .top, endPoint: .bottom))
+                            .alignsMarkStylesWithPlotArea()
+                        LineMark(x: .value("날짜", point.date), y: .value("값", point.value))
                             .foregroundStyle(color)
                             .lineStyle(StrokeStyle(lineWidth: 1.5))
                     }
-                    if points.count == 1 || segmentCounts[point.segment, default: 0] == 1 {
+                    if points.count == 1 {
                         RuleMark(
                             xStart: .value("시작", point.date.addingTimeInterval(-tickHalfSpan)),
                             xEnd: .value("끝", point.date.addingTimeInterval(tickHalfSpan)),
@@ -67,10 +125,15 @@ struct LoungeMarketGraph: View {
                         .lineStyle(StrokeStyle(lineWidth: 1, dash: [2, 2]))
                 }
             }
-            .chartXScale(domain: xStart...xEnd)
-            .chartYScale(domain: (low - inset)...(high + inset))
+            .chartXScale(domain: xStart...xEnd, range: .plotDimension(padding: 0))
+            .chartYScale(domain: yFloor...yCeil, range: .plotDimension(padding: 0))
+            // Round only the fill's lower corners; the line never enters the lower inset.
+            .chartPlotStyle { plot in
+                plot.clipShape(UnevenRoundedRectangle(bottomLeadingRadius: 5, bottomTrailingRadius: 5))
+            }
             .chartXAxis(.hidden).chartYAxis(.hidden)
             .chartOverlay { proxy in
+                if showsHover {
                 GeometryReader { geo in
                     let plotRect = proxy.plotFrame.map { geo[$0] } ?? geo.frame(in: .local)
                     ZStack(alignment: badgeAlignment(for: active, in: xStart...xEnd)) {
@@ -95,8 +158,9 @@ struct LoungeMarketGraph: View {
                                 }
                             }
                         if let active {
+                            let carried = active.isCarried ? active.sourceDate.map { "\(formatDate($0)) 가격 유지" } : nil
                             ViewThatFits(in: .horizontal) {
-                                Text("\(formatDate(active.date)) · \(formatValue(active.value))")
+                                Text("\(formatDate(active.date)) · \(formatValue(active.value))\(carried.map { " · \($0)" } ?? "")")
                                     .lineLimit(1)
                                     .fixedSize(horizontal: true, vertical: false)
                                 VStack(alignment: .leading, spacing: 0) {
@@ -104,6 +168,9 @@ struct LoungeMarketGraph: View {
                                         .lineLimit(1)
                                     Text(formatValue(active.value))
                                         .lineLimit(1)
+                                    if let carried {
+                                        Text(carried).lineLimit(1)
+                                    }
                                 }
                                 .minimumScaleFactor(0.85)
                             }
@@ -119,12 +186,13 @@ struct LoungeMarketGraph: View {
                         }
                     }
                 }
+                }
             }
-            .frame(height: 40).clipped()
+            .frame(height: LoungeMarketCardMetrics.chartHeight).clipped()
             .onChange(of: points.map(\.date)) { _, _ in hoveredDate = nil }
             .accessibilityLabel(label)
         } else {
-            Color.clear.frame(height: 40).accessibilityLabel(label)
+            Color.clear.frame(height: LoungeMarketCardMetrics.chartHeight).accessibilityLabel(label)
         }
     }
 
@@ -136,6 +204,7 @@ struct LoungeMarketGraph: View {
         return ratio > 0.5 ? .topLeading : .topTrailing
     }
 }
+
 
 struct LoungeMarketQuote {
     let value: Double
@@ -357,7 +426,7 @@ private enum LoungeIndexClient {
         var byDate: [Date: Double] = [:]
         for row in rows where row.localDate.count == 8 && row.closePrice.isFinite && row.closePrice > 0 {
             if let date = LoungeIndexDates.dayWire.date(from: row.localDate) {
-                byDate[date] = row.closePrice
+                byDate[LoungeChartRange.seoulDay(date)] = row.closePrice
             }
         }
         guard !byDate.isEmpty else { throw URLError(.cannotParseResponse) }
@@ -476,9 +545,20 @@ enum LoungeMarketBenchmarks {
 }
 
 struct LoungeMarketBenchmarkCard: View {
-    enum Kind { case kospi, kosdaq, gold }
+    enum Kind {
+        case kospi, kosdaq, gold
+
+        var detailURL: URL {
+            switch self {
+            case .kospi: URL(string: "https://m.stock.naver.com/domestic/index/KOSPI/total")!
+            case .kosdaq: URL(string: "https://m.stock.naver.com/domestic/index/KOSDAQ/total")!
+            case .gold: URL(string: "https://stock.naver.com/marketindex/metals/M04020000/price")!
+            }
+        }
+    }
     let kind: Kind
     var period: LoungeFXPeriod = .month
+    var onOpen: (() -> Void)? = nil
     @Environment(\.bkPalette) private var palette
     @ObservedObject private var fx = LoungeFXStore.shared
     @State private var quote: LoungeMarketQuote?
@@ -500,11 +580,19 @@ struct LoungeMarketBenchmarkCard: View {
                 Text(title).font(.system(size: 12, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.85)
                 Spacer(minLength: 2)
                 if kind == .gold {
-                    Link("XAUS", destination: URL(string: "https://xaus.com/api/")!)
+                    Text("XAUS")
                         .font(.system(size: 9)).foregroundColor(palette.mutedColor).lineLimit(1)
                         .accessibilityLabel("XAUS 금 시세 출처")
+                } else if let onOpen {
+                    Button(action: onOpen) {
+                        Text("네이버 증권")
+                            .font(.system(size: 9)).foregroundColor(palette.mutedColor).lineLimit(1)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("네이버 증권에서 \(title) 보기")
                 } else {
-                    Link("네이버 증권", destination: URL(string: "https://m.stock.naver.com/domestic/index/\(indexCode)/total")!)
+                    Link("네이버 증권", destination: kind.detailURL)
                         .font(.system(size: 9)).foregroundColor(palette.mutedColor).lineLimit(1)
                         .accessibilityLabel("네이버 증권에서 \(title) 보기")
                 }
@@ -538,10 +626,13 @@ struct LoungeMarketBenchmarkCard: View {
             }
         }
         .foregroundColor(palette.textColor)
-        .padding(.horizontal, 8).padding(.vertical, 6)
+        .padding(LoungeMarketCardMetrics.inset)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
         .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardColor))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 1))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(title)
+        .loungeMarketCardAction(onOpen)
         .task {
             if kind != .gold {
                 while !Task.isCancelled {
@@ -592,24 +683,24 @@ struct LoungeMarketBenchmarkCard: View {
         } else {
             indexNote(quoteFailed ? "지수를 불러오지 못했습니다" : "지수를 불러오는 중…")
         }
-        let end = dailyPoints.last?.date ?? Date()
-        let visibleDaily = dailyPoints.filter { $0.date >= period.start(endingAt: end) }
+        let domain = period.dateDomain()
+        let visibleDaily = LoungeDailyCarry.series(dailyPoints.map { (date: $0.date, value: $0.value) }, in: domain)
         if quoteFailed || dailyFailed {
             Button("다시 시도") { dailyFetchedAt = nil; Task { await refreshIndex() } }
                 .controlSize(.mini).disabled(indexLoading)
         }
         Spacer(minLength: 0)
-        if visibleDaily.count > 1 {
+        if !visibleDaily.isEmpty {
             LoungeMarketGraph(
                 points: visibleDaily,
                 label: "\(title) \(period.title) 일봉 그래프",
-                color: palette.accentColor,
-                formatDate: { LoungeIndexDates.day.string(from: $0) },
-                formatValue: { "\($0.formatted(.number.precision(.fractionLength(2)).locale(Locale(identifier: "ko_KR"))))p" })
+                formatDate: { LoungeFXDates.short($0) },
+                formatValue: { "\($0.formatted(.number.precision(.fractionLength(2)).locale(Locale(identifier: "ko_KR"))))p" },
+                dateDomain: domain)
         } else {
             indexNote(dailyFailed ? "\(period.title) 일봉 그래프를 불러오지 못했습니다" : "\(period.title) 일봉 그래프를 불러오는 중…")
                 .frame(maxWidth: .infinity, alignment: .trailing)
-                .frame(height: 40)
+                .frame(height: LoungeMarketCardMetrics.chartHeight)
         }
     }
 
@@ -667,15 +758,15 @@ struct LoungeMarketBenchmarkCard: View {
     }
 
     @ViewBuilder private var goldChart: some View {
-        let end = goldPoints.last?.date ?? Date()
-        let visible = goldPoints.filter { $0.date >= period.start(endingAt: end) }
-        if visible.count > 1 {
+        let domain = period.dateDomain()
+        let visible = LoungeDailyCarry.series(goldPoints.map { (date: $0.date, value: $0.krwPerDon) }, in: domain)
+        if !visible.isEmpty {
             LoungeMarketGraph(
-                points: visible.map { LoungeMarketGraphPoint(date: $0.date, value: $0.krwPerDon) },
+                points: visible,
                 label: "금 1돈 원화 현물환산 \(period.title) 그래프",
-                color: palette.accentColor,
                 formatDate: { LoungeFXDates.label($0) },
-                formatValue: { "\($0.formatted(.number.precision(.fractionLength(0)).locale(Locale(identifier: "ko_KR"))))원" })
+                formatValue: { "\($0.formatted(.number.precision(.fractionLength(0)).locale(Locale(identifier: "ko_KR"))))원" },
+                dateDomain: domain)
         } else {
             HStack(spacing: 4) {
                 Spacer(minLength: 0)
@@ -683,7 +774,7 @@ struct LoungeMarketBenchmarkCard: View {
                 Text(historyFailed ? "금 그래프를 불러오지 못했습니다" : (goldPoints.isEmpty ? "\(period.title) 그래프를 불러오는 중…" : "\(period.title) 그래프 자료 부족"))
                     .font(.system(size: 9)).foregroundColor(palette.mutedColor)
                     .multilineTextAlignment(.trailing)
-            }.frame(maxWidth: .infinity, alignment: .trailing).frame(height: 40)
+            }.frame(maxWidth: .infinity, alignment: .trailing).frame(height: LoungeMarketCardMetrics.chartHeight)
         }
     }
 
@@ -912,6 +1003,7 @@ final class LoungeCryptoStore: ObservableObject {
 struct LoungeCryptoCard: View {
     let coin: LoungeCryptoCoin
     var period: LoungeFXPeriod = .month
+    var onOpen: (() -> Void)? = nil
     @ObservedObject private var store = LoungeCryptoStore.shared
     @Environment(\.bkPalette) private var palette
 
@@ -921,9 +1013,19 @@ struct LoungeCryptoCard: View {
                 Image(systemName: coin.symbol).accessibilityHidden(true)
                 Text(coin.title).font(.system(size: 12, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.85)
                 Spacer(minLength: 2)
-                Link("업비트", destination: coin.upbitURL)
-                    .font(.system(size: 9)).foregroundColor(palette.mutedColor).lineLimit(1)
+                if let onOpen {
+                    Button(action: onOpen) {
+                        Text("업비트")
+                            .font(.system(size: 9)).foregroundColor(palette.mutedColor).lineLimit(1)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
                     .accessibilityLabel("업비트에서 \(coin.title) 보기")
+                } else {
+                    Link("업비트", destination: coin.upbitURL)
+                        .font(.system(size: 9)).foregroundColor(palette.mutedColor).lineLimit(1)
+                        .accessibilityLabel("업비트에서 \(coin.title) 보기")
+                }
             }
             .lineLimit(1)
             .accessibilityElement(children: .contain)
@@ -964,10 +1066,13 @@ struct LoungeCryptoCard: View {
             chart
         }
         .foregroundColor(palette.textColor)
-        .padding(.horizontal, 8).padding(.vertical, 6)
+        .padding(LoungeMarketCardMetrics.inset)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
         .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardColor))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 1))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(coin.title)
+        .loungeMarketCardAction(onOpen)
         .task {
             while !Task.isCancelled {
                 store.refresh()
@@ -978,21 +1083,21 @@ struct LoungeCryptoCard: View {
 
     @ViewBuilder private var chart: some View {
         let points = store.candles[coin] ?? []
-        let end = points.last?.date ?? Date()
-        let visible = points.filter { $0.date >= period.start(endingAt: end) }
-        if visible.count > 1 {
+        let domain = period.dateDomain()
+        let visible = LoungeDailyCarry.series(points.map { (date: $0.date, value: $0.price) }, in: domain)
+        if !visible.isEmpty {
             LoungeMarketGraph(
-                points: visible.map { LoungeMarketGraphPoint(date: $0.date, value: $0.price) },
+                points: visible,
                 label: "\(coin.title) \(period.title) 원화 시세 그래프",
-                color: palette.accentColor,
                 formatDate: { LoungeFXDates.label($0) },
-                formatValue: { "\($0.formatted(.number.precision(.fractionLength(0)).locale(Locale(identifier: "ko_KR"))))원" })
+                formatValue: { "\($0.formatted(.number.precision(.fractionLength(0)).locale(Locale(identifier: "ko_KR"))))원" },
+                dateDomain: domain)
         } else {
             Text(store.candleFailed ? "\(period.title) 그래프를 불러오지 못했습니다" : "\(period.title) 그래프를 불러오는 중…")
                 .font(.system(size: 9)).foregroundColor(palette.mutedColor)
                 .multilineTextAlignment(.trailing)
                 .frame(maxWidth: .infinity, alignment: .trailing)
-                .frame(height: 40)
+                .frame(height: LoungeMarketCardMetrics.chartHeight)
         }
     }
 }

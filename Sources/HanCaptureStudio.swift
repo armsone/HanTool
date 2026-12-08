@@ -589,7 +589,6 @@ final class HanCaptureStudio: NSObject, NSWindowDelegate {
             if window.isMiniaturized {
                 window.deminiaturize(nil)
             }
-            window.makeMain()
             window.makeKeyAndOrderFront(nil)
         } else {
             let vm = ensureViewModel()
@@ -613,7 +612,6 @@ final class HanCaptureStudio: NSObject, NSWindowDelegate {
             let controller = NSWindowController(window: newWindow)
             self.windowController = controller
             controller.showWindow(nil)
-            newWindow.makeMain()
             newWindow.makeKeyAndOrderFront(nil)
             window = newWindow
         }
@@ -645,7 +643,6 @@ final class HanCaptureStudio: NSObject, NSWindowDelegate {
                 NSRunningApplication.current.activate(options: [.activateIgnoringOtherApps])
             }
             window.makeKeyAndOrderFront(nil)
-            window.makeMain()
             if needsCanvas, !isEditingText, let canvas, window.firstResponder !== canvas {
                 window.makeFirstResponder(canvas)
             }

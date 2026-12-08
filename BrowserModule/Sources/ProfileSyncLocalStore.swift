@@ -230,7 +230,7 @@ final class ProfileSyncLocalStore: ProfileLocal {
             "appleIntelligenceRefine.enabled": .bool(true), "aibi.alwaysShowBrowser": .bool(false),
             "clipboard.useCustomColor": .bool(false), "clipboard.customColorHex": .string(""), "clipboard.opacityPermille": .int(1000),
             "appearance.iconStyle": .string("simple"), "lounge.widgetDisplay": .string("shown"), "lounge.readerSharePermille": .int(580),
-            "lounge.market.selected": .string("usd,jpy,gold,sales,kospi,kosdaq,btc,eth,pp"),
+            "lounge.market.selected": .string("usd,jpy,gold,sales,kospi,kosdaq,btc,eth,pp,wti"),
             "lounge.market.order": .string(""), "lounge.market.period": .string("month"),
             "aiSites.selected": .string("hana"), "maxConcurrentJobs": .int(3),
         ]

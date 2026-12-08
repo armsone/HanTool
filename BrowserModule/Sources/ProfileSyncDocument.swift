@@ -256,7 +256,7 @@ enum ProfileSchema {
         }
         if key == "lounge.market.selected" || key == "lounge.market.order" {
             guard let text = value.stringValue else { return false }
-            let allowed: Set<String> = ["usd", "jpy", "gold", "sales", "php", "eur", "cny", "kospi", "kosdaq", "btc", "eth", "pp"]
+            let allowed: Set<String> = ["usd", "jpy", "gold", "sales", "php", "eur", "cny", "kospi", "kosdaq", "btc", "eth", "pp", "wti"]
             let ids = text.split(separator: ",").map(String.init)
             return text.utf16.count <= 512 && !ProfileSafety.containsSecretFormat(text)
                 && Set(ids).count == ids.count && ids.allSatisfy(allowed.contains)

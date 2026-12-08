@@ -519,13 +519,13 @@ struct LoungePolypropyleneCard: View {
                 placeholder
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
+        .padding(LoungeMarketCardMetrics.inset)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
         .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardColor))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 1))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("폴리프로필렌 시세")
+        .loungeMarketCardAction(onOpenSource)
         .task {
             while !Task.isCancelled {
                 store.refresh()
@@ -550,18 +550,16 @@ struct LoungePolypropyleneCard: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
-            .frame(height: 52)
+            .frame(height: LoungeMarketCardMetrics.chartHeight)
         }
     }
 
     @ViewBuilder
     private func content(_ latest: LoungePPPoint) -> some View {
-        let cal = LoungeFXDates.calendar
-        let end = cal.startOfDay(for: latest.date)
-        let weeklyDates: [Date]? = period == .week
-            ? (-6...0).compactMap { cal.date(byAdding: .day, value: $0, to: end) }
-            : nil
-        let start = weeklyDates?.first ?? cal.startOfDay(for: period.start(endingAt: latest.date))
+        let domain = period.dateDomain()
+        let start = domain.lowerBound
+        let end = domain.upperBound
+        let weeklyDates: [Date]? = period == .week ? [] : nil
         let (dailySeries, hasMonthly) = buildDailySeries(from: start, to: end)
         let validPoints: [(date: Date, price: Double)] = dailySeries.compactMap { pt in
             guard let price = pt.price else { return nil }
@@ -590,37 +588,41 @@ struct LoungePolypropyleneCard: View {
                 Spacer(minLength: 0)
                 note("자료 없음")
                     .frame(maxWidth: .infinity, alignment: .trailing)
-                    .frame(height: 40)
+                    .frame(height: LoungeMarketCardMetrics.chartHeight)
             } else {
                 weeklyStatusText(validPoints: validPoints, hasMissingDays: validPoints.count < dailySeries.count)
 
+                Spacer(minLength: 0)
                 LoungePPChartView(
                     points: dailySeries,
-                    isWeekly: true,
+
                     startDate: start,
                     endDate: end,
                     accessibilityLabel: weeklyAccessibilitySummary(points: dailySeries)
                 )
                 .help(hasMonthly ? "월초·월말 자료 포함" : "")
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .frame(maxWidth: .infinity)
+                .frame(height: LoungeMarketCardMetrics.chartHeight)
             }
         } else if let first = validPoints.first, let last = validPoints.last {
             periodChangeText(from: first.price, to: last.price)
 
+            Spacer(minLength: 0)
             LoungePPChartView(
                 points: dailySeries,
-                isWeekly: false,
+
                 startDate: start,
                 endDate: end,
                 accessibilityLabel: "폴리프로필렌 \(period.title) 그래프, \(LoungeFXDates.speech(start))부터 \(LoungeFXDates.speech(end))까지 (\(dailySeries.count)일), 최근 \(number(last.price))위안"
             )
             .help(hasMonthly ? "월초·월말 자료 포함" : "")
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(maxWidth: .infinity)
+            .frame(height: LoungeMarketCardMetrics.chartHeight)
         } else {
             Spacer(minLength: 0)
             note("확보된 날짜 데이터가 부족합니다")
                 .frame(maxWidth: .infinity, alignment: .trailing)
-                .frame(height: 40)
+                .frame(height: LoungeMarketCardMetrics.chartHeight)
         }
     }
 
@@ -747,57 +749,56 @@ struct LoungePolypropyleneCard: View {
 
 private struct LoungePPChartView: View {
     let points: [LoungePPDailyPoint]
-    let isWeekly: Bool
     let startDate: Date
     let endDate: Date
     let accessibilityLabel: String
     @Environment(\.bkPalette) private var palette
     @State private var hoveredIndex: Int?
 
-    private var plotInsetX: CGFloat {
-        4
+    /// 첫 관측 이전(가격 없음)만 빠지고, 이후 모든 날은 관측값 또는 직전 값을 가진다.
+    private var graphPoints: [LoungeMarketGraphPoint] {
+        points.compactMap { pt in
+            guard let price = pt.price, price.isFinite else { return nil }
+            return LoungeMarketGraphPoint(date: pt.date, value: price, sourceDate: pt.sourceDate)
+        }
     }
 
-    private var priceBounds: (min: Double, max: Double) {
-        let prices = points.compactMap(\.price)
-        let rawMin = prices.min() ?? 0
-        let rawMax = prices.max() ?? 0
-        if rawMax - rawMin < 0.01 {
-            let pad = max(1, rawMin * 0.01)
-            return (rawMin - pad, rawMax + pad)
-        }
-        return (rawMin, rawMax)
+    private func slotX(_ idx: Int, width: CGFloat) -> CGFloat {
+        points.count == 1 ? width / 2 : (CGFloat(idx) / CGFloat(max(1, points.count - 1))) * width
     }
 
     var body: some View {
-        let bounds = priceBounds
-
-        GeometryReader { geo in
-            let size = geo.size
-            let coords = slotCoordinates(in: size, minPrice: bounds.min, maxPrice: bounds.max)
-
-            ZStack(alignment: .topLeading) {
-                Canvas { context, canvasSize in
-                    drawGrid(in: &context, size: canvasSize)
-                    drawStepSeries(in: &context, coords: coords)
-                    drawObservedPoints(in: &context, coords: coords, size: canvasSize)
+        ZStack(alignment: .topLeading) {
+            LoungeMarketGraph(
+                points: graphPoints,
+                label: accessibilityLabel,
+                dateDomain: startDate...endDate,
+                showsHover: false
+            )
+            GeometryReader { geo in
+                ZStack(alignment: .topLeading) {
+                    Color.clear
+                    if let idx = hoveredIndex, points.indices.contains(idx) {
+                        Rectangle()
+                            .fill(palette.mutedColor.opacity(0.5))
+                            .frame(width: 0.75, height: geo.size.height)
+                            .offset(x: slotX(idx, width: geo.size.width) - 0.375)
+                            .allowsHitTesting(false)
+                        hoverBadge(hoverText(for: points[idx]))
+                    }
                 }
-
-                if let idx = hoveredIndex, points.indices.contains(idx) {
-                    hoverBadge(hoverText(for: points[idx]))
-                }
-            }
-            .contentShape(Rectangle())
-            .onContinuousHover { phase in
-                switch phase {
-                case .active(let location):
-                    hoveredIndex = nearestSlotIndex(to: location.x, width: size.width, count: points.count)
-                case .ended:
-                    hoveredIndex = nil
+                .contentShape(Rectangle())
+                .onContinuousHover { phase in
+                    switch phase {
+                    case .active(let location):
+                        hoveredIndex = nearestSlotIndex(to: location.x, width: geo.size.width, count: points.count)
+                    case .ended:
+                        hoveredIndex = nil
+                    }
                 }
             }
         }
-        .frame(maxWidth: .infinity, minHeight: 56, maxHeight: .infinity)
+        .frame(maxWidth: .infinity)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibilityLabel)
     }
@@ -836,90 +837,13 @@ private struct LoungePPChartView: View {
         return "\(dayLabel) · \(formatPrice(price))"
     }
 
-    private func slotCoordinates(in size: CGSize, minPrice: Double, maxPrice: Double) -> [CGPoint?] {
-        guard !points.isEmpty, size.width > 0, size.height > 0 else { return [] }
-        let insetX = plotInsetX
-        let insetY: CGFloat = 4
-        let plotW = max(1, size.width - insetX * 2)
-        let plotH = max(1, size.height - insetY * 2)
-        let denom = CGFloat(max(1, points.count - 1))
-        let priceSpan = max(0.0001, maxPrice - minPrice)
-
-        return points.enumerated().map { idx, pt in
-            guard let price = pt.price else { return nil }
-            let x = points.count == 1
-                ? size.width / 2
-                : insetX + (CGFloat(idx) / denom) * plotW
-            let yRatio = CGFloat((price - minPrice) / priceSpan)
-            let y = insetY + (1 - yRatio) * plotH
-            return CGPoint(x: x, y: y)
-        }
-    }
-
-    private func drawStepSeries(in context: inout GraphicsContext, coords: [CGPoint?]) {
-        guard coords.count >= 2 else { return }
-        let lineColor = palette.accentColor
-        let style = StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round)
-        for i in 0..<(coords.count - 1) {
-            guard let start = coords[i], let end = coords[i + 1] else { continue }
-            var segment = Path()
-            segment.move(to: start)
-            segment.addLine(to: CGPoint(x: end.x, y: start.y))
-            if abs(end.y - start.y) > 0.1 {
-                segment.addLine(to: end)
-            }
-            context.stroke(segment, with: .color(lineColor), style: style)
-        }
-    }
-
-    private func drawObservedPoints(in context: inout GraphicsContext, coords: [CGPoint?], size: CGSize) {
-        let insetX = plotInsetX
-        let plotW = max(1, size.width - insetX * 2)
-        let denom = CGFloat(max(1, coords.count - 1))
-        let tickStyle = StrokeStyle(lineWidth: 1.5, lineCap: .round)
-
-        for (idx, coord) in coords.enumerated() {
-            if idx == hoveredIndex {
-                let x = coord?.x ?? (coords.count == 1 ? size.width / 2 : insetX + (CGFloat(idx) / denom) * plotW)
-                var guide = Path()
-                guide.move(to: CGPoint(x: x, y: 0))
-                guide.addLine(to: CGPoint(x: x, y: size.height))
-                context.stroke(guide, with: .color(palette.mutedColor.opacity(0.5)), lineWidth: 0.75)
-            }
-            guard let pt = coord else { continue }
-            let hasPrev = idx > 0 && coords[idx - 1] != nil
-            let hasNext = idx + 1 < coords.count && coords[idx + 1] != nil
-            if !hasPrev && !hasNext {
-                var tick = Path()
-                tick.move(to: CGPoint(x: pt.x - 3, y: pt.y))
-                tick.addLine(to: CGPoint(x: pt.x + 3, y: pt.y))
-                context.stroke(tick, with: .color(palette.accentColor), style: tickStyle)
-            }
-        }
-    }
-
     private func nearestSlotIndex(to x: CGFloat, width: CGFloat, count: Int) -> Int? {
         guard count > 0, width > 0 else { return nil }
-        let insetX = plotInsetX
-        let plotW = max(1, width - insetX * 2)
-        let ratio = min(1, max(0, (x - insetX) / plotW))
+        let ratio = min(1, max(0, x / width))
         return Int((ratio * CGFloat(max(1, count - 1))).rounded())
     }
 
     private func formatPrice(_ value: Double) -> String {
         value.formatted(.number.precision(.fractionLength(2)).locale(Locale(identifier: "ko_KR")))
-    }
-
-    private func drawGrid(in context: inout GraphicsContext, size: CGSize) {
-        let insetY: CGFloat = 4
-        let plotH = max(1, size.height - insetY * 2)
-        let gridColor = palette.borderColor.opacity(0.55)
-        for ratio in [CGFloat(0), 0.5, 1] {
-            let y = insetY + ratio * plotH
-            var path = Path()
-            path.move(to: CGPoint(x: 0, y: y))
-            path.addLine(to: CGPoint(x: size.width, y: y))
-            context.stroke(path, with: .color(gridColor), lineWidth: 0.5)
-        }
     }
 }

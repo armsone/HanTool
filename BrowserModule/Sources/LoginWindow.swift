@@ -3086,7 +3086,38 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         scheduleAdWallChecks(for: webView)
         BrowserAdHideManager.shared.reapply(for: self)
         handleMLBPARKPageFinished(webView)
+        handleHASAAuthPageFinished(webView)
         scheduleBookmarkThumbnailExtraction(for: webView)
+    }
+
+    private func handleHASAAuthPageFinished(_ webView: WKWebView) {
+        guard isOrdinaryBrowsingTab,
+              let url = webView.url,
+              Self.isStandardHTTPS(url, host: "open.hasa.re.kr", path: "/auth") else { return }
+        let js = """
+        (function() {
+            if (window.__hanHasaAuthRacePatched) return;
+            if (!window.PortalAuth || typeof window.PortalAuth.setToken !== 'function') return;
+            if (!window.Portal || typeof window.Portal.refreshAuthNav !== 'function') return;
+            window.__hanHasaAuthRacePatched = true;
+            var origSetToken = window.PortalAuth.setToken;
+            var origRefresh = window.Portal.refreshAuthNav;
+            var inSetToken = false;
+            window.Portal.refreshAuthNav = function() {
+                if (inSetToken) return Promise.resolve();
+                return origRefresh.apply(this, arguments);
+            };
+            window.PortalAuth.setToken = function() {
+                inSetToken = true;
+                try {
+                    return origSetToken.apply(this, arguments);
+                } finally {
+                    inSetToken = false;
+                }
+            };
+        })();
+        """
+        webView.evaluateJavaScript(js, completionHandler: nil)
     }
 
     private func handleMLBPARKNavigationAction(_ webView: WKWebView, _ navigationAction: WKNavigationAction, url: URL) -> WKNavigationActionPolicy? {

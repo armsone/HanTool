@@ -17,6 +17,8 @@ private struct LoungeSalesPoint: Identifiable, Codable {
 /// 한통(HTOMS) 로그인과 그쪽 권한·자료 출처는 이 판단과 별개이며 그대로 둔다.
 @MainActor
 enum LoungeSalesAccess {
+    nonisolated static let salesURL = URL(string: "https://htoms.cafe24.com/data-calendar")!
+
     static func isAllowed(playground: HanstreePlaygroundStore, lounge: LoungeStore?) -> Bool {
         guard playground.isConnected, let key = playground.accountKey,
               let lounge, lounge.session == .signedIn, lounge.account?.key == key else { return false }
@@ -61,7 +63,7 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
     private var sessionIsClearing = false
     private weak var observedSession: SessionManager?
     private var sessionClearingCancellable: AnyCancellable?
-    private let salesURL = URL(string: "https://htoms.cafe24.com/data-calendar")!
+    private let salesURL = LoungeSalesAccess.salesURL
 
     // 놀이터 세션 확인에 묶는 상태
     private weak var gateAppModel: AppModel?
@@ -1567,13 +1569,20 @@ struct LoungePrivateSalesCard: View {
 
     let period: LoungeFXPeriod
     let appModel: AppModel
+    var onOpen: (() -> Void)? = nil
 
-    private var chartPoints: [LoungeSalesPoint] {
-        switch period {
+    /// 서울 자정 시각을 UTC 자정 달력일로 옮기고, 공통 기간 안의 점만 남긴다.
+    private var chartPoints: [LoungeMarketGraphPoint] {
+        let source: [LoungeSalesPoint] = switch period {
         case .week: store.weekPoints
         case .month: store.monthPoints
-        case .halfYear: Array(store.yearPoints.suffix(6))
-        case .year: store.yearPoints
+        case .halfYear, .year: store.yearPoints
+        }
+        let domain = period.dateDomain()
+        return source.compactMap { point in
+            let day = LoungeChartRange.seoulDay(point.date)
+            guard domain.contains(day) else { return nil }
+            return LoungeMarketGraphPoint(date: day, value: point.amount / 10_000)
         }
     }
 
@@ -1622,10 +1631,11 @@ struct LoungePrivateSalesCard: View {
                 Spacer(minLength: 0)
                 if !chartPoints.isEmpty {
                     LoungeMarketGraph(
-                        points: chartPoints.map { LoungeMarketGraphPoint(date: $0.date, value: $0.amount / 10_000) },
-                        label: "한통 \(period.title) 매출 그래프 (만원 단위)", color: palette.accentColor,
+                        points: chartPoints,
+                        label: "한통 \(period.title) 매출 그래프 (만원 단위)",
                         formatDate: { Self.hoverDateLabel($0, isMonthly: period == .halfYear || period == .year) },
-                        formatValue: { "\($0.formatted(.number.precision(.fractionLength(0)).locale(Locale(identifier: "ko_KR"))))만원" })
+                        formatValue: { "\($0.formatted(.number.precision(.fractionLength(0)).locale(Locale(identifier: "ko_KR"))))만원" },
+                        dateDomain: period.dateDomain())
                 } else {
                     HStack(spacing: 4) {
                         Spacer(minLength: 0)
@@ -1635,7 +1645,7 @@ struct LoungePrivateSalesCard: View {
                         Text(emptyChartMessage).font(.system(size: 9)).foregroundColor(palette.mutedColor)
                             .multilineTextAlignment(.trailing)
                     }
-                    .frame(maxWidth: .infinity, alignment: .trailing).frame(height: 40)
+                    .frame(maxWidth: .infinity, alignment: .trailing).frame(height: LoungeMarketCardMetrics.chartHeight)
                 }
             } else if store.loading {
                 HStack(spacing: 6) {
@@ -1657,10 +1667,13 @@ struct LoungePrivateSalesCard: View {
             }
         }
         .foregroundColor(palette.textColor)
-        .padding(.horizontal, 8).padding(.vertical, 6)
+        .padding(LoungeMarketCardMetrics.inset)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
         .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardColor))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 1))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("한통 매출")
+        .loungeMarketCardAction(onOpen)
         .onAppear {
             let token = UUID()
             appearanceToken = token
