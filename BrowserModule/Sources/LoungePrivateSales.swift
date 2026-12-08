@@ -1596,7 +1596,7 @@ struct LoungePrivateSalesCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .trailing, spacing: 3) {
+        LoungeMarketCardLayout {
             HStack(spacing: 5) {
                 Image(systemName: "chart.bar.xaxis").accessibilityHidden(true)
                 Text("한통 매출").font(.system(size: 12, weight: .semibold))
@@ -1628,7 +1628,6 @@ struct LoungePrivateSalesCard: View {
                         }
                     }
                 }
-                Spacer(minLength: 0)
                 if !chartPoints.isEmpty {
                     LoungeMarketGraph(
                         points: chartPoints,
@@ -1636,6 +1635,7 @@ struct LoungePrivateSalesCard: View {
                         formatDate: { Self.hoverDateLabel($0, isMonthly: period == .halfYear || period == .year) },
                         formatValue: { "\($0.formatted(.number.precision(.fractionLength(0)).locale(Locale(identifier: "ko_KR"))))만원" },
                         dateDomain: period.dateDomain())
+                        .layoutValue(key: LoungeMarketChartSlot.self, value: true)
                 } else {
                     HStack(spacing: 4) {
                         Spacer(minLength: 0)
@@ -1645,7 +1645,7 @@ struct LoungePrivateSalesCard: View {
                         Text(emptyChartMessage).font(.system(size: 9)).foregroundColor(palette.mutedColor)
                             .multilineTextAlignment(.trailing)
                     }
-                    .frame(maxWidth: .infinity, alignment: .trailing).frame(height: LoungeMarketCardMetrics.chartHeight)
+                    .frame(maxWidth: .infinity, alignment: .trailing).layoutValue(key: LoungeMarketChartSlot.self, value: true)
                 }
             } else if store.loading {
                 HStack(spacing: 6) {
@@ -1668,7 +1668,7 @@ struct LoungePrivateSalesCard: View {
         }
         .foregroundColor(palette.textColor)
         .padding(LoungeMarketCardMetrics.inset)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+        .frame(maxWidth: .infinity, alignment: .topTrailing)
         .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardColor))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 1))
         .accessibilityElement(children: .contain)

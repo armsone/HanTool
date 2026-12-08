@@ -3636,7 +3636,7 @@ final class AppDelegate: NSObject, NSMenuDelegate {
                 snapshot.usedPercent.map(UsageCore.remainingPercent),
                 ClaudeUsageCore.remainingPercent(from: lastClaudeSnapshot?.fiveHourUsedPercent),
                 Self.geminiRemainingValue(cli: lastGeminiSnapshot), nil, nil
-            ])
+            ], nil)
             setStatusTitle(Self.statusTitleParts(from: snapshot, claude: lastClaudeSnapshot, gemini: lastGeminiSnapshot, gemini2: nil))
             statusItem.button?.setAccessibilityValue(
                 Self.accessibilityStatus(from: snapshot, claude: lastClaudeSnapshot, gemini: lastGeminiSnapshot, gemini2: nil)
@@ -3644,13 +3644,14 @@ final class AppDelegate: NSObject, NSMenuDelegate {
         case .nas:
             // Menu-bar figures in NAS mode come only from NAS values (Gemini
             // = selected account), never from a leftover local reading.
+            let third = nasState.slot(.gemini3).isStale ? nil : nasState.gemini3Snapshot
             HTTCCMBRuntime.onUsageUpdate?([
                 nasState.codexSnapshot?.usedPercent.map(UsageCore.remainingPercent),
                 ClaudeUsageCore.remainingPercent(from: nasState.claudeSnapshot?.fiveHourUsedPercent),
                 Self.geminiRemainingValue(cli: nasState.geminiSnapshot),
                 Self.geminiRemainingValue(cli: nasState.gemini2Snapshot),
-                Self.geminiRemainingValue(cli: nasState.gemini3Snapshot)
-            ])
+                Self.geminiRemainingValue(cli: third)
+            ], GeminiUsageCore.remainingPercent(from: third?.weeklyRemainingFraction))
             let parts = Self.statusTitleParts(
                 from: nasState.codexSnapshot,
                 claude: nasState.claudeSnapshot,
@@ -5799,7 +5800,7 @@ public enum HTTCCMBRuntime {
     private static var sharedController: AppDelegate?
 
     /// 남은 사용량 5칸(Codex 주간, Claude 세션, Gemini 1~3). 값이 없으면 nil.
-    public static var onUsageUpdate: (([Double?]) -> Void)?
+    public static var onUsageUpdate: (([Double?], Double?) -> Void)?
 
     public static var isRunning: Bool {
         sharedController != nil
@@ -5836,7 +5837,7 @@ public enum HTTCCMBRuntime {
     public static func stop() {
         sharedController?.stop()
         sharedController = nil
-        onUsageUpdate?([nil, nil, nil, nil, nil])
+        onUsageUpdate?([nil, nil, nil, nil, nil], nil)
     }
 
     public static func showDashboard() {

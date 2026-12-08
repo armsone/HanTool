@@ -151,7 +151,7 @@ public final class CCMBIntegration: ObservableObject {
         }
         HTTCCMBProviderPageRouter.openPage = { url in EmbeddedBrowser.open(urls: [url]) }
         // 기존 메뉴 막대 수집값을 사이드바 남은 사용량 표시로 전달(값 없음은 nil).
-        HTTCCMBRuntime.onUsageUpdate = { SidebarUsageStore.shared.update($0) }
+        HTTCCMBRuntime.onUsageUpdate = { SidebarUsageStore.shared.update($0, gemini3Weekly: $1) }
     }
 
     // MARK: - 수명주기 제어

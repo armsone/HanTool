@@ -188,11 +188,11 @@ struct LoungeMarketGraph: View {
                 }
                 }
             }
-            .frame(height: LoungeMarketCardMetrics.chartHeight).clipped()
+            .clipped()
             .onChange(of: points.map(\.date)) { _, _ in hoveredDate = nil }
             .accessibilityLabel(label)
         } else {
-            Color.clear.frame(height: LoungeMarketCardMetrics.chartHeight).accessibilityLabel(label)
+            Color.clear.accessibilityLabel(label)
         }
     }
 
@@ -574,7 +574,7 @@ struct LoungeMarketBenchmarkCard: View {
     @State private var indexLoading = false
 
     var body: some View {
-        VStack(alignment: .trailing, spacing: 3) {
+        LoungeMarketCardLayout {
             HStack(spacing: 4) {
                 Image(systemName: kind == .gold ? "scalemass" : "chart.line.uptrend.xyaxis").accessibilityHidden(true)
                 Text(title).font(.system(size: 12, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.85)
@@ -619,7 +619,6 @@ struct LoungeMarketBenchmarkCard: View {
                 if failed {
                     Button("다시 시도") { Task { await refreshGold() } }.controlSize(.mini)
                 }
-                Spacer(minLength: 0)
                 goldChart
             } else {
                 indexContent
@@ -627,7 +626,7 @@ struct LoungeMarketBenchmarkCard: View {
         }
         .foregroundColor(palette.textColor)
         .padding(LoungeMarketCardMetrics.inset)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+        .frame(maxWidth: .infinity, alignment: .topTrailing)
         .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardColor))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 1))
         .accessibilityElement(children: .contain)
@@ -689,7 +688,6 @@ struct LoungeMarketBenchmarkCard: View {
             Button("다시 시도") { dailyFetchedAt = nil; Task { await refreshIndex() } }
                 .controlSize(.mini).disabled(indexLoading)
         }
-        Spacer(minLength: 0)
         if !visibleDaily.isEmpty {
             LoungeMarketGraph(
                 points: visibleDaily,
@@ -697,10 +695,11 @@ struct LoungeMarketBenchmarkCard: View {
                 formatDate: { LoungeFXDates.short($0) },
                 formatValue: { "\($0.formatted(.number.precision(.fractionLength(2)).locale(Locale(identifier: "ko_KR"))))p" },
                 dateDomain: domain)
+                .layoutValue(key: LoungeMarketChartSlot.self, value: true)
         } else {
             indexNote(dailyFailed ? "\(period.title) 일봉 그래프를 불러오지 못했습니다" : "\(period.title) 일봉 그래프를 불러오는 중…")
                 .frame(maxWidth: .infinity, alignment: .trailing)
-                .frame(height: LoungeMarketCardMetrics.chartHeight)
+                .layoutValue(key: LoungeMarketChartSlot.self, value: true)
         }
     }
 
@@ -767,6 +766,7 @@ struct LoungeMarketBenchmarkCard: View {
                 formatDate: { LoungeFXDates.label($0) },
                 formatValue: { "\($0.formatted(.number.precision(.fractionLength(0)).locale(Locale(identifier: "ko_KR"))))원" },
                 dateDomain: domain)
+                .layoutValue(key: LoungeMarketChartSlot.self, value: true)
         } else {
             HStack(spacing: 4) {
                 Spacer(minLength: 0)
@@ -774,7 +774,7 @@ struct LoungeMarketBenchmarkCard: View {
                 Text(historyFailed ? "금 그래프를 불러오지 못했습니다" : (goldPoints.isEmpty ? "\(period.title) 그래프를 불러오는 중…" : "\(period.title) 그래프 자료 부족"))
                     .font(.system(size: 9)).foregroundColor(palette.mutedColor)
                     .multilineTextAlignment(.trailing)
-            }.frame(maxWidth: .infinity, alignment: .trailing).frame(height: LoungeMarketCardMetrics.chartHeight)
+            }.frame(maxWidth: .infinity, alignment: .trailing).layoutValue(key: LoungeMarketChartSlot.self, value: true)
         }
     }
 
@@ -1008,7 +1008,7 @@ struct LoungeCryptoCard: View {
     @Environment(\.bkPalette) private var palette
 
     var body: some View {
-        VStack(alignment: .trailing, spacing: 3) {
+        LoungeMarketCardLayout {
             HStack(spacing: 4) {
                 Image(systemName: coin.symbol).accessibilityHidden(true)
                 Text(coin.title).font(.system(size: 12, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.85)
@@ -1062,12 +1062,11 @@ struct LoungeCryptoCard: View {
                     .controlSize(.mini).disabled(store.isLoading)
             }
 
-            Spacer(minLength: 0)
             chart
         }
         .foregroundColor(palette.textColor)
         .padding(LoungeMarketCardMetrics.inset)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+        .frame(maxWidth: .infinity, alignment: .topTrailing)
         .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardColor))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 1))
         .accessibilityElement(children: .contain)
@@ -1092,12 +1091,13 @@ struct LoungeCryptoCard: View {
                 formatDate: { LoungeFXDates.label($0) },
                 formatValue: { "\($0.formatted(.number.precision(.fractionLength(0)).locale(Locale(identifier: "ko_KR"))))원" },
                 dateDomain: domain)
+                .layoutValue(key: LoungeMarketChartSlot.self, value: true)
         } else {
             Text(store.candleFailed ? "\(period.title) 그래프를 불러오지 못했습니다" : "\(period.title) 그래프를 불러오는 중…")
                 .font(.system(size: 9)).foregroundColor(palette.mutedColor)
                 .multilineTextAlignment(.trailing)
                 .frame(maxWidth: .infinity, alignment: .trailing)
-                .frame(height: LoungeMarketCardMetrics.chartHeight)
+                .layoutValue(key: LoungeMarketChartSlot.self, value: true)
         }
     }
 }

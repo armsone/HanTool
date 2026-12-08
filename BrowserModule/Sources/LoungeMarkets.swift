@@ -326,9 +326,13 @@ struct LoungeMarketPanel: View {
     @State private var showingSettings = false
     @AppStorage("lounge.market.collapsed", store: HTDBrowserDefaults.standard) private var collapsed = false
 
-    private func cardGrid(limit: Int = .max) -> some View {
-        LoungeMarketRowLayout {
-            ForEach(Array(shown(visibleOrder, reorder).prefix(limit)), id: \.self) { id in
+    @State private var visibleColumns = 1
+
+    private var cardGrid: some View {
+        let ordered = shown(visibleOrder, reorder)
+        return LoungeMarketRowLayout(collapsed: collapsed) {
+            ForEach(Array(ordered.enumerated()), id: \.element) { index, id in
+                let hidden = collapsed && index >= visibleColumns
                 card(id)
                     .environment(\.loungeMarketGraphTint, LoungeMarketChartTint.color(for: id))
                     .modifier(LoungeMarketReorder(
@@ -340,6 +344,9 @@ struct LoungeMarketPanel: View {
                             order: visibleOrder, commit: commit,
                             click: { openCard(id) },
                             nudge: { nudge(id, by: $0, in: visibleOrder, reorder) })))
+                    .opacity(hidden ? 0 : 1)
+                    .allowsHitTesting(!hidden)
+                    .accessibilityHidden(hidden)
             }
         }
         .animation(reflow, value: shown(visibleOrder, reorder))
@@ -562,15 +569,11 @@ struct LoungeMarketPanel: View {
                     .help("시세 그래프 기간")
             }
             .loungeSectionHeader(palette: palette)
-            if collapsed && !visibleOrder.isEmpty {
-                GeometryReader { geo in
-                    cardGrid(limit: LoungeMarketRowLayout.capacity(geo.size.width))
-                }
-                .frame(height: LoungeMarketCardMetrics.height)
-            } else {
-                cardGrid()
-            }
+            cardGrid
         }
+        .onGeometryChange(for: Int.self) { geometry in
+            LoungeMarketRowLayout.capacity(geometry.size.width)
+        } action: { visibleColumns = $0 }
         .onAppear {
             reorder.title = title(for:)
             options.title = title(for:)
@@ -1047,6 +1050,7 @@ extension View {
 /// 5개까지 한 줄에 배치하고, 6번째부터 다음 줄에 배치한다.
 /// 스크롤 안에서 높이를 바르게 잴 수 있도록 제안받은 폭만으로 배치를 정한다.
 private struct LoungeMarketRowLayout: Layout {
+    let collapsed: Bool
     private static let fallbackCardWidth: CGFloat = 135
     private static let maximumColumns = 5
     private static let spacing: CGFloat = 8
@@ -1060,17 +1064,16 @@ private struct LoungeMarketRowLayout: Layout {
         let width = proposed.flatMap { $0.isFinite ? $0 : nil } ?? fallbackWidth
         let columns = min(itemCount, Self.capacity(width))
         let cardWidth = (width - CGFloat(columns - 1) * Self.spacing) / CGFloat(columns)
-        let cardHeight = LoungeMarketCardMetrics.height
-        let rows = (itemCount + columns - 1) / columns
+        // 접어 둔 행도 같은 폭으로 측정해 접기 전후에 카드 크기가 달라지지 않게 한다.
+        let proposal = ProposedViewSize(width: cardWidth, height: nil)
+        let height = subviews.map { $0.sizeThatFits(proposal).height }.max() ?? 0
         let frames = subviews.indices.map { index in
-            let row = index / columns
-            let column = index % columns
-            return CGRect(x: CGFloat(column) * (cardWidth + Self.spacing),
-                          y: CGFloat(row) * (cardHeight + Self.spacing),
-                          width: cardWidth, height: cardHeight)
+            CGRect(x: CGFloat(index % columns) * (cardWidth + Self.spacing),
+                   y: CGFloat(index / columns) * (height + Self.spacing),
+                   width: cardWidth, height: height)
         }
-        let height = CGFloat(rows) * cardHeight + CGFloat(max(0, rows - 1)) * Self.spacing
-        return (CGSize(width: width, height: height), frames)
+        let rows = collapsed ? 1 : (itemCount + columns - 1) / columns
+        return (CGSize(width: width, height: CGFloat(rows) * (height + Self.spacing) - Self.spacing), frames)
     }
 
     static func capacity(_ width: CGFloat) -> Int {
@@ -1109,8 +1112,40 @@ enum LoungeMarketChartTint {
 
 enum LoungeMarketCardMetrics {
     static let inset: CGFloat = 8
-    static let height: CGFloat = 216
-    static let chartHeight = height / 2
+}
+
+/// 그래프와 빈 그래프 안내는 위쪽 정보가 실제 차지하는 높이를 함께 쓴다.
+struct LoungeMarketChartSlot: LayoutValueKey {
+    static let defaultValue = false
+}
+
+struct LoungeMarketCardLayout: Layout {
+    private let spacing: CGFloat = 3
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let textProposal = ProposedViewSize(width: proposal.width, height: nil)
+        let labels = subviews.filter { !$0[LoungeMarketChartSlot.self] }
+        let textHeight = labels.reduce(CGFloat.zero) { $0 + $1.sizeThatFits(textProposal).height }
+            + CGFloat(max(0, labels.count - 1)) * spacing
+        return CGSize(width: proposal.width ?? 0, height: proposal.height ?? (textHeight * 2 + spacing))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let textProposal = ProposedViewSize(width: bounds.width, height: nil)
+        let halfHeight = max(0, (bounds.height - spacing) / 2)
+        var y = bounds.minY
+        for subview in subviews {
+            if subview[LoungeMarketChartSlot.self] {
+                subview.place(at: CGPoint(x: bounds.maxX, y: bounds.maxY - halfHeight), anchor: .topTrailing,
+                              proposal: ProposedViewSize(width: bounds.width, height: halfHeight))
+            } else {
+                let height = subview.sizeThatFits(textProposal).height
+                subview.place(at: CGPoint(x: bounds.maxX, y: y), anchor: .topTrailing,
+                              proposal: ProposedViewSize(width: bounds.width, height: height))
+                y += height + spacing
+            }
+        }
+    }
 }
 
 // MARK: - 환율 카드
@@ -1123,7 +1158,7 @@ private struct LoungeFXCard: View {
     @Environment(\.bkPalette) private var palette
 
     var body: some View {
-        VStack(alignment: .trailing, spacing: 3) {
+        LoungeMarketCardLayout {
             HStack(spacing: 4) {
                 Image(systemName: currency.symbol).accessibilityHidden(true)
                 Text(currency.title).font(.system(size: 12, weight: .semibold))
@@ -1148,7 +1183,7 @@ private struct LoungeFXCard: View {
         }
         // 날씨 카드와 같은 바탕·테두리·모서리.
         .padding(LoungeMarketCardMetrics.inset)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+        .frame(maxWidth: .infinity, alignment: .topTrailing)
         .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardColor))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 1))
         .accessibilityElement(children: .contain)
@@ -1156,23 +1191,21 @@ private struct LoungeFXCard: View {
         .loungeMarketCardAction(onOpen)
     }
 
-    private var placeholder: some View {
-        VStack(alignment: .trailing, spacing: 5) {
-            Text("—").font(.system(size: 20, weight: .semibold)).foregroundColor(palette.mutedColor)
-                .accessibilityLabel("환율 값 없음")
-            VStack(alignment: .trailing, spacing: 8) {
-                if store.isLoading || !store.failed {
-                    ProgressView().controlSize(.small)
-                    note("환율을 불러오는 중입니다")
-                } else {
-                    note("환율을 받지 못했습니다")
-                    Button("다시 시도") { store.refresh(force: true) }.controlSize(.small)
-                        .help("마지막 시도 1분 뒤부터 다시 받습니다")
-                }
+    @ViewBuilder private var placeholder: some View {
+        Text("—").font(.system(size: 20, weight: .semibold)).foregroundColor(palette.mutedColor)
+            .accessibilityLabel("환율 값 없음")
+        VStack(alignment: .trailing, spacing: 8) {
+            if store.isLoading || !store.failed {
+                ProgressView().controlSize(.small)
+                note("환율을 불러오는 중입니다")
+            } else {
+                note("환율을 받지 못했습니다")
+                Button("다시 시도") { store.refresh(force: true) }.controlSize(.small)
+                    .help("마지막 시도 1분 뒤부터 다시 받습니다")
             }
-            .frame(maxWidth: .infinity, alignment: .trailing)
-            .frame(height: LoungeMarketCardMetrics.chartHeight)
         }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+        .layoutValue(key: LoungeMarketChartSlot.self, value: true)
     }
 
     @ViewBuilder
@@ -1206,13 +1239,12 @@ private struct LoungeFXCard: View {
             if first.date.timeIntervalSince(start) > 7 * 86_400 {
                 note("일부 · \(LoungeFXDates.short(first.date))~")
             }
-            Spacer(minLength: 0)
             chart(visible, domain: domain)
+                .layoutValue(key: LoungeMarketChartSlot.self, value: true)
         } else {
-            Spacer(minLength: 0)
             note("\(period.title) 그래프에 필요한 관측값이 부족합니다")
                 .frame(maxWidth: .infinity, alignment: .trailing)
-                .frame(height: LoungeMarketCardMetrics.chartHeight)
+                .layoutValue(key: LoungeMarketChartSlot.self, value: true)
         }
     }
 

@@ -9,9 +9,15 @@ public final class SidebarUsageStore: ObservableObject {
     @Published private(set) var localRemaining: [Double?] = [nil, nil, nil]
     @Published private(set) var groqMinuteText: String = "분당 토큰: 정보 없음"
 
-    public func update(_ values: [Double?]) {
+    @Published private(set) var gemini3ShowsWeekly = false
+
+    public func update(_ values: [Double?], gemini3Weekly: Double? = nil) {
         guard values.count == 5 else { return }
-        if values != remaining { remaining = values }
+        var display = values
+        let weekly = values[4] == nil ? gemini3Weekly : nil
+        if let weekly { display[4] = weekly }
+        if display != remaining { remaining = display }
+        if gemini3ShowsWeekly != (weekly != nil) { gemini3ShowsWeekly = weekly != nil }
         refreshLocalQuotas()
     }
 
@@ -165,6 +171,8 @@ struct SidebarUsageSection: View {
                             : store.remaining[index]
                         let percentText = sidebarUsagePercentText(value, isLocal: isLocal)
                         let row = sidebarUsageRows[index]
+                        let weekly = index == 4 && store.gemini3ShowsWeekly
+                        let label = weekly ? "Gemini 3 주간" : row.full
                         let groqTooltip = row.short == "GQ"
                             ? "최근 확인한 일일 호출 잔여량: \(value == nil ? "정보 없음" : percentText)\n\(store.groqMinuteText)"
                             : nil
@@ -173,7 +181,7 @@ struct SidebarUsageSection: View {
                         } label: {
                             if isCompact {
                                 HStack(spacing: 4) {
-                                    Text(row.short)
+                                    Text(weekly ? "3주" : row.short)
                                         .lineLimit(1)
                                         .fixedSize(horizontal: true, vertical: false)
                                         .frame(width: 16, alignment: .leading)
@@ -191,7 +199,7 @@ struct SidebarUsageSection: View {
                                 .contentShape(Rectangle())
                             } else {
                                 HStack(spacing: 6) {
-                                    Text(row.full)
+                                    Text(label)
                                         .lineLimit(1)
                                         .fixedSize(horizontal: true, vertical: false)
                                         .frame(width: 66, alignment: .leading)
@@ -209,9 +217,9 @@ struct SidebarUsageSection: View {
                             }
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel("\(row.full) 남은 사용량")
+                        .accessibilityLabel("\(label) 남은 사용량")
                         .accessibilityValue(value == nil ? "정보 없음" : percentText)
-                        .help(groqTooltip ?? "")
+                        .help(groqTooltip ?? (weekly ? label : ""))
                     }
                 }
                 .padding(.horizontal, isCompact ? 0 : 10)

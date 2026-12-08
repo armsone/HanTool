@@ -491,7 +491,7 @@ struct LoungePolypropyleneCard: View {
     @Environment(\.bkPalette) private var palette
 
     var body: some View {
-        VStack(alignment: .trailing, spacing: 3) {
+        LoungeMarketCardLayout {
             HStack(spacing: 4) {
                 Text("폴리프로필렌")
                     .font(.system(size: 12, weight: .semibold))
@@ -520,7 +520,7 @@ struct LoungePolypropyleneCard: View {
             }
         }
         .padding(LoungeMarketCardMetrics.inset)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+        .frame(maxWidth: .infinity, alignment: .topTrailing)
         .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardColor))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 1))
         .accessibilityElement(children: .contain)
@@ -537,21 +537,19 @@ struct LoungePolypropyleneCard: View {
         }
     }
 
-    private var placeholder: some View {
-        VStack(alignment: .trailing, spacing: 5) {
-            Text("—").font(.system(size: 20, weight: .semibold)).foregroundColor(palette.mutedColor)
-            VStack(alignment: .trailing, spacing: 8) {
-                if store.loading || !store.failed {
-                    ProgressView().controlSize(.small)
-                    note("시세를 불러오는 중입니다")
-                } else {
-                    note("시세를 받지 못했습니다")
-                    Button("다시 시도") { store.refresh(force: true) }.controlSize(.small)
-                }
+    @ViewBuilder private var placeholder: some View {
+        Text("—").font(.system(size: 20, weight: .semibold)).foregroundColor(palette.mutedColor)
+        VStack(alignment: .trailing, spacing: 8) {
+            if store.loading || !store.failed {
+                ProgressView().controlSize(.small)
+                note("시세를 불러오는 중입니다")
+            } else {
+                note("시세를 받지 못했습니다")
+                Button("다시 시도") { store.refresh(force: true) }.controlSize(.small)
             }
-            .frame(maxWidth: .infinity, alignment: .trailing)
-            .frame(height: LoungeMarketCardMetrics.chartHeight)
         }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+        .layoutValue(key: LoungeMarketChartSlot.self, value: true)
     }
 
     @ViewBuilder
@@ -585,14 +583,12 @@ struct LoungePolypropyleneCard: View {
 
         if weeklyDates != nil {
             if validPoints.isEmpty {
-                Spacer(minLength: 0)
                 note("자료 없음")
                     .frame(maxWidth: .infinity, alignment: .trailing)
-                    .frame(height: LoungeMarketCardMetrics.chartHeight)
+                    .layoutValue(key: LoungeMarketChartSlot.self, value: true)
             } else {
                 weeklyStatusText(validPoints: validPoints, hasMissingDays: validPoints.count < dailySeries.count)
 
-                Spacer(minLength: 0)
                 LoungePPChartView(
                     points: dailySeries,
 
@@ -602,12 +598,11 @@ struct LoungePolypropyleneCard: View {
                 )
                 .help(hasMonthly ? "월초·월말 자료 포함" : "")
                 .frame(maxWidth: .infinity)
-                .frame(height: LoungeMarketCardMetrics.chartHeight)
+                .layoutValue(key: LoungeMarketChartSlot.self, value: true)
             }
         } else if let first = validPoints.first, let last = validPoints.last {
             periodChangeText(from: first.price, to: last.price)
 
-            Spacer(minLength: 0)
             LoungePPChartView(
                 points: dailySeries,
 
@@ -617,12 +612,11 @@ struct LoungePolypropyleneCard: View {
             )
             .help(hasMonthly ? "월초·월말 자료 포함" : "")
             .frame(maxWidth: .infinity)
-            .frame(height: LoungeMarketCardMetrics.chartHeight)
+            .layoutValue(key: LoungeMarketChartSlot.self, value: true)
         } else {
-            Spacer(minLength: 0)
             note("확보된 날짜 데이터가 부족합니다")
                 .frame(maxWidth: .infinity, alignment: .trailing)
-                .frame(height: LoungeMarketCardMetrics.chartHeight)
+                .layoutValue(key: LoungeMarketChartSlot.self, value: true)
         }
     }
 

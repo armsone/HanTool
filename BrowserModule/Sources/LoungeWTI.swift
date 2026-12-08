@@ -22,7 +22,7 @@ struct LoungeWTICard: View {
     }
 
     var body: some View {
-        VStack(alignment: .trailing, spacing: 3) {
+        LoungeMarketCardLayout {
             HStack(spacing: 4) {
                 Text("WTI 원유 선물")
                     .font(.system(size: 12, weight: .semibold))
@@ -77,18 +77,17 @@ struct LoungeWTICard: View {
                 .controlSize(.mini).disabled(isLoading)
             }
 
-            Spacer(minLength: 0)
             if !visiblePoints.isEmpty {
                 LoungeMarketGraph(
                     points: visiblePoints,
                     label: "WTI 원유 선물 \(period.title) 그래프",
                     dateDomain: period.dateDomain())
-                    .frame(height: LoungeMarketCardMetrics.chartHeight)
+                    .layoutValue(key: LoungeMarketChartSlot.self, value: true)
             }
         }
         .foregroundColor(palette.textColor)
         .padding(LoungeMarketCardMetrics.inset)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+        .frame(maxWidth: .infinity, alignment: .topTrailing)
         .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardColor))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 1))
         .accessibilityElement(children: .contain)
