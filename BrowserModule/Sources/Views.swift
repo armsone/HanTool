@@ -1508,18 +1508,8 @@ fileprivate struct HTTNativeTitlebarToolbarInstaller: NSViewRepresentable {
                 ? measuredControlWidth
                 : max(controlBarContainer.bounds.width, isNarrowToolbar ? 180 : 560)
 
-            let trailingInset: CGFloat = {
-                if controlBarContainer.window === window,
-                   controlBarContainer.superview != nil,
-                   controlBarContainer.bounds.width > 0 {
-                    let controlMaxX = controlBarContainer.convert(controlBarContainer.bounds, to: nil).maxX
-                    let rawInset = windowWidth - controlMaxX
-                    if rawInset >= 4 && rawInset <= 40 {
-                        return rawInset
-                    }
-                }
-                return 16
-            }()
+            // Use a fixed trailing inset to prevent jitter from feedback loops
+            let trailingInset: CGFloat = 16
 
             let interItemGap: CGFloat = 12
             let maxTabStripRightX = windowWidth - controlWidth - trailingInset - interItemGap
