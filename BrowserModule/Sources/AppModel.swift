@@ -547,6 +547,7 @@ public final class AppModel: ObservableObject {
     private var playgroundConnectionObservation: AnyCancellable?
     /// The fixed favorites home owns its address field but is not an open page.
     @Published private(set) var favoritesHome: LoginBrowserModel?
+    private var returnToFavoritesHome = false
     var isFavoritesHomeVisible: Bool { favoritesHome != nil && !isTabOverviewPresented && !isLoungePresented && selectedTab == .browser }
     var displayedBrowser: LoginBrowserModel {
         if isFavoritesHomeVisible, let favoritesHome { return favoritesHome }
@@ -557,6 +558,9 @@ public final class AppModel: ObservableObject {
         guard supportsFavoritesHome else { openExplicitBlankTab(); return }
         selectedTab = .browser
         isTabOverviewPresented = false
+        if pageTabs.isEmpty {
+            returnToFavoritesHome = true
+        }
         if favoritesHome == nil {
             let home = LoginBrowserModel()
             home.skipStartPage = true
@@ -588,7 +592,12 @@ public final class AppModel: ObservableObject {
 
     /// A valid navigation promotes the draft itself to a page, preserving its address and navigation request.
     func beginFavoritesNavigation(_ tab: LoginBrowserModel) -> Bool {
-        guard favoritesHome === tab else { return true }
+        guard favoritesHome === tab else {
+            if supportsFavoritesHome && !isLoungePresented && pageTabs.count == 1 && pageTabs.first === tab && tab.isShowingHome && tab.currentURL == nil {
+                returnToFavoritesHome = true
+            }
+            return true
+        }
         guard pageTabs.count < Self.maxTabs else {
             tab.notice = "더 이상 탭을 열 수 없습니다. (최대 \(Self.maxTabs)개)"
             return false
@@ -659,6 +668,9 @@ public final class AppModel: ObservableObject {
                     return
                 }
                 if open {
+                    if self.pageTabs.isEmpty {
+                        self.returnToFavoritesHome = false
+                    }
                     self.leaveFavoritesHome()
                     if self.selectedTab != .browser { self.selectedTab = .browser }
                     if self.isTabOverviewPresented { self.isTabOverviewPresented = false }
@@ -725,6 +737,9 @@ public final class AppModel: ObservableObject {
         if !presented && isBackingOnly && favoritesHome == nil { return }
         awaitsFirstBrowserScreen = false
         if presented {
+            if pageTabs.isEmpty {
+                returnToFavoritesHome = false
+            }
             if isTabOverviewPresented { isTabOverviewPresented = false }
             leaveFavoritesHome()
             lounge.open()
@@ -2046,7 +2061,11 @@ public final class AppModel: ObservableObject {
         let closing = tabs[index]
         if lounge != nil && tabs.count == 1 {
             if !isBackingOnly { replaceLastTabWithBacking() }
-            setLoungePresented(true)
+            if returnToFavoritesHome {
+                selectFavoritesHome()
+            } else {
+                setLoungePresented(true)
+            }
             return
         }
         if tabs.count == 1 && closing.isShowingHome {
