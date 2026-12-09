@@ -279,6 +279,10 @@ extension AppModel {
         var skippedCount = 0
 
         for job in targetJobs {
+            if isFileDownload(job) {
+                skippedCount += 1
+                continue
+            }
             let canReusePendingPublish: Bool = {
                 guard job.pendingPublish,
                       job.publishedMediaPath == nil || job.runMode == .subtitlesOnly,
@@ -293,7 +297,12 @@ extension AppModel {
                 retryJob(jobId: job.id)
                 retriedCount += 1
             } else {
-                guard !job.urlWasRedacted, isValidRuntimeSourceURL(job.sourceURL) else {
+                if job.runMode == .subtitlesOnly && job.urlWasRedacted {
+                    skippedCount += 1
+                    continue
+                }
+                let canRetryFromSource = !job.urlWasRedacted && isValidRuntimeSourceURL(job.sourceURL)
+                guard canRetryFromSource || resolveBrowserURL(for: job) != nil else {
                     skippedCount += 1
                     continue
                 }
@@ -391,7 +400,7 @@ extension AppModel {
         }
     }
 
-    private func resolveBrowserURL(for job: JobRecord) -> String? {
+    func resolveBrowserURL(for job: JobRecord) -> String? {
         // Priority 1: Validated browserPageReference
         if let ref = job.browserPageReference,
            let valid = validateSafeRetryPageURL(ref, fromBrowser: false, hasPageProvenance: true) {
@@ -417,7 +426,7 @@ extension AppModel {
         return job.sourceURL
     }
 
-    private func isValidRuntimeSourceURL(_ raw: String) -> Bool {
+    func isValidRuntimeSourceURL(_ raw: String) -> Bool {
         guard !raw.isEmpty, raw.count <= 4096 else { return false }
         if raw.contains("…") || raw.lowercased().contains("%e2%80%a6") { return false }
         if hasControlCharacters(raw) { return false }

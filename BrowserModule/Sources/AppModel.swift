@@ -3821,6 +3821,9 @@ public final class AppModel: ObservableObject {
             }
         }
         if startDirectFallbackRetry(index: index, run: run, result: result) { return }
+        if run.kind == .extract, jobs[index].browserPageReference != nil {
+            message += " ('페이지 열기'로 페이지에서 다시 선택해 보세요.)"
+        }
         jobs[index].state = .failed
         jobs[index].stateMessage = redactPersistedText(message)
         jobs[index].pendingDownload = false
@@ -4039,6 +4042,10 @@ public final class AppModel: ObservableObject {
         guard activeRuns[jobId] == nil else { return }
         guard let index = jobs.firstIndex(where: { $0.id == jobId }), jobs[index].state == .paused else { return }
         if jobs[index].urlWasRedacted {
+            if jobs[index].runMode == .full, resolveBrowserURL(for: jobs[index]) != nil {
+                retryJob(jobId: jobId)
+                return
+            }
             showAlert("보안을 위해 주소의 일부가 저장되지 않아 재개할 수 없습니다. 주소를 다시 입력해 주세요.")
             return
         }
@@ -4122,9 +4129,34 @@ public final class AppModel: ObservableObject {
             return
         }
 
-        if jobs[index].urlWasRedacted {
-            showAlert("보안을 위해 주소의 일부가 저장되지 않아 다시 받을 수 없습니다. 주소를 새로 입력해 주세요.")
-            return
+        if jobs[index].runMode == .subtitlesOnly {
+            if jobs[index].urlWasRedacted {
+                showAlert("이 작업의 이전 기록에 원래 페이지 주소가 남아 있지 않아 자막을 다시 받을 수 없습니다. 주소를 새로 입력해 영상을 다시 받아야 합니다.")
+                return
+            }
+        } else if jobs[index].urlWasRedacted
+            || (jobs[index].fromBrowser && !isValidRuntimeSourceURL(jobs[index].sourceURL))
+            || (jobs[index].state == .failed && jobs[index].fromBrowser && jobs[index].runMode == .full && jobs[index].browserPageReference != nil) {
+            if let safePage = resolveBrowserURL(for: jobs[index]) {
+                let oldHost = URL(string: jobs[index].sourceURL)?.host?.lowercased()
+                let newHost = URL(string: safePage)?.host?.lowercased()
+                if oldHost != newHost {
+                    jobs[index].pageReferer = nil
+                    if let newHost, let newSite = siteDomain(forHost: newHost) {
+                        jobs[index].loginSite = newSite
+                    } else {
+                        jobs[index].loginSite = nil
+                    }
+                }
+                jobs[index].sourceURL = safePage
+                jobs[index].urlWasRedacted = false
+                jobs[index].fromBrowser = false
+                jobs[index].availableFormats = []
+                jobs[index].availableSubtitles = []
+            } else if jobs[index].urlWasRedacted {
+                showAlert("이 작업의 이전 기록에 원래 페이지 주소가 남아 있지 않아 다시 받을 수 없습니다. 주소를 새로 입력해 주세요.")
+                return
+            }
         }
 
         let isBeeg = validateBeegWebURL(jobs[index].sourceURL) != nil
@@ -4170,7 +4202,7 @@ public final class AppModel: ObservableObject {
               jobs[index].state == .completedWithSubtitleFailure,
               jobs[index].publishedMediaPath != nil else { return }
         if jobs[index].urlWasRedacted {
-            showAlert("보안을 위해 주소의 일부가 저장되지 않아 자막을 다시 받을 수 없습니다. 주소를 새로 입력해 영상을 다시 받아야 합니다.")
+            showAlert("이 작업의 이전 기록에 원래 페이지 주소가 남아 있지 않아 자막을 다시 받을 수 없습니다. 주소를 새로 입력해 영상을 다시 받아야 합니다.")
             return
         }
         guard !jobs[index].selectedSubtitleIds.isEmpty else {
@@ -4268,14 +4300,17 @@ public final class AppModel: ObservableObject {
         NSWorkspace.shared.open(url)
     }
 
+    public func canOpenJobStartPage(_ job: JobRecord) -> Bool {
+        resolveBrowserURL(for: job) != nil
+    }
+
     public func openJobInBrowser(jobId: String) {
         guard let job = jobs.first(where: { $0.id == jobId }) else { return }
-        let target = job.browserPageReference ?? job.retryPageURL ?? (job.urlWasRedacted ? nil : job.sourceURL)
-        if let target = target {
-            openLoginWindow(url: target)
+        if let target = resolveBrowserURL(for: job) {
+            selectedTab = .browser
+            newTab(explicitURL: true)?.open(target)
         } else {
-            openLoginWindow(url: nil)
-            showAlert("보안을 위해 주소의 일부가 저장되지 않아 브라우저에서 열 수 없습니다.")
+            showAlert("이 작업의 이전 기록에 원래 페이지 주소가 남아 있지 않아 브라우저에서 열 수 없습니다.")
         }
     }
 
@@ -4415,13 +4450,18 @@ public final class AppModel: ObservableObject {
 
     /// Adds a running file download to the list. `cancel` stops the transfer and removes the partial file.
     func beginFileDownload(source: String, destination: String, partDirectory: String? = nil, partFile: String? = nil,
-                           cancel: @escaping () -> Void) -> String {
+                           pageURL: String? = nil, cancel: @escaping () -> Void) -> String {
         let url = URL(fileURLWithPath: destination)
         var job = JobRecord(sourceURL: source, destinationFolder: url.deletingLastPathComponent().path,
                             title: url.lastPathComponent)
         job.extractor = Self.fileDownloadTag
         job.filePartDirectory = partDirectory
         job.filePartFile = partFile
+        if let pageURL,
+           pageURL != source,
+           let safe = validateSafeRetryPageURL(pageURL, fromBrowser: false, hasPageProvenance: true) {
+            job.browserPageReference = safe
+        }
         job.state = .downloading
         job.stateMessage = "파일을 받는 중입니다."
         jobs.append(job)
@@ -4692,6 +4732,7 @@ final class FileDownloadCoordinator: NSObject, WKDownloadDelegate {
     /// without replacing anything (see `moveWithoutReplacing`).
     private struct Entry {
         var jobId: String?; var folder: URL?; var name = ""; var workDir: URL?; var partial: URL?
+        var pageURL: String?
         var cancelRequested = false; var observers: [NSKeyValueObservation] = []
     }
     private var entries: [ObjectIdentifier: Entry] = [:]
@@ -4700,7 +4741,11 @@ final class FileDownloadCoordinator: NSObject, WKDownloadDelegate {
 
     func adopt(_ download: WKDownload) {
         download.delegate = self
-        entries[ObjectIdentifier(download)] = Entry()
+        let fileURL = download.originalRequest?.url?.absoluteString
+        let pageURL = [download.webView?.url, download.originalRequest?.mainDocumentURL]
+            .compactMap { $0?.absoluteString }
+            .first { $0 != fileURL }
+        entries[ObjectIdentifier(download)] = Entry(pageURL: pageURL)
     }
 
     func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String,
@@ -4728,7 +4773,8 @@ final class FileDownloadCoordinator: NSObject, WKDownloadDelegate {
         let key = ObjectIdentifier(download)
         let jobId = app.beginFileDownload(source: download.originalRequest?.url?.absoluteString ?? response.url?.absoluteString ?? "",
                                           destination: folder.appendingPathComponent(name).path,
-                                          partDirectory: workDir.path, partFile: partial.path) { [weak self, weak download] in
+                                          partDirectory: workDir.path, partFile: partial.path,
+                                          pageURL: entries[key]?.pageURL) { [weak self, weak download] in
             self?.requestCancel(key: key, download: download)
         }
         var entry = entries[key] ?? Entry()

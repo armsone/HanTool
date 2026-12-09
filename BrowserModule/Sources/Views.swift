@@ -2607,6 +2607,15 @@ struct JobCardView: View {
                 .help("이 작업의 진단 기록만 ZIP 하나로 저장")
                 .accessibilityLabel("선택한 작업의 진단 로그만 저장")
 
+                if appModel.canOpenJobStartPage(job) {
+                    Button("페이지 열기") {
+                        appModel.openJobInBrowser(jobId: job.id)
+                    }
+                    .buttonStyle(.bordered)
+                    .help("다운로드를 시작한 페이지를 새 탭에서 엽니다.")
+                    .accessibilityLabel("페이지 열기")
+                }
+
                 switch job.state {
                 case .recording:
                     Button(action: { appModel.finishRecording(jobId: job.id) }) {
@@ -2674,21 +2683,6 @@ struct JobCardView: View {
                         appModel.deleteJob(jobId: job.id, removeFile: false)
                     }
                     .buttonStyle(.bordered)
-
-                    if job.state == .failed {
-                        let rawSource = job.browserPageReference ?? job.sourceURL
-                        if let source = URL(string: rawSource),
-                           ["http", "https"].contains(source.scheme?.lowercased() ?? ""),
-                           source.user == nil, source.password == nil,
-                           !rawSource.contains("…"), !rawSource.lowercased().contains("%e2%80%a6") {
-                            Button("브라우저에서 열기") {
-                                appModel.selectedTab = .browser
-                                appModel.newTab(explicitURL: true)?.open(source.absoluteString)
-                            }
-                            .buttonStyle(.bordered)
-                            .help("가능하면 원래 페이지, 없으면 현재 주소를 새 탭에 엽니다.")
-                        }
-                    }
                 case .completed, .completedWithSubtitleFailure:
                     EmptyView()
                 }
@@ -3076,6 +3070,15 @@ struct HistoryCardView: View {
                 .disabled(appModel.diagnosticsExportBusy)
                 .help("이 작업의 진단 기록만 ZIP 하나로 저장")
                 .accessibilityLabel("선택한 작업의 진단 로그만 저장")
+
+                if appModel.canOpenJobStartPage(job) {
+                    Button("페이지 열기") {
+                        appModel.openJobInBrowser(jobId: job.id)
+                    }
+                    .buttonStyle(.bordered)
+                    .help("다운로드를 시작한 페이지를 새 탭에서 엽니다.")
+                    .accessibilityLabel("페이지 열기")
+                }
 
                 if job.state == .completedWithSubtitleFailure {
                     Button("자막만 다시 받기") {

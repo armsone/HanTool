@@ -518,8 +518,7 @@ struct HierarchicalSidebarView: View {
         // 펼침 부모는 자식 줄이 현재 위치를 표시하므로 절대 선택 강조를 갖지 않는다(실제 선택은 leaf 하나).
         let isDestSelected = !hasChildren && (isDestDirectSelected || isSettingsOwnerSelected)
         // 다운로드를 펼치면 하위 줄이 진행률을 보여 주므로 상위 줄에는 표시하지 않는다.
-        // 진행률·개수는 오른쪽 기존 화면에만 보인다.
-        let parentProgress: SidebarProgressState = .idle
+        let parentProgress: SidebarProgressState = dest == .downloads && !isExpanded ? downloadsAggregateProgress : .idle
 
         VStack(spacing: 1) {
             HStack(spacing: 4) {
@@ -746,7 +745,9 @@ struct HierarchicalSidebarView: View {
                     .fill(isQueueSelected ? palette.accentSoftColor : Color.clear)
             )
             .sidebarRowHover(isSelected: isQueueSelected, cornerRadius: 6)
+            .sidebarRowProgress(nativeDownloadProgress, horizontalInset: SidebarMetrics.childLeadingInset, compact: isCompact)
             .accessibilityLabel("진행 중")
+            .accessibilityValue(nativeDownloadProgress.accessibilityDescription)
             .accessibilityAddTraits(isQueueSelected ? [.isButton, .isSelected] : [.isButton])
 
             let isTorrentSelected = (navModel.destination == .downloads && navModel.downloadTab == .torrent)
@@ -778,7 +779,9 @@ struct HierarchicalSidebarView: View {
                     .fill(isTorrentSelected ? palette.accentSoftColor : Color.clear)
             )
             .sidebarRowHover(isSelected: isTorrentSelected, cornerRadius: 6)
+            .sidebarRowProgress(torrentProgress, horizontalInset: SidebarMetrics.childLeadingInset, compact: isCompact)
             .accessibilityLabel("토렌트")
+            .accessibilityValue(torrentProgress.accessibilityDescription)
             .accessibilityAddTraits(isTorrentSelected ? [.isButton, .isSelected] : [.isButton])
 
             let isHistorySelected = (navModel.destination == .downloads && navModel.downloadTab == .history)

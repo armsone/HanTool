@@ -758,7 +758,7 @@ public func isYouTubeWatchSource(_ raw: String) -> Bool { youTubeWatchComponents
 /// Validates an address for safe persistence as an optional retry page reference in the 0600 job store.
 /// Narrow policy: public DNS-like host, http(s), standard port, no credentials/userinfo/fragment/controls,
 /// no media extensions/paths, no forbidden path components (media/key/token/auth/session/login/api/cdn/stream/segment/manifest),
-/// no fromBrowser media jobs; only the observed public Wiki article and Yas item-page routes are eligible.
+/// no fromBrowser media jobs; allows known public page routes, explicit page routes, or non-root page-provenance paths without opaque tokens.
 public func validateSafeRetryPageURL(
     _ urlString: String,
     fromBrowser: Bool = false,
@@ -793,21 +793,12 @@ public func validateSafeRetryPageURL(
     let host = rawHost.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
     guard rawHost.lowercased() == host, !host.isEmpty, host.count <= 253, host.allSatisfy({ $0.isASCII }) else { return nil }
 
-    // Only these observed public article routes may retain identifiers that the normal store redacts.
+    // Allow common safe public page routes; sensitive/media/session/auth paths and unknown queries are still rejected below.
     let pageSegments = comps.path.components(separatedBy: "/")
     let knownWikiPage = scheme == "https" && host == "19wiki16.com"
         && pageSegments.count == 3 && pageSegments[0].isEmpty && pageSegments[1] == "한국"
         && !pageSegments[2].isEmpty && comps.query == nil
-    let query = comps.queryItems ?? []
-    let knownYasPage = scheme == "https" && host == "yasyadong04.tv" && comps.path == "/"
-        && query.count == 2
-        && query.contains { $0.name == "_Action" && $0.value == "items" }
-        && query.contains { item in
-            guard item.name == "items_id", let value = item.value, !value.isEmpty, value.count <= 32 else { return false }
-            return value.allSatisfy { $0 >= "0" && $0 <= "9" }
-        }
     let knownModelsPage = isKnownModelsPageRoute(urlString)
-    guard knownWikiPage || knownYasPage || knownModelsPage else { return nil }
 
     let privateSpecialSuffixes = [
         ".localhost", ".local", ".internal", ".lan", ".home", ".home.arpa", ".arpa", ".test", ".invalid", ".onion"
@@ -895,6 +886,7 @@ public func validateSafeRetryPageURL(
 
     // Query validation
     if let items = comps.queryItems, !items.isEmpty {
+        guard !segments.contains(where: isOpaqueSegment) else { return nil }
         var queryMap: [String: String] = [:]
         var seenKeys = Set<String>()
 
@@ -929,26 +921,30 @@ public func validateSafeRetryPageURL(
             let wr = queryMap["wr_id"]!
             guard wr.count <= 32, wr.allSatisfy({ $0 >= "0" && $0 <= "9" }) else { return nil }
             return urlString
-        } else if keys == Set(["id"]) {
-            let idVal = queryMap["id"]!
-            guard idVal.count <= 64, idVal.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }) else { return nil }
+        } else if keys.allSatisfy({
+            ["id", "v", "page", "p", "idx", "no", "seq", "num", "uid", "pid", "vid", "cid", "mid",
+             "article_id", "post_id", "video_id", "board_id"].contains($0)
+        }) {
             guard hasPageProvenance || hasExplicitPageRoute else { return nil }
-            return urlString
-        } else if keys == Set(["v"]) {
-            let vVal = queryMap["v"]!
-            guard vVal.count <= 64, vVal.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }) else { return nil }
-            guard hasPageProvenance || hasExplicitPageRoute else { return nil }
+            for (_, val) in queryMap {
+                guard val.count <= 64,
+                      !isOpaqueSegment(Substring(val)),
+                      val.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }) else {
+                    return nil
+                }
+            }
             return urlString
         } else {
             // Unknown keys, partial families, or mixed extra keys rejected
             return nil
         }
     } else {
-        // No query: must feature canonical 36-char UUID with page provenance or explicit page route
-        if hasCanonicalUUIDSegment && knownWikiPage {
+        // No query: allow known routes, explicit page routes, or non-root page-provenance paths without opaque tokens
+        if knownWikiPage || knownModelsPage {
             return urlString
         }
-        if knownModelsPage {
+        if !segments.contains(where: isOpaqueSegment),
+           (hasExplicitPageRoute || (hasPageProvenance && !comps.path.isEmpty && comps.path != "/")) {
             return urlString
         }
     }
