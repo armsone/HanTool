@@ -2463,6 +2463,7 @@ struct HanCaptureEditorView: View {
     @ObservedObject var state: CaptureEditorState
     let onRecapture: () -> Void
     var onClose: (() -> Void)? = nil
+    var onDragSaved: (() -> Void)? = nil
 
     var body: some View {
         VStack(spacing: 0) {
@@ -2789,7 +2790,12 @@ struct HanCaptureEditorView: View {
             CaptureSaveDragButton(
                 save: state.saveWithPanel,
                 makeFile: state.makeDragFile,
-                enabled: state.baseImage != nil
+                enabled: state.baseImage != nil,
+                onSuccessfulDrop: { [revision = state.sessionRevision] in
+                    if state.sessionRevision == revision, state.copyToClipboard() {
+                        onDragSaved?()
+                    }
+                }
             )
             .fixedSize()
         }
@@ -2803,6 +2809,7 @@ private struct CaptureSaveDragButton: NSViewRepresentable {
     let save: () -> Void
     let makeFile: () -> (URL, Data)?
     let enabled: Bool
+    var onSuccessfulDrop: (() -> Void)?
 
     func makeNSView(context: Context) -> CaptureSaveDragNSButton {
         let button = CaptureSaveDragNSButton(frame: .zero)
@@ -2814,6 +2821,7 @@ private struct CaptureSaveDragButton: NSViewRepresentable {
         button.target = button
         button.action = #selector(CaptureSaveDragNSButton.saveClick)
         button.toolTip = "클릭하여 PNG 저장 · 끌어서 이미지 파일 내보내기"
+        button.onSuccessfulDrop = onSuccessfulDrop
         return button
     }
 
@@ -2821,12 +2829,15 @@ private struct CaptureSaveDragButton: NSViewRepresentable {
         nsView.save = save
         nsView.makeFile = makeFile
         nsView.isEnabled = enabled
+        nsView.onSuccessfulDrop = onSuccessfulDrop
     }
 }
 
 private final class CaptureSaveDragNSButton: NSButton, NSDraggingSource {
     var save: (() -> Void)?
     var makeFile: () -> (URL, Data)? = { nil }
+    var onSuccessfulDrop: (() -> Void)? = nil
+    private var pendingOnSuccessfulDrop: (() -> Void)?
 
     @objc func saveClick() {
         save?()
@@ -2853,6 +2864,7 @@ private final class CaptureSaveDragNSButton: NSButton, NSDraggingSource {
             let scale = 80 / max(1, max(image.size.width, image.size.height))
             let size = NSSize(width: image.size.width * scale, height: image.size.height * scale)
             dragItem.setDraggingFrame(NSRect(origin: localPoint, size: size), contents: image)
+            pendingOnSuccessfulDrop = onSuccessfulDrop
             beginDraggingSession(with: [dragItem], event: next, source: self)
             return
         }
@@ -2860,5 +2872,12 @@ private final class CaptureSaveDragNSButton: NSButton, NSDraggingSource {
 
     func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
         return .copy
+    }
+
+    func draggingSession(_ session: NSDraggingSession, endedAt point: NSPoint, operation: NSDragOperation) {
+        if operation == .copy {
+            pendingOnSuccessfulDrop?()
+        }
+        pendingOnSuccessfulDrop = nil
     }
 }

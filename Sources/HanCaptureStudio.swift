@@ -559,6 +559,11 @@ final class HanCaptureStudio: NSObject, NSWindowDelegate {
         windowController?.window?.performClose(nil)
     }
 
+    func hideFromDragSave() {
+        presentationGeneration &+= 1
+        windowController?.window?.orderOut(nil)
+    }
+
     @MainActor
     private func ensureViewModel() -> HanCaptureStudioViewModel {
         if let vm = studioViewModel {
@@ -1735,6 +1740,9 @@ struct HanCaptureStudioView: View {
                 },
                 onClose: {
                     HanCaptureStudio.shared.closeFromEditor()
+                },
+                onDragSaved: {
+                    HanCaptureStudio.shared.hideFromDragSave()
                 }
             )
         }
