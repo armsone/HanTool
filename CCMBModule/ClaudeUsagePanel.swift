@@ -1537,7 +1537,6 @@ private final class UsageColumnView: NSView {
     // Gemini views (3 compact account rows)
     private let geminiRow0 = GeminiAccountRowView()
     private let geminiRow1 = GeminiAccountRowView()
-    private let geminiRow2 = GeminiAccountRowView()
 
     // Footers
     private let accountLabel: NSTextField = {
@@ -1584,7 +1583,6 @@ private final class UsageColumnView: NSView {
 
         addSubview(geminiRow0)
         addSubview(geminiRow1)
-        addSubview(geminiRow2)
 
         addSubview(accountLabel)
         addSubview(refreshLabel)
@@ -1629,12 +1627,10 @@ private final class UsageColumnView: NSView {
         claudeWeekBlock.isHidden = true
         geminiRow0.isHidden = true
         geminiRow1.isHidden = true
-        geminiRow2.isHidden = true
 
         if isGemini {
             geminiRow0.isHidden = false
             geminiRow1.isHidden = false
-            geminiRow2.isHidden = false
 
             let freshness = Self.geminiFreshness(from: column.refreshLine)
             let rowHeight = GeminiAccountRowView.height
@@ -1672,27 +1668,9 @@ private final class UsageColumnView: NSView {
                 weekReset: resetValue(["부 주간", "O주간 초기화"]),
                 width: width,
                 theme: theme,
-                showsDivider: true
-            )
-            geminiRow1.frame = NSRect(x: 0, y: y, width: width, height: rowHeight)
-            y += rowHeight
-
-            let session3 = column.supplementalQuotas.first
-            let week3 = column.supplementalQuotas.count > 1 ? column.supplementalQuotas[1] : nil
-            let hasThird = session3 != nil || column.accountLines.contains(where: { $0.hasPrefix("세 번째") })
-            geminiRow2.apply(
-                accountTitle: "세 번째",
-                identityTip: tip("세 번째 계정", column.accountLines.first(where: { $0.hasPrefix("세 번째") }), nil),
-                color: UsageBrandColors.geminiThirdAccount,
-                sessionPercent: session3?.percentText ?? (hasThird ? "—" : "미등록"),
-                sessionReset: resetValue(["3 세션"]),
-                weekPercent: week3?.percentText ?? (hasThird ? "—" : "미등록"),
-                weekReset: resetValue(["3 주간"]),
-                width: width,
-                theme: theme,
                 showsDivider: false
             )
-            geminiRow2.frame = NSRect(x: 0, y: y, width: width, height: rowHeight)
+            geminiRow1.frame = NSRect(x: 0, y: y, width: width, height: rowHeight)
             y += rowHeight
 
         } else if isClaude {

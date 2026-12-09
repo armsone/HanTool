@@ -1,23 +1,16 @@
 import SwiftUI
 
-/// 기존 사용량 수집기(CCMB)가 발행한 남은 사용량(%) 5칸. 값이 없으면 nil(표시는 "—").
-/// 순서: Codex 주간, Claude 세션, Gemini 1, Gemini 2, Gemini 3.
+/// 기존 사용량 수집기(CCMB)가 발행한 남은 사용량(%) 4칸. 값이 없으면 nil(표시는 "—").
+/// 순서: Codex 주간, Claude 세션, Gemini 1, Gemini 2.
 @MainActor
 public final class SidebarUsageStore: ObservableObject {
     public static let shared = SidebarUsageStore()
-    @Published public private(set) var remaining: [Double?] = [nil, nil, nil, nil, nil]
-    @Published private(set) var localRemaining: [Double?] = [nil, nil, nil]
-    @Published private(set) var groqMinuteText: String = "분당 토큰: 정보 없음"
+    @Published public private(set) var remaining: [Double?] = [nil, nil, nil, nil]
+    @Published private(set) var localRemaining: [Double?] = [nil, nil]
 
-    @Published private(set) var gemini3ShowsWeekly = false
-
-    public func update(_ values: [Double?], gemini3Weekly: Double? = nil) {
-        guard values.count == 5 else { return }
-        var display = values
-        let weekly = values[4] == nil ? gemini3Weekly : nil
-        if let weekly { display[4] = weekly }
-        if display != remaining { remaining = display }
-        if gemini3ShowsWeekly != (weekly != nil) { gemini3ShowsWeekly = weekly != nil }
+    public func update(_ values: [Double?]) {
+        guard values.count == 4 else { return }
+        if values != remaining { remaining = values }
         refreshLocalQuotas()
     }
 
@@ -25,12 +18,9 @@ public final class SidebarUsageStore: ObservableObject {
         let now = Date().timeIntervalSince1970
         let updated = [
             Self.readLocalQuota(fileName: "hasa-quota.json", now: now),
-            Self.readLocalQuota(fileName: "exaone-quota.json", now: now),
-            Self.readLocalQuota(fileName: "groq-quota.json", now: now)
+            Self.readLocalQuota(fileName: "exaone-quota.json", now: now)
         ]
         if updated != localRemaining { localRemaining = updated }
-        let minuteText = Self.readGroqMinuteStatus(now: now)
-        if minuteText != groqMinuteText { groqMinuteText = minuteText }
     }
 
     private struct LocalQuotaSnapshot: Decodable {
@@ -58,33 +48,6 @@ public final class SidebarUsageStore: ObservableObject {
         return snapshot.remaining
     }
 
-    private static let minuteTimeFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss"
-        return formatter
-    }()
-
-    private static func readGroqMinuteStatus(now: TimeInterval) -> String {
-        let url = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".config", isDirectory: true)
-            .appendingPathComponent("hasa-agent", isDirectory: true)
-            .appendingPathComponent("groq-minute-quota.json", isDirectory: false)
-        guard let data = try? Data(contentsOf: url),
-              let snapshot = try? JSONDecoder().decode(LocalQuotaSnapshot.self, from: data),
-              snapshot.observedAt.isFinite,
-              snapshot.validUntil.isFinite,
-              snapshot.remaining.isFinite,
-              snapshot.validUntil >= snapshot.observedAt,
-              (0...100).contains(snapshot.remaining) else {
-            return "분당 토큰: 정보 없음"
-        }
-        let pct = Int(min(max(snapshot.remaining, 0), 100))
-        let timeText = minuteTimeFormatter.string(from: Date(timeIntervalSince1970: snapshot.observedAt))
-        let isStale = snapshot.observedAt > now || snapshot.validUntil <= now
-        return isStale
-            ? "분당 토큰: \(pct)% (\(timeText), 만료됨)"
-            : "분당 토큰: \(pct)% (\(timeText))"
-    }
 }
 
 private let sidebarUsageRows: [(full: String, short: String, url: URL)] = [
@@ -92,10 +55,8 @@ private let sidebarUsageRows: [(full: String, short: String, url: URL)] = [
     ("Claude 세션", "CL", URL(string: "https://claude.ai/settings/usage")!),
     ("Gemini 1", "G1", URL(string: "https://gemini.google.com/usage")!),
     ("Gemini 2", "G2", URL(string: "https://gemini.google.com/usage")!),
-    ("Gemini 3", "G3", URL(string: "https://gemini.google.com/usage")!),
     ("HASA", "HS", URL(string: "https://open.hasa.re.kr/account/dev-keys")!),
-    ("EXAONE", "EX", URL(string: "https://docs.exaone.ai/ko/docs/rate-limits")!),
-    ("Groq", "GQ", URL(string: "https://console.groq.com/settings/limits")!)
+    ("EXAONE", "EX", URL(string: "https://docs.exaone.ai/ko/docs/rate-limits")!)
 ]
 
 private func sidebarUsagePercentText(_ value: Double?, isLocal: Bool) -> String {
@@ -171,17 +132,12 @@ struct SidebarUsageSection: View {
                             : store.remaining[index]
                         let percentText = sidebarUsagePercentText(value, isLocal: isLocal)
                         let row = sidebarUsageRows[index]
-                        let weekly = index == 4 && store.gemini3ShowsWeekly
-                        let label = weekly ? "Gemini 3 주간" : row.full
-                        let groqTooltip = row.short == "GQ"
-                            ? "최근 확인한 일일 호출 잔여량: \(value == nil ? "정보 없음" : percentText)\n\(store.groqMinuteText)"
-                            : nil
                         Button {
                             onOpenURL(row.url)
                         } label: {
                             if isCompact {
                                 HStack(spacing: 4) {
-                                    Text(weekly ? "3주" : row.short)
+                                    Text(row.short)
                                         .lineLimit(1)
                                         .fixedSize(horizontal: true, vertical: false)
                                         .frame(width: 16, alignment: .leading)
@@ -199,7 +155,7 @@ struct SidebarUsageSection: View {
                                 .contentShape(Rectangle())
                             } else {
                                 HStack(spacing: 6) {
-                                    Text(label)
+                                    Text(row.full)
                                         .lineLimit(1)
                                         .fixedSize(horizontal: true, vertical: false)
                                         .frame(width: 66, alignment: .leading)
@@ -217,9 +173,8 @@ struct SidebarUsageSection: View {
                             }
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel("\(label) 남은 사용량")
+                        .accessibilityLabel("\(row.full) 남은 사용량")
                         .accessibilityValue(value == nil ? "정보 없음" : percentText)
-                        .help(groqTooltip ?? (weekly ? label : ""))
                     }
                 }
                 .padding(.horizontal, isCompact ? 0 : 10)

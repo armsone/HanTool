@@ -19,7 +19,6 @@ enum CCMBDashPalette {
     static let fable = UsageBrandColors.claudeFable
     static let geminiMain = UsageBrandColors.geminiMainAccount
     static let geminiSecond = UsageBrandColors.geminiSecondAccount
-    static let geminiThird = UsageBrandColors.geminiThirdAccount
     static let cardRadius: CGFloat = 8.0
 }
 /// Thin horizontal remaining fill bar (height 7pt, rounded capsule).
@@ -745,13 +744,12 @@ final class CompactDashboardView: NSView {
     let claudeCard = CompactClaudeCardView()
     let geminiMainCard = CompactGeminiCardView(frame: .zero, accountTitle: "본계정", color: CCMBDashPalette.geminiMain)
     let geminiSecondCard = CompactGeminiCardView(frame: .zero, accountTitle: "부계정", color: CCMBDashPalette.geminiSecond)
-    let geminiThirdCard = CompactGeminiCardView(frame: .zero, accountTitle: "세 번째 계정", color: CCMBDashPalette.geminiThird)
 
     override var isFlipped: Bool { true }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: NSRect(x: 0, y: 0, width: Self.viewWidth, height: 840))
-        [codexCard, claudeCard, geminiMainCard, geminiSecondCard, geminiThirdCard].forEach(addSubview)
+        [codexCard, claudeCard, geminiMainCard, geminiSecondCard].forEach(addSubview)
     }
 
     required init?(coder: NSCoder) {
@@ -804,7 +802,7 @@ final class CompactDashboardView: NSView {
         claudeCard.apply(column: model.claude, historyStrip: claudeHistory)
 
         // 3. Extract individual Gemini account strips if available
-        let (geminiMainStrip, geminiSecondStrip, geminiThirdStrip) = splitGeminiStrip(geminiHistory)
+        let (geminiMainStrip, geminiSecondStrip) = splitGeminiStrip(geminiHistory)
 
         // Gemini columns helper
         let geminiCol = model.gemini
@@ -836,28 +834,13 @@ final class CompactDashboardView: NSView {
             historyStrip: geminiSecondStrip
         )
 
-        let session3 = geminiCol.supplementalQuotas.first
-        let week3 = geminiCol.supplementalQuotas.count > 1 ? geminiCol.supplementalQuotas[1] : nil
-        let hasThird = session3 != nil || geminiCol.accountLines.contains(where: { $0.hasPrefix("세 번째") })
-        let thirdEmail = geminiCol.accountLines.first(where: { $0.hasPrefix("세 번째") })
-        geminiThirdCard.apply(
-            email: thirdEmail,
-            sessionPercent: session3?.percentText ?? (hasThird ? "—" : "미등록"),
-            sessionReset: resetValue(["3 세션"]),
-            weekPercent: week3?.percentText ?? (hasThird ? "—" : "미등록"),
-            weekReset: resetValue(["3 주간"]),
-            statusText: geminiCol.statusLines.first(where: { $0.contains("세 번째") }),
-            statusColor: geminiCol.statusColor,
-            historyStrip: geminiThirdStrip
-        )
-
         layoutCards()
     }
 
-    private func splitGeminiStrip(_ full: UsageHistoryStrip?) -> (main: UsageHistoryStrip?, second: UsageHistoryStrip?, third: UsageHistoryStrip?) {
-        guard let full else { return (nil, nil, nil) }
+    private func splitGeminiStrip(_ full: UsageHistoryStrip?) -> (main: UsageHistoryStrip?, second: UsageHistoryStrip?) {
+        guard let full else { return (nil, nil) }
         guard full.series.count > 1 else {
-            return (full, nil, nil)
+            return (full, nil)
         }
         func singleSeriesStrip(from series: UsageHistorySeries) -> UsageHistoryStrip {
             UsageHistoryStrip(
@@ -871,21 +854,17 @@ final class CompactDashboardView: NSView {
         }
         var main: UsageHistoryStrip? = nil
         var second: UsageHistoryStrip? = nil
-        var third: UsageHistoryStrip? = nil
 
         for s in full.series {
             if s.label.contains("본") || s.color == CCMBDashPalette.geminiMain {
                 main = singleSeriesStrip(from: s)
             } else if s.label.contains("부") || s.color == CCMBDashPalette.geminiSecond {
                 second = singleSeriesStrip(from: s)
-            } else if s.label.contains("세") || s.color == CCMBDashPalette.geminiThird {
-                third = singleSeriesStrip(from: s)
             }
         }
         if main == nil, !full.series.isEmpty { main = singleSeriesStrip(from: full.series[0]) }
         if second == nil, full.series.count > 1 { second = singleSeriesStrip(from: full.series[1]) }
-        if third == nil, full.series.count > 2 { third = singleSeriesStrip(from: full.series[2]) }
-        return (main, second, third)
+        return (main, second)
     }
 
     private func layoutCards() {
@@ -906,11 +885,7 @@ final class CompactDashboardView: NSView {
 
         let geminiSecondH: CGFloat = geminiSecondCard.hasNotice ? 164 : 148
         geminiSecondCard.frame = NSRect(x: Self.sidePadding, y: y, width: cardW, height: geminiSecondH)
-        y += geminiSecondH + Self.cardGap
-
-        let geminiThirdH: CGFloat = geminiThirdCard.hasNotice ? 164 : 148
-        geminiThirdCard.frame = NSRect(x: Self.sidePadding, y: y, width: cardW, height: geminiThirdH)
-        y += geminiThirdH + 8
+        y += geminiSecondH + 8
 
         frame = NSRect(x: 0, y: 0, width: Self.viewWidth, height: y)
         needsDisplay = true
