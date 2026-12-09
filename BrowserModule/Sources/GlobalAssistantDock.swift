@@ -233,8 +233,7 @@ struct GlobalAssistantDock: View {
     var body: some View {
         let open = isDockOpen
         let isHanaPanel = appModel.activeAIPanelIsHana || (HanstreePlaygroundStore.shared.isConnected && hanaHost.isPanelOpen)
-        let maxPanel = max(324, windowWidth - 200 - 320 - 16)
-        let availableWidth = maxPanel + 116
+        let availableWidth = windowWidth
         let panelWidth = isHanaPanel
             ? hanaHost.effectiveWidth(forAvailableWidth: availableWidth)
             : thirdPartyHost.effectiveWidth(forAvailableWidth: availableWidth)

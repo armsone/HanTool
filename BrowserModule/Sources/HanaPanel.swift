@@ -294,12 +294,8 @@ final class HanaPanelHost: ObservableObject {
     }
 
     func effectiveWidth(forAvailableWidth available: CGFloat) -> CGFloat {
-        let budget = available - 16
-        if budget <= Self.minWidth {
-            return max(budget, 1)
-        }
-        let maxAllowed = max(Self.minWidth, budget - 100)
-        let upper = min(Self.maxWidth, maxAllowed)
+        let maxAllowed = max(324, available - 200 - 320 - 16)
+        let upper = min(max(Self.maxWidth, available / 2), maxAllowed)
         return min(max(Self.minWidth, preferredWidth), upper)
     }
 
@@ -2308,7 +2304,7 @@ fileprivate final class HanaNativeResizeHandle: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        if event.clickCount >= 2 {
+        if event.clickCount == 2 {
             startWindowX = nil
             onDoubleClick?()
             return
@@ -2384,7 +2380,15 @@ struct HanaPanelDivider: View {
                 dragStartWidth = nil
             },
             onDoubleClick: {
-                host.setPreferredWidth(HanaPanelHost.defaultWidth)
+                dragStartWidth = nil
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    if host.preferredWidth == HanaPanelHost.defaultWidth {
+                        host.preferredWidth = max(HanaPanelHost.defaultWidth, availableWidth / 2)
+                    } else {
+                        host.preferredWidth = HanaPanelHost.defaultWidth
+                    }
+                }
+                HTDBrowserDefaults.standard.set(Double(host.preferredWidth), forKey: HanaPanelHost.storageKey)
             },
             lineColor: Palette.nsColor(palette.border2)
         )

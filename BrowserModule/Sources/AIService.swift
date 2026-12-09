@@ -511,12 +511,8 @@ public final class ThirdPartyAIPanelHost: NSObject, ObservableObject, WKNavigati
     }
 
     public func effectiveWidth(forAvailableWidth available: CGFloat) -> CGFloat {
-        let budget = available - 16
-        if budget <= Self.minWidth {
-            return max(budget, 1)
-        }
-        let maxAllowed = max(Self.minWidth, budget - 100)
-        let upper = min(Self.maxWidth, maxAllowed)
+        let maxAllowed = max(324, available - 200 - 320 - 16)
+        let upper = min(max(Self.maxWidth, available / 2), maxAllowed)
         return min(max(Self.minWidth, preferredWidth), upper)
     }
 
@@ -895,7 +891,7 @@ fileprivate final class AIPanelNativeResizeHandle: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        if event.clickCount >= 2 {
+        if event.clickCount == 2 {
             startWindowX = nil
             onDoubleClick?()
             return
@@ -975,9 +971,15 @@ public struct AIPanelDivider: View {
                 dragStartWidth = nil
             },
             onDoubleClick: {
-                let defaultW = ThirdPartyAIPanelHost.defaultWidth
-                preferredWidth = defaultW
-                HTDBrowserDefaults.standard.set(Double(defaultW), forKey: ThirdPartyAIPanelHost.storageKey)
+                dragStartWidth = nil
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    if preferredWidth == ThirdPartyAIPanelHost.defaultWidth {
+                        preferredWidth = max(ThirdPartyAIPanelHost.defaultWidth, availableWidth / 2)
+                    } else {
+                        preferredWidth = ThirdPartyAIPanelHost.defaultWidth
+                    }
+                }
+                HTDBrowserDefaults.standard.set(Double(preferredWidth), forKey: ThirdPartyAIPanelHost.storageKey)
             }
         )
         .frame(width: 16)
