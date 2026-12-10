@@ -147,6 +147,40 @@ public final class AppModel: ObservableObject {
     @Published public var useLoginSessionForInput: Bool = false
     /// Nonmodal feedback for drag-and-drop or batch ingestion (auto-dismissed; avoids popping alerts per item).
     @Published public var dropFeedback: String? = nil
+    /// Per-tab mobile browsing mode (profile + orientation). Nil means normal desktop mode.
+    @Published public var tabMobileModes: [UUID: TabMobileMode] = [:]
+
+    public func mobileMode(for tabID: UUID) -> TabMobileMode? {
+        tabMobileModes[tabID]
+    }
+
+    func setMobileMode(_ mode: TabMobileMode?, for model: LoginBrowserModel) {
+        let previous = tabMobileModes[model.tabID]
+        if let mode {
+            tabMobileModes[model.tabID] = mode
+        } else {
+            tabMobileModes.removeValue(forKey: model.tabID)
+        }
+        model.applyMobileEmulation(mode)
+        guard let wv = model.webView else { return }
+        if previous?.profile == mode?.profile {
+            if let mode, !model.isShowingHome {
+                wv.evaluateJavaScript(mode.orientationUpdateScriptSource, in: nil, in: .page, completionHandler: nil)
+            }
+            return
+        }
+        // Only reload safe HTTP(S) pages when the profile (or desktop/mobile mode) actually changed.
+        guard !model.isShowingHome,
+              let url = wv.url ?? model.currentURL,
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return
+        }
+        if wv.isLoading {
+            wv.stopLoading()
+        }
+        wv.load(URLRequest(url: url))
+    }
 
     public func setDropFeedback(_ message: String) {
         dropFeedback = message
@@ -2074,6 +2108,7 @@ public final class AppModel: ObservableObject {
             return
         }
         closing.teardown()
+        tabMobileModes.removeValue(forKey: closing.tabID)
         guard tabs.count > 1 else {
             // Last loaded tab: always come back as a fresh New Tab (built-in home), never the custom start page.
             isTabOverviewPresented = false
@@ -2120,6 +2155,7 @@ public final class AppModel: ObservableObject {
         isTabOverviewPresented = false
         selectedTab = .browser
         closing.teardown()
+        tabMobileModes.removeValue(forKey: closing.tabID)
         tabs = [backing]
         selectedTabID = backing.tabID
         markBackingTab(backing)

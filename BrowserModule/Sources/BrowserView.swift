@@ -1679,6 +1679,8 @@ struct BrowserPane: View {
             .help("화면 캡처")
             .accessibilityLabel("화면 캡처")
 
+            mobileModeMenu
+
             ExtensionActionButton(manager: extensions)
                 .fixedSize()
                 .foregroundStyle(palette.textColor)
@@ -1933,16 +1935,105 @@ struct BrowserPane: View {
         .accessibilityLabel("브라우저 추가 기능 및 설정 더보기")
     }
 
+    private var mobileModeMenu: some View {
+        let currentMode = appModel.mobileMode(for: model.tabID)
+        return Menu {
+            if let mode = currentMode {
+                Text("\(mode.profile.displayName) · \(mode.orientation.displayName)")
+                Button {
+                    appModel.setMobileMode(
+                        TabMobileMode(profile: mode.profile, orientation: .portrait),
+                        for: model
+                    )
+                } label: {
+                    Label("세로 화면", systemImage: mode.orientation == .portrait ? "checkmark" : "rectangle.portrait")
+                }
+                Button {
+                    appModel.setMobileMode(
+                        TabMobileMode(profile: mode.profile, orientation: .landscape),
+                        for: model
+                    )
+                } label: {
+                    Label("가로 화면", systemImage: mode.orientation == .landscape ? "checkmark" : "rectangle")
+                }
+                Divider()
+            }
+
+            ForEach(MobileProfile.allCases) { profile in
+                let isSelected = currentMode?.profile == profile
+                Button {
+                    let orientation = currentMode?.orientation ?? .portrait
+                    appModel.setMobileMode(
+                        TabMobileMode(profile: profile, orientation: orientation),
+                        for: model
+                    )
+                } label: {
+                    Label(
+                        "\(profile.displayName) (\(profile.width)×\(profile.height))",
+                        systemImage: isSelected ? "checkmark" : profile.systemImageName
+                    )
+                }
+            }
+
+            if currentMode != nil {
+                Divider()
+                Button {
+                    appModel.setMobileMode(nil, for: model)
+                } label: {
+                    Label("데스크톱으로 돌아가기", systemImage: "desktopcomputer")
+                }
+            }
+        } label: {
+            Image(systemName: currentMode?.profile.systemImageName ?? "iphone")
+                .foregroundColor(currentMode != nil ? palette.accentColor : palette.textColor)
+                .frame(width: 22, height: 22)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help(currentMode.map { "모바일 보기: \($0.profile.displayName) (\($0.orientation.displayName))" } ?? "모바일 보기 전환")
+        .accessibilityLabel("모바일 보기")
+        .id("mobile-menu|\(model.tabID.uuidString)|\(currentMode?.profile.rawValue ?? "desktop")|\(currentMode?.orientation.rawValue ?? "-")")
+    }
+
     @ViewBuilder
     private var pageArea: some View {
         if let wv = model.webView {
-            // Keyed by instance: a WebView replaced for a new session is never left showing the old one.
-            LoginWebViewRepresentable(webView: wv, nativeInputAllowed: {
+            let webContent = LoginWebViewRepresentable(webView: wv, nativeInputAllowed: {
                 isPaneActive && !(plannerSession == nil && (appModel.isTabOverviewPresented || appModel.isLoungePresented))
             })
                 .id(ObjectIdentifier(wv))
-                .onAppear { keepSystemAppearance(wv) }
+                .onAppear {
+                    keepSystemAppearance(wv)
+                    let targetUA = appModel.mobileMode(for: model.tabID)?.profile.userAgent ?? SessionManager.userAgent
+                    if wv.customUserAgent != targetUA {
+                        wv.customUserAgent = targetUA
+                    }
+                }
                 .onChange(of: appearance.systemIsDark) { _, _ in keepSystemAppearance(wv) }
+
+            if let mode = appModel.mobileMode(for: model.tabID) {
+                let targetSize = mode.profile.logicalSize(for: mode.orientation)
+                GeometryReader { geo in
+                    let availW = max(1, geo.size.width - 24)
+                    let availH = max(1, geo.size.height - 24)
+                    let scale = min(1.0, min(availW / targetSize.width, availH / targetSize.height))
+                    ZStack {
+                        palette.bgColor
+                        webContent
+                            .frame(width: targetSize.width, height: targetSize.height)
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12)
+                                    .stroke(palette.borderColor, lineWidth: 1)
+                            )
+                            .scaleEffect(scale)
+                            .frame(width: targetSize.width * scale, height: targetSize.height * scale)
+                    }
+                    .frame(width: geo.size.width, height: geo.size.height)
+                }
+            } else {
+                webContent
+            }
         } else {
             VStack(spacing: 10) {
                 if connection.enabled && connection.isStarting {

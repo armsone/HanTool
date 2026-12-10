@@ -27,6 +27,8 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
     private var popupDocumentGeneration = -1
     /// The tab's own user content controller (script + message handler); never the opener's.
     private var ownedUCC: WKUserContentController?
+    /// Active per-tab mobile emulation script injected in `.page` world at document start.
+    private var mobileEmulationScript: WKUserScript?
     /// Connection mode (helper generation, nil = system connection) the current WebView/store was built for.
     private(set) var viewMode: Int?
     /// Route (connection path + store) of the current WebView. Pages and pop-ups opened from it inherit it only when
@@ -949,6 +951,8 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         PageAudioController.shared.prepareConfiguration(config)
         ScrollGestureWeb.prepare(config)
         let wv = LinkMenuWebView(frame: .zero, configuration: config)
+        wv.customUserAgent = app.mobileMode(for: tabID)?.profile.userAgent ?? SessionManager.userAgent
+        applyMobileEmulation(app.mobileMode(for: tabID))
         install(wv, mode: mode, route: route, primary: primary)
         // A new view starts at the normal stage; rules go onto this tab's own controller before its first load.
         resetAdWall()
@@ -987,6 +991,37 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             AutoShorts.install(into: ucc, model: self)
             config.userContentController = ucc
             discoveryProblem = "영상 찾기 기능을 불러오지 못했습니다. '현재 페이지 분석'은 그대로 쓸 수 있습니다."
+        }
+    }
+
+    /// Updates this tab's `customUserAgent` and per-tab `.page` world document-start mobile emulation script
+    /// without disturbing any existing user scripts (media discovery, link menu, extensions, etc.).
+    func applyMobileEmulation(_ mode: TabMobileMode?) {
+        let targetUA = mode?.profile.userAgent ?? SessionManager.userAgent
+        if let wv = webView, wv.customUserAgent != targetUA {
+            wv.customUserAgent = targetUA
+        }
+        guard let ucc = ownedUCC else {
+            mobileEmulationScript = nil
+            return
+        }
+        if let existing = mobileEmulationScript {
+            let preserved = ucc.userScripts.filter { $0 !== existing }
+            ucc.removeAllUserScripts()
+            for script in preserved {
+                ucc.addUserScript(script)
+            }
+            mobileEmulationScript = nil
+        }
+        if let mode {
+            let script = WKUserScript(
+                source: mode.emulationScriptSource,
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: false,
+                in: .page
+            )
+            mobileEmulationScript = script
+            ucc.addUserScript(script)
         }
     }
 
@@ -1166,7 +1201,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         lastRecordedVisitURL = nil
         viewRoute = route
         usesPrimaryStore = primary
-        wv.customUserAgent = SessionManager.userAgent
+        wv.customUserAgent = appModel?.mobileMode(for: tabID)?.profile.userAgent ?? SessionManager.userAgent
         (wv as? LinkMenuWebView)?.owner = self
         wv.navigationDelegate = self
         wv.uiDelegate = self
@@ -2018,6 +2053,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         ownedUCC?.removeAllScriptMessageHandlers()
         ownedUCC?.removeAllUserScripts()
         ownedUCC = nil
+        mobileEmulationScript = nil
         awaitsHelperPolicyForFirstNavigation = false
         pendingRoute = nil
         webView = nil
