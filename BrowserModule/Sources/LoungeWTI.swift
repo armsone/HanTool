@@ -74,7 +74,7 @@ struct LoungeWTICard: View {
                 Button("다시 시도") {
                     Task { await load() }
                 }
-                .controlSize(.mini).disabled(isLoading)
+                .buttonStyle(.lounge).controlSize(.mini).disabled(isLoading)
             }
 
             if !visiblePoints.isEmpty {
@@ -88,8 +88,8 @@ struct LoungeWTICard: View {
         .foregroundColor(palette.textColor)
         .padding(LoungeMarketCardMetrics.inset)
         .frame(maxWidth: .infinity, alignment: .topTrailing)
-        .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardColor))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 1))
+        .background(LoungeCorner.shape.fill(palette.cardColor))
+        .overlay(LoungeCorner.shape.strokeBorder(palette.borderColor, lineWidth: 1))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("WTI 원유 선물")
         .loungeMarketCardAction(onOpen)

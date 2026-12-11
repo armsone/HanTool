@@ -240,6 +240,20 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
     }
     private var claudeManualAuthGrant: ClaudeManualAuthGrant?
 
+    private struct PendingAutoLogin {
+        let storageOrigin: String
+        let pageOrigin: String
+        let username: String
+        let loginURL: URL
+        let sessionToken: Int
+        let attemptEpoch: Int
+        var sawAlertFailure = false
+    }
+    private var pendingAutoLogin: PendingAutoLogin?
+    private var autoLoginAttemptEpoch = 0
+    private var autoLoginAttemptedGeneration = -1
+    private var autoLoginCheckTask: Task<Void, Never>?
+
     private struct SafeRetryRequest {
         let request: URLRequest
         let url: URL
@@ -327,7 +341,38 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
     private(set) var isUnseenPreview = false
     /// 미리보기용 페이지가 다 열렸다. 그 전의 빈 화면은 미리보기로 남기지 않는다.
     private(set) var previewPageReady = false
+    /// True once this tab has ever been explicitly opened or activated for the user.
+    private(set) var hasBeenPresented = false
     private var previewSource: (url: URL, title: String, route: BrowsingRoute?, restores: Bool)?
+    var previewSourceURL: URL? { previewSource?.url }
+
+    private static func isSafePreviewSourceURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = url.host, !host.isEmpty,
+              url.user == nil, url.password == nil,
+              !url.absoluteString.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+            return false
+        }
+        return true
+    }
+
+    var canReclaimAfterOverviewThumbnail: Bool {
+        guard isUnseenPreview, previewPageReady, !hasBeenPresented, !isShowingHome,
+              let wv = webView, !wv.isLoading, !isLoading,
+              wv.fullscreenState == .notInFullscreen,
+              wv.configuration.websiteDataStore.isPersistent,
+              sawWorkspace == nil, sawProjectID == nil, onOpenSAWPopup == nil,
+              currentMainFrameMethod == "GET", !pendingAsDownload,
+              authorizedPlannerReportURL == nil, authorizedExternalHTMLURL == nil,
+              directFallbackHost == nil, !directFallbackChain,
+              !recoveryInProgress, !activeCredentialAlertPresented, pendingAutoLogin == nil, !showingPopupPrompt,
+              queuedJobs.isEmpty, pendingResponseCandidate == nil, committedMediaPage == nil,
+              lastError == nil,
+              let source = previewSource, Self.isSafePreviewSourceURL(source.url) else {
+            return false
+        }
+        return true
+    }
     /// 뷰 없이 열 주소만 기억하고 있는 탭.
     var holdsPendingAddress: Bool { webView == nil && pendingURL != nil }
     /// 미리보기를 지금 시작할 수 있는지. 연결 도움이 필요한 경로면 준비를 요청한다. 멈춘 도움은 다시 켜지 않는다.
@@ -782,6 +827,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
     /// automatic recovery that was prepared while this tab was active is dropped (it must not reload a hidden page).
     func didDeactivate() {
         activationEpoch += 1
+        cancelPendingAutoLoginCheck()
         BrowserScreenshotManager.shared.cancelCapture(for: self)
         BrowserAdHideManager.shared.cancel(for: self, reapply: true)
         cancelScheduledRecovery()
@@ -792,11 +838,16 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
     func activate() {
         previewState = .none
         previewsInOverview = false
+        hasBeenPresented = true
         let wasUnseen = isUnseenPreview
         isUnseenPreview = false
+        previewSource = nil
         startUp()
         if wasUnseen { showUnseenPreview() }
-        else if let webView, previewPageReady { scheduleBookmarkThumbnailExtraction(for: webView) }
+        else if let webView, previewPageReady {
+            scheduleBookmarkThumbnailExtraction(for: webView)
+            scheduleAutoLoginAfterPageReady(for: webView)
+        }
     }
 
     /// 아직 보지 않은 탭을 선택·화면 이동 없이 보통 탭과 같은 방식으로 불러온다.
@@ -818,18 +869,31 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         if previewPageReady {
             armGoogleFill()
             scheduleBookmarkThumbnailExtraction(for: webView)
+            scheduleAutoLoginAfterPageReady(for: webView)
         }
     }
 
     /// 화면에 띄울 수 없는 응답(파일 저장)은 보기 전 상태로 되돌린다. 탭을 고르면 보통 탭처럼 연다.
-    private func revertUnseenPreview() {
+    private func revertUnseenPreview(preservingTitle titleOverride: String? = nil) {
         guard let source = previewSource else { return }
         teardown()
         isUnseenPreview = false
-        restoreDeferred(source.url, title: source.title)
+        restoreDeferred(source.url, title: titleOverride ?? source.title)
         // 연결 방식 변경 뒤의 탭은 물려받은 경로와 선택 시 여는 방식을 그대로 돌려놓는다.
         restoresOnActivate = source.restores
         pendingRoute = source.route
+    }
+
+    /// Reclaims a preview-only WKWebView after its overview thumbnail was committed, keeping deferred GET navigation, title, route, and tabID.
+    func reclaimAfterOverviewThumbnail() {
+        guard canReclaimAfterOverviewThumbnail, let source = previewSource else { return }
+        let liveTitle = (webView?.title?.isEmpty == false ? webView?.title : nil)
+            ?? (pageTitle.isEmpty ? nil : pageTitle)
+            ?? source.title
+        revertUnseenPreview(preservingTitle: liveTitle)
+        previewsInOverview = false
+        previewState = .none
+        lastError = nil
     }
 
     private func startUp() {
@@ -969,12 +1033,13 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
     /// Gives `config` this tab's own user content controller: discovery script plus a message handler that targets
     /// this model only. Never registers on a controller another tab uses (a duplicate name would raise, and closing
     /// one tab would remove the other's handler).
-    private func installDiscovery(into config: WKWebViewConfiguration) {
+    /// `existing` is the controller of an already running view that this tab takes over (`adoptLiveView`).
+    private func installDiscovery(into config: WKWebViewConfiguration, existing: WKUserContentController? = nil) {
         ownedUCC = nil
         if let source = MediaDiscovery.scriptSource() {
             // Isolated world: page scripts can neither see nor call the handler.
             let world = WKContentWorld.world(name: MediaDiscovery.worldName)
-            let ucc = WKUserContentController()
+            let ucc = existing ?? WKUserContentController()
             ucc.addUserScript(WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: world))
             ucc.add(MediaScriptHandler(model: self, sessionToken: sessionToken), contentWorld: world,
                     name: MediaDiscovery.handlerName)
@@ -985,7 +1050,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             ownedUCC = ucc
             discoveryProblem = nil
         } else {
-            let ucc = WKUserContentController()
+            let ucc = existing ?? WKUserContentController()
             ucc.addUserScript(YouTubeLink.dragScript)
             installLinkMenuCapture(into: ucc)
             AutoShorts.install(into: ucc, model: self)
@@ -1383,6 +1448,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
     }
 
     func reload() {
+        pendingAutoLogin = nil
         startNewLogicalAttempt()
         recoveryEnabled = true
         webView?.reload()
@@ -1393,6 +1459,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
     @discardableResult
     func goBack() -> Bool {
         guard let wv = webView, wv.canGoBack else { syncHistoryState(); return false }
+        pendingAutoLogin = nil
         startNewLogicalAttempt()
         recoveryEnabled = true
         wv.goBack()
@@ -1402,6 +1469,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
     @discardableResult
     func goForward() -> Bool {
         guard let wv = webView, wv.canGoForward else { syncHistoryState(); return false }
+        pendingAutoLogin = nil
         startNewLogicalAttempt()
         recoveryEnabled = true
         wv.goForward()
@@ -1613,7 +1681,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         }
     }
 
-    private static func withoutFragment(_ url: URL?) -> String? {
+    static func withoutFragment(_ url: URL?) -> String? {
         guard let url = url, var c = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
         c.fragment = nil
         return c.string
@@ -1663,6 +1731,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
                     if !m.isLoading, old != nil, Self.withoutFragment(old) != Self.withoutFragment(u) {
                         m.newDocument()
                         m.scheduleBookmarkThumbnailExtraction(for: current)
+                        m.scheduleAutoLoginAfterPageReady(for: current)
                     }
                     m.syncHistoryState()   // pushState changes the back list without always firing a canGoBack change
                 }
@@ -1677,6 +1746,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         }
         authorizedPlannerReportURL = fileURL
         authorizedExternalHTMLURL = nil
+        if !isUnseenPreview { hasBeenPresented = true }
         startNewLogicalAttempt()
         wanted = true
         hasStartedUp = true
@@ -1712,6 +1782,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         authorizedPlannerReportURL = nil
         guard appModel?.beginFavoritesNavigation(self) != false else { return false }
         authorizedExternalHTMLURL = standardized
+        if !isUnseenPreview { hasBeenPresented = true }
         startNewLogicalAttempt()
         wanted = true
         hasStartedUp = true
@@ -1735,6 +1806,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
     }
 
     func open(_ raw: String) {
+        pendingAutoLogin = nil
         startNewLogicalAttempt()
         recoveryEnabled = true
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1755,6 +1827,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         authorizedPlannerReportURL = nil
         authorizedExternalHTMLURL = nil
         guard appModel?.beginFavoritesNavigation(self) != false else { return }
+        if !isUnseenPreview { hasBeenPresented = true }
         let route = routeForAddressEntry(url)
         if webView != nil, route != viewRoute {
             // The address needs the other route's store: this tab's view cannot change its connection path.
@@ -1920,6 +1993,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
     /// Safely transitions to the built-in home screen (bookmark list), invalidating any outstanding
     /// navigation, helper policy wait, or pending load.
     func showBuiltInHome() {
+        resetAutoLoginAttemptState()
         recoveryEnabled = false
         stopEpoch += 1
         wanted = true
@@ -2034,6 +2108,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
     /// Closing the tab (or a global reset): stops only this tab's own loading, callbacks and observations and
     /// invalidates its session token. The shared cookie store and the other tabs are not touched.
     func teardown() {
+        resetAutoLoginAttemptState()
         googleFill.cancel()
         recoveryEnabled = false
         stopEpoch += 1
@@ -2057,6 +2132,10 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         awaitsHelperPolicyForFirstNavigation = false
         pendingRoute = nil
         webView = nil
+        isUnseenPreview = false
+        previewPageReady = false
+        previewSource = nil
+        hasBeenPresented = false
         wanted = false
         hasStartedUp = false
         isShowingHome = true
@@ -2894,6 +2973,16 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
                     mlbparkLoginState = .openingArticle(articleURL: url)
                 }
             }
+            if isOrdinaryBrowsingTab && (scheme == "https" || scheme == "http") && navigationAction.navigationType != .backForward && Self.looksLikeLogoutURL(url) {
+                pendingAutoLogin = nil
+                cancelPendingAutoLoginCheck()
+                if let cur = currentURL ?? popupCommittedURL, let curOrigin = SiteCredentialStore.canonicalOrigin(for: cur) {
+                    appModel?.noteExplicitLogout(forOrigin: curOrigin)
+                }
+                if let destOrigin = SiteCredentialStore.canonicalOrigin(for: url) {
+                    appModel?.noteExplicitLogout(forOrigin: destOrigin)
+                }
+            }
             if isOrdinaryBrowsingTab && scheme == "https",
                let policy = handleMLBPARKNavigationAction(webView, navigationAction, url: url) {
                 return policy
@@ -3044,6 +3133,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         lastError = nil
         if webView === self.webView {
+            cancelPendingAutoLoginCheck()
             outstandingClaudeHandoffAttemptID = nil
             claudeManualAuthGrant = nil
             popupCommittedURL = nil
@@ -3124,6 +3214,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         handleMLBPARKPageFinished(webView)
         handleHASAAuthPageFinished(webView)
         scheduleBookmarkThumbnailExtraction(for: webView)
+        scheduleAutoLoginAfterPageReady(for: webView)
     }
 
     private func handleHASAAuthPageFinished(_ webView: WKWebView) {
@@ -3317,6 +3408,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         guard webView === self.webView, !isShowingHome else { return }
         guard navigation == nil || currentNavigation == nil || navigation === currentNavigation else { return }
         directFallbackChain = false
+        recordAutoLoginNavigationFailureIfNeeded(error)
         offerDirectRetry(error, navigation: navigation)
         report(error)
         failPreviewLoad(error)
@@ -3343,6 +3435,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
            let media = committedMediaPage, Self.withoutFragment(webView.url) == media.absoluteString {
             return
         }
+        recordAutoLoginNavigationFailureIfNeeded(error)
         report(error)
         failPreviewLoad(error)
     }
@@ -3398,8 +3491,297 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
 
     func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
                  initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
-        presentScriptDialog(webView, frame: frame, message: message, defaultText: nil, cancellable: false) { _, _ in
+        let alertEpoch: Int?
+        let capturedToken = sessionToken
+        if webView === self.webView, let pending = pendingAutoLogin {
+            pendingAutoLogin?.sawAlertFailure = true
+            alertEpoch = pending.attemptEpoch
+        } else {
+            alertEpoch = nil
+        }
+        presentScriptDialog(webView, frame: frame, message: message, defaultText: nil, cancellable: false) { [weak self, weak webView] _, _ in
             completionHandler()
+            guard let self, let webView, let alertEpoch else { return }
+            Task { @MainActor [weak self, weak webView] in
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                guard let self, let webView,
+                      self.webView === webView,
+                      !webView.isLoading,
+                      self.sessionToken == capturedToken,
+                      self.pendingAutoLogin?.attemptEpoch == alertEpoch else { return }
+                self.verifyPendingAutoLoginState(in: webView)
+            }
+        }
+    }
+
+    // MARK: - Optional Per-Site / Per-Account Auto-Login
+
+    func handleExplicitLogoutDetected(origin: String) {
+        pendingAutoLogin = nil
+        cancelPendingAutoLoginCheck()
+        appModel?.noteExplicitLogout(forOrigin: origin)
+    }
+
+    func handleManualCredentialSubmitted(origin: String) {
+        pendingAutoLogin = nil
+        appModel?.clearAllAutoLoginBlocks(forOrigin: origin)
+    }
+
+    func scheduleAutoLoginIfNeeded() {
+        guard let webView else { return }
+        scheduleAutoLoginAfterPageReady(for: webView)
+    }
+
+    private func cancelPendingAutoLoginCheck() {
+        autoLoginCheckTask?.cancel()
+        autoLoginCheckTask = nil
+    }
+
+    private func resetAutoLoginAttemptState() {
+        cancelPendingAutoLoginCheck()
+        pendingAutoLogin = nil
+        autoLoginAttemptedGeneration = -1
+        autoLoginAttemptEpoch &+= 1
+    }
+
+    private func recordAutoLoginNavigationFailureIfNeeded(_ error: Error) {
+        let ns = error as NSError
+        if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled { return }
+        if ns.domain == "WebKitErrorDomain" && (ns.code == 102 || ns.code == 204) { return }
+        guard !isUnseenPreview, let pending = pendingAutoLogin, pending.sessionToken == sessionToken else { return }
+        appModel?.markAutoLoginFailed(storageOrigin: pending.storageOrigin, username: pending.username)
+        pendingAutoLogin = nil
+    }
+
+    static func looksLikeLogoutURL(_ url: URL) -> Bool {
+        let path = url.path.lowercased()
+        let logoutTokens = ["logout", "log-out", "log_out", "signout", "sign-out", "sign_out", "logoff", "log-off"]
+        if logoutTokens.contains(where: { path.contains($0) }) { return true }
+        if let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems {
+            let actionKeys: Set<String> = ["action", "mode", "cmd", "type", "op", "do"]
+            for item in items where actionKeys.contains(item.name.lowercased()) {
+                if let val = item.value?.lowercased(), logoutTokens.contains(val) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    static func looksLikeAuthChallengeURL(_ url: URL) -> Bool {
+        let combined = (url.path + "?" + (url.query ?? "") + "#" + (url.fragment ?? "")).lowercased()
+        let markers = ["mfa", "2fa", "two-factor", "two_factor", "otp", "totp", "captcha", "turnstile", "recaptcha", "hcaptcha", "challenge", "verify-device"]
+        return markers.contains { token in
+            combined.range(of: "(?:^|[^a-z0-9])" + NSRegularExpression.escapedPattern(for: token) + "(?:$|[^a-z0-9])",
+                           options: .regularExpression) != nil
+        }
+    }
+
+    private struct AutoLoginContext {
+        let app: AppModel
+        let pageOrigin: String
+        let candidate: SiteCredentialStore.OfferedAccount
+        let committedURL: URL
+    }
+
+    private func canRunAutoLoginNow(in wv: WKWebView) -> AutoLoginContext? {
+        guard isOrdinaryBrowsingTab, !isShowingHome, !isUnseenPreview,
+              webView === wv,
+              wv.configuration.websiteDataStore.isPersistent,
+              let app = appModel,
+              app.selectedTab == .browser,
+              app.browser === self,
+              !app.isLoungePresented,
+              !app.isTabOverviewPresented,
+              let window = wv.window,
+              window.isKeyWindow,
+              window.isVisible,
+              window.attachedSheet == nil,
+              !(window.firstResponder is NSTextView),
+              let url = wv.url,
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http",
+              let committed = popupCommittedURL,
+              SiteCredentialCapture.isCommittedDocument(url, committedURL: committed),
+              let pageOrigin = SiteCredentialStore.canonicalOrigin(for: url),
+              !Self.looksLikeAuthChallengeURL(url),
+              !Self.looksLikeLogoutURL(url),
+              pendingAutoLogin == nil,
+              autoLoginAttemptedGeneration != generation else {
+            return nil
+        }
+
+        switch SiteCredentialStore.autoLoginCandidate(forPageOrigin: pageOrigin) {
+        case .none:
+            return nil
+        case .ambiguous:
+            autoLoginAttemptedGeneration = generation
+            return nil
+        case .selected(let account):
+            guard !app.isAutoLoginSuppressedByLogout(forPageOrigin: pageOrigin, storageOrigin: account.storageOrigin),
+                  !app.hasFailedAutoLogin(storageOrigin: account.storageOrigin, username: account.username) else {
+                return nil
+            }
+            return AutoLoginContext(app: app, pageOrigin: pageOrigin, candidate: account, committedURL: committed)
+        }
+    }
+
+    private func scheduleAutoLoginAfterPageReady(for wv: WKWebView) {
+        guard isOrdinaryBrowsingTab, !isShowingHome, !isUnseenPreview, webView === wv else { return }
+        if pendingAutoLogin != nil {
+            verifyPendingAutoLoginState(in: wv)
+            return
+        }
+        startBoundedAutoLoginIfEligible(in: wv)
+    }
+
+    private func verifyPendingAutoLoginState(in wv: WKWebView) {
+        guard let pending = pendingAutoLogin,
+              pending.sessionToken == sessionToken,
+              let url = wv.url,
+              SiteCredentialCapture.isCommittedDocument(url, committedURL: popupCommittedURL) else { return }
+        let capturedURL = url
+        let capturedToken = sessionToken
+        Task { @MainActor [weak self, weak wv] in
+            guard let self, let wv else { return }
+            let state = await SiteAutofill.inspectPageState(in: wv)
+            guard self.webView === wv,
+                  !self.isShowingHome,
+                  self.sessionToken == capturedToken,
+                  wv.url == capturedURL,
+                  self.pendingAutoLogin?.attemptEpoch == pending.attemptEpoch else { return }
+
+            let sameLoginPage = Self.withoutFragment(capturedURL) == Self.withoutFragment(pending.loginURL)
+            if pending.sawAlertFailure || state.hasPasswordForm || (sameLoginPage && state.hasChallengeOrMFA) {
+                self.appModel?.markAutoLoginFailed(storageOrigin: pending.storageOrigin, username: pending.username)
+                self.pendingAutoLogin = nil
+                self.notice = "자동 로그인을 완료하지 못해 다시 시도하지 않습니다. 직접 확인해 주세요."
+                return
+            }
+            if state.hasChallengeOrMFA || Self.looksLikeAuthChallengeURL(capturedURL) {
+                self.pendingAutoLogin = nil
+                self.notice = "추가 인증 또는 보안 확인이 필요해 직접 입력해 주세요."
+                return
+            }
+            if !LiveWidgetRenderer.looksLikeLogin(capturedURL) {
+                self.pendingAutoLogin = nil
+            }
+        }
+    }
+
+    private func startBoundedAutoLoginIfEligible(in wv: WKWebView) {
+        cancelPendingAutoLoginCheck()
+        guard canRunAutoLoginNow(in: wv) != nil else { return }
+        let capturedGen = generation
+        let capturedToken = sessionToken
+        let delays: [UInt64] = [0, 300_000_000, 700_000_000]
+
+        autoLoginCheckTask = Task { @MainActor [weak self, weak wv] in
+            for delay in delays {
+                if delay > 0 {
+                    try? await Task.sleep(nanoseconds: delay)
+                }
+                guard let self, let wv, !Task.isCancelled,
+                      self.generation == capturedGen,
+                      self.sessionToken == capturedToken,
+                      let ctx = self.canRunAutoLoginNow(in: wv) else { return }
+
+                let probe = await SiteAutofill.probeEligibleLoginForm(
+                    in: wv,
+                    storageOrigin: ctx.candidate.storageOrigin,
+                    username: ctx.candidate.username
+                )
+                guard !Task.isCancelled,
+                      self.generation == capturedGen,
+                      self.sessionToken == capturedToken,
+                      let ctx2 = self.canRunAutoLoginNow(in: wv),
+                      ctx2.candidate == ctx.candidate else { return }
+
+                switch probe {
+                case .noForm:
+                    continue
+                case .challengeOrMFA:
+                    self.autoLoginAttemptedGeneration = capturedGen
+                    self.autoLoginCheckTask = nil
+                    self.notice = "추가 인증 또는 보안 확인이 필요해 자동 로그인을 실행하지 않았습니다."
+                    return
+                case .ambiguous, .failed:
+                    self.autoLoginAttemptedGeneration = capturedGen
+                    self.autoLoginCheckTask = nil
+                    return
+                case .ready:
+                    self.autoLoginAttemptedGeneration = capturedGen
+                    self.autoLoginCheckTask = nil
+                    self.autoLoginAttemptEpoch &+= 1
+                    let attemptEpoch = self.autoLoginAttemptEpoch
+                    let loginURL = wv.url ?? ctx2.committedURL
+                    self.pendingAutoLogin = PendingAutoLogin(
+                        storageOrigin: ctx2.candidate.storageOrigin,
+                        pageOrigin: ctx2.pageOrigin,
+                        username: ctx2.candidate.username,
+                        loginURL: loginURL,
+                        sessionToken: capturedToken,
+                        attemptEpoch: attemptEpoch
+                    )
+                    SiteAutofill.autoLogin(
+                        in: wv,
+                        origin: ctx2.candidate.storageOrigin,
+                        username: ctx2.candidate.username,
+                        isCurrent: { [weak self, weak wv] in
+                            guard let self, let wv,
+                                  self.webView === wv,
+                                  self.sessionToken == capturedToken,
+                                  self.generation == capturedGen,
+                                  self.isOrdinaryBrowsingTab,
+                                  !self.isShowingHome,
+                                  !self.isUnseenPreview,
+                                  wv.configuration.websiteDataStore.isPersistent,
+                                  let app = self.appModel,
+                                  app.selectedTab == .browser,
+                                  app.browser === self,
+                                  !app.isLoungePresented,
+                                  !app.isTabOverviewPresented,
+                                  let win = wv.window,
+                                  win.isKeyWindow,
+                                  win.isVisible,
+                                  win.attachedSheet == nil,
+                                  let curURL = wv.url,
+                                  self.popupCommittedURL == ctx2.committedURL,
+                                  SiteCredentialCapture.isCommittedDocument(curURL, committedURL: ctx2.committedURL),
+                                  SiteCredentialStore.canonicalOrigin(for: curURL) == ctx2.pageOrigin,
+                                  SiteCredentialStore.autoLoginCandidate(forPageOrigin: ctx2.pageOrigin) == .selected(ctx2.candidate),
+                                  !app.isAutoLoginSuppressedByLogout(forPageOrigin: ctx2.pageOrigin, storageOrigin: ctx2.candidate.storageOrigin),
+                                  !app.hasFailedAutoLogin(storageOrigin: ctx2.candidate.storageOrigin, username: ctx2.candidate.username) else {
+                                return false
+                            }
+                            return true
+                        },
+                        completion: { [weak self] outcome in
+                            guard let self else { return }
+                            switch outcome {
+                            case .submitted:
+                                self.notice = "저장된 계정(\(ctx2.candidate.username))으로 자동 로그인을 진행합니다."
+                            case .challengeOrMFA:
+                                if self.pendingAutoLogin?.attemptEpoch == attemptEpoch {
+                                    self.pendingAutoLogin = nil
+                                }
+                                self.notice = "추가 인증 또는 보안 확인이 필요해 자동 로그인을 실행하지 않았습니다."
+                            case .keychainMissing:
+                                if self.pendingAutoLogin?.attemptEpoch == attemptEpoch {
+                                    self.pendingAutoLogin = nil
+                                }
+                                self.notice = "저장된 로그인 정보를 키체인에서 읽지 못했습니다."
+                            case .filled, .noForm, .ambiguous, .notRetained, .validationFailed, .staleOrBlocked, .failed:
+                                if self.pendingAutoLogin?.attemptEpoch == attemptEpoch {
+                                    self.pendingAutoLogin = nil
+                                }
+                            }
+                        }
+                    )
+                    return
+                }
+            }
+            self?.autoLoginCheckTask = nil
         }
     }
 
@@ -3671,6 +4053,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         PageAudioController.shared.prepareConfiguration(configuration)
         wanted = true
         hasStartedUp = true
+        hasBeenPresented = true
         isShowingHome = false
         ScrollGestureWeb.prepare(configuration)
         let wv = LinkMenuWebView(frame: .zero, configuration: configuration)
@@ -3684,6 +4067,39 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         // site has an explicit choice for another route is moved to a replacement view there before this wait applies.
         if routeConnection != nil { awaitsHelperPolicyForFirstNavigation = true }
         return wv
+    }
+
+    /// Takes over a running view that already committed the result of a request the user sent (live widget form
+    /// result): nothing is loaded or sent again. The caller has removed its own delegates and handlers. Extensions
+    /// cannot be attached to a running view; user scripts of this tab apply from the next document.
+    func adoptLiveView(_ wv: LinkMenuWebView, mode: Int?, route: BrowsingRoute, primaryStore: Bool,
+                       method: String) -> Bool {
+        guard webView == nil, appModel != nil else { return false }
+        sessionToken += 1
+        recoveryEnabled = true
+        let configuration = wv.configuration
+        installDiscovery(into: configuration, existing: configuration.userContentController)
+        Self.installAliExpressSearchPatch(into: configuration)
+        PageAudioController.shared.prepareConfiguration(configuration)
+        wanted = true
+        hasStartedUp = true
+        hasBeenPresented = true
+        isShowingHome = false
+        install(wv, mode: mode, route: route, primary: primaryStore)
+        resetAdWall()
+        bookmarkThumbnailTicket += 1
+        refreshAdBlock()
+        currentMainFrameMethod = method
+        currentURL = wv.url
+        address = wv.url?.absoluteString ?? ""
+        pageTitle = wv.title ?? ""
+        isLoading = wv.isLoading
+        canGoBack = wv.canGoBack
+        canGoForward = wv.canGoForward
+        secureContent = wv.hasOnlySecureContent
+        // The commit already happened under the previous delegate.
+        self.webView(wv, didCommit: nil)
+        return true
     }
 }
 
@@ -3855,7 +4271,7 @@ final class LinkMenuHandler: NSObject, WKScriptMessageHandler {
 /// consumed once). A report that has not arrived yet enables the item when it does; if none comes the item is hidden.
 /// A closed menu, a newer click, a navigation or a replaced view drops late results. The address is checked again
 /// with URLDropValidator and goes through `addJobs(from:)` unchanged.
-final class LinkMenuWebView: WKWebView {
+class LinkMenuWebView: WKWebView {
     weak var owner: LoginBrowserModel?
     private static let itemID = NSUserInterfaceItemIdentifier("com.hanstree.HttpsDown.sendLinkToDownloads")
     private static let translateItemID = NSUserInterfaceItemIdentifier("com.hanstree.HttpsDown.translatePage")

@@ -464,6 +464,9 @@ final class KoreanTypoCorrector {
     }
 
     func handleKeyDown(_ event: CGEvent) -> Bool {
+        let diagnosticsActivity: InputDelayDiagnostics.Activity = .correction
+        let diagnosticsStart = InputDelayDiagnostics.shared.begin(diagnosticsActivity)
+        defer { InputDelayDiagnostics.shared.end(diagnosticsActivity, diagnosticsStart) }
         guard isEnabled else { return false }
         // 교정 시 우리가 게시한 합성 이벤트는 다시 처리하지 않는다.
         guard event.getIntegerValueField(.eventSourceUserData) != Self.syntheticMarker else { return false }

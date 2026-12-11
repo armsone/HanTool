@@ -257,7 +257,7 @@ final class LoungeReaderHost: NSObject, ObservableObject {
             \(Self.themeScript(theme))
             """
         controller.addUserScript(WKUserScript(source: marker, injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        for source in [Self.imageScript, Self.loungeScript, Self.promoBannerScript, Self.heightScript] {
+        for source in [Self.imageScript, Self.loungeScript, Self.promoBannerScript, Self.cornerScript, Self.heightScript] {
             controller.addUserScript(WKUserScript(source: source, injectionTime: .atDocumentEnd,
                                                   forMainFrameOnly: true, in: Self.world))
         }
@@ -311,35 +311,134 @@ final class LoungeReaderHost: NSObject, ObservableObject {
 
     private static let heightScript = """
         (() => {
-          const fit = () => {
-            document.documentElement.style.overflow = 'hidden';
-            if (document.body) document.body.style.overflow = 'hidden';
-            const container = document.getElementById('readerContainer');
-            const main = document.getElementById('readerMainView');
-            const list = document.getElementById('readerList');
-            for (const node of [container, main, list]) {
-              if (!node) continue;
-              node.style.setProperty('height', 'auto', 'important');
-              node.style.setProperty('max-height', 'none', 'important');
-              node.style.setProperty('overflow', node === list ? 'clip' : 'visible', 'important');
-              node.style.setProperty('flex', '0 0 auto', 'important');
-            }
-            if (list) {
-              const listHeight = Math.max(list.scrollHeight, Math.ceil(list.getBoundingClientRect().height));
-              list.style.setProperty('height', listHeight + 'px', 'important');
-            }
-            const height = Math.ceil(Math.max(document.documentElement.scrollHeight,
-              document.body ? document.body.scrollHeight : 0,
-              container ? container.scrollHeight : 0,
-              main ? main.scrollHeight : 0,
-              list ? list.scrollHeight : 0));
-            window.webkit.messageHandlers.loungeReaderHeight.postMessage(height);
+          const root = document.documentElement;
+          const body = document.body;
+          if (!root || !body) return;
+
+          const containerIds = new Set(['readerContainer', 'readerMainView', 'readerList', 'readerDigestPanel', 'digestSummaryArea']);
+          const num = (value) => {
+            const parsed = parseFloat(value);
+            return Number.isFinite(parsed) ? parsed : 0;
           };
-          new ResizeObserver(fit).observe(document.documentElement);
-          if (document.body) new ResizeObserver(fit).observe(document.body);
-          const list = document.getElementById('readerList');
-          if (list) new MutationObserver(() => requestAnimationFrame(fit)).observe(list, { childList: true, subtree: true });
-          window.addEventListener('load', fit);
+          const isVisible = (el) => {
+            if (!el || el.nodeType !== 1) return false;
+            const cs = getComputedStyle(el);
+            if (cs.display === 'none' || cs.position === 'fixed') return false;
+            const rect = el.getBoundingClientRect();
+            return rect.width > 0 || rect.height > 0;
+          };
+
+          const measureBox = (el, originTop, containerNodes) => {
+            if (!isVisible(el)) return { edge: 0, margin: 0 };
+            const cs = getComputedStyle(el);
+            const isContainer = el === body || containerIds.has(el.id)
+              || containerNodes.some((node) => el !== node && el.contains(node));
+            if (!isContainer) {
+              return { edge: el.getBoundingClientRect().bottom - originTop, margin: num(cs.marginBottom) };
+            }
+            let innerEdge = 0;
+            let innerMargin = 0;
+            let hasChild = false;
+            for (const child of el.children) {
+              const res = measureBox(child, originTop, containerNodes);
+              if (res.edge <= 0) continue;
+              hasChild = true;
+              if (res.edge + res.margin > innerEdge + innerMargin) {
+                innerEdge = res.edge;
+                innerMargin = res.margin;
+              }
+            }
+            if (!hasChild) {
+              if (el.textContent && el.textContent.trim()) {
+                const range = document.createRange();
+                range.selectNodeContents(el);
+                const textRect = range.getBoundingClientRect();
+                if (textRect.width > 0 || textRect.height > 0) innerEdge = textRect.bottom - originTop;
+              }
+              if (innerEdge === 0) {
+                innerEdge = el.getBoundingClientRect().top - originTop + num(cs.paddingTop) + num(cs.borderTopWidth);
+              }
+            }
+            const foot = num(cs.paddingBottom) + num(cs.borderBottomWidth);
+            const ownMargin = num(cs.marginBottom);
+            if (foot > 0) return { edge: innerEdge + innerMargin + foot, margin: ownMargin };
+            return { edge: innerEdge, margin: Math.max(innerMargin, ownMargin) };
+          };
+
+          let rafId = 0;
+          let lastHeight = 0;
+          let lastWidth = root.clientWidth;
+          const observed = new WeakSet();
+          const contentObserver = new ResizeObserver(() => scheduleFit());
+          const watchContent = () => {
+            for (const id of containerIds) {
+              const el = document.getElementById(id);
+              if (el && !observed.has(el)) {
+                observed.add(el);
+                contentObserver.observe(el);
+              }
+            }
+            const banner = document.getElementById('hanbraLoungePromoBanner');
+            if (banner && !observed.has(banner)) {
+              observed.add(banner);
+              contentObserver.observe(banner);
+            }
+          };
+
+          const fit = () => {
+            watchContent();
+            const containerNodes = [];
+            for (const id of containerIds) {
+              const el = document.getElementById(id);
+              if (el) containerNodes.push(el);
+            }
+            const originTop = root.getBoundingClientRect().top;
+            const measured = measureBox(body, originTop, containerNodes);
+            const height = Math.ceil(measured.edge + measured.margin);
+            if (height > 0 && height !== lastHeight) {
+              lastHeight = height;
+              window.webkit.messageHandlers.loungeReaderHeight.postMessage(height);
+            }
+          };
+
+          const scheduleFit = () => {
+            if (rafId) return;
+            rafId = requestAnimationFrame(() => {
+              rafId = 0;
+              fit();
+            });
+          };
+
+          new ResizeObserver(() => {
+            const width = root.clientWidth;
+            if (width !== lastWidth) {
+              lastWidth = width;
+              scheduleFit();
+            }
+          }).observe(root);
+
+          new MutationObserver((mutations) => {
+            for (const mutation of mutations) {
+              const target = mutation.target && mutation.target.nodeType === 1
+                ? mutation.target
+                : mutation.target && mutation.target.parentElement;
+              if (!target || !target.closest || !target.closest('#hanbraImagePreview')) {
+                scheduleFit();
+                return;
+              }
+            }
+          }).observe(body, {
+            childList: true,
+            subtree: true,
+            characterData: true,
+            attributes: true,
+            attributeFilter: ['class', 'style', 'hidden']
+          });
+
+          document.addEventListener('load', scheduleFit, true);
+          document.addEventListener('error', scheduleFit, true);
+          window.addEventListener('load', scheduleFit);
+          if (document.fonts && document.fonts.ready) document.fonts.ready.then(scheduleFit);
           fit();
         })();
         """
@@ -500,11 +599,10 @@ final class LoungeReaderHost: NSObject, ObservableObject {
                 // 목록 행의 원본 좌우 들여쓰기를 없애 기사 카드 가장자리를 모아보기 폭 안에서 맞춘다.
                 + '#readerList>*{box-sizing:border-box!important;width:100%!important;margin-left:0!important;margin-right:0!important}'
                 // 원본 목록의 높이 제한·내부 스크롤을 풀어 목록 전체 높이가 라운지 페이지에 포함되게 한다.
-                + '#readerContainer,#readerMainView,#readerList{height:auto !important;max-height:none !important;'
-                + 'flex:0 0 auto !important}'
-                + '#readerContainer,#readerMainView{overflow:visible !important}'
-                + '#readerList{overflow:clip !important}'
-                + 'html,body{scrollbar-width:none !important}'
+                + '#readerContainer,#readerMainView,#readerList{height:auto !important;min-height:0 !important;'
+                + 'max-height:none !important;flex:0 0 auto !important;overflow:visible !important}'
+                + 'html,body{height:auto !important;min-height:0 !important;max-height:none !important;'
+                + 'overflow:hidden !important;scrollbar-width:none !important}'
                 + 'html::-webkit-scrollbar,body::-webkit-scrollbar{display:none !important;width:0 !important;height:0 !important}'
                 // 원본 문서가 바꿔 둔 글꼴을 공개 모아보기의 글꼴로.
                 + 'body{font-family:var(--sans)}';
@@ -559,6 +657,73 @@ final class LoungeReaderHost: NSObject, ObservableObject {
                 childList: true, subtree: true, attributes: true, attributeFilter: ['aria-label', 'disabled']
             });
             describe();
+        })();
+        """
+
+    /// 모아보기 문서(브리핑·목록·단추·입력·썸네일·배너)의 둥근 사각형도 시세 카드와 같은 값을 쓴다.
+    /// 원본 선택자를 옮겨 적지 않고 스타일 규칙의 모서리 값만 바꾼다. 각진 모서리(0), 2px 이하의 작은 막대,
+    /// 원(%)·알약(20px 이상), 스위치류는 그대로 둔다.
+    private static let cornerScript = """
+        (() => {
+            const radius = '\(Int(LoungeCorner.radius))px';
+            const names = ['border-top-left-radius', 'border-top-right-radius',
+                'border-bottom-right-radius', 'border-bottom-left-radius'];
+            const excluded = /switch|slider|pill|avatar|spinner|progress|scrollbar/i;
+            const keep = (token) => {
+                let value = token.trim();
+                const reference = value.match(/^var\\(\\s*(--[\\w-]+)\\s*(?:,\\s*([^()]*))?\\)$/);
+                if (reference) {
+                    value = (getComputedStyle(document.documentElement).getPropertyValue(reference[1])
+                        || reference[2] || '').trim();
+                    if (!value) return false;
+                }
+                if (value === '' || value === '/' || value === 'inherit' || value.includes('%')) return true;
+                const plain = value.match(/^([\\d.]+)(px|em|rem)?$/);
+                if (!plain) return false;
+                const size = parseFloat(plain[1]) * (plain[2] && plain[2] !== 'px' ? 16 : 1);
+                return size <= 2 || size >= 20;
+            };
+            // 괄호 안의 빈칸은 나누지 않는다.
+            const split = (value) => {
+                const tokens = [];
+                let depth = 0, current = '';
+                for (const character of value) {
+                    if (character === '(') depth += 1;
+                    if (character === ')') depth -= 1;
+                    if (depth === 0 && /\\s/.test(character)) {
+                        if (current) tokens.push(current);
+                        current = '';
+                    } else {
+                        current += character;
+                    }
+                }
+                if (current) tokens.push(current);
+                return tokens;
+            };
+            const replace = (style, name) => {
+                const value = style.getPropertyValue(name).trim();
+                if (!value) return false;
+                const next = split(value).map((token) => keep(token) ? token : radius).join(' ');
+                if (next !== value) style.setProperty(name, next, style.getPropertyPriority(name));
+                return true;
+            };
+            const walk = (rules) => {
+                for (const rule of rules) {
+                    if (rule.cssRules && rule.cssRules.length) walk(rule.cssRules);
+                    if (!rule.style || excluded.test(rule.selectorText || '')) continue;
+                    if (!replace(rule.style, 'border-radius')) {
+                        for (const name of names) replace(rule.style, name);
+                    }
+                }
+            };
+            const unify = () => {
+                for (const sheet of document.styleSheets) {
+                    try { walk(sheet.cssRules); } catch (e) { continue; }
+                }
+            };
+            unify();
+            document.addEventListener('load', unify, true);
+            new MutationObserver(unify).observe(document.head, { childList: true, subtree: true, characterData: true });
         })();
         """
 
@@ -879,11 +1044,11 @@ struct LoungeReaderPane: View {
             if let message = host.errorMessage {
                 VStack(spacing: 10) {
                     Text(message).multilineTextAlignment(.center)
-                    Button("다시 시도") { host.retry() }.buttonStyle(.bkProminent)
+                    Button("다시 시도") { host.retry() }.buttonStyle(.loungeProminent)
                 }
                 .padding(24)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(palette.cardColor)
+                .background(palette.cardColor, in: LoungeCorner.shape)
             }
         }
         .background(palette.bgColor)

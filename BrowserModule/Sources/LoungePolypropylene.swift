@@ -521,8 +521,8 @@ struct LoungePolypropyleneCard: View {
         }
         .padding(LoungeMarketCardMetrics.inset)
         .frame(maxWidth: .infinity, alignment: .topTrailing)
-        .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardColor))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 1))
+        .background(LoungeCorner.shape.fill(palette.cardColor))
+        .overlay(LoungeCorner.shape.strokeBorder(palette.borderColor, lineWidth: 1))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("폴리프로필렌 시세")
         .loungeMarketCardAction(onOpenSource)
@@ -545,7 +545,7 @@ struct LoungePolypropyleneCard: View {
                 note("시세를 불러오는 중입니다")
             } else {
                 note("시세를 받지 못했습니다")
-                Button("다시 시도") { store.refresh(force: true) }.controlSize(.small)
+                Button("다시 시도") { store.refresh(force: true) }.buttonStyle(.lounge).controlSize(.small)
             }
         }
         .frame(maxWidth: .infinity, alignment: .trailing)

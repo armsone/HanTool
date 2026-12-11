@@ -1624,6 +1624,7 @@ struct LoungePrivateSalesCard: View {
                             Text("매출 불러오는 중").font(.system(size: 9)).foregroundColor(palette.mutedColor).lineLimit(1)
                         } else if store.hasPartialFailure {
                             Button("일부 재시도") { store.retryFailed(appModel: appModel) }
+                                .buttonStyle(.lounge)
                                 .controlSize(.mini)
                         }
                     }
@@ -1640,7 +1641,7 @@ struct LoungePrivateSalesCard: View {
                     HStack(spacing: 4) {
                         Spacer(minLength: 0)
                         if !isCurrentPeriodLoading {
-                            Button("재시도") { store.retryFailed(appModel: appModel) }.controlSize(.mini)
+                            Button("재시도") { store.retryFailed(appModel: appModel) }.buttonStyle(.lounge).controlSize(.mini)
                         }
                         Text(emptyChartMessage).font(.system(size: 9)).foregroundColor(palette.mutedColor)
                             .multilineTextAlignment(.trailing)
@@ -1659,6 +1660,7 @@ struct LoungePrivateSalesCard: View {
                     Button(store.needsLogin ? "계속 로그인" : "한통 연결") {
                         store.connect(appModel: appModel, presentLogin: true)
                     }
+                        .buttonStyle(.lounge)
                         .controlSize(.small)
                     Text(store.needsLogin ? "한통 로그인 후 매출을 불러옵니다" : (store.failed ? "한통 매출 자료를 읽지 못했습니다" : "로그인한 계정의 매출만 이 Mac에서 표시합니다"))
                         .font(.system(size: 10)).foregroundColor(palette.mutedColor)
@@ -1669,8 +1671,8 @@ struct LoungePrivateSalesCard: View {
         .foregroundColor(palette.textColor)
         .padding(LoungeMarketCardMetrics.inset)
         .frame(maxWidth: .infinity, alignment: .topTrailing)
-        .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardColor))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 1))
+        .background(LoungeCorner.shape.fill(palette.cardColor))
+        .overlay(LoungeCorner.shape.strokeBorder(palette.borderColor, lineWidth: 1))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("한통 매출")
         .loungeMarketCardAction(onOpen)

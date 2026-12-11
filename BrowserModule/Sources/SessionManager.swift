@@ -94,7 +94,12 @@ public final class SessionManager: ObservableObject {
     private var cookieObserver: CookieObserverBridge?
     private var activeObserverStore: WKWebsiteDataStore?
     private var observerGeneration: UInt64 = 0
-    private var observerReadRevision: UInt64 = 0
+    /// Cookie notifications arrive many times a second on busy pages: at most one snapshot pass per interval.
+    private lazy var snapshotPasses = CookiePassCoalescer(interval: .seconds(2)) { [weak self] in
+        await self?.snapshotChangedCookies()
+    }
+    /// Hosts whose backup this launch already deleted or invalidated; repeating it would only rewrite the same state.
+    private var hostsWithoutSnapshot = Set<String>()
     private var isKeychainAccessBlocked = false
 
     public init(persistent: Bool = true) {
@@ -111,6 +116,7 @@ public final class SessionManager: ObservableObject {
     public func setLoginContinuityEnabled(_ enabled: Bool, forHost host: String?) {
         guard persistent else { return }
         guard let h = sanitizeHost(host) else { return }
+        hostsWithoutSnapshot.remove(h)
         if enabled {
             invalidateSnapshot(forHost: h)
             optOutHosts.remove(h)
@@ -170,65 +176,31 @@ public final class SessionManager: ObservableObject {
     }
 
     private func handleCookiesChanged() {
+        guard persistent, !isClearing, dataStore != nil else { return }
+        snapshotPasses.signal()
+    }
+
+    private func snapshotChangedCookies() async {
         guard persistent, !isClearing, let store = dataStore else { return }
-        let currentRestored = self.restoredHosts
-        let currentOptOut = self.optOutHosts
-        let activeHosts = currentRestored.filter { !currentOptOut.contains($0) }
+        let activeHosts = restoredHosts.subtracting(optOutHosts)
         guard !activeHosts.isEmpty else { return }
-        let currentGeneration = self.observerGeneration
-        self.observerReadRevision &+= 1
-        let readRevision = self.observerReadRevision
+        let currentGeneration = observerGeneration
 
-        Task { @MainActor [weak self] in
-            guard let self = self,
-                  self.persistent,
-                  !self.isClearing,
-                  self.observerGeneration == currentGeneration,
-                  self.observerReadRevision == readRevision,
-                  let currentStore = self.dataStore,
-                  currentStore === store else { return }
+        let all = await store.httpCookieStore.allCookies()
 
-            let all = await currentStore.httpCookieStore.allCookies()
+        // Revalidate dataStore identity, optOutHosts and generation after the await; never write during restoration
+        // or before a host has finished its first restore.
+        guard !isClearing, observerGeneration == currentGeneration, dataStore === store else { return }
 
-            // Observer must revalidate dataStore identity, optOutHosts, generation and read revision after each await,
-            // not write during restoration or before host has finished first restore
-            guard self.persistent,
-                  !self.isClearing,
-                  self.observerGeneration == currentGeneration,
-                  self.observerReadRevision == readRevision,
-                  let recheckedStore = self.dataStore,
-                  recheckedStore === store else { return }
-
-            let recheckedActive = activeHosts.intersection(self.restoredHosts).subtracting(self.optOutHosts)
-            guard !recheckedActive.isEmpty else { return }
-
-            for host in recheckedActive {
-                guard !self.optOutHosts.contains(host) else { continue }
-                // Must not write during restoration of this host
-                if self.inFlightRestores.contains(host) {
-                    continue
-                }
-                // Must snapshot only restoredHosts that are enabled and have finished restore
-                if !self.restoredHosts.contains(host) {
-                    continue
-                }
-
-                let validRepresentable = self.filterSessionOnlyCookies(from: all, forHost: host)
-
-                guard self.persistent,
-                      !self.isClearing,
-                      self.observerGeneration == currentGeneration,
-                      self.observerReadRevision == readRevision,
-                      self.dataStore === store,
-                      !self.optOutHosts.contains(host) else { return }
-
-                if validRepresentable.isEmpty {
-                    // Stale snapshot / logout: delete backup
-                    self.deleteKeychainSnapshot(forHost: host)
-                } else {
-                    // Replace snapshot with fresh state
-                    self.saveKeychainSnapshot(cookies: validRepresentable, forHost: host)
-                }
+        for host in activeHosts.intersection(restoredHosts).subtracting(optOutHosts) {
+            guard !inFlightRestores.contains(host) else { continue }
+            let validRepresentable = filterSessionOnlyCookies(from: all, forHost: host)
+            if !validRepresentable.isEmpty {
+                // Replace snapshot with fresh state (no write when unchanged)
+                saveKeychainSnapshot(cookies: validRepresentable, forHost: host)
+            } else if hostsWithoutSnapshot.insert(host).inserted {
+                // Stale snapshot / logout: delete backup once
+                deleteKeychainSnapshot(forHost: host)
             }
         }
     }
@@ -441,7 +413,9 @@ public final class SessionManager: ObservableObject {
     private func saveKeychainSnapshot(cookies: [HTTPCookie], forHost host: String) {
         guard persistent, !isClearing, !isKeychainAccessBlocked, !optOutHosts.contains(host) else { return }
         var records: [CookieRecord] = []
-        for c in cookies.prefix(Self.maxSnapshotsPerHost) {
+        // WebKit does not promise an order; a stable one keeps an unchanged cookie set from looking changed.
+        let ordered = cookies.sorted { ($0.name, $0.domain.lowercased(), $0.path) < ($1.name, $1.domain.lowercased(), $1.path) }
+        for c in ordered.prefix(Self.maxSnapshotsPerHost) {
             let sameSiteStr: String? = c.sameSitePolicy?.rawValue
 
             let rawDomain = c.domain.lowercased()
@@ -472,23 +446,25 @@ public final class SessionManager: ObservableObject {
             records.append(r)
         }
 
-        // Avoid resetting age when snapshot contents unchanged
-        var creationDate = Date()
+        // A valid backup with the same contents needs no write (and keeps its age).
         if let existing = loadKeychainSnapshot(forHost: host) {
-            if existing.cookies == records {
-                creationDate = existing.createdAt
+            let stored = existing.cookies.sorted { ($0.name, $0.domain, $0.path) < ($1.name, $1.domain, $1.path) }
+            if stored == records {
+                hostsWithoutSnapshot.remove(host)
+                return
             }
         } else if isKeychainAccessBlocked {
             return
         }
 
-        let snapshot = SnapshotData(host: host, createdAt: creationDate, cookies: records)
+        let snapshot = SnapshotData(host: host, createdAt: Date(), cookies: records)
         guard let encoded = try? JSONEncoder().encode(snapshot),
               encoded.count <= Self.maxSnapshotBytes else {
             // Metadata cutoff preserves encrypted backup but prevents automatic stale restore.
-            invalidateSnapshot(forHost: host)
+            if hostsWithoutSnapshot.insert(host).inserted { invalidateSnapshot(forHost: host) }
             return
         }
+        hostsWithoutSnapshot.remove(host)
 
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -673,6 +649,7 @@ public final class SessionManager: ObservableObject {
         cookieObserver = nil
         activeObserverStore = nil
         observerGeneration &+= 1
+        snapshotPasses.cancel()
         dataStore = nil
         proxyGeneration = nil
     }
@@ -711,6 +688,7 @@ public final class SessionManager: ObservableObject {
         isAlive = false
         visitedSites = []
         restoredHosts.removeAll()
+        hostsWithoutSnapshot.removeAll()
         if persistent {
             HTDBrowserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.globalSnapshotCutoffKey)
             HTDBrowserDefaults.standard.removeObject(forKey: LoginBrowserModel.mlbparkNaverChoiceKey)
@@ -809,6 +787,46 @@ public final class SessionManager: ObservableObject {
             if let n = value as? NSNumber, n.boolValue { return true }
         }
         return false
+    }
+}
+
+/// Runs `action` at once for the first signal, then at most once per `interval` while signals keep arriving.
+/// The last signal is never dropped (unlike a restarting debounce, constant signals cannot starve it), and no task
+/// stays alive once there is nothing left to do.
+@MainActor
+final class CookiePassCoalescer {
+    private let interval: Duration
+    private let action: @MainActor () async -> Void
+    private var task: Task<Void, Never>?
+    private var pending = false
+    private var token: UInt64 = 0
+
+    var isIdle: Bool { task == nil }
+
+    init(interval: Duration, action: @escaping @MainActor () async -> Void) {
+        self.interval = interval
+        self.action = action
+    }
+
+    func signal() {
+        pending = true
+        guard task == nil else { return }
+        let mine = token
+        task = Task { @MainActor [weak self] in
+            while let self, self.token == mine, self.pending {
+                self.pending = false
+                await self.action()
+                try? await Task.sleep(for: self.interval)
+            }
+            if let self, self.token == mine { self.task = nil }
+        }
+    }
+
+    func cancel() {
+        token &+= 1
+        task?.cancel()
+        task = nil
+        pending = false
     }
 }
 

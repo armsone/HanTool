@@ -927,6 +927,9 @@ struct BookmarkTileView: View {
     var isReadOnly = false
     var subtitle: String? = nil
     var icon: NSImage? = nil
+    /// 카드와 아이콘의 모서리. 라운지만 시세 카드 값으로 바꿔 넘긴다.
+    var cornerRadius: CGFloat = 8
+    var iconCornerRadius: CGFloat = 5
 
     @Environment(\.bkPalette) private var palette
     @ObservedObject private var appearanceManager = BookmarkAppearanceManager.shared
@@ -985,14 +988,14 @@ struct BookmarkTileView: View {
                             .resizable()
                             .scaledToFill()
                             .frame(width: 28, height: 28)
-                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            .clipShape(RoundedRectangle(cornerRadius: iconCornerRadius, style: .continuous))
                     } else {
                         Image(systemName: "globe")
                             .font(.system(size: 16))
                             .foregroundColor(palette.accentColor)
                             .frame(width: 28, height: 28)
                             .background(
-                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                RoundedRectangle(cornerRadius: iconCornerRadius, style: .continuous)
                                     .fill(palette.accentSoftColor)
                             )
                             .accessibilityHidden(true)
@@ -1076,15 +1079,15 @@ struct BookmarkTileView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .opacity(isDraggingSelf ? 0.35 : 1.0)
         .background(
-            RoundedRectangle(cornerRadius: 8)
+            RoundedRectangle(cornerRadius: cornerRadius)
                 .fill(palette.surfaceColor)
                 .overlay(
-                    RoundedRectangle(cornerRadius: 8)
+                    RoundedRectangle(cornerRadius: cornerRadius)
                         .fill(siteColor?.opacity(0.12) ?? Color.clear)
                 )
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 8)
+            RoundedRectangle(cornerRadius: cornerRadius)
                 .stroke(
                     (isHovering || isHandleDragging) ? palette.accentColor : (siteColor?.opacity(0.35) ?? palette.borderColor),
                     lineWidth: 1

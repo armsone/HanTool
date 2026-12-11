@@ -96,6 +96,9 @@ final class EventTapController {
     }
 
     fileprivate func handle(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        let diagnosticsActivity: InputDelayDiagnostics.Activity = (type == .keyDown || type == .keyUp || type == .flagsChanged) ? .keyboard : .pointer
+        let diagnosticsStart = InputDelayDiagnostics.shared.begin(diagnosticsActivity)
+        defer { InputDelayDiagnostics.shared.end(diagnosticsActivity, diagnosticsStart) }
         let nowNanos = DispatchTime.now().uptimeNanoseconds
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             let pointerDisabled = eventTap.map { !CGEvent.tapIsEnabled(tap: $0) } ?? false

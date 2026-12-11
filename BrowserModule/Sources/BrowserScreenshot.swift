@@ -287,15 +287,21 @@ public final class BrowserScreenshotManager: ObservableObject {
             model.lastError = "선택한 영역이 너무 작아 라이브위젯을 만들지 않았습니다."
             return
         }
+        // 저장하는 주소에서는 세션·인증 값만 덜어낸다(화면 경로는 그대로).
+        guard let savedURL = BrowserSessionStore.widgetURL(url.absoluteString) else {
+            cancelCapture()
+            model.lastError = "이 주소는 라이브위젯으로 저장할 수 없습니다."
+            return
+        }
         tearDownSelection()
         captureStatus = "라이브위젯을 고정하는 중입니다..."
-        let title = BrowserPreferences.sanitizeTitle(model.pageTitle, fallback: url.host ?? "웹 페이지")
+        let title = redactPersistedText(BrowserPreferences.sanitizeTitle(model.pageTitle, fallback: url.host ?? "웹 페이지"))
 
         Task { @MainActor [weak self, weak model] in
             let measured: Result<LiveWidget, Error>
             do {
                 measured = .success(try await LiveWidgetRenderer.measure(webView: wv, rect: rect,
-                                                                          url: url.absoluteString, title: title))
+                                                                          url: savedURL, title: title))
             } catch {
                 measured = .failure(error)
             }
@@ -1161,6 +1167,36 @@ final class ScreenshotSelectionView: NSView {
     var onPickOutline: ((Int) -> Void)?
 
     weak var widgetPage: WKWebView?
+    /// 라이브위젯 영역 편집 전용(그 밖에는 모두 기본값): 고른 영역을 남겨 둔 채 손잡이로 옮기고 크기를 바꾸거나
+    /// 다시 고를 수 있고, 페이지를 스크롤할 수 있다.
+    var keepsSelection = false
+    var keptSelection: NSRect? { didSet { needsDisplay = true } }
+    /// true 인 동안에는 영역을 고를 수 없다.
+    var isLocked = false { didSet { needsDisplay = true; window?.invalidateCursorRects(for: self) } }
+    /// 페이지의 지금 스크롤 위치(CSS px). 스크롤한 만큼 남겨 둔 영역도 같이 옮겨 페이지의 같은 곳을 가리킨다.
+    var pageScroll: CGPoint? {
+        didSet {
+            guard let old = oldValue, let new = pageScroll, old != new, let zoom = widgetPage?.pageZoom else { return }
+            let dx = (old.x - new.x) * zoom, dy = (old.y - new.y) * zoom
+            keptSelection = keptSelection?.offsetBy(dx: dx, dy: dy)
+            if var drag = adjustment {
+                drag.start = drag.start.offsetBy(dx: dx, dy: dy)
+                adjustment = drag
+            }
+            hoverTarget = nil
+            window?.invalidateCursorRects(for: self)
+        }
+    }
+
+    /// 남겨 둔 영역에서 끄는 부분. 비어 있으면 안쪽(옮기기)이다.
+    private struct Edges: OptionSet {
+        let rawValue: Int
+        static let left = Edges(rawValue: 1), right = Edges(rawValue: 2)
+        static let top = Edges(rawValue: 4), bottom = Edges(rawValue: 8)
+    }
+    private var adjustment: (edges: Edges, start: NSRect, point: NSPoint, moved: Bool)?
+    private static let handleReach: CGFloat = 7
+    private static let minAdjustedSide: CGFloat = 12
     private var widgetTracking: NSTrackingArea?
     private var hoverTarget: NSRect?
     private var pressedTarget: NSRect?
@@ -1210,11 +1246,13 @@ final class ScreenshotSelectionView: NSView {
         hoverPoint = nil
         hoverTarget = nil
         needsDisplay = true
+        if keepsSelection, adjustment == nil { NSCursor.arrow.set() }
         super.mouseExited(with: event)
     }
 
     private func updateHover(_ point: NSPoint) {
-        guard !finished, anchor == nil, let page = widgetPage, window != nil else { return }
+        if keepsSelection, adjustment == nil, anchor == nil { cursor(at: point).set() }
+        guard !finished, !isLocked, anchor == nil, adjustment == nil, let page = widgetPage, window != nil else { return }
         hoverPoint = point
         if hoverTarget?.contains(point) != true { hoverTarget = nil; needsDisplay = true }
         guard !lookingUp else { return }
@@ -1246,7 +1284,140 @@ final class ScreenshotSelectionView: NSView {
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override func resetCursorRects() { addCursorRect(bounds, cursor: .crosshair) }
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .crosshair)
+        guard keepsSelection, !isLocked, let r = keptSelection else { return }
+        let reach = Self.handleReach
+        let inX = min(reach, r.width / 4), inY = min(reach, r.height / 4)
+        let xs: [(Edges, CGFloat, CGFloat)] = [(.left, r.minX - reach, r.minX + inX), ([], r.minX + inX, r.maxX - inX),
+                                               (.right, r.maxX - inX, r.maxX + reach)]
+        let ys: [(Edges, CGFloat, CGFloat)] = [(.top, r.minY - reach, r.minY + inY), ([], r.minY + inY, r.maxY - inY),
+                                               (.bottom, r.maxY - inY, r.maxY + reach)]
+        for (h, x0, x1) in xs {
+            for (v, y0, y1) in ys {
+                let area = NSRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0).intersection(bounds)
+                if !area.isEmpty { addCursorRect(area, cursor: Self.cursor(for: h.union(v))) }
+            }
+        }
+    }
+
+    private static func cursor(for edges: Edges) -> NSCursor {
+        let position: NSCursor.FrameResizePosition
+        switch edges {
+        case []: return .openHand
+        case .left: position = .left
+        case .right: position = .right
+        case .top: position = .top
+        case .bottom: position = .bottom
+        case [.left, .top]: position = .topLeft
+        case [.right, .top]: position = .topRight
+        case [.left, .bottom]: position = .bottomLeft
+        default: position = .bottomRight
+        }
+        return .frameResize(position: position, directions: .all)
+    }
+
+    private func cursor(at point: NSPoint) -> NSCursor {
+        guard !isLocked else { return .arrow }
+        return edges(at: point).map(Self.cursor(for:)) ?? .crosshair
+    }
+
+    /// `point` 가 남겨 둔 영역의 모서리·변·안쪽 중 어디인지. 바깥이면 nil.
+    private func edges(at point: NSPoint) -> Edges? {
+        guard keepsSelection, let r = keptSelection,
+              r.insetBy(dx: -Self.handleReach, dy: -Self.handleReach).contains(point) else { return nil }
+        let inX = min(Self.handleReach, r.width / 4), inY = min(Self.handleReach, r.height / 4)
+        var edges: Edges = []
+        if point.x <= r.minX + inX { edges.insert(.left) } else if point.x >= r.maxX - inX { edges.insert(.right) }
+        if point.y <= r.minY + inY { edges.insert(.top) } else if point.y >= r.maxY - inY { edges.insert(.bottom) }
+        return edges
+    }
+
+    /// 끈 거리만큼 옮기거나 크기를 바꾼다. 화면(페이지의 보이는 부분)보다 커지거나 밖으로 나가지 않으며,
+    /// 스크롤해서 이미 화면 밖에 있는 변은 끌지 않으면 그대로 둔다.
+    private func adjusted(_ start: NSRect, edges: Edges, dx: CGFloat, dy: CGFloat) -> NSRect {
+        func axis(_ low: CGFloat, _ high: CGFloat, _ delta: CGFloat, _ limit: CGFloat,
+                  _ movesLow: Bool, _ movesHigh: Bool) -> (CGFloat, CGFloat) {
+            if edges.isEmpty {
+                let moved = max(min(low, 0), min(low + delta, max(low, limit - (high - low))))
+                return (moved, moved + high - low)
+            }
+            var low = low, high = high
+            if movesLow {
+                low = max(max(min(low, 0), high - limit), min(low + delta, high - Self.minAdjustedSide))
+            }
+            if movesHigh {
+                high = min(min(max(high, limit), low + limit), max(high + delta, low + Self.minAdjustedSide))
+            }
+            return (low, high)
+        }
+        let x = axis(start.minX, start.maxX, dx, bounds.width, edges.contains(.left), edges.contains(.right))
+        let y = axis(start.minY, start.maxY, dy, bounds.height, edges.contains(.top), edges.contains(.bottom))
+        return NSRect(x: x.0, y: y.0, width: x.1 - x.0, height: y.1 - y.0)
+    }
+
+    /// 영역 편집의 화면: 바깥은 어둡게, 영역은 흑백에 모두 보이는 이중 테두리와 모서리·변 손잡이.
+    private func drawAdjustable() {
+        NSColor.black.withAlphaComponent(0.45).setFill()
+        guard let sel = keptSelection.flatMap({ isLocked ? nil : $0 }), anchor == nil || (selection?.width ?? 0) < 4
+                && (selection?.height ?? 0) < 4 else {
+            if let drawn = selection, !isLocked {
+                let path = NSBezierPath(rect: bounds)
+                path.appendRect(drawn)
+                path.windingRule = .evenOdd
+                path.fill()
+                strokeContrast(drawn)
+            } else {
+                bounds.fill()
+            }
+            return
+        }
+        let dim = NSBezierPath(rect: bounds)
+        dim.appendRect(sel.intersection(bounds))
+        dim.windingRule = .evenOdd
+        dim.fill()
+        if let hover = hoverTarget, adjustment == nil, hover != sel {
+            NSColor.white.setStroke()
+            let path = NSBezierPath(rect: hover.insetBy(dx: 1, dy: 1))
+            path.lineWidth = 1.5
+            path.setLineDash([5, 3], count: 2, phase: 0)
+            path.stroke()
+        }
+        strokeContrast(sel)
+        // 화면 가장자리의 손잡이도 잘리지 않게 안쪽으로 들인다.
+        let size: CGFloat = 10
+        func inside(_ value: CGFloat, _ limit: CGFloat) -> CGFloat { max(size / 2, min(limit - size / 2, value)) }
+        for (column, x) in [sel.minX, sel.midX, sel.maxX].enumerated() {
+            for (row, y) in [sel.minY, sel.midY, sel.maxY].enumerated() where !(column == 1 && row == 1) {
+                guard bounds.insetBy(dx: -1, dy: -1).contains(NSPoint(x: x, y: y)) else { continue }
+                let handle = NSRect(x: inside(x, bounds.width) - size / 2, y: inside(y, bounds.height) - size / 2,
+                                    width: size, height: size)
+                NSColor.white.setFill()
+                NSBezierPath(roundedRect: handle, xRadius: 2, yRadius: 2).fill()
+                NSColor.systemOrange.setStroke()
+                let path = NSBezierPath(roundedRect: handle, xRadius: 2, yRadius: 2)
+                path.lineWidth = 2
+                path.stroke()
+            }
+        }
+        let label = "\(Int(sel.width)) × \(Int(sel.height))" as NSString
+        label.draw(at: NSPoint(x: max(4, sel.minX + 8), y: sel.minY >= 24 ? sel.minY - 20 : sel.minY + 10), withAttributes: [
+            .font: NSFont.systemFont(ofSize: 11, weight: .medium),
+            .foregroundColor: NSColor.white,
+            .backgroundColor: NSColor.black.withAlphaComponent(0.7)
+        ])
+    }
+
+    private func strokeContrast(_ rect: NSRect) {
+        NSColor.black.withAlphaComponent(0.7).setStroke()
+        let outer = NSBezierPath(rect: rect.insetBy(dx: -1.5, dy: -1.5))
+        outer.lineWidth = 1
+        outer.stroke()
+        NSColor.systemOrange.setStroke()
+        let border = NSBezierPath(rect: rect)
+        border.lineWidth = 2
+        border.stroke()
+    }
 
     private var selection: NSRect? {
         guard let a = anchor, let c = current else { return nil }
@@ -1261,6 +1432,10 @@ final class ScreenshotSelectionView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
+        if keepsSelection {
+            drawAdjustable()
+            return
+        }
         let dim = NSColor.black.withAlphaComponent(0.4)
         dim.setFill()
         let dragged = selection
@@ -1308,10 +1483,25 @@ final class ScreenshotSelectionView: NSView {
     }
 
     override func scrollWheel(with event: NSEvent) {
-        if outlines == nil && widgetPage == nil { super.scrollWheel(with: event) }
+        if keepsSelection {
+            guard anchor == nil, adjustment == nil else { return }
+            // 남겨 둔 영역은 `pageScroll` 이 바뀌는 대로 페이지를 따라간다.
+            hoverTarget = nil
+            needsDisplay = true
+            super.scrollWheel(with: event)
+        } else if outlines == nil && widgetPage == nil {
+            super.scrollWheel(with: event)
+        }
     }
 
     override func mouseDown(with event: NSEvent) {
+        guard !isLocked else { return }
+        let pressed = convert(event.locationInWindow, from: nil)
+        if let part = edges(at: pressed), let start = keptSelection {
+            adjustment = (part, start, pressed, false)
+            if part.isEmpty { NSCursor.closedHand.set() }
+            return
+        }
         anchor = convert(event.locationInWindow, from: nil)
         current = anchor
         if let point = anchor, let target = hoverTarget, target.contains(point) { pressedTarget = target }
@@ -1321,22 +1511,45 @@ final class ScreenshotSelectionView: NSView {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if var drag = adjustment {
+            // 창보다 큰 화면은 끄는 쪽으로 따라 움직인다.
+            autoscroll(with: event)
+            let point = convert(event.locationInWindow, from: nil)
+            let dx = point.x - drag.point.x, dy = point.y - drag.point.y
+            // 손 떨림은 옮긴 것으로 보지 않는다.
+            guard drag.moved || abs(dx) >= 3 || abs(dy) >= 3 else { return }
+            drag.moved = true
+            adjustment = drag
+            keptSelection = adjusted(drag.start, edges: drag.edges, dx: dx, dy: dy)
+            return
+        }
         guard anchor != nil else { return }
         current = convert(event.locationInWindow, from: nil)
         needsDisplay = true
     }
 
     override func mouseUp(with event: NSEvent) {
+        if let drag = adjustment {
+            adjustment = nil
+            window?.invalidateCursorRects(for: self)
+            let point = convert(event.locationInWindow, from: nil)
+            if drag.moved {
+                if let rect = keptSelection, rect != drag.start { onSelect?(rect) }
+            } else if drag.edges.isEmpty, let target = hoverTarget, target.contains(point), target != drag.start {
+                // 영역 안의 항목을 끌지 않고 누르면 그 항목에 맞춘다.
+                select(target)
+            }
+            needsDisplay = true
+            return
+        }
         guard anchor != nil else { return }
         current = convert(event.locationInWindow, from: nil)
         let rect = selection
         if let rect = rect, rect.width >= 8, rect.height >= 8, !finished {
-            finished = true
-            onSelect?(rect)
+            select(rect)
         } else if let target = pressedTarget, widgetPage != nil, !finished, let point = current,
                   target.contains(point), (rect?.width ?? 0) < 4, (rect?.height ?? 0) < 4 {
-            finished = true
-            onSelect?(target)
+            select(target)
         } else if let outlines = outlines, !finished, (rect?.width ?? 0) < 8, (rect?.height ?? 0) < 8,
                   let point = current,
                   let hit = outlines.enumerated().filter({ $0.element.contains(point) })
@@ -1352,6 +1565,20 @@ final class ScreenshotSelectionView: NSView {
             if widgetPage != nil, let point { updateHover(point) }
             needsDisplay = true
         }
+    }
+
+    private func select(_ rect: NSRect) {
+        if keepsSelection {
+            anchor = nil
+            current = nil
+            pressedTarget = nil
+            hoverTarget = nil
+            keptSelection = rect
+            window?.invalidateCursorRects(for: self)
+        } else {
+            finished = true
+        }
+        onSelect?(rect)
     }
 
     override func keyDown(with event: NSEvent) {

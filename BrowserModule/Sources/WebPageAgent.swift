@@ -621,7 +621,7 @@ final class WebPageAgentCoordinator: ObservableObject {
         self.statusMessage = "웹 페이지 분석 중..."
 
         // Ensure planner webview shares the target browser route's WKWebsiteDataStore
-        let targetStore = tab.webView?.configuration.websiteDataStore ?? appModel.thirdPartyAIHost.webView.configuration.websiteDataStore
+        let targetStore = tab.webView?.configuration.websiteDataStore ?? appModel.thirdPartyAIHost.websiteDataStore
         transport.configurePlanner(service: activeService, dataStore: targetStore)
 
         // Setup local event monitor to give user priority

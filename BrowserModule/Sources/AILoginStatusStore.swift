@@ -121,7 +121,12 @@ public final class AILoginStatusStore: ObservableObject {
         }
 
         openLoginWindows[service.id] = window
-        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
+        var closeObserver: NSObjectProtocol?
+        closeObserver = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
+            if let observer = closeObserver {
+                NotificationCenter.default.removeObserver(observer)
+                closeObserver = nil
+            }
             self?.openLoginWindows.removeValue(forKey: service.id)
             let wasSuccess = coordinator.hasSucceeded
             coordinator.teardown()

@@ -433,9 +433,18 @@ public final class ThirdPartyAIPanelHost: NSObject, ObservableObject, WKNavigati
     @Published public var currentService: AIService? = nil
     @Published public var isPanelOpen: Bool = false
 
-    public private(set) var webView: WKWebView
+    public var webView: WKWebView {
+        ensureWebView()
+    }
+    public var websiteDataStore: WKWebsiteDataStore {
+        _webView?.configuration.websiteDataStore ?? currentDataStore
+    }
+    var hasWebView: Bool {
+        _webView != nil
+    }
     public var onOpenExternalURL: ((URL) -> Void)?
 
+    private var _webView: WKWebView?
     private var openPopups: [NSWindow] = []
     private var currentDataStore: WKWebsiteDataStore
     private var openPanelToken: UUID?
@@ -455,33 +464,10 @@ public final class ThirdPartyAIPanelHost: NSObject, ObservableObject, WKNavigati
         }
 
         self.currentDataStore = dataStore
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = dataStore
-        config.defaultWebpagePreferences.allowsContentJavaScript = true
-        config.preferences.javaScriptCanOpenWindowsAutomatically = true
-        let major = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
-        config.applicationNameForUserAgent = "Version/\(major >= 26 ? major : major + 3).0 Safari/605.1.15"
-
-        PageAudioController.shared.prepareConfiguration(config)
-        ScrollGestureWeb.prepare(config)
-        self.webView = WKWebView(frame: .zero, configuration: config)
         super.init()
-
-        self.webView.navigationDelegate = self
-        self.webView.uiDelegate = self
-        PageAudioController.shared.register(webView: self.webView, kind: .aiServicePanel(self))
     }
 
-    /// Rebinds the panel host to a different WKWebsiteDataStore if changed (e.g. browser tab route store),
-    /// invalidating existing tasks and recreating the webView cleanly.
-    public func rebindStoreIfNeeded(_ store: WKWebsiteDataStore) {
-        guard currentDataStore !== store else { return }
-        teardown()
-        webView.stopLoading()
-        webView.navigationDelegate = nil
-        webView.uiDelegate = nil
-
-        self.currentDataStore = store
+    private func makeWebView(for store: WKWebsiteDataStore) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = store
         config.defaultWebpagePreferences.allowsContentJavaScript = true
@@ -491,17 +477,44 @@ public final class ThirdPartyAIPanelHost: NSObject, ObservableObject, WKNavigati
 
         PageAudioController.shared.prepareConfiguration(config)
         ScrollGestureWeb.prepare(config)
-        let newWV = WKWebView(frame: .zero, configuration: config)
-        newWV.navigationDelegate = self
-        newWV.uiDelegate = self
-        self.webView = newWV
-        PageAudioController.shared.register(webView: newWV, kind: .aiServicePanel(self))
+        let wv = WKWebView(frame: .zero, configuration: config)
+        wv.navigationDelegate = self
+        wv.uiDelegate = self
+        PageAudioController.shared.register(webView: wv, kind: .aiServicePanel(self))
+        return wv
+    }
+
+    private func ensureWebView() -> WKWebView {
+        if let existing = _webView { return existing }
+        let wv = makeWebView(for: currentDataStore)
+        _webView = wv
+        return wv
+    }
+
+    /// Rebinds the panel host to a different WKWebsiteDataStore if changed (e.g. browser tab route store),
+    /// invalidating existing tasks and recreating the webView cleanly when a service is active.
+    public func rebindStoreIfNeeded(_ store: WKWebsiteDataStore) {
+        guard currentDataStore !== store else { return }
+        teardown()
+        if let oldWV = _webView {
+            oldWV.stopLoading()
+            oldWV.navigationDelegate = nil
+            oldWV.uiDelegate = nil
+            _webView = nil
+            objectWillChange.send()
+        }
+        isLoading = false
+
+        self.currentDataStore = store
+        guard let service = currentService else {
+            configurePlanner()
+            return
+        }
+        let newWV = ensureWebView()
         configurePlanner()   // the new configuration gets its script and handler before the first navigation
 
-        if let service = currentService {
-            guard let url = URL(string: service.homeURL) else { return }
-            newWV.load(URLRequest(url: url))
-        }
+        guard let url = URL(string: service.homeURL) else { return }
+        newWV.load(URLRequest(url: url))
     }
 
     public func setPreferredWidth(_ width: CGFloat) {
@@ -517,14 +530,15 @@ public final class ThirdPartyAIPanelHost: NSObject, ObservableObject, WKNavigati
     }
 
     public func load(service: AIService) {
-        if currentService?.id == service.id && webView.url != nil {
+        if currentService?.id == service.id && _webView?.url != nil {
             return
         }
         self.currentService = service
         self.statusMessage = nil
+        let wv = ensureWebView()
         configurePlanner()   // a service change retires the previous service's session state first
         guard let url = URL(string: service.homeURL) else { return }
-        webView.load(URLRequest(url: url))
+        wv.load(URLRequest(url: url))
     }
 
     /// Creates this panel's common planner session once. The caller owns the coordinator and the handoff callbacks.
@@ -546,34 +560,36 @@ public final class ThirdPartyAIPanelHost: NSObject, ObservableObject, WKNavigati
 
     private func configurePlanner() {
         guard let session = plannerSession else { return }
-        guard let service = currentService, let profile = plannerProfileID else {
+        guard let service = currentService, let profile = plannerProfileID, let wv = _webView else {
             if plannerConfigKey != nil { session.detach() }
             plannerConfigKey = nil
             return
         }
-        let key = [service.id, service.homeURL, profile, String(describing: ObjectIdentifier(webView))].joined(separator: "|")
+        let key = [service.id, service.homeURL, profile, String(describing: ObjectIdentifier(wv))].joined(separator: "|")
         guard key != plannerConfigKey else { return }
         plannerConfigKey = session.configure(serviceID: service.id, profileID: profile,
-                                             homeURL: service.homeURL, webView: webView) ? key : nil
+                                             homeURL: service.homeURL, webView: wv) ? key : nil
     }
 
     public func reload() {
         self.statusMessage = nil
-        if let currentURL = webView.url {
-            webView.load(URLRequest(url: currentURL))
+        if let currentURL = _webView?.url {
+            _webView?.load(URLRequest(url: currentURL))
         } else if let s = currentService, let url = URL(string: s.homeURL) {
-            webView.load(URLRequest(url: url))
+            let wv = ensureWebView()
+            configurePlanner()
+            wv.load(URLRequest(url: url))
         }
     }
 
     public func isFocused(in targetWindow: NSWindow?) -> Bool {
-        guard isPanelOpen else { return false }
-        guard let window = targetWindow ?? webView.window else { return false }
+        guard isPanelOpen, let wv = _webView else { return false }
+        guard let window = targetWindow ?? wv.window else { return false }
         guard window.attachedSheet == nil else { return false }
         guard let responder = window.firstResponder else { return false }
-        if responder === webView { return true }
+        if responder === wv { return true }
         if let responderView = responder as? NSView {
-            return responderView.isDescendant(of: webView)
+            return responderView.isDescendant(of: wv)
         }
         return false
     }
@@ -633,7 +649,7 @@ public final class ThirdPartyAIPanelHost: NSObject, ObservableObject, WKNavigati
               service.id == "copilot" || URL(string: service.homeURL)?.host?.lowercased() == "copilot.microsoft.com" else { return }
         navLogBudget -= 1
         let id = CuratedAIServices.all.contains(where: { $0.id == service.id }) ? service.id : "custom"
-        let role = webView === self.webView ? "main" : "popup"
+        let role = webView === self._webView ? "main" : "popup"
         let nav = action.map { String($0.navigationType.rawValue) } ?? "-"
         let frame = action.map { $0.targetFrame.map { $0.isMainFrame ? "main" : "sub" } ?? "nil" } ?? "-"
         let rawScheme = url?.scheme?.lowercased() ?? "-"
@@ -695,7 +711,7 @@ public final class ThirdPartyAIPanelHost: NSObject, ObservableObject, WKNavigati
 
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         self.isLoading = false
-        if webView !== self.webView {
+        if webView !== self._webView {
             for window in openPopups where window.contentView === webView {
                 if let t = webView.title, !t.isEmpty {
                     window.title = t
@@ -799,7 +815,7 @@ public final class ThirdPartyAIPanelHost: NSObject, ObservableObject, WKNavigati
     }
 
     private func isCurrentServicePage(_ wv: WKWebView) -> Bool {
-        guard wv === webView, let host = wv.url?.host?.lowercased(),
+        guard wv === _webView, let host = wv.url?.host?.lowercased(),
               let serviceHost = currentService.flatMap({ URL(string: $0.homeURL)?.host?.lowercased() }) else { return false }
         return Self.isRelatedServiceHost(host, serviceHost: serviceHost) || Self.isServiceChatHost(host, serviceID: currentService?.id)
     }

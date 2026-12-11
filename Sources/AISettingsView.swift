@@ -272,7 +272,7 @@ struct AISettingsView: View {
                 Button("로그인 항목 설정 열기") { loginItem.openSystemSettings() }
             }
 
-            Toggle("잠자기에서 깨어나면 한툴 실행", isOn: Binding(
+            Toggle("잠자기에서 깨어날 때 꺼진 한툴 실행",isOn: Binding(
                 get: { wakeEnabled },
                 set: { enabled in
                     wakeManager.setEnabled(enabled)
@@ -288,7 +288,7 @@ struct AISettingsView: View {
         } footer: {
             VStack(alignment: .leading, spacing: 4) {
                 Text(loginStatus)
-                Text("한툴이 꺼져 있을 때만 실행합니다. 이미 실행 중인 한툴은 그대로 둡니다. (\(wakeStatus))")
+                Text("잠자기에서 깨어났을 때 한툴이 꺼져 있으면 실행합니다. 이미 실행 중인 한툴은 재시작하지 않고 그대로 둡니다. (\(wakeStatus))")
             }
         }
     }

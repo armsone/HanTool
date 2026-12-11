@@ -236,8 +236,17 @@ public final class AppModel: ObservableObject {
     struct TabThumbnailEntry {
         let tabID: UUID
         let urlString: String
+        let sourceURLString: String?
         let attemptId: Int
         let image: NSImage
+
+        init(tabID: UUID, urlString: String, sourceURLString: String? = nil, attemptId: Int, image: NSImage) {
+            self.tabID = tabID
+            self.urlString = urlString
+            self.sourceURLString = sourceURLString
+            self.attemptId = attemptId
+            self.image = image
+        }
     }
     @Published private(set) var tabThumbnails: [UUID: TabThumbnailEntry] = [:]
     private var tabThumbnailGeneration: [UUID: Int] = [:]
@@ -713,6 +722,9 @@ public final class AppModel: ObservableObject {
                     self.browserWindow?.makeFirstResponder(nil)
                 }
                 self.isLoungePresented = open
+                if !open {
+                    self.browser.scheduleAutoLoginIfNeeded()
+                }
             }
         }
         playgroundConnectionObservation = HanstreePlaygroundStore.shared.$isConnected
@@ -817,9 +829,101 @@ public final class AppModel: ObservableObject {
         var remainingTabIDs: Set<UUID>
         let priorTabID: UUID
         let earlierTabIDs: Set<UUID>   // 열기 전부터 있던 탭
-        let returnToLounge: Bool
+        var returnToLounge: Bool
     }
     private var loungeReturnContext: LoungeReturnContext?
+    @Published var autoLoginSettingsRevision: Int = 0
+    private var autoLoginLogoutSuppressedOrigins = Set<String>()
+    private var failedAutoLoginKeys = Set<String>()
+    private var loungeLoginRestoreTabIDs = Set<UUID>()
+
+    func setAutoLoginEnabled(_ enabled: Bool, origin: String, username: String) {
+        SiteCredentialStore.setAutoLoginEnabled(enabled, origin: origin, username: username)
+        if enabled {
+            clearAutoLoginLogoutSuppression(forOrigin: origin)
+            clearAutoLoginFailure(storageOrigin: origin, username: username)
+        }
+        autoLoginSettingsRevision &+= 1
+    }
+
+    private func relatedAutoLoginOrigins(for origin: String) -> Set<String> {
+        let trimmed = origin.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let canonical = SiteCredentialStore.canonicalOrigin(for: URL(string: trimmed)) ?? (trimmed.isEmpty ? nil : trimmed) else {
+            return []
+        }
+        var related: Set<String> = [canonical]
+        if let apex = SiteCredentialStore.trustedStorageOrigin(forPageOrigin: canonical) {
+            related.insert(apex)
+        }
+        if let www = SiteCredentialStore.trustedPageOrigin(forStorageOrigin: canonical) {
+            related.insert(www)
+        }
+        if SiteCredentialStore.unipostAutoLoginOrigins.contains(canonical) {
+            related.formUnion(SiteCredentialStore.unipostAutoLoginOrigins)
+        }
+        return related
+    }
+
+    func noteExplicitLogout(forOrigin origin: String) {
+        autoLoginLogoutSuppressedOrigins.formUnion(relatedAutoLoginOrigins(for: origin))
+    }
+
+    func clearAutoLoginLogoutSuppression(forOrigin origin: String) {
+        autoLoginLogoutSuppressedOrigins.subtract(relatedAutoLoginOrigins(for: origin))
+    }
+
+    func isAutoLoginSuppressedByLogout(forPageOrigin pageOrigin: String, storageOrigin: String) -> Bool {
+        autoLoginLogoutSuppressedOrigins.contains(pageOrigin) || autoLoginLogoutSuppressedOrigins.contains(storageOrigin)
+    }
+
+    private func autoLoginAccountKey(storageOrigin: String, username: String) -> String {
+        "\(storageOrigin)\0\(username)"
+    }
+
+    func hasFailedAutoLogin(storageOrigin: String, username: String) -> Bool {
+        failedAutoLoginKeys.contains(autoLoginAccountKey(storageOrigin: storageOrigin, username: username))
+    }
+
+    func markAutoLoginFailed(storageOrigin: String, username: String) {
+        failedAutoLoginKeys.insert(autoLoginAccountKey(storageOrigin: storageOrigin, username: username))
+    }
+
+    func clearAutoLoginFailure(storageOrigin: String, username: String) {
+        failedAutoLoginKeys.remove(autoLoginAccountKey(storageOrigin: storageOrigin, username: username))
+    }
+
+    func clearAllAutoLoginBlocks(forOrigin origin: String) {
+        let related = relatedAutoLoginOrigins(for: origin)
+        autoLoginLogoutSuppressedOrigins.subtract(related)
+        failedAutoLoginKeys = failedAutoLoginKeys.filter { key in
+            guard let sep = key.firstIndex(of: "\0") else { return true }
+            return !related.contains(String(key[..<sep]))
+        }
+    }
+
+    func markLoungeLoginRestoreTab(_ tabID: UUID) {
+        loungeLoginRestoreTabIDs.insert(tabID)
+    }
+
+    func completeLoungeLoginRestore(tabID: UUID) {
+        guard loungeLoginRestoreTabIDs.remove(tabID) != nil else { return }
+        if lounge != nil,
+           selectedTab == .browser,
+           !isTabOverviewPresented,
+           !isLoungePresented,
+           selectedTabID == tabID,
+           tabs.contains(where: { $0.tabID == tabID }) {
+            if var batch = loungeReturnContext, batch.remainingTabIDs.contains(tabID) {
+                batch.returnToLounge = true
+                loungeReturnContext = batch
+            }
+            closeTab(tabID)
+            if selectedTab == .browser, !isLoungePresented {
+                setLoungePresented(true)
+            }
+        }
+        LiveWidgetSession.refreshUnipostDashboards()
+    }
 
     var loungeTabRoom: Int { max(0, Self.maxSessionTabs - pageTabs.count) }
 
@@ -861,6 +965,30 @@ public final class AppModel: ObservableObject {
         if let backing { discardBackingTab(backing) }
         for tab in added.dropFirst() { tab.loadForOverviewPreview() }
         if added.count < targets.count { first.notice = full }
+    }
+
+    /// 라이브위젯에서 사용자가 연 결과(새 창·양식 결과)를 담은 탭 하나를 지금 탭 뒤에 열어 보인다.
+    /// `adopt` 가 웹뷰를 넘겨받지 못하거나 탭 자리가 없으면 아무것도 열지 않는다. 닫으면 보던 곳으로 돌아간다.
+    func openWidgetTab(_ adopt: (LoginBrowserModel) -> Bool) -> LoginBrowserModel? {
+        restoreBrowserSessionIfNeeded()
+        guard loungeTabRoom > 0 else { return nil }
+        let tab = LoginBrowserModel()
+        tab.appModel = self
+        guard adopt(tab) else { return nil }
+        let backing = isBackingOnly ? tabs[0] : nil
+        let priorTab = browser
+        loungeReturnContext = LoungeReturnContext(
+            remainingTabIDs: [tab.tabID],
+            priorTabID: priorTab.tabID,
+            earlierTabIDs: Set(tabs.map(\.tabID)),
+            returnToLounge: priorTab.isShowingHome && !tabs.contains(where: { !$0.isShowingHome })
+        )
+        let index = tabs.firstIndex { $0.tabID == selectedTabID }.map { $0 + 1 } ?? tabs.count
+        tabs.insert(tab, at: index)
+        extensions.tabOpened(tab)
+        selectTab(tab.tabID)
+        if let backing { discardBackingTab(backing) }
+        return tab
     }
 
     /// 지금 페이지를 가리는 화면(탭 모아 보기·라운지)을 걷는다.
@@ -950,6 +1078,7 @@ public final class AppModel: ObservableObject {
         clearAllTabThumbnails()
         tabOpeners.removeAll()
         loungeReturnContext = nil
+        loungeLoginRestoreTabIDs.removeAll()
         for tab in tabs {
             tab.webView?.stopLoading()
             tab.teardown()
@@ -1015,6 +1144,7 @@ public final class AppModel: ObservableObject {
         clearAllTabThumbnails()
         tabOpeners.removeAll()
         loungeReturnContext = nil
+        loungeLoginRestoreTabIDs.removeAll()
         for tab in tabs {
             tab.teardown()
             extensions.tabClosed(tab)
@@ -1461,8 +1591,11 @@ public final class AppModel: ObservableObject {
                 }
             }
         }
+        LiveWidgetSession.resetAll()
         session.clearPersisted()
         useLoginSessionForInput = false
+        loungeLoginRestoreTabIDs.removeAll()
+        autoLoginLogoutSuppressedOrigins.removeAll()
     }
 
     /// Settings "캐시 정리" state: the button is disabled while `isClearingCache`, the outcome stays visible in `cacheCleanupMessage`.
@@ -1547,6 +1680,7 @@ public final class AppModel: ObservableObject {
             removeTabThumbnail(for: tab.tabID)
             tab.teardown()
         }
+        LiveWidgetSession.resetAll()
         session.detachConnectionStore()
         session.detachAlternateStore()
         // With the global switch on, the assist route is the global helper; the browsing-only helper is not needed.
@@ -1568,6 +1702,7 @@ public final class AppModel: ObservableObject {
     /// Resets the other tabs that sit on the same store as the tab about to replace that store (their pages stay as
     /// remembered addresses only). Tabs on the other route's store are not touched.
     func teardownOtherTabs(usingPrimaryStore primary: Bool, except keep: LoginBrowserModel) {
+        LiveWidgetSession.resetAll()
         // A restored tab not shown yet holds no view on either store; tearing it down would only drop its address.
         // The same holds for a tab that only remembers its address after a connection change.
         for tab in allBrowserTabs where tab !== keep && !tab.restoresOnActivate && !tab.holdsPendingAddress
@@ -1652,6 +1787,7 @@ public final class AppModel: ObservableObject {
             removeTabThumbnail(for: tab.tabID)
             tab.teardown()
         }
+        LiveWidgetSession.resetAll()
         session.detachAlternateStore()
         for (tab, snapshot) in snapshots {
             let isActive: Bool
@@ -1710,6 +1846,7 @@ public final class AppModel: ObservableObject {
         } else {
             guard isTabOverviewPresented else { return }
             isTabOverviewPresented = false
+            browser.scheduleAutoLoginIfNeeded()
         }
     }
 
@@ -1731,10 +1868,15 @@ public final class AppModel: ObservableObject {
 
     func tabThumbnail(for tab: LoginBrowserModel) -> NSImage? {
         guard !tab.isShowingHome,
-              let currentURL = tab.currentURL?.absoluteString,
-              !currentURL.isEmpty,
-              let entry = tabThumbnails[tab.tabID],
-              entry.urlString == currentURL else {
+              let entry = tabThumbnails[tab.tabID] else {
+            return nil
+        }
+        if let currentURL = tab.currentURL?.absoluteString, !currentURL.isEmpty {
+            return entry.urlString == currentURL ? entry.image : nil
+        }
+        guard tab.holdsPendingAddress,
+              !tab.address.isEmpty,
+              entry.urlString == tab.address || entry.sourceURLString == tab.address else {
             return nil
         }
         return entry.image
@@ -1770,6 +1912,7 @@ public final class AppModel: ObservableObject {
               !tab.isUnseenPreview || tab.previewPageReady,
               let webView = tab.webView, webView.fullscreenState == .notInFullscreen else { return }
         let expectedAttempt = tab.logicalAttemptId
+        let sourceURLString = tab.isUnseenPreview ? tab.previewSourceURL?.absoluteString : nil
         if !force, let entry = tabThumbnails[tabID],
            entry.urlString == currentURL, entry.attemptId == expectedAttempt { return }
         guard tabThumbnailCaptures.insert(tabID).inserted else { return }
@@ -1839,9 +1982,21 @@ public final class AppModel: ObservableObject {
                 Task { @MainActor in
                     guard let self, isCurrentCapture() else { finish(); return }
                     if error == nil, let image, image.size.width > 1, image.size.height > 1 {
-                        self.tabThumbnails[tabID] = TabThumbnailEntry(tabID: tabID, urlString: currentURL,
-                                                                   attemptId: expectedAttempt, image: image)
+                        self.tabThumbnails[tabID] = TabThumbnailEntry(
+                            tabID: tabID,
+                            urlString: currentURL,
+                            sourceURLString: sourceURLString,
+                            attemptId: expectedAttempt,
+                            image: image
+                        )
                         finish()
+                        self.reclaimPreviewTabIfEligible(
+                            tab,
+                            expectedGeneration: generation,
+                            expectedWebView: webView,
+                            expectedAttempt: expectedAttempt,
+                            committedURLString: currentURL
+                        )
                     } else if retries > 0 {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { snapshot(retries - 1) }
                     } else {
@@ -1853,6 +2008,39 @@ public final class AppModel: ObservableObject {
         // A real window attachment needs a layout/paint turn before its first snapshot.
         DispatchQueue.main.asyncAfter(deadline: .now() + (renderHost == nil ? 0 : 0.15)) { snapshot(2) }
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { finish() }
+    }
+
+    private func reclaimPreviewTabIfEligible(
+        _ tab: LoginBrowserModel,
+        expectedGeneration: Int,
+        expectedWebView: WKWebView,
+        expectedAttempt: Int,
+        committedURLString: String
+    ) {
+        let tabID = tab.tabID
+        guard tabs.contains(where: { $0 === tab }),
+              selectedTabID != tabID,
+              browser !== tab,
+              displayedBrowser !== tab,
+              favoritesHome !== tab,
+              backingTabID != tabID,
+              !session.isClearing,
+              !tabThumbnailCaptures.contains(tabID),
+              tabThumbnailGeneration[tabID] == expectedGeneration,
+              tab.webView === expectedWebView,
+              tab.logicalAttemptId == expectedAttempt,
+              let entry = tabThumbnails[tabID],
+              entry.urlString == committedURLString,
+              entry.attemptId == expectedAttempt,
+              !loungeLoginRestoreTabIDs.contains(tabID),
+              pendingPopupBurstFirstTabID != tabID,
+              tab.canReclaimAfterOverviewThumbnail else {
+            return
+        }
+        tab.reclaimAfterOverviewThumbnail()
+        previewRequests.remove(tabID)
+        previewLoads.removeValue(forKey: tabID)
+        previewRouteWaits.removeValue(forKey: tabID)
     }
 
     func refreshTabOverviewThumbnails() {
@@ -1908,8 +2096,8 @@ public final class AppModel: ObservableObject {
         previewRouteWaits.removeAll()
         previewLoads.removeAll()
         for tab in tabs where tracked.contains(tab.tabID) {
-            // 다 열린 미리보기 페이지는 그대로 두고, 끝나지 않은 것만 멈춘다.
-            if tab.isUnseenPreview && tab.previewPageReady {
+            // 다 열린 미리보기 페이지는 캡처가 진행 중일 때만 그대로 두고, 끝나지 않았거나 캡처가 없는 것은 멈춘다.
+            if tab.isUnseenPreview && tab.previewPageReady && tabThumbnailCaptures.contains(tab.tabID) {
                 tab.previewState = .none
             } else {
                 tab.cancelUnfinishedPreview()
@@ -2067,6 +2255,9 @@ public final class AppModel: ObservableObject {
             isTabOverviewPresented = false
         }
         guard id != selectedTabID, let next = tabs.first(where: { $0.tabID == id }) else { return }
+        previewRequests.remove(id)
+        previewLoads.removeValue(forKey: id)
+        previewRouteWaits.removeValue(forKey: id)
         let previous = browser
         captureTabThumbnail(for: previous, force: true)
         browser.didDeactivate()
@@ -2085,7 +2276,12 @@ public final class AppModel: ObservableObject {
             cancelPendingPopupBurstFocus()
         }
         removeTabThumbnail(for: id)
+        previewRequests.remove(id)
+        previewLoads.removeValue(forKey: id)
+        previewRouteWaits.removeValue(forKey: id)
+        previewVisibleIDs.remove(id)
         tabOpeners.removeValue(forKey: id)
+        loungeLoginRestoreTabIDs.remove(id)
         var finishedBatch: LoungeReturnContext?
         if var batch = loungeReturnContext, batch.remainingTabIDs.remove(id) != nil {
             if batch.remainingTabIDs.isEmpty { finishedBatch = batch }
@@ -2152,6 +2348,7 @@ public final class AppModel: ObservableObject {
         clearAllTabThumbnails()
         tabOpeners.removeAll()
         loungeReturnContext = nil
+        loungeLoginRestoreTabIDs.removeAll()
         isTabOverviewPresented = false
         selectedTab = .browser
         closing.teardown()

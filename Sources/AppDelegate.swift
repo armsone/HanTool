@@ -295,6 +295,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
+        InputDelayDiagnostics.shared.start()
         BundledFonts.registerIfNeeded()
         // 스크롤되는 모든 한툴 창의 마우스 제스쳐(이 앱의 이벤트만, 추가 권한 없음)
         ScrollGestureCenter.shared.install()
@@ -387,6 +388,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DockVisibilityStore.shared.applyInitial()
         loginItem.applyInitialDefaultIfNeeded()
         loginItem.refreshMenuStatus()
+        // 깨어남 시 꺼진 한툴을 여는 일은 WakeHelper가 맡는다. 실행 중인 앱은 탭·작업 보존을 위해 종료하지 않는다.
         WakeLaunchManager().applyInitialDefaultIfNeeded()
         updater.start()
         // 브라우저 번역 엔진 연결(허용했거나 브라우저 도우미가 실행한 경우에만 연다)
@@ -879,6 +881,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
+                let diagnosticsActivity: InputDelayDiagnostics.Activity = .activation
+                let diagnosticsStart = InputDelayDiagnostics.shared.begin(diagnosticsActivity)
+                defer { InputDelayDiagnostics.shared.end(diagnosticsActivity, diagnosticsStart) }
                 self?.refreshHostCommandsIfNeeded()
             }
             .store(in: &hostCommandCancellables)

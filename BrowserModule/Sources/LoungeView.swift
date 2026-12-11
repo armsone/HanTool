@@ -23,6 +23,107 @@ enum LoungeType {
     static func stamp(milliseconds: Double) -> String { stamp(Date(timeIntervalSince1970: milliseconds / 1000)) }
 }
 
+/// 라운지의 모든 둥근 사각형은 시장 시세 카드의 바깥 모서리를 같이 쓴다.
+enum LoungeCorner {
+    static let radius: CGFloat = 10
+    static var shape: RoundedRectangle { RoundedRectangle(cornerRadius: radius, style: .continuous) }
+}
+
+/// 라운지의 글자 단추: 시스템 단추는 모서리를 정할 수 없어 같은 모서리로 직접 그린다.
+struct LoungeButtonStyle: ButtonStyle {
+    var prominent = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        StyledBody(configuration: configuration, prominent: prominent)
+    }
+
+    private struct StyledBody: View {
+        let configuration: Configuration
+        let prominent: Bool
+        @Environment(\.bkPalette) private var palette
+        @Environment(\.isEnabled) private var isEnabled
+        @Environment(\.controlSize) private var controlSize
+
+        var body: some View {
+            let small = controlSize == .small || controlSize == .mini
+            let size: CGFloat = controlSize == .mini ? 10 : (small ? 11 : 13)
+            configuration.label
+                .font(.system(size: size, weight: prominent ? .semibold : .regular))
+                .foregroundStyle(prominent ? palette.onAccentColor : palette.textColor)
+                .padding(.horizontal, small ? 8 : 10)
+                .padding(.vertical, controlSize == .mini ? 1 : (small ? 3 : 4))
+                .background(LoungeCorner.shape.fill(fill))
+                .overlay(LoungeCorner.shape.strokeBorder(prominent ? Color.clear : palette.borderColor, lineWidth: 1))
+                .opacity(isEnabled ? 1 : 0.45)
+                .contentShape(LoungeCorner.shape)
+        }
+
+        private var fill: Color {
+            if prominent { return configuration.isPressed ? palette.accentStrongColor : palette.accentColor }
+            return configuration.isPressed ? palette.surface2Color : palette.surfaceColor
+        }
+    }
+}
+
+extension ButtonStyle where Self == LoungeButtonStyle {
+    static var lounge: LoungeButtonStyle { LoungeButtonStyle() }
+    static var loungeProminent: LoungeButtonStyle { LoungeButtonStyle(prominent: true) }
+}
+
+/// 라운지의 한 줄·여러 줄 입력 칸 모양.
+private struct LoungeFieldModifier: ViewModifier {
+    @Environment(\.bkPalette) private var palette
+    @FocusState private var isFocused: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .textFieldStyle(.plain)
+            .focused($isFocused)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 4)
+            .background(LoungeCorner.shape.fill(palette.cardColor))
+            .overlay(LoungeCorner.shape.strokeBorder(isFocused ? palette.accentColor : palette.borderColor,
+                                                     lineWidth: isFocused ? 2 : 1))
+    }
+}
+
+extension View {
+    func loungeField() -> some View { modifier(LoungeFieldModifier()) }
+}
+
+/// 두 칸 이상에서 하나를 고르는 줄(시세 접기·기간).
+struct LoungeSegmentedPicker<Value: Hashable>: View {
+    let title: String
+    let options: [(value: Value, title: String)]
+    @Binding var selection: Value
+    @Environment(\.bkPalette) private var palette
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(options.indices, id: \.self) { index in
+                let option = options[index]
+                let selected = selection == option.value
+                Button { selection = option.value } label: {
+                    Text(option.title)
+                        .font(.system(size: 11, weight: selected ? .semibold : .regular))
+                        .foregroundColor(selected ? palette.onAccentColor : palette.textColor)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(LoungeCorner.shape.fill(selected ? palette.accentColor : Color.clear))
+                        .contentShape(LoungeCorner.shape)
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .padding(2)
+        .background(LoungeCorner.shape.fill(palette.surfaceColor))
+        .overlay(LoungeCorner.shape.strokeBorder(palette.borderColor, lineWidth: 1))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(title)
+    }
+}
+
 /// 네이티브 라운지: 왼쪽은 하나의 모아보기 원본 화면, 오른쪽은 시계·날씨와 회원이 나눈 즐겨찾기·메모.
 /// 두 칸의 경계는 끌어서 옮기고, 두 번 누르면 반반이 된다. 글을 누르면 이 창의 일반 탭으로 열고, 보던 탭은 그대로 둔다.
 struct LoungeWorkspaceView: View {
@@ -150,13 +251,21 @@ struct LoungeWorkspaceView: View {
 
         HStack(spacing: 6) {
             LiveWidgetControl(display: $widgetDisplay)
+            if canEditWidgets {
+                Button("자동 정렬") { liveWidgets.autoArrange() }
+                    .buttonStyle(.lounge)
+                    .controlSize(.small)
+                    .help("자리와 순서는 그대로 두고 라이브위젯의 폭을 줄에 맞춰 정렬합니다")
+                    .accessibilityLabel("라이브위젯 자동 정렬")
+            }
             if isEditing {
                 Button("완료") { isEditingWidgets = false }
-                    .buttonStyle(.bkProminent)
+                    .buttonStyle(.loungeProminent)
                     .controlSize(.small)
                     .help("배치 편집을 마칩니다 (Esc)")
             } else if canEditWidgets {
                 Button("배치 편집") { isEditingWidgets = true }
+                    .buttonStyle(.lounge)
                     .controlSize(.small)
                     .help("라이브위젯의 자리·순서·크기를 바꿉니다")
             }
@@ -179,6 +288,7 @@ struct LoungeWorkspaceView: View {
             .help("라운지 새로 고침")
             .accessibilityLabel("라운지 새로 고침")
             Button("라운지 닫기") { store.onUserClose?() }
+                .buttonStyle(.lounge)
                 .controlSize(.small)
                 .help("라운지를 닫고 보던 탭으로 돌아갑니다. 열린 탭이 없으면 새 탭을 엽니다 (Esc)")
         }
@@ -218,7 +328,8 @@ struct LoungeWorkspaceView: View {
             .padding(.horizontal, Self.sidePadding)
             .frame(height: 52)
         
-            if store.session != .signedIn {
+            // 두 지면을 보일 때는 날씨 제목 줄에 같은 단추가 있다.
+            if store.session == .signedOut || store.session == .unreachable {
                 weatherActions
                     .frame(maxWidth: .infinity, alignment: .trailing)
                     .padding(.trailing, Self.sidePadding)
@@ -251,18 +362,17 @@ struct LoungeWorkspaceView: View {
     @ViewBuilder
     private func content(_ docking: LiveWidgetDocking, width: CGFloat) -> some View {
         switch store.session {
-        case .checking:
-            statusContent(docking, width: width) {
-                ProgressView().controlSize(.small)
-                Text("하나 로그인 계정을 확인하는 중입니다…").foregroundColor(palette.mutedColor)
-            }
+        // 확인 중에도 처음부터 최종 두 지면에 놓는다. 한 갈래이므로 확인이 끝나도 위젯 카드는 다시 붙지 않는다.
+        // 계정의 글(모아보기·즐겨찾기·메모)은 확인이 끝난 뒤에만 보인다.
+        case .checking, .signedIn:
+            splitContent(docking, width: width)
         case .signedOut:
             statusContent(docking, width: width) {
                 Text("놀이터에 로그인하면 라운지를 볼 수 있습니다.").font(LoungeType.serif(17))
                 Text("로그인은 앱 설정의 ‘놀이터’에서 합니다.").font(.caption).foregroundColor(palette.mutedColor)
                 HStack {
-                    Button("앱 설정 열기") { HTDHostExport.shared.openPlaygroundSettings() }.buttonStyle(.bkProminent)
-                    Button("다시 확인") { Task { await store.refresh(force: true) } }
+                    Button("앱 설정 열기") { HTDHostExport.shared.openPlaygroundSettings() }.buttonStyle(.loungeProminent)
+                    Button("다시 확인") { Task { await store.refresh(force: true) } }.buttonStyle(.lounge)
                 }
             }
         case .unreachable:
@@ -270,12 +380,10 @@ struct LoungeWorkspaceView: View {
                 Text("하나 서버에 연결하지 못했습니다.").font(LoungeType.serif(17))
                 Text("네트워크와 하나 화면이 열리는지 확인해 주세요.").font(.caption).foregroundColor(palette.mutedColor)
                 HStack {
-                    Button("다시 시도") { Task { await store.refresh(force: true) } }.buttonStyle(.bkProminent)
-                    Button("하나 열기", action: openHana)
+                    Button("다시 시도") { Task { await store.refresh(force: true) } }.buttonStyle(.loungeProminent)
+                    Button("하나 열기", action: openHana).buttonStyle(.lounge)
                 }
             }
-        case .signedIn:
-            splitContent(docking, width: width)
         }
     }
 
@@ -310,7 +418,9 @@ struct LoungeWorkspaceView: View {
                 .padding(.top, 8)
             }
         }
-        .onAppear { playerController.loadIfNeeded() }
+        .task(id: store.session == .signedIn) {
+            if store.session == .signedIn { playerController.loadIfNeeded() }
+        }
     }
 
     private static func readerWidth(_ wanted: CGFloat, total: CGFloat) -> CGFloat {
@@ -367,7 +477,7 @@ struct LoungeWorkspaceView: View {
 
     private var readerPane: some View {
         ZStack {
-            if let account = store.account {
+            if store.session == .signedIn, let account = store.account {
                 LoungeReaderPane(host: reader, appearance: appearance, account: account.key)
             }
         }
@@ -386,9 +496,10 @@ struct LoungeWorkspaceView: View {
                 .frame(maxWidth: .infinity)
                 .padding(24)
             if showsWidgets {
+                // 로그아웃·연결 실패 화면에서도 카드가 창 전체만큼 커지지 않게 한다.
                 ForEach(LiveWidgetSlot.allCases) { slot in
                     LiveWidgetDockView(slot: slot,
-                                       columnWidth: max(0, width - Self.sidePadding * 2),
+                                       columnWidth: max(0, min(Self.twoColumnWidth, width - Self.sidePadding * 2)),
                                        docking: docking)
                         .padding(.horizontal, Self.sidePadding)
                 }
@@ -478,8 +589,8 @@ private struct LoungeWeatherCard: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
         .frame(maxWidth: .infinity, maxHeight: isStacked ? nil : .infinity, alignment: .topLeading)
-        .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardColor))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 1))
+        .background(LoungeCorner.shape.fill(palette.cardColor))
+        .overlay(LoungeCorner.shape.strokeBorder(palette.borderColor, lineWidth: 1))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("날씨")
     }
@@ -668,7 +779,8 @@ private struct LoungeCommunityColumn: View {
                 .fixedSize(horizontal: false, vertical: !isStacked)
             }
             widgetDock(.belowWeather)
-            switch store.community {
+            // 계정을 확인하는 동안에는 받아 둔 글을 보이지 않는다.
+            switch store.session == .checking ? LoungeStore.Community.loading : store.community {
             case .ready:
                 favorites
             case .loading:
@@ -682,7 +794,7 @@ private struct LoungeCommunityColumn: View {
                 unavailable(message)
             }
             widgetDock(.belowFavorites)
-            if case .ready = store.community { memos }
+            if store.session == .signedIn, case .ready = store.community { memos }
             widgetDock(.sideBottom)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -720,7 +832,7 @@ private struct LoungeCommunityColumn: View {
         VStack(alignment: .leading, spacing: 8) {
             LoungeSectionTitle(title: "함께 나누기")
             Text(message).font(.callout).foregroundColor(palette.mutedColor).fixedSize(horizontal: false, vertical: true)
-            Button("다시 확인") { Task { await store.refresh(force: true) } }.controlSize(.small)
+            Button("다시 확인") { Task { await store.refresh(force: true) } }.buttonStyle(.lounge).controlSize(.small)
         }
     }
 
@@ -757,7 +869,7 @@ private struct LoungeCommunityColumn: View {
             ForEach(list) { thread in
                 collection(thread, visible: refs)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 6)
+                .background(LoungeCorner.shape
                     .fill(store.collectionDrag?.ref == thread.ref ? palette.accentSoftColor : Color.clear))
                 .background(LoungeCollectionRowProbe(controller: reorder, ref: thread.ref))
             }
@@ -810,19 +922,19 @@ private struct LoungeCommunityColumn: View {
                     .font(.caption).foregroundColor(palette.mutedColor).fixedSize(horizontal: false, vertical: true)
                 TextField("추천하는 이유 (선택)", text: Binding(get: { store.recommendation?.note ?? "" },
                                                           set: { store.recommendation?.note = $0 }), axis: .vertical)
-                    .textFieldStyle(.roundedBorder)
+                    .loungeField()
                     .focused($focus, equals: .reason)
                 HStack {
                     Button("라운지에 올리기") { Task { await store.submitRecommendation() } }
-                        .buttonStyle(.bkProminent)
+                        .buttonStyle(.loungeProminent)
                         .controlSize(.small)
                         .disabled(store.sending.contains("recommendation"))
-                    Button("취소") { store.cancelRecommendation() }.controlSize(.small)
+                    Button("취소") { store.cancelRecommendation() }.buttonStyle(.lounge).controlSize(.small)
                 }
             }
         }
         .padding(10)
-        .background(RoundedRectangle(cornerRadius: 6).fill(palette.surfaceColor))
+        .background(LoungeCorner.shape.fill(palette.surfaceColor))
         .id(Self.recommendAnchor)
     }
 
@@ -833,6 +945,7 @@ private struct LoungeCommunityColumn: View {
             if ended {
                 expiredNotice("내 공유 분류 ‘\(name)’의 공유 기간(7일)이 끝났습니다.") {
                     Button("다시 공유 (새 7일)") { Task { await store.reshare(status.binding) } }
+                        .buttonStyle(.lounge)
                         .controlSize(.small)
                         .disabled(status.shared.isEmpty || store.sending.contains("reshare:\(status.binding.shareID)"))
                 }
@@ -845,7 +958,7 @@ private struct LoungeCommunityColumn: View {
                         HStack {
                             Text(item.title).font(.caption).fixedSize(horizontal: false, vertical: true)
                             Spacer()
-                            Button("빼기") { store.removeFromShelf(bookmarkID: item.id) }.controlSize(.mini)
+                            Button("빼기") { store.removeFromShelf(bookmarkID: item.id) }.buttonStyle(.lounge).controlSize(.mini)
                         }
                     }
                     ForEach(status.overflow) { item in
@@ -858,7 +971,7 @@ private struct LoungeCommunityColumn: View {
                         HStack {
                             Text("\(item.title) · 이 Mac에서 공개 확인 필요").font(.caption).foregroundColor(palette.mutedColor).fixedSize(horizontal: false, vertical: true)
                             Spacer()
-                            Button("공개") { Task { await store.approve(status.binding, bookmarkID: item.id) } }.controlSize(.mini)
+                            Button("공개") { Task { await store.approve(status.binding, bookmarkID: item.id) } }.buttonStyle(.lounge).controlSize(.mini)
                         }
                     }
                     if status.blocked > 0 {
@@ -866,10 +979,11 @@ private struct LoungeCommunityColumn: View {
                     }
                     HStack {
                         TextField("이 분류를 고른 이유 (선택)", text: $shelfNote)
-                            .textFieldStyle(.roundedBorder)
+                            .loungeField()
                             .onAppear { shelfNote = status.binding.note ?? "" }
                             .onChange(of: status.binding.account) { _, _ in shelfNote = status.binding.note ?? "" }
                         Button("저장") { store.setShelfNote(shelfNote) }
+                            .buttonStyle(.lounge)
                             .controlSize(.small)
                             .disabled(shelfNote == (status.binding.note ?? ""))
                     }
@@ -883,6 +997,7 @@ private struct LoungeCommunityColumn: View {
         ForEach(store.expiredLinks, id: \.binding.shareID) { status in
             expiredNotice("내 분류 ‘\(status.categoryName ?? "삭제됨")’의 공유 기간(7일)이 끝났습니다.") {
                 Button("다시 올리기…") { store.recommendCategory(categoryID: status.binding.categoryID) }
+                    .buttonStyle(.lounge)
                     .controlSize(.small)
                 Button("안내 지우기") { store.forgetExpired(status.binding) }
                     .buttonStyle(.link).font(.caption)
@@ -994,6 +1109,7 @@ private struct LoungeCommunityColumn: View {
                 .accessibilityLabel("\(author)님의 \(thread.title), 내 즐겨찾기에 담음")
         } else {
             Button("담기") { Task { await store.copyCollection(thread) } }
+                .buttonStyle(.lounge)
                 .controlSize(.mini)
                 .fixedSize()
                 .disabled(store.sending.contains("copy:\(thread.ref)"))
@@ -1014,7 +1130,7 @@ private struct LoungeCommunityColumn: View {
                     HStack {
                         Text("\(item.title) · 이 Mac에서 공개 확인 필요").fixedSize(horizontal: false, vertical: true)
                         Spacer()
-                        Button("공개") { Task { await store.approve(status.binding, bookmarkID: item.id) } }.controlSize(.mini)
+                        Button("공개") { Task { await store.approve(status.binding, bookmarkID: item.id) } }.buttonStyle(.lounge).controlSize(.mini)
                     }
                 }
                 if status.blocked > 0 { Text("내부망 주소 등 \(status.blocked)개는 공개하지 않습니다.") }
@@ -1083,7 +1199,8 @@ private struct LoungeCommunityColumn: View {
         BookmarkTileView(item: BookmarkItem(title: link.title, url: link.url, categoryID: nil), categories: [],
                          onOpen: { openLinks([link]) }, onEdit: {}, onDelete: {}, canMoveUp: false, canMoveDown: false,
                          onMoveUp: {}, onMoveDown: {}, onAssignCategory: { _ in }, isReadOnly: true,
-                         subtitle: subtitle, icon: icon)
+                         subtitle: subtitle, icon: icon,
+                         cornerRadius: LoungeCorner.radius, iconCornerRadius: LoungeCorner.radius)
             .help(link.url)
     }
 
@@ -1172,7 +1289,7 @@ private struct LoungeCommunityColumn: View {
                         next.linkTitle = ""
                         draft.wrappedValue = next
                     }))
-                    .textFieldStyle(.roundedBorder)
+                    .loungeField()
                     Button {
                         var next = draft.wrappedValue
                         next.link = ""
@@ -1194,8 +1311,8 @@ private struct LoungeCommunityColumn: View {
             }
         }
         .padding(10)
-        .background(RoundedRectangle(cornerRadius: 10).fill(palette.surfaceColor))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(editing ? palette.accentColor.opacity(0.45) : palette.borderColor, lineWidth: 1))
+        .background(LoungeCorner.shape.fill(palette.surfaceColor))
+        .overlay(LoungeCorner.shape.strokeBorder(editing ? palette.accentColor.opacity(0.45) : palette.borderColor, lineWidth: 1))
         .id(Self.memoAnchor)
     }
 
@@ -1233,7 +1350,7 @@ private struct LoungeCommunityColumn: View {
             Button(action: submit) {
                 Label(editing ? "고치기 저장" : "남기기", systemImage: editing ? "checkmark" : "paperplane.fill")
             }
-            .buttonStyle(.bkProminent)
+            .buttonStyle(.loungeProminent)
             .controlSize(.small)
             .disabled(blocked)
         }
@@ -1323,8 +1440,8 @@ private struct LoungeCommunityColumn: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 10).fill(cardFill))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(cardBorder, lineWidth: 1))
+        .background(LoungeCorner.shape.fill(cardFill))
+        .overlay(LoungeCorner.shape.strokeBorder(cardBorder, lineWidth: 1))
     }
 
     @ViewBuilder
@@ -1389,7 +1506,7 @@ private struct LoungeCommunityColumn: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 8).fill(palette.surfaceColor))
+                .background(LoungeCorner.shape.fill(palette.surfaceColor))
             }
             if draft.wrappedValue.isOpen {
                 VStack(alignment: .leading, spacing: 6) {
@@ -1397,23 +1514,23 @@ private struct LoungeCommunityColumn: View {
                                        canSubmit: !blocked, onSubmit: submit)
                     HStack(spacing: 6) {
                         Image(systemName: "link").font(.caption2).foregroundColor(palette.mutedColor)
-                        TextField("참고 주소 (선택)", text: draft.link).textFieldStyle(.roundedBorder)
+                        TextField("참고 주소 (선택)", text: draft.link).loungeField()
                     }
                     HStack {
                         Spacer(minLength: 0)
-                        Button("닫기") { draft.wrappedValue.isOpen = false }.controlSize(.small)
+                        Button("닫기") { draft.wrappedValue.isOpen = false }.buttonStyle(.lounge).controlSize(.small)
                         Button(action: submit) {
                             Label("답글 올리기", systemImage: "paperplane.fill")
                                 .labelStyle(LoungeInlineLabelStyle())
                         }
-                        .buttonStyle(.bkProminent)
+                        .buttonStyle(.loungeProminent)
                         .controlSize(.small)
                         .disabled(blocked)
                     }
                 }
                 .padding(8)
-                .background(RoundedRectangle(cornerRadius: 8).fill(palette.surfaceColor))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.borderColor, lineWidth: 1))
+                .background(LoungeCorner.shape.fill(palette.surfaceColor))
+                .overlay(LoungeCorner.shape.strokeBorder(palette.borderColor, lineWidth: 1))
             }
         }
         .padding(.leading, 10)
@@ -1775,8 +1892,8 @@ private struct LoungeComposeField: View {
                 .accessibilityLabel(placeholder)
         }
         .padding(.horizontal, 6).padding(.vertical, 3)
-        .background(RoundedRectangle(cornerRadius: 6).fill(palette.cardColor))
-        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(palette.borderColor, lineWidth: 1))
+        .background(LoungeCorner.shape.fill(palette.cardColor))
+        .overlay(LoungeCorner.shape.strokeBorder(palette.borderColor, lineWidth: 1))
         .help("Return 으로 보내고 Shift+Return 으로 줄을 바꿉니다")
         .onChange(of: focusRequest) { _, _ in isFocused = true }
     }
@@ -1790,7 +1907,6 @@ private struct LoungePpabangPlayerCard: View {
     @Environment(\.bkPalette) private var palette
 
     private static let controlHeight: CGFloat = 26
-    private static let controlCornerRadius: CGFloat = 6
     private static let iconButtonWidth: CGFloat = 40
     private static let controlSpacing: CGFloat = 6
 
@@ -1802,8 +1918,8 @@ private struct LoungePpabangPlayerCard: View {
             ZStack {
                 LoungePpabangWebView(controller: controller)
                     .aspectRatio(videoAspect, contentMode: .fit)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.borderColor, lineWidth: 1))
+                    .clipShape(LoungeCorner.shape)
+                    .overlay(LoungeCorner.shape.strokeBorder(palette.borderColor, lineWidth: 1))
 
                 if controller.isLoading {
                     ProgressView()
@@ -1821,11 +1937,11 @@ private struct LoungePpabangPlayerCard: View {
                             .lineLimit(3)
                         Button("다시 시도") { controller.reload() }
                             .controlSize(.mini)
-                            .buttonStyle(.bkProminent)
+                            .buttonStyle(.loungeProminent)
                     }
                     .padding(8)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(palette.cardColor.opacity(0.94)))
+                    .background(LoungeCorner.shape.fill(palette.cardColor.opacity(0.94)))
                     .accessibilityElement(children: .contain)
                 }
             }
@@ -1839,7 +1955,7 @@ private struct LoungePpabangPlayerCard: View {
                         .font(.system(size: 12, weight: .semibold))
                         .frame(width: Self.iconButtonWidth, height: Self.controlHeight)
                 }
-                .buttonStyle(LoungePlayerControlButtonStyle(palette: palette, isProminent: true, cornerRadius: Self.controlCornerRadius))
+                .buttonStyle(LoungePlayerControlButtonStyle(palette: palette, isProminent: true))
                 .disabled(!controller.isPlayerReady)
                 .help(controller.isPlaying ? "일시정지" : "플레이")
                 .accessibilityLabel(controller.isPlaying ? "일시정지" : "플레이")
@@ -1853,7 +1969,7 @@ private struct LoungePpabangPlayerCard: View {
                         .font(.system(size: 12, weight: .semibold))
                         .frame(width: Self.iconButtonWidth, height: Self.controlHeight)
                 }
-                .buttonStyle(LoungePlayerControlButtonStyle(palette: palette, isProminent: false, cornerRadius: Self.controlCornerRadius))
+                .buttonStyle(LoungePlayerControlButtonStyle(palette: palette, isProminent: false))
                 .disabled(!controller.isPlayerReady)
                 .help("다음 영상으로 넘어갑니다")
                 .accessibilityLabel("넘기기")
@@ -1873,9 +1989,9 @@ private struct LoungePpabangPlayerCard: View {
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
                 .frame(maxWidth: .infinity, minHeight: Self.controlHeight)
-                .background(RoundedRectangle(cornerRadius: Self.controlCornerRadius).fill(palette.surfaceColor))
-                .overlay(RoundedRectangle(cornerRadius: Self.controlCornerRadius).strokeBorder(palette.borderColor, lineWidth: 1))
-                .contentShape(RoundedRectangle(cornerRadius: Self.controlCornerRadius))
+                .background(LoungeCorner.shape.fill(palette.surfaceColor))
+                .overlay(LoungeCorner.shape.strokeBorder(palette.borderColor, lineWidth: 1))
+                .contentShape(LoungeCorner.shape)
                 .accessibilityHidden(true)
                 .overlay {
                     LoungeCategoryPopUpOverlay(
@@ -1893,8 +2009,8 @@ private struct LoungePpabangPlayerCard: View {
         }
         .padding(10)
         .frame(maxWidth: .infinity, maxHeight: isStacked ? nil : .infinity, alignment: .topLeading)
-        .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardColor))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 1))
+        .background(LoungeCorner.shape.fill(palette.cardColor))
+        .overlay(LoungeCorner.shape.strokeBorder(palette.borderColor, lineWidth: 1))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("빠방넷 미니 플레이어")
     }
@@ -1994,14 +2110,14 @@ struct LoungeHeaderActionButtonStyle: ButtonStyle {
             .padding(.vertical, height == nil ? 3 : 0)
             .frame(height: height)
             .background(
-                RoundedRectangle(cornerRadius: 5)
+                LoungeCorner.shape
                     .fill(backgroundColor(isPressed: configuration.isPressed))
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 5)
+                LoungeCorner.shape
                     .strokeBorder(palette.borderColor.opacity(isEnabled ? 1 : 0.6), lineWidth: 1)
             )
-            .contentShape(RoundedRectangle(cornerRadius: 5))
+            .contentShape(LoungeCorner.shape)
             .onHover { isHovered = $0 }
             .opacity(isEnabled ? 1 : 0.7)
     }
@@ -2017,7 +2133,6 @@ struct LoungeHeaderActionButtonStyle: ButtonStyle {
 private struct LoungePlayerControlButtonStyle: ButtonStyle {
     let palette: Palette
     let isProminent: Bool
-    let cornerRadius: CGFloat
     @Environment(\.isEnabled) private var isEnabled
     @State private var isHovered = false
 
@@ -2025,14 +2140,14 @@ private struct LoungePlayerControlButtonStyle: ButtonStyle {
         configuration.label
             .foregroundColor(foregroundColor)
             .background(
-                RoundedRectangle(cornerRadius: cornerRadius)
+                LoungeCorner.shape
                     .fill(backgroundColor(isPressed: configuration.isPressed))
             )
             .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius)
+                LoungeCorner.shape
                     .strokeBorder(borderColor, lineWidth: 1)
             )
-            .contentShape(RoundedRectangle(cornerRadius: cornerRadius))
+            .contentShape(LoungeCorner.shape)
             .onHover { isHovered = $0 }
             .opacity(isEnabled ? 1 : 0.55)
     }
@@ -2107,7 +2222,7 @@ private struct LoungeSplitFlapClock: View {
             .padding(.vertical, 8)
             .frame(maxWidth: .infinity)
             .background(
-                RoundedRectangle(cornerRadius: 8)
+                LoungeCorner.shape
                     .fill(
                         LinearGradient(
                             colors: [
@@ -2120,7 +2235,7 @@ private struct LoungeSplitFlapClock: View {
                     )
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 8)
+                LoungeCorner.shape
                     .strokeBorder(palette.borderColor, lineWidth: 1)
             )
             .shadow(color: palette.isDark ? Color.black.opacity(0.28) : palette.textColor.opacity(0.08), radius: 2, x: 0, y: 1)
@@ -2240,9 +2355,9 @@ private struct SplitFlapDigitTile: View {
             }
         }
         .frame(width: width, height: height)
-        .clipShape(RoundedRectangle(cornerRadius: 4))
+        .clipShape(LoungeCorner.shape)
         .overlay(
-            RoundedRectangle(cornerRadius: 4)
+            LoungeCorner.shape
                 .strokeBorder(palette.borderColor, lineWidth: 0.75)
         )
         .onChange(of: digit) { _, newDigit in

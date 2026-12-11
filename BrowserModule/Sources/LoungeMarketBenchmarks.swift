@@ -617,7 +617,7 @@ struct LoungeMarketBenchmarkCard: View {
                         .multilineTextAlignment(.trailing)
                 }
                 if failed {
-                    Button("다시 시도") { Task { await refreshGold() } }.controlSize(.mini)
+                    Button("다시 시도") { Task { await refreshGold() } }.buttonStyle(.lounge).controlSize(.mini)
                 }
                 goldChart
             } else {
@@ -627,8 +627,8 @@ struct LoungeMarketBenchmarkCard: View {
         .foregroundColor(palette.textColor)
         .padding(LoungeMarketCardMetrics.inset)
         .frame(maxWidth: .infinity, alignment: .topTrailing)
-        .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardColor))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 1))
+        .background(LoungeCorner.shape.fill(palette.cardColor))
+        .overlay(LoungeCorner.shape.strokeBorder(palette.borderColor, lineWidth: 1))
         .accessibilityElement(children: .contain)
         .accessibilityLabel(title)
         .loungeMarketCardAction(onOpen)
@@ -686,7 +686,7 @@ struct LoungeMarketBenchmarkCard: View {
         let visibleDaily = LoungeDailyCarry.series(dailyPoints.map { (date: $0.date, value: $0.value) }, in: domain)
         if quoteFailed || dailyFailed {
             Button("다시 시도") { dailyFetchedAt = nil; Task { await refreshIndex() } }
-                .controlSize(.mini).disabled(indexLoading)
+                .buttonStyle(.lounge).controlSize(.mini).disabled(indexLoading)
         }
         if !visibleDaily.isEmpty {
             LoungeMarketGraph(
@@ -770,7 +770,7 @@ struct LoungeMarketBenchmarkCard: View {
         } else {
             HStack(spacing: 4) {
                 Spacer(minLength: 0)
-                if historyFailed { Button("재시도") { historyFetchedAt = nil; Task { await refreshGoldHistory() } }.controlSize(.mini) }
+                if historyFailed { Button("재시도") { historyFetchedAt = nil; Task { await refreshGoldHistory() } }.buttonStyle(.lounge).controlSize(.mini) }
                 Text(historyFailed ? "금 그래프를 불러오지 못했습니다" : (goldPoints.isEmpty ? "\(period.title) 그래프를 불러오는 중…" : "\(period.title) 그래프 자료 부족"))
                     .font(.system(size: 9)).foregroundColor(palette.mutedColor)
                     .multilineTextAlignment(.trailing)
@@ -1059,7 +1059,7 @@ struct LoungeCryptoCard: View {
 
             if store.quoteFailed || store.candleFailed {
                 Button("다시 시도") { store.refresh(force: true) }
-                    .controlSize(.mini).disabled(store.isLoading)
+                    .buttonStyle(.lounge).controlSize(.mini).disabled(store.isLoading)
             }
 
             chart
@@ -1067,8 +1067,8 @@ struct LoungeCryptoCard: View {
         .foregroundColor(palette.textColor)
         .padding(LoungeMarketCardMetrics.inset)
         .frame(maxWidth: .infinity, alignment: .topTrailing)
-        .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardColor))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 1))
+        .background(LoungeCorner.shape.fill(palette.cardColor))
+        .overlay(LoungeCorner.shape.strokeBorder(palette.borderColor, lineWidth: 1))
         .accessibilityElement(children: .contain)
         .accessibilityLabel(coin.title)
         .loungeMarketCardAction(onOpen)

@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import Combine
+import ImageIO
 import HTTHTDCore
 
 // MARK: - 병기스타일 클립보드 패널 환경설정 (Color / Opacity Live Preferences)
@@ -209,8 +210,17 @@ public final class ClipboardHistoryPanelController: NSObject, ObservableObject {
         super.init()
     }
 
+    private func makeHostingView() -> NSHostingView<ClipboardHistoryContentView> {
+        let hosting = NSHostingView(rootView: ClipboardHistoryContentView(controller: self))
+        hosting.autoresizingMask = [.width, .height]
+        return hosting
+    }
+
     private func createPanelIfNeeded() -> ClipboardHistoryPanel {
         if let existing = panel {
+            if existing.contentView == nil {
+                existing.contentView = makeHostingView()
+            }
             return existing
         }
 
@@ -226,11 +236,8 @@ public final class ClipboardHistoryPanelController: NSObject, ObservableObject {
         p.level = .floating
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         p.isMovableByWindowBackground = true
-
-        let rootView = ClipboardHistoryContentView(controller: self)
-        let hosting = NSHostingView(rootView: rootView)
-        hosting.autoresizingMask = [.width, .height]
-        p.contentView = hosting
+        p.isReleasedWhenClosed = false
+        p.contentView = makeHostingView()
 
         p.onEscapeKey = { [weak self] in
             self?.close(.escape)
@@ -309,12 +316,14 @@ public final class ClipboardHistoryPanelController: NSObject, ObservableObject {
         close(.hotkeyToggle)
     }
 
-    /// 닫힘의 단일 경로: 관찰자 해제 + 즉시 orderOut. 선택 확정은 대상 토큰을 건드리지 않고, 그 외는 취소로 토큰을 무효화한다.
+    /// 닫힘의 단일 경로: 관찰자 해제 + 즉시 orderOut + 숨겨진 팝업 콘텐츠 정리. 선택 확정은 대상 토큰을 건드리지 않고, 그 외는 취소로 토큰을 무효화한다.
     private func close(_ reason: CloseReason) {
         removeOutsideClickObservers()
         keyboardNavigating = false
         let wasVisible = panel?.isVisible ?? false
         panel?.orderOut(nil)
+        panel?.contentView = nil
+        panel = nil
         switch reason {
         case .selection:
             break
@@ -1172,29 +1181,7 @@ struct ClipboardHistoryContentView: View {
                     .textSelection(.enabled)
             }
         case .image:
-            if let url = store.imageURL(for: item),
-               let image = NSImage(contentsOf: url) {
-                GeometryReader { geo in
-                    Image(nsImage: image)
-                        .renderingMode(.original)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(
-                            width: max(0, geo.size.width - 32),
-                            height: max(0, geo.size.height - 32)
-                        )
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-            } else {
-                VStack(spacing: 8) {
-                    Image(systemName: "photo")
-                        .font(.system(size: 36))
-                        .foregroundColor(palette.muted)
-                    Text("이미지를 로드할 수 없습니다.")
-                        .font(.system(size: 13))
-                        .foregroundColor(palette.muted)
-                }
-            }
+            ClipboardImagePreviewView(url: store.imageURL(for: item), palette: palette)
         }
     }
 
@@ -1472,5 +1459,122 @@ private struct ClipboardSearchField: NSViewRepresentable {
         if field.stringValue != text {
             field.stringValue = text
         }
+    }
+}
+
+private actor ClipboardImagePreviewDecoder {
+    static let shared = ClipboardImagePreviewDecoder()
+    static let maxAllowedPixelSize = 2048
+
+    func decodeThumbnail(url: URL, maxPixelSize: Int) -> CGImage? {
+        guard !Task.isCancelled, maxPixelSize > 0 else { return nil }
+        let clampedMax = min(maxPixelSize, Self.maxAllowedPixelSize)
+        let sourceOptions: [CFString: Any] = [
+            kCGImageSourceShouldCache: false
+        ]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary),
+              !Task.isCancelled else {
+            return nil
+        }
+        let thumbnailOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: clampedMax,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceShouldCache: false
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary),
+              !Task.isCancelled else {
+            return nil
+        }
+        return cgImage
+    }
+}
+
+private struct ClipboardImagePreviewView: View {
+    let url: URL?
+    let palette: HTTThemePalette
+
+    @Environment(\.displayScale) private var displayScale
+    @State private var loadedKey: DecodeKey?
+    @State private var loadedImage: NSImage?
+    @State private var failedURL: URL?
+
+    private struct DecodeKey: Equatable, Sendable {
+        let url: URL
+        let maxPixelSize: Int
+    }
+
+    var body: some View {
+        if let url {
+            GeometryReader { geo in
+                let targetWidth = max(0, geo.size.width - 32)
+                let targetHeight = max(0, geo.size.height - 32)
+                let bucketedPixels = Self.bucketedPixelSize(
+                    width: targetWidth,
+                    height: targetHeight,
+                    scale: displayScale
+                )
+                let key = bucketedPixels > 0 ? DecodeKey(url: url, maxPixelSize: bucketedPixels) : nil
+
+                Group {
+                    if let loadedImage, loadedKey?.url == url {
+                        Image(nsImage: loadedImage)
+                            .renderingMode(.original)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: targetWidth, height: targetHeight)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if failedURL == url {
+                        failureView
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        Color.clear
+                    }
+                }
+                .task(id: key) {
+                    guard let key else { return }
+                    if loadedKey == key, loadedImage != nil { return }
+                    let cgImage = await ClipboardImagePreviewDecoder.shared.decodeThumbnail(
+                        url: key.url,
+                        maxPixelSize: key.maxPixelSize
+                    )
+                    guard !Task.isCancelled else { return }
+                    if let cgImage {
+                        loadedKey = key
+                        loadedImage = NSImage(
+                            cgImage: cgImage,
+                            size: NSSize(width: cgImage.width, height: cgImage.height)
+                        )
+                        failedURL = nil
+                    } else {
+                        loadedKey = nil
+                        loadedImage = nil
+                        failedURL = key.url
+                    }
+                }
+            }
+        } else {
+            failureView
+        }
+    }
+
+    private var failureView: some View {
+        VStack(spacing: 8) {
+            Image(systemName: "photo")
+                .font(.system(size: 36))
+                .foregroundColor(palette.muted)
+            Text("이미지를 로드할 수 없습니다.")
+                .font(.system(size: 13))
+                .foregroundColor(palette.muted)
+        }
+    }
+
+    private static func bucketedPixelSize(width: CGFloat, height: CGFloat, scale: CGFloat) -> Int {
+        guard width > 0, height > 0 else { return 0 }
+        let rawPixels = Int(ceil(max(width, height) * max(scale, 1.0)))
+        let bucketStep = 256
+        let bucketed = ((rawPixels + bucketStep - 1) / bucketStep) * bucketStep
+        return min(ClipboardImagePreviewDecoder.maxAllowedPixelSize, max(bucketStep, bucketed))
     }
 }

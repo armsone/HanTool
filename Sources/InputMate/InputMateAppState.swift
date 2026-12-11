@@ -525,6 +525,9 @@ final class InputMateAppState: ObservableObject {
     }
 
     private func handleLocalKeyDown(_ nsEvent: NSEvent) -> NSEvent? {
+        let diagnosticsActivity: InputDelayDiagnostics.Activity = .webKeyboard
+        let diagnosticsStart = InputDelayDiagnostics.shared.begin(diagnosticsActivity)
+        defer { InputDelayDiagnostics.shared.end(diagnosticsActivity, diagnosticsStart) }
         guard isStarted,
               typoCorrector.isEnabled,
               let cgEvent = nsEvent.cgEvent,

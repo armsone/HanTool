@@ -188,6 +188,61 @@ struct BrowserSessionStore {
         }
     }
 
+    // MARK: - 라이브위젯에 저장하는 주소
+
+    /// 화면 경로는 지키고 세션·인증 값만 덜어낸다(탭 기록 정책인 `safeURL`은 그대로다).
+    /// 경로 자체가 비밀값(JWT·카드 번호·재설정 토큰)이면 nil.
+    static func widgetURL(_ raw: String) -> String? {
+        guard let valid = BrowserPreferences.validateWebURL(raw), var parts = URLComponents(string: valid),
+              let path = widgetPath(parts.percentEncodedPath) else { return nil }
+        parts.percentEncodedPath = path
+        parts.percentEncodedQuery = parts.percentEncodedQuery.flatMap { widgetQuery($0) }
+        parts.percentEncodedFragment = parts.percentEncodedFragment.flatMap { widgetFragment($0) }
+        return parts.string.flatMap(BrowserPreferences.validateWebURL)
+    }
+
+    private static func widgetPath(_ path: String) -> String? {
+        var afterSensitiveWord = false
+        var kept: [String] = []
+        for segment in path.split(separator: "/", omittingEmptySubsequences: false) {
+            let pieces = String(segment).replacingOccurrences(of: "%3B", with: ";", options: .caseInsensitive)
+                .split(separator: ";", omittingEmptySubsequences: false)
+            let head = String(pieces.first ?? "")
+            let decoded = head.removingPercentEncoding ?? head
+            let secret = looksLikeSecret(Substring(decoded))
+            if (secret && (afterSensitiveWord || decoded.hasPrefix("eyJ"))) || looksLikeCardNumber(decoded) { return nil }
+            let stem = decoded.split(separator: ".").first.map(String.init) ?? decoded
+            if sensitivePathWords.contains(normalized(stem)) { afterSensitiveWord = true }
+            // `;이름=값` 매개변수 중 세션·인증 값만 지운다. 지울 것이 없으면 원문 그대로다.
+            let safe = pieces.dropFirst().filter { !isSensitivePair($0) }
+            kept.append(safe.count == pieces.count - 1 ? String(segment)
+                        : ([head] + safe.map(String.init)).joined(separator: ";"))
+        }
+        return kept.joined(separator: "/")
+    }
+
+    private static func widgetQuery(_ query: String) -> String? {
+        let kept = query.split(separator: "&", omittingEmptySubsequences: false).filter { pair in
+            let name = normalized(String(pair.prefix { $0 != "=" }))
+            return !isSensitivePair(pair) && !signedNamePrefixes.contains { name.hasPrefix($0) }
+        }
+        return kept.isEmpty ? nil : kept.joined(separator: "&")
+    }
+
+    private static func widgetFragment(_ fragment: String) -> String? {
+        // `#/view/...`처럼 화면 경로인 조각은 경로·질의 규칙으로 정리해 남긴다.
+        if fragment.hasPrefix("/") || fragment.hasPrefix("!/") {
+            let parts = fragment.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
+            guard let route = widgetPath(String(parts[0])),
+                  !route.split(whereSeparator: { "&;/".contains($0) }).contains(where: { isSensitivePair($0) })
+            else { return nil }
+            if parts.count == 2, let query = widgetQuery(String(parts[1])) { return route + "?" + query }
+            return route
+        }
+        let pieces = fragment.split(whereSeparator: { "?&;".contains($0) })
+        return pieces.contains(where: { isSensitivePair($0) || looksLikeSecret($0) }) ? nil : fragment
+    }
+
     /// http/https 일반 주소만. 계정 정보가 있으면 버린다. 로그인·재설정·결제·서명 주소는 사이트 첫 화면으로 줄이고,
     /// 그 밖의 주소에서는 민감한 매개변수와 조각(fragment)만 지운다. 일반 검색어와 안전한 조각은 그대로 둔다.
     static func safeURL(_ raw: String) -> String? {

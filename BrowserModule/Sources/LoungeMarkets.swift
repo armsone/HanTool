@@ -478,13 +478,8 @@ struct LoungeMarketPanel: View {
             HStack {
                 LoungeSectionTitle(title: "시장 시세", symbol: "chart.line.uptrend.xyaxis", showsRule: false)
                 Spacer(minLength: 4)
-                Picker("시세 표시", selection: $collapsed) {
-                    Text("접기").tag(true)
-                    Text("펴기").tag(false)
-                }
-                .pickerStyle(.segmented)
-                .controlSize(.small)
-                .labelsHidden()
+                LoungeSegmentedPicker(title: "시세 표시", options: [(true, "접기"), (false, "펴기")],
+                                      selection: $collapsed)
                 .fixedSize()
                 Button { showingSettings.toggle() } label: {
                     Image(systemName: "gearshape").frame(width: 22, height: 22)
@@ -532,6 +527,7 @@ struct LoungeMarketPanel: View {
                                     Spacer(minLength: 4)
                                     if let moving = options.moving, moving != id {
                                         Button("여기로") { options.place(index) }
+                                            .buttonStyle(.lounge)
                                             .controlSize(.small)
                                             .accessibilityLabel("\(title(for: moving))을(를) \(title(for: id)) 자리 \(index + 1)번째로 이동")
                                     }
@@ -545,10 +541,12 @@ struct LoungeMarketPanel: View {
                             HStack {
                                 Spacer()
                                 Button("취소") { options.cancel() }
+                                    .buttonStyle(.lounge)
                                     .accessibilityLabel("\(title(for: moving)) 이동 취소")
                                 Button("완료") {
                                     if let arranged = options.finishMove() { commit(arranged) }
                                 }
+                                .buttonStyle(.loungeProminent)
                                 .keyboardShortcut(.defaultAction)
                                 .accessibilityLabel("\(title(for: moving)) 이동 완료")
                             }
@@ -559,12 +557,9 @@ struct LoungeMarketPanel: View {
                     .frame(width: 240)
                     .onDisappear { options.cancel() }
                 }
-                    Picker("기간", selection: $period) {
-                        ForEach(LoungeFXPeriod.allCases) { Text($0.title).tag($0) }
-                    }
-                    .pickerStyle(.segmented)
-                    .controlSize(.small)
-                    .labelsHidden()
+                    LoungeSegmentedPicker(title: "기간",
+                                          options: LoungeFXPeriod.allCases.map { (value: $0, title: $0.title) },
+                                          selection: $period)
                     .fixedSize()
                     .help("시세 그래프 기간")
             }
@@ -575,8 +570,10 @@ struct LoungeMarketPanel: View {
             LoungeMarketRowLayout.capacity(geometry.size.width)
         } action: { visibleColumns = $0 }
         .onAppear {
-            reorder.title = title(for:)
-            options.title = title(for:)
+            // `title(for:)` 를 그대로 넘기면 View(=이 컨트롤러를 가진 StateObject)를 붙잡아 순환 참조가 된다.
+            let name: (String) -> String = { [choices] id in choices.first { $0.0 == id }?.1 ?? id }
+            reorder.title = name
+            options.title = name
             // 기존 선택값을 유지하며 한통 매출과 코스피·코스닥은 각각 처음 한 번만 보탠다.
             var updated = selected
             if !didDefaultSales {
@@ -933,7 +930,7 @@ private struct LoungeMarketGrip: NSViewRepresentable {
         override var acceptsFirstResponder: Bool { true }
         override var mouseDownCanMoveWindow: Bool { false }
         override var focusRingMaskBounds: NSRect { bounds }
-        override func drawFocusRingMask() { NSBezierPath(roundedRect: bounds, xRadius: 4, yRadius: 4).fill() }
+        override func drawFocusRingMask() { NSBezierPath(roundedRect: bounds, xRadius: LoungeCorner.radius, yRadius: LoungeCorner.radius).fill() }
         override func resetCursorRects() { addCursorRect(bounds, cursor: .openHand) }
         override func mouseDown(with event: NSEvent) { controller?.press(id, order: order, event: event) }
         override func mouseDragged(with event: NSEvent) { controller?.drag(event) }
@@ -1026,7 +1023,7 @@ private struct LoungeMarketReorder: ViewModifier {
             }
             .overlay {
                 if controller.moving == id {
-                    RoundedRectangle(cornerRadius: 6).strokeBorder(palette.accentColor, lineWidth: 2)
+                    LoungeCorner.shape.strokeBorder(palette.accentColor, lineWidth: 2)
                         .allowsHitTesting(false)
                 }
             }
@@ -1038,7 +1035,7 @@ extension View {
     func loungeMarketCardAction(_ onOpen: (() -> Void)?) -> some View {
         if let onOpen {
             self
-                .contentShape(RoundedRectangle(cornerRadius: 10))
+                .contentShape(LoungeCorner.shape)
                 .onTapGesture(perform: onOpen)
                 .accessibilityAction { onOpen() }
         } else {
@@ -1184,8 +1181,8 @@ private struct LoungeFXCard: View {
         // 날씨 카드와 같은 바탕·테두리·모서리.
         .padding(LoungeMarketCardMetrics.inset)
         .frame(maxWidth: .infinity, alignment: .topTrailing)
-        .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardColor))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 1))
+        .background(LoungeCorner.shape.fill(palette.cardColor))
+        .overlay(LoungeCorner.shape.strokeBorder(palette.borderColor, lineWidth: 1))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(currency.title) 환율")
         .loungeMarketCardAction(onOpen)
@@ -1200,7 +1197,7 @@ private struct LoungeFXCard: View {
                 note("환율을 불러오는 중입니다")
             } else {
                 note("환율을 받지 못했습니다")
-                Button("다시 시도") { store.refresh(force: true) }.controlSize(.small)
+                Button("다시 시도") { store.refresh(force: true) }.buttonStyle(.lounge).controlSize(.small)
                     .help("마지막 시도 1분 뒤부터 다시 받습니다")
             }
         }

@@ -1907,6 +1907,60 @@ struct BrowserPane: View {
 
             Divider()
 
+            if model.usesPrimaryStore,
+               model.webView?.configuration.websiteDataStore.isPersistent != false,
+               SiteCredentialCapture.isCommittedDocument(model.webView?.url, committedURL: model.popupCommittedURL),
+               let pageOrigin = SiteCredentialStore.canonicalOrigin(for: model.popupCommittedURL) {
+                let _ = appModel.autoLoginSettingsRevision
+                let offered = SiteCredentialStore.offeredAccounts(forPageOrigin: pageOrigin)
+                if offered.count == 1, let account = offered.first {
+                    Toggle(isOn: Binding(
+                        get: {
+                            SiteCredentialStore.isAutoLoginEnabled(
+                                origin: account.storageOrigin,
+                                username: account.username
+                            )
+                        },
+                        set: { enabled in
+                            appModel.setAutoLoginEnabled(
+                                enabled,
+                                origin: account.storageOrigin,
+                                username: account.username
+                            )
+                        }
+                    )) {
+                        Label(
+                            "이 사이트 자동 로그인 (\(account.username))",
+                            systemImage: "person.badge.key"
+                        )
+                    }
+                } else if offered.count > 1 {
+                    Menu {
+                        ForEach(offered, id: \.username) { account in
+                            Toggle(isOn: Binding(
+                                get: {
+                                    SiteCredentialStore.isAutoLoginEnabled(
+                                        origin: account.storageOrigin,
+                                        username: account.username
+                                    )
+                                },
+                                set: { enabled in
+                                    appModel.setAutoLoginEnabled(
+                                        enabled,
+                                        origin: account.storageOrigin,
+                                        username: account.username
+                                    )
+                                }
+                            )) {
+                                Text(account.username)
+                            }
+                        }
+                    } label: {
+                        Label("이 사이트 자동 로그인", systemImage: "person.badge.key")
+                    }
+                }
+            }
+
             // Login continuity snapshots belong to the primary store only (nothing is copied between route stores).
             if model.usesPrimaryStore, let committedURL = model.popupCommittedURL, model.webView?.url == committedURL,
                let scheme = committedURL.scheme?.lowercased(), scheme == "https",

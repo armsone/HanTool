@@ -26,6 +26,7 @@ import AppKit
 public enum SiteCredentialStore {
     public static let service = "com.hanstree.HttpsDown.site-autofill"
     private static let accountsIndexKey = "siteAutofillAccountsIndex" // [Origin: [Username]]
+    private static let autoLoginIndexKey = "siteAutofillAutoLoginAccounts" // [Origin: [Username]]
 
     public struct Record: Codable {
         public var origin: String
@@ -87,6 +88,11 @@ public enum SiteCredentialStore {
     private static var index: [String: [String]] {
         get { HTDBrowserDefaults.standard.dictionary(forKey: accountsIndexKey) as? [String: [String]] ?? [:] }
         set { HTDBrowserDefaults.standard.set(newValue, forKey: accountsIndexKey) }
+    }
+
+    private static var autoLoginIndex: [String: [String]] {
+        get { HTDBrowserDefaults.standard.dictionary(forKey: autoLoginIndexKey) as? [String: [String]] ?? [:] }
+        set { HTDBrowserDefaults.standard.set(newValue, forKey: autoLoginIndexKey) }
     }
 
     public static func accounts(forOrigin origin: String) -> [String] {
@@ -155,6 +161,78 @@ public enum SiteCredentialStore {
 
     public static func hasOfferedCredential(forPageOrigin pageOrigin: String) -> Bool {
         !offeredAccounts(forPageOrigin: pageOrigin).isEmpty
+    }
+
+    // MARK: - Optional Per-Site / Per-Account Auto-Login Setting (Default OFF, Non-Secret)
+
+    public enum AutoLoginCandidate: Equatable {
+        case none
+        case selected(OfferedAccount)
+        case ambiguous
+    }
+
+    public static func isAutoLoginEnabled(origin: String, username: String) -> Bool {
+        let trimmedOrigin = origin.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedOrigin.isEmpty, !cleanUser.isEmpty else { return false }
+        guard accounts(forOrigin: trimmedOrigin).contains(cleanUser) else { return false }
+        return autoLoginIndex[trimmedOrigin]?.contains(cleanUser) == true
+    }
+
+    public static func setAutoLoginEnabled(_ enabled: Bool, origin: String, username: String) {
+        let trimmedOrigin = origin.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedOrigin.isEmpty, !cleanUser.isEmpty else { return }
+        var map = autoLoginIndex
+        var list = map[trimmedOrigin] ?? []
+        if enabled {
+            guard accounts(forOrigin: trimmedOrigin).contains(cleanUser) else { return }
+            if !list.contains(cleanUser) {
+                list.append(cleanUser)
+                map[trimmedOrigin] = list
+                autoLoginIndex = map
+            }
+        } else {
+            list.removeAll { $0 == cleanUser }
+            if list.isEmpty {
+                map.removeValue(forKey: trimmedOrigin)
+            } else {
+                map[trimmedOrigin] = list
+            }
+            autoLoginIndex = map
+        }
+    }
+
+    /// Resolves automatic login eligibility for a page origin. Declines if zero enabled or more than one enabled.
+    public static func autoLoginCandidate(forPageOrigin pageOrigin: String) -> AutoLoginCandidate {
+        let offered = offeredAccounts(forPageOrigin: pageOrigin)
+        let enabled = offered.filter { isAutoLoginEnabled(origin: $0.storageOrigin, username: $0.username) }
+        if enabled.isEmpty { return .none }
+        if enabled.count > 1 { return .ambiguous }
+        return .selected(enabled[0])
+    }
+
+    public static let unipostAutoLoginOrigins = [
+        "https://unipost.co.kr",
+        "https://www.unipost.co.kr",
+        "https://sso.unipost.co.kr",
+        "https://workflow.unipost.co.kr"
+    ]
+
+    /// Inspects saved accounts across Unipost origins so Lounge cards can offer enabling auto-login only when
+    /// there is a single unambiguous saved account.
+    public static func unipostAutoLoginCandidate() -> (accounts: [OfferedAccount], enabled: [OfferedAccount]) {
+        var all: [OfferedAccount] = []
+        for origin in unipostAutoLoginOrigins {
+            for user in accounts(forOrigin: origin) {
+                let item = OfferedAccount(storageOrigin: origin, username: user)
+                if !all.contains(item) {
+                    all.append(item)
+                }
+            }
+        }
+        let enabled = all.filter { isAutoLoginEnabled(origin: $0.storageOrigin, username: $0.username) }
+        return (all, enabled)
     }
 
     private static func keychainAccountKey(origin: String, username: String) -> String {
@@ -237,6 +315,7 @@ public enum SiteCredentialStore {
         let status = SecItemUpdate(q as CFDictionary, attributesToUpdate as CFDictionary)
         guard status == errSecSuccess else { return false }
 
+        let wasAutoLogin = isAutoLoginEnabled(origin: canonical, username: cleanOld)
         var idx = index
         if var userList = idx[canonical] {
             if let i = userList.firstIndex(of: cleanOld) {
@@ -246,6 +325,10 @@ public enum SiteCredentialStore {
             }
             idx[canonical] = userList
             index = idx
+        }
+        if wasAutoLogin {
+            setAutoLoginEnabled(false, origin: canonical, username: cleanOld)
+            setAutoLoginEnabled(true, origin: canonical, username: cleanNew)
         }
         return true
     }
@@ -279,6 +362,8 @@ public enum SiteCredentialStore {
 
         guard status == errSecSuccess || status == errSecItemNotFound else { return status }
 
+        setAutoLoginEnabled(false, origin: trimmedOrigin, username: trimmedUser)
+
         var idx = index
         if var userList = idx[trimmedOrigin] {
             userList.removeAll { $0 == trimmedUser }
@@ -298,6 +383,473 @@ public enum SiteCredentialStore {
 public final class SiteAutofill {
     private static let world = WKContentWorld.world(name: "HttpsDownSiteFill")
 
+    public enum AutoLoginOutcome: Equatable {
+        case filled
+        case submitted
+        case noForm
+        case challengeOrMFA
+        case ambiguous
+        case notRetained
+        case validationFailed
+        case staleOrBlocked(String)
+        case keychainMissing
+        case failed
+    }
+
+    public enum FormProbeOutcome: Equatable {
+        case ready
+        case noForm
+        case challengeOrMFA
+        case ambiguous
+        case failed
+    }
+
+    public struct PageState: Equatable {
+        public let hasPasswordForm: Bool
+        public let hasChallengeOrMFA: Bool
+    }
+
+    private static let sharedHelpersJS = """
+    function nextFrame() {
+        return new Promise(function(resolve) {
+            setTimeout(resolve, 200);
+            requestAnimationFrame(function() { setTimeout(resolve, 0); });
+        });
+    }
+    function setNativeValue(el, v) {
+        var desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+        if (desc && desc.set) {
+            desc.set.call(el, v);
+        } else {
+            el.value = v;
+        }
+    }
+    function queryAllDeep(selector) {
+        var results = [];
+        function search(root) {
+            if (!root) return;
+            var found = root.querySelectorAll(selector);
+            for (var i = 0; i < found.length; i++) {
+                if (results.indexOf(found[i]) === -1) {
+                    results.push(found[i]);
+                }
+            }
+            var allEls = root.querySelectorAll('*');
+            for (var j = 0; j < allEls.length; j++) {
+                var el = allEls[j];
+                if (el.shadowRoot) {
+                    search(el.shadowRoot);
+                }
+            }
+        }
+        search(document);
+        return results;
+    }
+    function isCandidateInput(el) {
+        if (!el || el.disabled || el.readOnly) return false;
+        var st = getComputedStyle(el);
+        if (st.visibility === 'hidden' || st.display === 'none') return false;
+        var r = el.getBoundingClientRect();
+        if (r.width < 2 || r.height < 2) return false;
+        return true;
+    }
+    function isVisibleElement(el) {
+        if (!el) return false;
+        var st = getComputedStyle(el);
+        if (st.visibility === 'hidden' || st.display === 'none' || st.opacity === '0') return false;
+        var r = el.getBoundingClientRect();
+        return r.width >= 2 && r.height >= 2;
+    }
+    function hasChallengeOrMFA() {
+        var pathAndQuery = (location.pathname || '') + ' ' + (location.search || '') + ' ' + (location.hash || '');
+        if (/(?:^|[\\/_\\-?&=#])(mfa|2fa|two[-_]?factor|otp|totp|captcha|turnstile|recaptcha|hcaptcha|challenge|verify[-_]?device)(?:$|[\\/_\\-?&=])/i.test(pathAndQuery)) {
+            return true;
+        }
+        var inputs = queryAllDeep('input');
+        for (var i = 0; i < inputs.length; i++) {
+            var inp = inputs[i];
+            if (!isCandidateInput(inp)) continue;
+            var t = (inp.getAttribute('type') || inp.type || 'text').toLowerCase();
+            if (t === 'hidden' || t === 'submit' || t === 'button' || t === 'reset' || t === 'checkbox' || t === 'radio') continue;
+            var ac = (inp.getAttribute('autocomplete') || '').toLowerCase();
+            if (ac.split(/\\s+/).indexOf('one-time-code') !== -1) return true;
+            var meta = [inp.name || '', inp.id || '', inp.getAttribute('placeholder') || '', inp.getAttribute('aria-label') || ''].join(' ').toLowerCase();
+            if (/(?:^|[^a-z])(otp|totp|mfa|2fa|captcha)(?:$|[^a-z])|auth.?code|verif.*code|보안문자|자동입력|인증번호|인증코드|확인코드/i.test(meta)) {
+                return true;
+            }
+        }
+        var iframes = queryAllDeep('iframe');
+        for (var f = 0; f < iframes.length; f++) {
+            var fr = iframes[f];
+            if (!isVisibleElement(fr)) continue;
+            var src = (fr.getAttribute('src') || '').toLowerCase();
+            if (/recaptcha|hcaptcha|turnstile|challenges\\.cloudflare|arkoselabs|captcha/.test(src)) {
+                var r = fr.getBoundingClientRect();
+                if (r.width >= 20 && r.height >= 20) return true;
+            }
+        }
+        var widgets = queryAllDeep('.g-recaptcha, .h-captcha, .cf-turnstile, altcha-widget, [data-sitekey], img[src*="captcha" i], img[id*="captcha" i], img[class*="captcha" i], canvas[id*="captcha" i]');
+        for (var w = 0; w < widgets.length; w++) {
+            var wg = widgets[w];
+            if (!isVisibleElement(wg)) continue;
+            var wr = wg.getBoundingClientRect();
+            if (wr.width >= 20 && wr.height >= 20) return true;
+        }
+        return false;
+    }
+    function isNonLoginAuthForm(form) {
+        var meta = ((form.className || '') + ' ' + (form.id || '') + ' ' + (form.getAttribute('action') || '')).toLowerCase();
+        if (/signup|sign-up|register|create.?account|forgot|reset.?pass|change.?pass/.test(meta)) return true;
+        var text = (form.innerText || '').toLowerCase();
+        if (/회원가입|비밀번호\\s*변경|비밀번호\\s*찾기|create\\s+account/.test(text)) return true;
+        return false;
+    }
+    function checkEligibleForm(form, allowedActionOrigins) {
+        if (!form || !(form instanceof HTMLFormElement)) return null;
+
+        var rawMethodAttr = form.getAttribute('method');
+        var rawActionAttr = form.getAttribute('action');
+
+        // Generalized fallback for single eligible HTTPS same-origin same-document login form that omitted method and action
+        var isHttps = (location.protocol === 'https:');
+        var isImplicitFallback = false;
+        if (isHttps && rawMethodAttr === null && (rawActionAttr === null || rawActionAttr.trim() === '')) {
+            isImplicitFallback = true;
+        }
+
+        // Validate form method: must be POST (effective method defaults to GET if empty, reject non-POST unless approved fallback)
+        var formMethod = (rawMethodAttr || form.method || 'get').trim().toLowerCase();
+        if (formMethod !== 'post' && !isImplicitFallback) return null;
+
+        function isAllowedTopTarget(actionOrigin) {
+            return window === window.top &&
+                location.origin === 'https://nid.naver.com' &&
+                actionOrigin === location.origin;
+        }
+
+        // Validate form target: must not target non-self (e.g. _blank, _parent, external frame),
+        // except _top on the top-level https://nid.naver.com document submitting to the same origin.
+        // Also check document <base target="..."> if form does not specify target
+        var formTargetAttr = form.getAttribute('target');
+        var effectiveTarget = '';
+        if (formTargetAttr !== null && formTargetAttr.trim() !== '') {
+            effectiveTarget = formTargetAttr.trim().toLowerCase();
+        } else {
+            var baseEl = document.querySelector('base[target]');
+            if (baseEl) {
+                var baseTarget = baseEl.getAttribute('target');
+                if (baseTarget !== null && baseTarget.trim() !== '') {
+                    effectiveTarget = baseTarget.trim().toLowerCase();
+                }
+            }
+        }
+        if (effectiveTarget !== '' && effectiveTarget !== '_self' && effectiveTarget !== '_top') return null;
+
+        // Validate form action: must resolve to valid HTTP or HTTPS on an allowed origin (the page's own, or its
+        // one trusted apex counterpart: see allowedActionOrigins)
+        // Account for document.baseURI and form.action
+        var rawAction = form.getAttribute('action');
+        var baseForAction = document.baseURI || window.location.href;
+        var resolvedActionUrl;
+        try {
+            resolvedActionUrl = new URL(rawAction !== null ? rawAction : (form.action || ''), baseForAction);
+        } catch(e) {
+            return null;
+        }
+        if ((resolvedActionUrl.protocol !== 'https:' && resolvedActionUrl.protocol !== 'http:') || allowedActionOrigins.indexOf(resolvedActionUrl.origin) === -1) {
+            return null;
+        }
+        if (isImplicitFallback) {
+            if (resolvedActionUrl.origin !== location.origin || resolvedActionUrl.protocol !== 'https:') {
+                return null;
+            }
+        }
+        if (effectiveTarget === '_top' && !isAllowedTopTarget(resolvedActionUrl.origin)) {
+            return null;
+        }
+
+        // Refuse forms with unsafe submit button formAction/formTarget/formMethod overrides
+        var submitButtons = queryAllDeep('button, input[type=submit], input[type=image]');
+        var eligibleSubmitters = [];
+        for (var sb = 0; sb < submitButtons.length; sb++) {
+            var btn = submitButtons[sb];
+            if (btn.form !== form || (btn.type !== 'submit' && btn.type !== 'image')) continue;
+            if (btn.hasAttribute('formmethod')) {
+                var bMethod = (btn.getAttribute('formmethod') || '').trim().toLowerCase();
+                if (bMethod !== 'post') return null;
+            }
+            var btnActionOrigin = resolvedActionUrl.origin;
+            if (btn.hasAttribute('formaction')) {
+                var bAction = btn.getAttribute('formaction');
+                try {
+                    var resolvedBtnAction = new URL(bAction !== null ? bAction : '', baseForAction);
+                    if ((resolvedBtnAction.protocol !== 'https:' && resolvedBtnAction.protocol !== 'http:') || allowedActionOrigins.indexOf(resolvedBtnAction.origin) === -1) {
+                        return null;
+                    }
+                    if (isImplicitFallback && (resolvedBtnAction.origin !== location.origin || resolvedBtnAction.protocol !== 'https:')) {
+                        return null;
+                    }
+                    btnActionOrigin = resolvedBtnAction.origin;
+                } catch(e) {
+                    return null;
+                }
+            }
+            if (btn.hasAttribute('formtarget')) {
+                var bTarget = (btn.getAttribute('formtarget') || '').trim().toLowerCase();
+                if (bTarget === '_top') {
+                    if (!isAllowedTopTarget(btnActionOrigin)) return null;
+                } else if (bTarget !== '' && bTarget !== '_self') {
+                    return null;
+                }
+            }
+            if (!btn.disabled && isVisibleElement(btn)) {
+                eligibleSubmitters.push(btn);
+            }
+        }
+
+        // Must have exactly one visible eligible password field
+        var formPwInputs = form.querySelectorAll('input[type=password]');
+        var visibleFormPws = [];
+        for (var p = 0; p < formPwInputs.length; p++) {
+            if (formPwInputs[p].form === form && isCandidateInput(formPwInputs[p])) {
+                visibleFormPws.push(formPwInputs[p]);
+            }
+        }
+        if (visibleFormPws.length !== 1) return null;
+        var pwInput = visibleFormPws[0];
+
+        // Reject new-password explicitly
+        var pwAC = (pwInput.getAttribute('autocomplete') || '').toLowerCase().trim();
+        if (pwAC.split(/\\s+/).includes('new-password')) return null;
+
+        // Must have recognizable username candidate
+        var formInputs = form.querySelectorAll('input');
+        var strongCandidates = [];
+        var fallbackCandidates = [];
+        var strongNames = ['username', 'user', 'user_id', 'userid', 'login', 'login_id', 'loginid', 'member_id', 'memberid', 'mb_id', 'account', 'account_id', 'user_email', 'login_email', 'j_username', 'usr_id', 'id', 'email'];
+
+        for (var u = 0; u < formInputs.length; u++) {
+            var inp = formInputs[u];
+            if (inp === pwInput || inp.form !== form) continue;
+            var t = (inp.getAttribute('type') || inp.type || 'text').toLowerCase();
+            if (t === 'hidden' || t === 'password' || t === 'submit' || t === 'button' || t === 'reset' || t === 'checkbox' || t === 'radio' || t === 'file' || t === 'image' || t === 'search') {
+                continue;
+            }
+            if (inp.disabled || inp.readOnly) continue;
+            if (!isCandidateInput(inp)) continue;
+
+            var ac = (inp.getAttribute('autocomplete') || '').toLowerCase().trim();
+            var name = (inp.name || '').toLowerCase();
+            var id = (inp.id || '').toLowerCase();
+
+            var isStrong = false;
+            if (ac === 'username' || ac.split(/\\s+/).indexOf('username') !== -1) {
+                isStrong = true;
+            } else if (ac === 'email' || ac.split(/\\s+/).indexOf('email') !== -1) {
+                isStrong = true;
+            } else if (strongNames.indexOf(name) !== -1 || strongNames.indexOf(id) !== -1) {
+                isStrong = true;
+            }
+
+            if (isStrong) {
+                strongCandidates.push(inp);
+            } else if (t === 'text' || t === 'email' || t === 'tel') {
+                fallbackCandidates.push(inp);
+            }
+        }
+
+        var candidateUsername = null;
+        if (strongCandidates.length === 1) {
+            candidateUsername = strongCandidates[0];
+        } else if (strongCandidates.length === 0 && fallbackCandidates.length === 1) {
+            candidateUsername = fallbackCandidates[0];
+        } else {
+            return null;
+        }
+
+        return {
+            form: form,
+            pwInput: pwInput,
+            candidateUsername: candidateUsername,
+            isImplicitFallback: isImplicitFallback,
+            eligibleSubmitters: eligibleSubmitters
+        };
+    }
+    function selectTargetFormInfo(allowedActionOrigins, rejectNonLoginForms) {
+        var targetFormInfo = null;
+        var activeEl = document.activeElement;
+        if (activeEl && activeEl.form) {
+            var focusedInfo = checkEligibleForm(activeEl.form, allowedActionOrigins);
+            if (focusedInfo && (!rejectNonLoginForms || !isNonLoginAuthForm(focusedInfo.form))) {
+                targetFormInfo = focusedInfo;
+            }
+        }
+        if (!targetFormInfo) {
+            var docForms = queryAllDeep('form');
+            var eligibleForms = [];
+            for (var f = 0; f < docForms.length; f++) {
+                var info = checkEligibleForm(docForms[f], allowedActionOrigins);
+                if (info && (!rejectNonLoginForms || !isNonLoginAuthForm(info.form))) {
+                    eligibleForms.push(info);
+                }
+            }
+            if (eligibleForms.length > 1) {
+                function isExposed(input) {
+                    var rect = input.getBoundingClientRect();
+                    var x = rect.left + rect.width / 2;
+                    var y = rect.top + rect.height / 2;
+                    var root = input.getRootNode ? input.getRootNode() : document;
+                    var el = (root && root.elementFromPoint) ? root.elementFromPoint(x, y) : document.elementFromPoint(x, y);
+                    return el === input;
+                }
+                eligibleForms = eligibleForms.filter(function(info) {
+                    return isExposed(info.candidateUsername) && isExposed(info.pwInput);
+                });
+                if (eligibleForms.length !== 1) return { status: 4, info: null };
+            }
+            if (eligibleForms.length === 1) {
+                targetFormInfo = eligibleForms[0];
+            } else {
+                var allPwInputs = queryAllDeep('input[type=password]');
+                var anyVisiblePw = false;
+                for (var i = 0; i < allPwInputs.length; i++) {
+                    if (isCandidateInput(allPwInputs[i])) {
+                        anyVisiblePw = true;
+                        break;
+                    }
+                }
+                return { status: anyVisiblePw ? 4 : 1, info: null };
+            }
+        }
+        return { status: 2, info: targetFormInfo };
+    }
+    function attachSubmitGuard(targetForm, allowedActionOrigins, requireExactOrigin) {
+        if (targetForm.__hantoolSubmitGuardAttached) return;
+        targetForm.__hantoolSubmitGuardAttached = true;
+        targetForm.addEventListener('submit', function(ev) {
+            var submitter = ev.submitter || null;
+            var sOverride = function(attr, fb) {
+                return (submitter && submitter.hasAttribute(attr)) ? submitter.getAttribute(attr) : fb;
+            };
+            var curMethod = (sOverride('formmethod', targetForm.getAttribute('method')) || targetForm.method || 'get').trim().toLowerCase();
+            if (curMethod !== 'post') {
+                ev.preventDefault();
+                return;
+            }
+            var curTarget = (sOverride('formtarget', targetForm.getAttribute('target')) || '').trim().toLowerCase();
+            var allowTop = window === window.top && location.origin === 'https://nid.naver.com';
+            if (curTarget !== '' && curTarget !== '_self' && !(curTarget === '_top' && allowTop)) {
+                ev.preventDefault();
+                return;
+            }
+            var curAction = sOverride('formaction', targetForm.getAttribute('action'));
+            try {
+                var resUrl = new URL(curAction !== null ? curAction : (targetForm.action || ''), document.baseURI || window.location.href);
+                if (requireExactOrigin) {
+                    if (resUrl.origin !== location.origin || resUrl.protocol !== 'https:') {
+                        ev.preventDefault();
+                        return;
+                    }
+                } else {
+                    if ((resUrl.protocol !== 'https:' && resUrl.protocol !== 'http:') || allowedActionOrigins.indexOf(resUrl.origin) === -1) {
+                        ev.preventDefault();
+                        return;
+                    }
+                }
+            } catch (_) {
+                ev.preventDefault();
+                return;
+            }
+        }, false);
+    }
+    """
+
+    public static func inspectPageState(in webView: WKWebView) async -> PageState {
+        let script = sharedHelpersJS + """
+        if (window !== window.top) return { hasPasswordForm: false, hasChallengeOrMFA: false };
+        var allPws = queryAllDeep('input[type=password]');
+        var hasPw = false;
+        for (var i = 0; i < allPws.length; i++) {
+            if (isCandidateInput(allPws[i])) {
+                hasPw = true;
+                break;
+            }
+        }
+        return { hasPasswordForm: hasPw, hasChallengeOrMFA: hasChallengeOrMFA() };
+        """
+        return await withCheckedContinuation { continuation in
+            webView.callAsyncJavaScript(script, arguments: [:], in: nil, in: world) { result in
+                if case .success(let value) = result, let dict = value as? [String: Any] {
+                    let hasPw = (dict["hasPasswordForm"] as? Bool) == true
+                    let hasChallenge = (dict["hasChallengeOrMFA"] as? Bool) == true
+                    continuation.resume(returning: PageState(hasPasswordForm: hasPw, hasChallengeOrMFA: hasChallenge))
+                } else {
+                    continuation.resume(returning: PageState(hasPasswordForm: false, hasChallengeOrMFA: false))
+                }
+            }
+        }
+    }
+
+    public static func probeEligibleLoginForm(
+        in webView: WKWebView,
+        storageOrigin: String,
+        username: String
+    ) async -> FormProbeOutcome {
+        guard let currentURL = webView.url,
+              let canonical = SiteCredentialStore.canonicalOrigin(for: currentURL),
+              canonical == storageOrigin || canonical == SiteCredentialStore.trustedPageOrigin(forStorageOrigin: storageOrigin),
+              let asciiExpected = SiteCredentialStore.asciiOrigin(for: currentURL) else {
+            return .failed
+        }
+        let asciiTrusted = SiteCredentialStore.trustedStorageOrigin(forPageOrigin: canonical)
+            .flatMap { SiteCredentialStore.asciiOrigin(forCanonicalOrigin: $0) }
+        let allowed = [asciiExpected] + (asciiTrusted.map { [$0] } ?? [])
+
+        let script = sharedHelpersJS + """
+        try {
+            if (window !== window.top) return 0;
+            if (location.origin !== expectedOrigin) return 0;
+            if (hasChallengeOrMFA()) return 6;
+            var sel = selectTargetFormInfo(allowedActionOrigins, true);
+            if (!sel.info) return sel.status;
+            var info = sel.info;
+            var currentVal = (info.candidateUsername.value || '').trim();
+            if (currentVal !== '' && currentVal !== userVal) return 4;
+            var currentPwVal = info.pwInput.value || '';
+            if (currentPwVal !== '') return 4;
+            if (info.eligibleSubmitters.length > 1) return 7;
+            return 2;
+        } catch (e) {
+            return -1;
+        }
+        """
+        return await withCheckedContinuation { continuation in
+            webView.callAsyncJavaScript(
+                script,
+                arguments: [
+                    "expectedOrigin": asciiExpected,
+                    "allowedActionOrigins": allowed,
+                    "userVal": username
+                ],
+                in: nil,
+                in: world
+            ) { result in
+                switch result {
+                case .success(let value):
+                    switch value as? Int {
+                    case 2: continuation.resume(returning: .ready)
+                    case 1: continuation.resume(returning: .noForm)
+                    case 6: continuation.resume(returning: .challengeOrMFA)
+                    case 4, 7: continuation.resume(returning: .ambiguous)
+                    default: continuation.resume(returning: .failed)
+                    }
+                case .failure:
+                    continuation.resume(returning: .failed)
+                }
+            }
+        }
+    }
+
     public static func fill(
         in webView: WKWebView,
         origin: String,
@@ -305,8 +857,62 @@ public final class SiteAutofill {
         isCurrent: @escaping () -> Bool,
         onNotice: @escaping (String) -> Void
     ) {
+        performFill(
+            in: webView,
+            origin: origin,
+            username: username,
+            autoSubmit: false,
+            waitForFocus: true,
+            isCurrent: isCurrent
+        ) { outcome in
+            switch outcome {
+            case .filled, .submitted:
+                onNotice("저장된 아이디와 비밀번호를 입력했습니다.")
+            case .noForm:
+                onNotice("페이지에서 비밀번호 입력 칸을 찾지 못했습니다.")
+            case .notRetained:
+                onNotice("페이지가 입력한 값을 유지하지 않아 채우지 못했습니다.")
+            case .staleOrBlocked(let message):
+                onNotice(message)
+            case .keychainMissing:
+                onNotice("저장된 로그인 정보를 키체인에서 읽지 못했습니다.")
+            case .challengeOrMFA, .ambiguous, .validationFailed:
+                onNotice("안전을 위해 입력을 건너뛰었습니다.")
+            case .failed:
+                onNotice("페이지에 자동 입력하지 못했습니다.")
+            }
+        }
+    }
+
+    public static func autoLogin(
+        in webView: WKWebView,
+        origin: String,
+        username: String,
+        isCurrent: @escaping () -> Bool,
+        completion: @escaping (AutoLoginOutcome) -> Void
+    ) {
+        performFill(
+            in: webView,
+            origin: origin,
+            username: username,
+            autoSubmit: true,
+            waitForFocus: false,
+            isCurrent: isCurrent,
+            completion: completion
+        )
+    }
+
+    private static func performFill(
+        in webView: WKWebView,
+        origin: String,
+        username: String,
+        autoSubmit: Bool,
+        waitForFocus: Bool,
+        isCurrent: @escaping () -> Bool,
+        completion: @escaping (AutoLoginOutcome) -> Void
+    ) {
         guard isCurrent() else {
-            onNotice("페이지 또는 탭 상태가 바뀌어 입력을 취소했습니다.")
+            completion(.staleOrBlocked("페이지 또는 탭 상태가 바뀌어 입력을 취소했습니다."))
             return
         }
 
@@ -314,24 +920,24 @@ public final class SiteAutofill {
         guard let currentURL = webView.url,
               let canonical = SiteCredentialStore.canonicalOrigin(for: currentURL),
               canonical == origin || canonical == SiteCredentialStore.trustedPageOrigin(forStorageOrigin: origin) else {
-            onNotice("현재 페이지 주소와 저장된 사이트 주소가 달라 채우지 못했습니다.")
+            completion(.staleOrBlocked("현재 페이지 주소와 저장된 사이트 주소가 달라 채우지 못했습니다."))
             return
         }
 
         // Revalidate isCurrent before Keychain access
         guard isCurrent() else {
-            onNotice("페이지 또는 탭 상태가 바뀌어 입력을 취소했습니다.")
+            completion(.staleOrBlocked("페이지 또는 탭 상태가 바뀌어 입력을 취소했습니다."))
             return
         }
 
         guard let rec = SiteCredentialStore.read(origin: origin, username: username) else {
-            onNotice("저장된 로그인 정보를 키체인에서 읽지 못했습니다.")
+            completion(.keychainMissing)
             return
         }
 
         // Revalidate isCurrent after Keychain access
         guard isCurrent() else {
-            onNotice("키체인 확인 중 페이지 또는 탭이 바뀌어 입력을 취소했습니다.")
+            completion(.staleOrBlocked("키체인 확인 중 페이지 또는 탭이 바뀌어 입력을 취소했습니다."))
             return
         }
 
@@ -339,13 +945,13 @@ public final class SiteAutofill {
         guard let recheckedURL = webView.url,
               let recheckedOrigin = SiteCredentialStore.canonicalOrigin(for: recheckedURL),
               recheckedOrigin == canonical else {
-            onNotice("키체인 확인 중 페이지가 바뀌어 입력을 취소했습니다.")
+            completion(.staleOrBlocked("키체인 확인 중 페이지가 바뀌어 입력을 취소했습니다."))
             return
         }
 
         // The page reports origins in ASCII (location.origin, URL.origin); storage keys stay in canonicalOrigin form.
         guard let asciiExpected = SiteCredentialStore.asciiOrigin(for: currentURL) else {
-            onNotice("현재 페이지 주소를 확인하지 못해 채우지 못했습니다.")
+            completion(.staleOrBlocked("현재 페이지 주소를 확인하지 못해 채우지 못했습니다."))
             return
         }
         let asciiTrusted = SiteCredentialStore.trustedStorageOrigin(forPageOrigin: canonical)
@@ -353,19 +959,14 @@ public final class SiteAutofill {
 
         var secretPassword: String? = rec.password
         let fillUsername = rec.username
+        defer { secretPassword = nil }
 
         // Pages like Flutter web drop their text-editing connection while the window is unfocused (e.g. while a sheet
         // is attached) and rebuild the inputs from their own state on refocus, discarding values written meanwhile.
         // So wait (bounded) for the document to regain focus before filling, and report success only if the values
         // are still in the same inputs one frame later.
-        let script = """
-        function nextFrame() {
-            return new Promise(function(resolve) {
-                setTimeout(resolve, 200);
-                requestAnimationFrame(function() { setTimeout(resolve, 0); });
-            });
-        }
-        if (!document.hasFocus()) {
+        let script = sharedHelpersJS + """
+        if (waitForFocus && !document.hasFocus()) {
             await new Promise(function(resolve) {
                 var done = false;
                 function finish() {
@@ -380,16 +981,10 @@ public final class SiteAutofill {
             await nextFrame();
             await nextFrame();
         }
-        function setNativeValue(el, v) {
-            var desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
-            if (desc && desc.set) {
-                desc.set.call(el, v);
-            } else {
-                el.value = v;
-            }
-        }
 
         var filledInputs = null;
+        var selectedSubmitter = null;
+        var selectedForm = null;
         var code = await (async function() {
             try {
                 if (window !== window.top) return 0;
@@ -397,253 +992,16 @@ public final class SiteAutofill {
                 var startDoc = document;
                 var startHref = window.location.href;
 
-                function isCandidateInput(el) {
-                    if (!el || el.disabled || el.readOnly) return false;
-                    var st = getComputedStyle(el);
-                    if (st.visibility === 'hidden' || st.display === 'none') return false;
-                    var r = el.getBoundingClientRect();
-                    if (r.width < 2 || r.height < 2) return false;
-                    return true;
+                if (autoSubmit && hasChallengeOrMFA()) {
+                    return 6;
                 }
 
-                function checkEligibleForm(form) {
-                    if (!form || !(form instanceof HTMLFormElement)) return null;
+                var sel = selectTargetFormInfo(allowedActionOrigins, autoSubmit);
+                if (!sel.info) return sel.status;
+                var targetFormInfo = sel.info;
 
-                    var rawMethodAttr = form.getAttribute('method');
-                    var rawActionAttr = form.getAttribute('action');
-
-                    // Generalized fallback for single eligible HTTPS same-origin same-document login form that omitted method and action
-                    var isHttps = (location.protocol === 'https:');
-                    var isImplicitFallback = false;
-                    if (isHttps && rawMethodAttr === null && (rawActionAttr === null || rawActionAttr.trim() === '')) {
-                        isImplicitFallback = true;
-                    }
-
-                    // Validate form method: must be POST (effective method defaults to GET if empty, reject non-POST unless approved fallback)
-                    var formMethod = (rawMethodAttr || form.method || 'get').trim().toLowerCase();
-                    if (formMethod !== 'post' && !isImplicitFallback) return null;
-
-                    function isAllowedTopTarget(actionOrigin) {
-                        return window === window.top &&
-                            location.origin === 'https://nid.naver.com' &&
-                            actionOrigin === location.origin;
-                    }
-
-                    // Validate form target: must not target non-self (e.g. _blank, _parent, external frame),
-                    // except _top on the top-level https://nid.naver.com document submitting to the same origin.
-                    // Also check document <base target="..."> if form does not specify target
-                    var formTargetAttr = form.getAttribute('target');
-                    var effectiveTarget = '';
-                    if (formTargetAttr !== null && formTargetAttr.trim() !== '') {
-                        effectiveTarget = formTargetAttr.trim().toLowerCase();
-                    } else {
-                        var baseEl = document.querySelector('base[target]');
-                        if (baseEl) {
-                            var baseTarget = baseEl.getAttribute('target');
-                            if (baseTarget !== null && baseTarget.trim() !== '') {
-                                effectiveTarget = baseTarget.trim().toLowerCase();
-                            }
-                        }
-                    }
-                    if (effectiveTarget !== '' && effectiveTarget !== '_self' && effectiveTarget !== '_top') return null;
-
-                    // Validate form action: must resolve to valid HTTP or HTTPS on an allowed origin (the page's own, or its
-                    // one trusted apex counterpart: see allowedActionOrigins)
-                    // Account for document.baseURI and form.action
-                    var rawAction = form.getAttribute('action');
-                    var baseForAction = document.baseURI || window.location.href;
-                    var resolvedActionUrl;
-                    try {
-                        resolvedActionUrl = new URL(rawAction !== null ? rawAction : (form.action || ''), baseForAction);
-                    } catch(e) {
-                        return null;
-                    }
-                    if ((resolvedActionUrl.protocol !== 'https:' && resolvedActionUrl.protocol !== 'http:') || allowedActionOrigins.indexOf(resolvedActionUrl.origin) === -1) {
-                        return null;
-                    }
-                    if (isImplicitFallback) {
-                        if (resolvedActionUrl.origin !== location.origin || resolvedActionUrl.protocol !== 'https:') {
-                            return null;
-                        }
-                    }
-                    if (effectiveTarget === '_top' && !isAllowedTopTarget(resolvedActionUrl.origin)) {
-                        return null;
-                    }
-
-                    // Refuse forms with unsafe submit button formAction/formTarget/formMethod overrides
-                    var submitButtons = document.querySelectorAll('button, input[type=submit], input[type=image]');
-                    for (var sb = 0; sb < submitButtons.length; sb++) {
-                        var btn = submitButtons[sb];
-                        if (btn.form !== form || (btn.type !== 'submit' && btn.type !== 'image')) continue;
-                        if (btn.hasAttribute('formmethod')) {
-                            var bMethod = (btn.getAttribute('formmethod') || '').trim().toLowerCase();
-                            if (bMethod !== 'post') return null;
-                        }
-                        var btnActionOrigin = resolvedActionUrl.origin;
-                        if (btn.hasAttribute('formaction')) {
-                            var bAction = btn.getAttribute('formaction');
-                            try {
-                                var resolvedBtnAction = new URL(bAction !== null ? bAction : '', baseForAction);
-                                if ((resolvedBtnAction.protocol !== 'https:' && resolvedBtnAction.protocol !== 'http:') || allowedActionOrigins.indexOf(resolvedBtnAction.origin) === -1) {
-                                    return null;
-                                }
-                                if (isImplicitFallback && (resolvedBtnAction.origin !== location.origin || resolvedBtnAction.protocol !== 'https:')) {
-                                    return null;
-                                }
-                                btnActionOrigin = resolvedBtnAction.origin;
-                            } catch(e) {
-                                return null;
-                            }
-                        }
-                        if (btn.hasAttribute('formtarget')) {
-                            var bTarget = (btn.getAttribute('formtarget') || '').trim().toLowerCase();
-                            if (bTarget === '_top') {
-                                if (!isAllowedTopTarget(btnActionOrigin)) return null;
-                            } else if (bTarget !== '' && bTarget !== '_self') {
-                                return null;
-                            }
-                        }
-                    }
-
-                    // Must have exactly one visible eligible password field
-                    var formPwInputs = form.querySelectorAll('input[type=password]');
-                    var visibleFormPws = [];
-                    for (var p = 0; p < formPwInputs.length; p++) {
-                        if (formPwInputs[p].form === form && isCandidateInput(formPwInputs[p])) {
-                            visibleFormPws.push(formPwInputs[p]);
-                        }
-                    }
-                    if (visibleFormPws.length !== 1) return null;
-                    var pwInput = visibleFormPws[0];
-
-                    // Reject new-password explicitly
-                    var pwAC = (pwInput.getAttribute('autocomplete') || '').toLowerCase().trim();
-                    if (pwAC.split(/\\s+/).includes('new-password')) return null;
-
-                    // Must have recognizable username candidate
-                    var formInputs = form.querySelectorAll('input');
-                    var strongCandidates = [];
-                    var fallbackCandidates = [];
-                    var strongNames = ['username', 'user', 'login', 'userid', 'login_id', 'loginid', 'member_id', 'memberid', 'mb_id', 'id', 'email'];
-
-                    for (var u = 0; u < formInputs.length; u++) {
-                        var inp = formInputs[u];
-                        if (inp === pwInput || inp.form !== form) continue;
-                        var t = (inp.getAttribute('type') || inp.type || 'text').toLowerCase();
-                        if (t === 'hidden' || t === 'password' || t === 'submit' || t === 'button' || t === 'reset' || t === 'checkbox' || t === 'radio' || t === 'file' || t === 'image' || t === 'search') {
-                            continue;
-                        }
-                        if (inp.disabled || inp.readOnly) continue;
-                        if (!isCandidateInput(inp)) continue;
-
-                        var ac = (inp.getAttribute('autocomplete') || '').toLowerCase().trim();
-                        var name = (inp.name || '').toLowerCase();
-                        var id = (inp.id || '').toLowerCase();
-
-                        var isStrong = false;
-                        if (ac === 'username' || ac.split(/\\s+/).indexOf('username') !== -1) {
-                            isStrong = true;
-                        } else if (ac === 'email' || ac.split(/\\s+/).indexOf('email') !== -1) {
-                            isStrong = true;
-                        } else if (strongNames.indexOf(name) !== -1 || strongNames.indexOf(id) !== -1) {
-                            isStrong = true;
-                        }
-
-                        if (isStrong) {
-                            strongCandidates.push(inp);
-                        } else if (t === 'text' || t === 'email' || t === 'tel') {
-                            fallbackCandidates.push(inp);
-                        }
-                    }
-
-                    var candidateUsername = null;
-                    if (strongCandidates.length === 1) {
-                        candidateUsername = strongCandidates[0];
-                    } else if (strongCandidates.length === 0 && fallbackCandidates.length === 1) {
-                        candidateUsername = fallbackCandidates[0];
-                    } else {
-                        return null;
-                    }
-
-                    return {
-                        form: form,
-                        pwInput: pwInput,
-                        candidateUsername: candidateUsername,
-                        isImplicitFallback: isImplicitFallback
-                    };
-                }
-
-                // Helper to collect elements across document and open shadow roots
-                function queryAllDeep(selector) {
-                    var results = [];
-                    function search(root) {
-                        if (!root) return;
-                        var found = root.querySelectorAll(selector);
-                        for (var i = 0; i < found.length; i++) {
-                            if (results.indexOf(found[i]) === -1) {
-                                results.push(found[i]);
-                            }
-                        }
-                        var allEls = root.querySelectorAll('*');
-                        for (var j = 0; j < allEls.length; j++) {
-                            var el = allEls[j];
-                            if (el.shadowRoot) {
-                                search(el.shadowRoot);
-                            }
-                        }
-                    }
-                    search(document);
-                    return results;
-                }
-
-                // Check focused element's form first
-                var targetFormInfo = null;
-                var activeEl = document.activeElement;
-                if (activeEl && activeEl.form) {
-                    var focusedInfo = checkEligibleForm(activeEl.form);
-                    if (focusedInfo) {
-                        targetFormInfo = focusedInfo;
-                    }
-                }
-
-                // If no focused eligible form, find unique eligible form across all forms in document and open shadow roots
-                if (!targetFormInfo) {
-                    var docForms = queryAllDeep('form');
-                    var eligibleForms = [];
-                    for (var f = 0; f < docForms.length; f++) {
-                        var info = checkEligibleForm(docForms[f]);
-                        if (info) {
-                            eligibleForms.push(info);
-                        }
-                    }
-
-                    if (eligibleForms.length > 1) {
-                        function isExposed(input) {
-                            var rect = input.getBoundingClientRect();
-                            var x = rect.left + rect.width / 2;
-                            var y = rect.top + rect.height / 2;
-                            return document.elementFromPoint(x, y) === input;
-                        }
-                        eligibleForms = eligibleForms.filter(function(info) {
-                            return isExposed(info.candidateUsername) && isExposed(info.pwInput);
-                        });
-                        if (eligibleForms.length !== 1) return 4;
-                    }
-
-                    if (eligibleForms.length === 1) {
-                        targetFormInfo = eligibleForms[0];
-                    } else {
-                        // Check if there are visible passwords anywhere (including open shadow roots) to return appropriate code
-                        var allPwInputs = queryAllDeep('input[type=password]');
-                        var anyVisiblePw = false;
-                        for (var i = 0; i < allPwInputs.length; i++) {
-                            if (isCandidateInput(allPwInputs[i])) {
-                                anyVisiblePw = true;
-                                break;
-                            }
-                        }
-                        return anyVisiblePw ? 4 : 1;
-                    }
+                if (autoSubmit && targetFormInfo.eligibleSubmitters.length > 1) {
+                    return 7;
                 }
 
                 var pwInput = targetFormInfo.pwInput;
@@ -654,45 +1012,20 @@ public final class SiteAutofill {
                 if (currentVal !== '' && currentVal !== userVal) {
                     return 4;
                 }
+                if (autoSubmit && (pwInput.value || '') !== '') {
+                    return 4;
+                }
 
                 // If fallback active for implicit method/action login form, turn native fallback into same-origin POST and verify method immediately before assigning credentials
+                var targetForm = targetFormInfo.form;
                 if (targetFormInfo.isImplicitFallback) {
-                    var targetForm = targetFormInfo.form;
                     targetForm.setAttribute('method', 'post');
                     targetForm.method = 'post';
                     var effectiveMethod = (targetForm.getAttribute('method') || targetForm.method || '').trim().toLowerCase();
                     if (effectiveMethod !== 'post') return 4;
-                    // Native default-submit guard: reject unsafe effective method, action, and target including actual submitter overrides at event time while not stopping site handlers
-                    if (!targetForm.__hantoolSubmitGuardAttached) {
-                        targetForm.__hantoolSubmitGuardAttached = true;
-                        targetForm.addEventListener('submit', function(ev) {
-                            var submitter = ev.submitter || null;
-                            var sOverride = function(attr, fb) {
-                                return (submitter && submitter.hasAttribute(attr)) ? submitter.getAttribute(attr) : fb;
-                            };
-                            var curMethod = (sOverride('formmethod', targetForm.getAttribute('method')) || targetForm.method || 'get').trim().toLowerCase();
-                            if (curMethod !== 'post') {
-                                ev.preventDefault();
-                                return;
-                            }
-                            var curTarget = (sOverride('formtarget', targetForm.getAttribute('target')) || '').trim().toLowerCase();
-                            if (curTarget !== '' && curTarget !== '_self') {
-                                ev.preventDefault();
-                                return;
-                            }
-                            var curAction = sOverride('formaction', targetForm.getAttribute('action'));
-                            try {
-                                var resUrl = new URL(curAction !== null ? curAction : (targetForm.action || ''), document.baseURI || window.location.href);
-                                if (resUrl.origin !== location.origin || resUrl.protocol !== 'https:') {
-                                    ev.preventDefault();
-                                    return;
-                                }
-                            } catch (_) {
-                                ev.preventDefault();
-                                return;
-                            }
-                        }, false);
-                    }
+                    attachSubmitGuard(targetForm, allowedActionOrigins, true);
+                } else if (autoSubmit) {
+                    attachSubmitGuard(targetForm, allowedActionOrigins, false);
                 }
 
                 // Sequential fill for controlled forms: set username, dispatch input/change, await a frame
@@ -707,19 +1040,25 @@ public final class SiteAutofill {
                 if (document !== startDoc || window.location.href !== startHref || location.origin !== expectedOrigin) {
                     return 4;
                 }
-                var targetForm = targetFormInfo.form;
                 if (!candidateUsername.isConnected || !pwInput.isConnected ||
                     candidateUsername.form !== targetForm || pwInput.form !== targetForm) {
                     return 4;
                 }
 
+                if (autoSubmit && hasChallengeOrMFA()) {
+                    return 6;
+                }
+
                 // Rerun checkEligibleForm(targetForm); require its pwInput and candidateUsername to be identical
                 // and that the effective method is still POST (for new implicit original forms require their preassigned POST didn't disappear)
-                var recheckedFormInfo = checkEligibleForm(targetForm);
+                var recheckedFormInfo = checkEligibleForm(targetForm, allowedActionOrigins);
                 if (!recheckedFormInfo ||
                     recheckedFormInfo.pwInput !== pwInput ||
                     recheckedFormInfo.candidateUsername !== candidateUsername) {
                     return 4;
+                }
+                if (autoSubmit && recheckedFormInfo.eligibleSubmitters.length > 1) {
+                    return 7;
                 }
                 var effectiveMethodAfterYield = (targetForm.getAttribute('method') || targetForm.method || '').trim().toLowerCase();
                 if (effectiveMethodAfterYield !== 'post') {
@@ -744,6 +1083,8 @@ public final class SiteAutofill {
                 }
 
                 filledInputs = [candidateUsername, pwInput];
+                selectedForm = targetForm;
+                selectedSubmitter = recheckedFormInfo.eligibleSubmitters.length === 1 ? recheckedFormInfo.eligibleSubmitters[0] : null;
                 return 2;
             } catch(e) {
                 return -1;
@@ -755,6 +1096,34 @@ public final class SiteAutofill {
                 filledInputs[0].value !== userVal || filledInputs[1].value !== passVal) {
                 return 5;
             }
+            if (autoSubmit) {
+                if (location.origin !== expectedOrigin || hasChallengeOrMFA()) {
+                    return 6;
+                }
+                var finalInfo = checkEligibleForm(selectedForm, allowedActionOrigins);
+                if (!finalInfo || finalInfo.pwInput !== filledInputs[1] || finalInfo.candidateUsername !== filledInputs[0]) {
+                    return 4;
+                }
+                if (finalInfo.eligibleSubmitters.length > 1) {
+                    return 7;
+                }
+                if (!selectedForm.checkValidity()) {
+                    return 9;
+                }
+                try {
+                    var submitter = (selectedSubmitter && selectedSubmitter.isConnected && selectedSubmitter.form === selectedForm && !selectedSubmitter.disabled)
+                        ? selectedSubmitter
+                        : (finalInfo.eligibleSubmitters.length === 1 ? finalInfo.eligibleSubmitters[0] : null);
+                    if (submitter) {
+                        selectedForm.requestSubmit(submitter);
+                    } else {
+                        selectedForm.requestSubmit();
+                    }
+                    return 8;
+                } catch (e) {
+                    return 9;
+                }
+            }
         }
         return code;
         """
@@ -765,36 +1134,47 @@ public final class SiteAutofill {
                 "expectedOrigin": asciiExpected,
                 "allowedActionOrigins": [asciiExpected] + (asciiTrusted.map { [$0] } ?? []),
                 "userVal": fillUsername,
-                "passVal": secretPassword ?? ""
+                "passVal": secretPassword ?? "",
+                "autoSubmit": autoSubmit,
+                "waitForFocus": waitForFocus
             ],
             in: nil,
             in: world
         ) { result in
             MainActor.assumeIsolated {
-                secretPassword = nil
                 // Revalidate isCurrent after probe
                 guard isCurrent() else {
-                    onNotice("입력 실행 중 탭 또는 페이지가 바뀌었습니다.")
+                    completion(.staleOrBlocked("입력 실행 중 탭 또는 페이지가 바뀌었습니다."))
                     return
                 }
 
                 switch result {
                 case .success(let code):
                     if let c = code as? Int {
-                        if c == 2 {
-                            onNotice("저장된 아이디와 비밀번호를 입력했습니다.")
+                        if c == 8 {
+                            completion(.submitted)
+                        } else if c == 2 {
+                            completion(.filled)
                         } else if c == 1 {
-                            onNotice("페이지에서 비밀번호 입력 칸을 찾지 못했습니다.")
+                            completion(.noForm)
                         } else if c == 3 {
-                            onNotice("전송 주소(Action)가 사이트 주소와 달라 안전을 위해 입력을 취소했습니다.")
+                            completion(.staleOrBlocked("전송 주소(Action)가 사이트 주소와 달라 안전을 위해 입력을 취소했습니다."))
                         } else if c == 5 {
-                            onNotice("페이지가 입력한 값을 유지하지 않아 채우지 못했습니다.")
+                            completion(.notRetained)
+                        } else if c == 6 {
+                            completion(.challengeOrMFA)
+                        } else if c == 7 || c == 4 {
+                            completion(.ambiguous)
+                        } else if c == 9 {
+                            completion(.validationFailed)
                         } else {
-                            onNotice("안전을 위해 입력을 건너뛰었습니다.")
+                            completion(.failed)
                         }
+                    } else {
+                        completion(.failed)
                     }
                 case .failure:
-                    onNotice("페이지에 자동 입력하지 못했습니다.")
+                    completion(.failed)
                 }
             }
         }
@@ -828,9 +1208,27 @@ struct SiteCredentialManagementSheet: View {
     @State private var revealedAccountKey: String? = nil
     @State private var revealedPasswordText: String? = nil
     @State private var autoHideWorkItem: DispatchWorkItem? = nil
+    @State private var autoLoginRevision: Int = 0
 
     init(model: LoginBrowserModel) {
         self.model = model
+    }
+
+    private func autoLoginBinding(origin: String, username: String) -> Binding<Bool> {
+        Binding(
+            get: {
+                _ = autoLoginRevision
+                return SiteCredentialStore.isAutoLoginEnabled(origin: origin, username: username)
+            },
+            set: { enabled in
+                if let app = model.appModel {
+                    app.setAutoLoginEnabled(enabled, origin: origin, username: username)
+                } else {
+                    SiteCredentialStore.setAutoLoginEnabled(enabled, origin: origin, username: username)
+                }
+                autoLoginRevision &+= 1
+            }
+        )
     }
 
     private func refreshData() {
@@ -864,6 +1262,7 @@ struct SiteCredentialManagementSheet: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("• HTTP·HTTPS 사이트 주소(포트 포함)별로 계정을 macOS 키체인에 안전하게 저장합니다.")
                 Text("• 지원되는 양식에서 사용자가 로그인/제출한 후 저장을 제안할 수 있으며, 사용자 동의 없이 임의로 저장하지 않습니다.")
+                Text("• 자동 로그인은 기본적으로 꺼져 있으며, 켠 계정만 일반 브라우저 탭에서 2차 인증·보안문자가 없는 로그인 화면일 때 자동으로 채우고 제출합니다.")
                 Text("• 현재 Mac 관리자는 선택한 계정의 비밀번호를 바로 확인하고 복사할 수 있으며, 10초 후 또는 화면 전환 시 자동 숨김 처리됩니다. 복사된 비밀번호는 60초 후 클립보드에서 자동으로 지워집니다.")
             }
             .font(.caption)
@@ -953,6 +1352,11 @@ struct SiteCredentialManagementSheet: View {
                     }
 
                     if !currentAccounts.isEmpty {
+                        if !selectedUsername.isEmpty && currentAccounts.contains(selectedUsername) {
+                            Toggle("자동 로그인 (페이지 열릴 때 자동 제출)", isOn: autoLoginBinding(origin: currentOrigin, username: selectedUsername))
+                                .font(.caption)
+                                .toggleStyle(.checkbox)
+                        }
                         HStack {
                             Button("현재 페이지에 지금 채우기") {
                                 performAutofill(origin: currentOrigin, username: selectedUsername.isEmpty ? usernameInput : selectedUsername)
@@ -967,6 +1371,13 @@ struct SiteCredentialManagementSheet: View {
                                 targetUserToDelete = userDel
                                 showDeleteAlert = true
                             }
+                        }
+                    } else if let firstOffered = SiteCredentialStore.offeredAccounts(forPageOrigin: currentOrigin).first {
+                        HStack {
+                            Button("현재 페이지에 지금 채우기 (\(firstOffered.username))") {
+                                performAutofill(origin: firstOffered.storageOrigin, username: firstOffered.username)
+                            }
+                            .buttonStyle(.borderedProminent)
                         }
                     }
                 }
@@ -1013,6 +1424,11 @@ struct SiteCredentialManagementSheet: View {
                                                 .font(.caption2)
                                                 .foregroundStyle(.secondary)
                                             Spacer()
+
+                                            Toggle("자동 로그인", isOn: autoLoginBinding(origin: origin, username: acct))
+                                                .font(.caption2)
+                                                .toggleStyle(.checkbox)
+                                                .accessibilityLabel("\(origin)의 \(acct) 자동 로그인")
 
                                             Button {
                                                 if isRevealed {
@@ -1201,6 +1617,8 @@ struct SiteCredentialManagementSheet: View {
 
         if cleanOld == cleanNew {
             if SiteCredentialStore.save(origin: origin, username: cleanNew, password: passToSave, replacing: true) {
+                model.appModel?.clearAutoLoginFailure(storageOrigin: origin, username: cleanNew)
+                model.appModel?.autoLoginSettingsRevision &+= 1
                 if origin == currentOrigin && selectedUsername == cleanOld {
                     selectedUsername = cleanNew
                 }
@@ -1216,6 +1634,9 @@ struct SiteCredentialManagementSheet: View {
                 return
             }
             if SiteCredentialStore.replace(origin: origin, oldUsername: cleanOld, username: cleanNew, password: passToSave) {
+                model.appModel?.clearAutoLoginFailure(storageOrigin: origin, username: cleanOld)
+                model.appModel?.clearAutoLoginFailure(storageOrigin: origin, username: cleanNew)
+                model.appModel?.autoLoginSettingsRevision &+= 1
                 if origin == currentOrigin && selectedUsername == cleanOld {
                     selectedUsername = cleanNew
                     usernameInput = cleanNew
@@ -1252,6 +1673,9 @@ struct SiteCredentialManagementSheet: View {
         }
 
         if SiteCredentialStore.replace(origin: currentOrigin, oldUsername: cleanOld, username: cleanNew, password: passToSave) {
+            model.appModel?.clearAutoLoginFailure(storageOrigin: currentOrigin, username: cleanOld)
+            model.appModel?.clearAutoLoginFailure(storageOrigin: currentOrigin, username: cleanNew)
+            model.appModel?.autoLoginSettingsRevision &+= 1
             selectedUsername = cleanNew
             usernameInput = cleanNew
             passwordInput = ""
@@ -1278,6 +1702,8 @@ struct SiteCredentialManagementSheet: View {
         }
 
         if SiteCredentialStore.save(origin: currentOrigin, username: cleanUser, password: passToSave, replacing: replacing) {
+            model.appModel?.clearAutoLoginFailure(storageOrigin: currentOrigin, username: cleanUser)
+            model.appModel?.autoLoginSettingsRevision &+= 1
             selectedUsername = cleanUser
             passwordInput = ""
             noticeMessage = "키체인에 안전하게 저장했습니다."
@@ -1291,6 +1717,8 @@ struct SiteCredentialManagementSheet: View {
         clearRevealedPassword()
         let status = SiteCredentialStore.delete(origin: origin, username: username)
         if status == errSecSuccess {
+            model.appModel?.clearAutoLoginFailure(storageOrigin: origin, username: username)
+            model.appModel?.autoLoginSettingsRevision &+= 1
             if origin == currentOrigin && username == selectedUsername {
                 usernameInput = ""
                 passwordInput = ""

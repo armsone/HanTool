@@ -268,6 +268,29 @@ final class SiteCredentialCapture: NSObject, WKScriptMessageHandler {
             }
             document.addEventListener('focusin', offerFill, true);
             document.addEventListener('click', offerFill, true);
+
+            document.addEventListener('click', function(e) {
+                if (!e.isTrusted) return;
+                if (!navigator.userActivation || !navigator.userActivation.isActive) return;
+                var target = e.target && e.target.closest ? e.target.closest('a, button, input[type="button"], input[type="submit"]') : null;
+                if (!target) return;
+                if (window.location.protocol !== 'https:' && window.location.protocol !== 'http:') return;
+                var labels = [target.innerText || target.value || '', target.getAttribute('aria-label') || '', target.getAttribute('title') || ''];
+                var attr = ((target.getAttribute('href') || '') + ' ' + (target.id || '') + ' ' + (target.name || '')).toLowerCase();
+                var isLogoutText = labels.some(function(s) {
+                    var t = s.trim().toLowerCase();
+                    return t === '로그아웃' || t === 'logout' || t === 'log out' || t === 'sign out' || t === 'signout' || t === 'logoff';
+                });
+                var isLogoutAttr = /(?:^|[\\/_\\-?&=])(logout|log[-_]?out|sign[-_]?out|logoff)(?:$|[\\/_\\-?&=])/.test(attr);
+                if (!isLogoutText && !isLogoutAttr) return;
+                try {
+                    window.webkit.messageHandlers.siteCredentialCapture.postMessage({
+                        type: 'logout',
+                        href: window.location.href,
+                        actionOrigin: location.origin
+                    });
+                } catch (_) {}
+            }, true);
         })();
         """
 
@@ -333,6 +356,8 @@ final class SiteCredentialCapture: NSObject, WKScriptMessageHandler {
             handleSubmittedCredential(origin: currentOrigin, username: username, password: password, webView: webView)
         } else if type == "focus" {
             handleFocusAutofill(origin: currentOrigin, generation: model.generation, webView: webView)
+        } else if type == "logout" {
+            model.handleExplicitLogoutDetected(origin: currentOrigin)
         }
     }
 
@@ -342,6 +367,8 @@ final class SiteCredentialCapture: NSObject, WKScriptMessageHandler {
               window.attachedSheet == nil,
               let model = model,
               model.webView === webView else { return }
+
+        model.handleManualCredentialSubmitted(origin: origin)
 
         let accounts = SiteCredentialStore.accounts(forOrigin: origin)
         let isUpdate = accounts.contains(username)
@@ -355,13 +382,9 @@ final class SiteCredentialCapture: NSObject, WKScriptMessageHandler {
             return
         }
 
-        if isUpdate {
-            guard let existingRecord = SiteCredentialStore.read(origin: origin, username: username) else {
-                return
-            }
-            if existingRecord.password == password {
-                return
-            }
+        if isUpdate, let existingRecord = SiteCredentialStore.read(origin: origin, username: username),
+           existingRecord.password == password {
+            return
         }
 
         let alert = NSAlert()
@@ -415,6 +438,8 @@ final class SiteCredentialCapture: NSObject, WKScriptMessageHandler {
             }
 
             if success {
+                self?.model?.appModel?.clearAllAutoLoginBlocks(forOrigin: origin)
+                self?.model?.appModel?.autoLoginSettingsRevision &+= 1
                 self?.model?.notice = isUpdate ? "비밀번호를 업데이트했습니다." : "비밀번호를 저장했습니다."
             } else {
                 self?.model?.notice = "비밀번호 저장에 실패했습니다."

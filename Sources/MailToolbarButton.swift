@@ -6,8 +6,10 @@ import ApplicationServices
 @MainActor
 final class MailToolbarButton: NSObject, NSWindowDelegate {
     static let shared = MailToolbarButton()
+    private static let mailBundleID = "com.apple.mail"
     private let preference = "attachedMailTranslationButton"
     private var timer: Timer?
+    private var workspaceObserver: NSObjectProtocol?
     private var panel: NSPanel?
     private var targetFrame: NSRect?
     private let offsetPreference = "mailTranslationButtonWindowOffset"
@@ -28,13 +30,32 @@ final class MailToolbarButton: NSObject, NSWindowDelegate {
     func resumeIfEnabled() { if isEnabled { start() } }
     func disable() {
         UserDefaults.standard.set(false, forKey: preference)
-        timer?.invalidate()
-        timer = nil
-        panel?.orderOut(nil)
+        if let observer = workspaceObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            workspaceObserver = nil
+        }
+        stopPolling()
+        panel = nil
     }
 
     private func start() {
-        guard timer == nil else { return }
+        guard workspaceObserver == nil else { return }
+        ensurePanel()
+        workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let activatedBundleID = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
+            MainActor.assumeIsolated {
+                self?.handleWorkspaceActivation(bundleID: activatedBundleID)
+            }
+        }
+        handleWorkspaceActivation(bundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
+    }
+
+    private func ensurePanel() {
+        guard panel == nil else { return }
         let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 98, height: 28),
                         styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         p.isOpaque = false
@@ -75,12 +96,40 @@ final class MailToolbarButton: NSObject, NSWindowDelegate {
         content.addSubview(button)
         p.contentView = content
         panel = p
-        let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.updatePosition() }
+    }
+
+    private func handleWorkspaceActivation(bundleID: String?) {
+        guard isEnabled else {
+            disable()
+            return
         }
-        RunLoop.main.add(t, forMode: .common)
-        timer = t
+        let activeBundleID = bundleID ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        if activeBundleID == Self.mailBundleID {
+            startPolling()
+        } else {
+            stopPolling()
+        }
+    }
+
+    private func startPolling() {
+        guard isEnabled else { return }
+        ensurePanel()
+        if timer == nil {
+            let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.updatePosition() }
+            }
+            RunLoop.main.add(t, forMode: .common)
+            timer = t
+        }
         updatePosition()
+    }
+
+    private func stopPolling() {
+        timer?.invalidate()
+        timer = nil
+        targetFrame = nil
+        isDragging = false
+        panel?.orderOut(nil)
     }
 
     @objc private func translate() {
@@ -109,8 +158,8 @@ final class MailToolbarButton: NSObject, NSWindowDelegate {
         guard !isDragging else { return }
         guard isEnabled, let panel,
               let front = NSWorkspace.shared.frontmostApplication,
-              front.bundleIdentifier == "com.apple.mail" else {
-            panel?.orderOut(nil)
+              front.bundleIdentifier == Self.mailBundleID else {
+            stopPolling()
             return
         }
 
