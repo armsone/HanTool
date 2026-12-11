@@ -231,6 +231,11 @@ xcrun swiftc \
   -o "$APP_BUNDLE/Contents/MacOS/$EXECUTABLE_NAME" \
   "${SWIFT_SOURCES[@]}"
 
+if [ "${SIGN_TIMESTAMP:-0}" = "1" ]; then
+  cp "$APP_BUNDLE/Contents/MacOS/$EXECUTABLE_NAME" "$BUILD_DIR/HanTool.unstripped"
+  xcrun strip -x "$APP_BUNDLE/Contents/MacOS/$EXECUTABLE_NAME"
+fi
+
 # 브라우저 번역: Chrome·Whale 네이티브 메시징 도우미, 압축 해제용 확장, Safari 웹 확장(.appex)
 APP_VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$ROOT_DIR/Info.plist")"
 APP_BUILD="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$ROOT_DIR/Info.plist")"

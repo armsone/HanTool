@@ -418,9 +418,6 @@ struct LoungeWorkspaceView: View {
                 .padding(.top, 8)
             }
         }
-        .task(id: store.session == .signedIn) {
-            if store.session == .signedIn { playerController.loadIfNeeded() }
-        }
     }
 
     private static func readerWidth(_ wanted: CGFloat, total: CGFloat) -> CGFloat {
@@ -1916,7 +1913,22 @@ private struct LoungePpabangPlayerCard: View {
             LoungeSplitFlapClock()
 
             ZStack {
-                LoungePpabangWebView(controller: controller)
+                // 사용자가 요청하기 전에는 웹뷰 없이 같은 크기의 빈 칸만 둔다.
+                Group {
+                    if controller.webView != nil {
+                        LoungePpabangWebView(controller: controller)
+                    } else {
+                        LoungeCorner.shape
+                            .fill(palette.surfaceColor)
+                            .overlay {
+                                Text("재생을 누르면 음악을 불러옵니다")
+                                    .font(.caption2)
+                                    .foregroundColor(palette.mutedColor)
+                                    .multilineTextAlignment(.center)
+                                    .padding(8)
+                            }
+                    }
+                }
                     .aspectRatio(videoAspect, contentMode: .fit)
                     .clipShape(LoungeCorner.shape)
                     .overlay(LoungeCorner.shape.strokeBorder(palette.borderColor, lineWidth: 1))
@@ -1956,7 +1968,7 @@ private struct LoungePpabangPlayerCard: View {
                         .frame(width: Self.iconButtonWidth, height: Self.controlHeight)
                 }
                 .buttonStyle(LoungePlayerControlButtonStyle(palette: palette, isProminent: true))
-                .disabled(!controller.isPlayerReady)
+                .disabled(controller.webView != nil && !controller.isPlayerReady)
                 .help(controller.isPlaying ? "일시정지" : "플레이")
                 .accessibilityLabel(controller.isPlaying ? "일시정지" : "플레이")
                 .accessibilityValue(controller.isPlaying ? "재생 중" : "일시정지")
@@ -1995,9 +2007,16 @@ private struct LoungePpabangPlayerCard: View {
                 .accessibilityHidden(true)
                 .overlay {
                     LoungeCategoryPopUpOverlay(
-                        items: controller.feeds.map { ($0.label, $0.id == controller.currentFeedID) },
+                        items: controller.webView == nil
+                            ? [("카테고리 불러오기", false)]
+                            : controller.feeds.map { ($0.label, $0.id == controller.currentFeedID) },
                         currentLabel: controller.currentFeedLabel,
                         onSelectIndex: { index in
+                            // 불러오기 전의 선택은 재생 없이 사이트만 연다.
+                            guard controller.webView != nil else {
+                                controller.loadIfNeeded()
+                                return
+                            }
                             guard controller.feeds.indices.contains(index) else { return }
                             controller.selectFeed(controller.feeds[index].id)
                         }
@@ -2450,15 +2469,18 @@ final class LoungePpabangPlayerController: NSObject, ObservableObject {
 
     @Published private(set) var isPlaying = false
     @Published private(set) var isPlayerReady = false
-    @Published private(set) var isLoading = true
+    @Published private(set) var isLoading = false
     @Published private(set) var errorMessage: String?
     @Published private(set) var feeds: [Feed] = []
     @Published private(set) var currentFeedID: String?
     @Published private(set) var currentFeedLabel: String?
 
-    let webView: WKWebView
+    /// 사용자가 처음 재생·카테고리를 요청하기 전에는 만들지 않는다(웹·YouTube 프로세스 절약).
+    @Published private(set) var webView: WKWebView?
     private var readinessTimeoutTask: Task<Void, Never>?
-    private var hasLoadedOnce = false
+    /// 웹뷰가 준비되기 전에 누른 재생 요청.
+    private var pendingPlay = false
+    private var startPlaybackTask: Task<Void, Never>?
     private weak var hostWindow: NSWindow?
     private let parkingView: NSView = {
         let view = LoungePlayerParkingView(frame: .zero)
@@ -2472,6 +2494,10 @@ final class LoungePpabangPlayerController: NSObject, ObservableObject {
     private static let handlerName = "loungePlayer"
 
     private override init() {
+        super.init()
+    }
+
+    private func makeWebView() -> WKWebView {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
         configuration.mediaTypesRequiringUserActionForPlayback = []
@@ -2485,28 +2511,24 @@ final class LoungePpabangPlayerController: NSObject, ObservableObject {
 
         ScrollGestureWeb.prepare(configuration)
         let view = WKWebView(frame: .zero, configuration: configuration)
-        self.webView = view
-
-        super.init()
 
         userContentController.add(WeakScriptMessageHandler(self), name: Self.handlerName)
         view.navigationDelegate = self
         view.uiDelegate = self
+        return view
     }
 
     func loadIfNeeded() {
-        guard !hasLoadedOnce else { return }
-        hasLoadedOnce = true
+        guard webView == nil else { return }
         loadSite()
     }
 
     func reload() {
-        hasLoadedOnce = true
         loadSite()
     }
 
     func attach(to container: NSView) {
-        guard let window = container.window else { return }
+        guard let webView, let window = container.window else { return }
         hostWindow = window
         guard webView.superview !== container else { return }
         webView.removeFromSuperview()
@@ -2523,7 +2545,7 @@ final class LoungePpabangPlayerController: NSObject, ObservableObject {
 
     /// 플레이어 칸이 사라질 때: 다른 칸이 이미 가져갔으면 그대로 두고, 아니면 같은 창에 크기를 유지해 둔다.
     func park(from container: NSView) {
-        guard hasLoadedOnce, webView.superview === container, let content = hostWindow?.contentView else { return }
+        guard let webView, webView.superview === container, let content = hostWindow?.contentView else { return }
         parkingView.frame = NSRect(origin: .zero, size: webView.frame.size)
         content.addSubview(parkingView, positioned: .below, relativeTo: content.subviews.first)
         webView.removeFromSuperview()
@@ -2534,11 +2556,17 @@ final class LoungePpabangPlayerController: NSObject, ObservableObject {
 
     /// 곡과 위치를 그대로 두고 일시정지만 한다.
     func pause() {
-        guard hasLoadedOnce else { return }
-        webView.pauseAllMediaPlayback(completionHandler: nil)
+        cancelPendingPlay()
+        webView?.pauseAllMediaPlayback(completionHandler: nil)
     }
 
     func togglePlayPause() {
+        guard let webView else {
+            pendingPlay = true
+            loadSite()
+            return
+        }
+        cancelPendingPlay()
         let js = """
         (() => {
             const startCover = document.getElementById('startCover');
@@ -2578,7 +2606,7 @@ final class LoungePpabangPlayerController: NSObject, ObservableObject {
 
     func next() {
         let js = "document.getElementById('nextButton')?.click();"
-        webView.evaluateJavaScript(js, completionHandler: nil)
+        webView?.evaluateJavaScript(js, completionHandler: nil)
     }
 
     func selectFeed(_ feedID: String) {
@@ -2591,10 +2619,52 @@ final class LoungePpabangPlayerController: NSObject, ObservableObject {
             }
         }
         """
-        webView.callAsyncJavaScript(js, arguments: ["feedID": feedID], in: nil, in: .page, completionHandler: nil)
+        webView?.callAsyncJavaScript(js, arguments: ["feedID": feedID], in: nil, in: .page, completionHandler: nil)
+    }
+
+    /// 토글이 아니라 ‘재생 상태로 만들기’라서 여러 번 실행해도 멈추지 않는다.
+    private static let startPlaybackScript = """
+    (() => {
+        const player = (window.YT && typeof window.YT.get === 'function' ? window.YT.get('player') : null) || window.player;
+        const state = player && typeof player.getPlayerState === 'function' ? player.getPlayerState() : null;
+        if (state === 1 || state === 3) return;
+        for (const id of ['startCover', 'resumeCover']) {
+            const cover = document.getElementById(id);
+            // 덮개는 position: fixed라 offsetParent 대신 그려진 영역으로 확인한다.
+            if (cover && !cover.hidden && cover.getClientRects().length > 0 && getComputedStyle(cover).visibility !== 'hidden') {
+                cover.click();
+                return;
+            }
+        }
+        if (player && typeof player.playVideo === 'function') player.playVideo();
+    })();
+    """
+
+    /// 재생이 확인되면 바로 멈추고, 확인되지 않아도 다섯 번에서 그친다.
+    private func startPendingPlayback() {
+        startPlaybackTask = Task { [weak self] in
+            for _ in 0..<5 {
+                guard !Task.isCancelled else { return }
+                self?.webView?.evaluateJavaScript(Self.startPlaybackScript, completionHandler: nil)
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+            guard !Task.isCancelled else { return }
+            self?.cancelPendingPlay()
+        }
+    }
+
+    private func cancelPendingPlay() {
+        pendingPlay = false
+        startPlaybackTask?.cancel()
+        startPlaybackTask = nil
     }
 
     private func loadSite() {
+        let webView = self.webView ?? makeWebView()
+        if self.webView == nil { self.webView = webView }
+        // 대기 중인 재생 요청은 남겨 두어 ‘다시 시도’ 뒤에 이어서 시작한다.
+        startPlaybackTask?.cancel()
+        startPlaybackTask = nil
         readinessTimeoutTask?.cancel()
         readinessTimeoutTask = nil
         errorMessage = nil
@@ -2950,6 +3020,12 @@ extension LoungePpabangPlayerController: WKScriptMessageHandler {
         if currentFeedID != nextID { currentFeedID = nextID }
         let nextLabel = body["currentFeedLabel"] as? String
         if currentFeedLabel != nextLabel { currentFeedLabel = nextLabel }
+
+        if body["playing"] as? Bool == true {
+            cancelPendingPlay()
+        } else if pendingPlay, isPlayerReady, errorMessage == nil, startPlaybackTask == nil {
+            startPendingPlayback()
+        }
     }
 }
 

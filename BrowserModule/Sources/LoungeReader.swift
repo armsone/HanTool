@@ -101,13 +101,14 @@ final class LoungeReaderHost: NSObject, ObservableObject {
     @Published private(set) var errorMessage: String?
     @Published private(set) var documentHeight: CGFloat = 480
 
-    @Published private(set) var webView: WKWebView
+    @Published private(set) var webView: WKWebView?
     var openArticles: ([LoungeLink]) -> Void = { _ in }
     /// 지금 더 열 수 있는 탭 수. 넘는 글은 받지 않아 원본 화면에서 안 읽은 채로 남는다.
     var tabRoom: () -> Int = { LoungeReaderHost.maxBulk }
     var onSessionExpired: () -> Void = {}
 
     private let origin: LoungeOrigin
+    private var dataStore: WKWebsiteDataStore
     private let document: () -> String?
     private var account: String?
     private var theme = "light"
@@ -121,13 +122,10 @@ final class LoungeReaderHost: NSObject, ObservableObject {
     init(origin: LoungeOrigin, dataStore: WKWebsiteDataStore,
          document: @escaping () -> String? = LoungeReaderHost.bundledDocument) {
         self.origin = origin
+        self.dataStore = dataStore
         self.document = document
-        let wv = Self.makeWebView(dataStore: dataStore, heightHandler: heightHandler, backgroundColor: backgroundColor)
-        self.webView = wv
         super.init()
         heightHandler.host = self
-        wv.navigationDelegate = self
-        wv.uiDelegate = self
         self.storeCancellable = HanstreePlaygroundStore.shared.$activeStore
             .dropFirst()
             .receive(on: RunLoop.main)
@@ -150,16 +148,34 @@ final class LoungeReaderHost: NSObject, ObservableObject {
         return wv
     }
 
+    private func ensureWebView() -> WKWebView {
+        if let webView { return webView }
+        let created = Self.makeWebView(dataStore: dataStore, heightHandler: heightHandler, backgroundColor: backgroundColor)
+        created.navigationDelegate = self
+        created.uiDelegate = self
+        webView = created
+        return created
+    }
+
+    private func disposeWebView() {
+        guard let current = webView else { return }
+        current.navigationDelegate = nil
+        current.uiDelegate = nil
+        let controller = current.configuration.userContentController
+        controller.removeScriptMessageHandler(forName: "loungeReaderHeight", contentWorld: Self.world)
+        controller.removeAllUserScripts()
+        current.stopLoading()
+        webView = nil
+    }
+
     func rebindStore(_ store: WKWebsiteDataStore) {
-        guard webView.configuration.websiteDataStore !== store else { return }
-        webView.stopLoading()
-        webView.navigationDelegate = nil
-        webView.uiDelegate = nil
-        webView.configuration.userContentController.removeScriptMessageHandler(forName: "loungeReaderHeight", contentWorld: Self.world)
-        let newWebView = Self.makeWebView(dataStore: store, heightHandler: heightHandler, backgroundColor: backgroundColor)
-        newWebView.navigationDelegate = self
-        newWebView.uiDelegate = self
-        webView = newWebView
+        let storeChanged = dataStore !== store || (webView != nil && webView?.configuration.websiteDataStore !== store)
+        guard storeChanged else { return }
+        dataStore = store
+        bulkKey = ""
+        pending = nil
+        awaitingDocument = false
+        disposeWebView()
         if account != nil {
             load()
         }
@@ -191,31 +207,33 @@ final class LoungeReaderHost: NSObject, ObservableObject {
 
     /// 로그아웃·계정 전환: 이전 계정의 화면을 버린다.
     func reset() {
-        guard account != nil else { return }
+        guard account != nil || webView != nil else { return }
         account = nil
         bulkKey = ""
         pending = nil
         errorMessage = nil
         awaitingDocument = false
-        webView.stopLoading()
-        (webView as? LoungeReaderWebView)?.applyBackingColor(backgroundColor)
-        webView.loadHTMLString("", baseURL: nil)
+        disposeWebView()
     }
 
     private func load() {
         errorMessage = nil
         pending = nil
+        bulkKey = ""
+        awaitingDocument = false
         let marker = "<meta name=\"hana-native-bulk-key\" content=\"\">"
         guard let base = readerURL, let html = document(), html.contains(marker) else {
+            disposeWebView()
             errorMessage = "모아보기 문서를 읽을 수 없습니다."
             return
         }
+        let wv = ensureWebView()
         // 이번에 연 문서만 아는 값. 기사 열기 요청은 이 값이 맞을 때만 받는다.
         bulkKey = UUID().uuidString.lowercased()
         let keyed = html.replacingOccurrences(of: marker, with: "<meta name=\"hana-native-bulk-key\" content=\"\(bulkKey)\">")
-        installScripts()
+        installScripts(on: wv)
         awaitingDocument = true
-        webView.loadHTMLString(keyed, baseURL: base)
+        wv.loadHTMLString(keyed, baseURL: base)
     }
 
     // MARK: - 테마
@@ -227,8 +245,8 @@ final class LoungeReaderHost: NSObject, ObservableObject {
         (webView as? LoungeReaderWebView)?.applyBackingColor(resolvedColor)
         guard ["light", "friday", "jarvis", "ultron"].contains(mapped), mapped != theme else { return }
         theme = mapped
-        guard account != nil else { return }
-        installScripts()
+        guard account != nil, let webView else { return }
+        installScripts(on: webView)
         webView.evaluateJavaScript(Self.themeScript(mapped), completionHandler: nil)
     }
 
@@ -244,7 +262,7 @@ final class LoungeReaderHost: NSObject, ObservableObject {
             + "document.documentElement.style.colorScheme = '\(id == "jarvis" || id == "ultron" || id == "night" ? "dark" : "light")';"
     }
 
-    private func installScripts() {
+    private func installScripts(on webView: WKWebView) {
         let controller = webView.configuration.userContentController
         controller.removeAllUserScripts()
         controller.addUserScript(WKUserScript(source: Self.pageSizeScript, injectionTime: .atDocumentStart,
@@ -303,7 +321,14 @@ final class LoungeReaderHost: NSObject, ObservableObject {
         })();
         """#
 
-    fileprivate func updateDocumentHeight(_ value: Double) {
+    fileprivate func updateDocumentHeight(_ value: Double, from sourceWebView: WKWebView?,
+                                          hasSourceWebView: Bool, controllerID: ObjectIdentifier) {
+        guard account != nil, let current = webView else { return }
+        if hasSourceWebView {
+            guard sourceWebView === current else { return }
+        } else {
+            guard ObjectIdentifier(current.configuration.userContentController) == controllerID else { return }
+        }
         guard value.isFinite, value > 0 else { return }
         let height = CGFloat(min(100_000, max(180, value)))
         if abs(documentHeight - height) > 2 { documentHeight = height }
@@ -894,7 +919,7 @@ final class LoungeReaderHost: NSObject, ObservableObject {
         let security = frame.securityOrigin
         guard frame.isMainFrame, account != nil, security.protocol.lowercased() == origin.scheme,
               security.host.lowercased() == origin.host, security.port == (Int(origin.port) ?? 0),
-              let current = webView.url, isTrusted(current) else { return false }
+              let current = webView?.url, isTrusted(current) else { return false }
         return Self.paths.contains(current.path)
     }
 
@@ -905,8 +930,9 @@ final class LoungeReaderHost: NSObject, ObservableObject {
     }
 
     private func open(_ urls: [URL]) {
+        guard let activeWebView = webView, let owner = account else { return }
+        let activeBulkKey = bulkKey
         let addresses = urls.map(\.absoluteString)
-        let owner = account
         // 탭 이름으로 쓸 제목만 화면에서 읽는다.
         let titles = """
             const found = {};
@@ -918,9 +944,13 @@ final class LoungeReaderHost: NSObject, ObservableObject {
             }
             return found;
             """
-        webView.callAsyncJavaScript(titles, arguments: ["addresses": addresses], in: nil, in: Self.world) { [weak self] result in
+        activeWebView.callAsyncJavaScript(titles, arguments: ["addresses": addresses], in: nil, in: Self.world) { [weak self, weak activeWebView] result in
             MainActor.assumeIsolated {
-                guard let self, self.account == owner else { return }
+                guard let self,
+                      let activeWebView,
+                      self.webView === activeWebView,
+                      self.account == owner,
+                      self.bulkKey == activeBulkKey else { return }
                 let found = (try? result.get()) as? [String: String] ?? [:]
                 self.openArticles(urls.map { url in
                     LoungeLink(title: LoungeLinkPolicy.cleanTitle(found[url.absoluteString] ?? "", fallback: url.host ?? "기사", limit: 300),
@@ -936,14 +966,19 @@ private final class LoungeReaderHeightHandler: NSObject, WKScriptMessageHandler 
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.name == "loungeReaderHeight", let number = message.body as? NSNumber else { return }
-        Task { @MainActor [weak host] in host?.updateDocumentHeight(number.doubleValue) }
+        let value = number.doubleValue
+        let hasMessageWebView = message.webView != nil
+        let controllerID = ObjectIdentifier(userContentController)
+        Task { @MainActor [weak host, weak sourceWebView = message.webView] in
+            host?.updateDocumentHeight(value, from: sourceWebView, hasSourceWebView: hasMessageWebView, controllerID: controllerID)
+        }
     }
 }
 
 extension LoungeReaderHost: WKUIDelegate {
     func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?,
                  initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (String?) -> Void) {
-        guard isReaderFrame(frame), !bulkKey.isEmpty, defaultText == bulkKey else {
+        guard webView === self.webView, isReaderFrame(frame), !bulkKey.isEmpty, defaultText == bulkKey else {
             completionHandler(nil)
             return
         }
@@ -969,6 +1004,7 @@ extension LoungeReaderHost: WKUIDelegate {
     /// 스크립트의 `window.open` 은 원본의 묶음 연결로만 받으므로 여기서는 열지 않는다.
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        guard webView === self.webView else { return nil }
         if navigationAction.navigationType == .linkActivated, isReaderFrame(navigationAction.sourceFrame), let raw = navigationAction.request.url?.absoluteString,
            let url = articleURL(raw) {
             open([url])
@@ -980,6 +1016,7 @@ extension LoungeReaderHost: WKUIDelegate {
 extension LoungeReaderHost: WKNavigationDelegate {
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard webView === self.webView else { return decisionHandler(.cancel) }
         guard let url = navigationAction.request.url else { return decisionHandler(.cancel) }
         // 새 창 요청은 위의 createWebViewWith 가 판단한다.
         guard let target = navigationAction.targetFrame else { return decisionHandler(.allow) }
@@ -1014,11 +1051,16 @@ extension LoungeReaderHost: WKNavigationDelegate {
         }
     }
 
-    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { failed(error) }
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        failed(error, webView: webView)
+    }
 
-    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { failed(error) }
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        failed(error, webView: webView)
+    }
 
-    private func failed(_ error: Error) {
+    private func failed(_ error: Error, webView: WKWebView) {
+        guard webView === self.webView else { return }
         let failure = error as NSError
         // 위에서 막은 이동(취소·WebKit 102)은 오류가 아니다.
         guard failure.code != NSURLErrorCancelled, !(failure.domain == "WebKitErrorDomain" && failure.code == 102),
@@ -1027,7 +1069,8 @@ extension LoungeReaderHost: WKNavigationDelegate {
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        if account != nil { load() }
+        guard webView === self.webView, account != nil else { return }
+        load()
     }
 }
 
@@ -1040,7 +1083,11 @@ struct LoungeReaderPane: View {
 
     var body: some View {
         ZStack {
-            LoginWebViewRepresentable(webView: host.webView)
+            Color.clear
+            if let webView = host.webView {
+                LoginWebViewRepresentable(webView: webView)
+                    .id(ObjectIdentifier(webView))
+            }
             if let message = host.errorMessage {
                 VStack(spacing: 10) {
                     Text(message).multilineTextAlignment(.center)
