@@ -37,13 +37,16 @@ struct BrowserView: View {
     static let headerHeight: CGFloat = 44 // Aligned with one-row Hana assistant header at 400pt width.
     @ObservedObject var appModel: AppModel
     @Environment(\.bkPalette) private var palette
+    /// False while the host keeps this screen mounted behind another destination (settings, downloads, a tool).
+    private let isSurfaceActive: Bool
 
-    init(appModel: AppModel) {
+    init(appModel: AppModel, isSurfaceActive: Bool = true) {
         self.appModel = appModel
+        self.isSurfaceActive = isSurfaceActive
     }
 
     var body: some View {
-        BrowserPane(appModel: appModel, model: appModel.displayedBrowser)
+        BrowserPane(appModel: appModel, model: appModel.displayedBrowser, isSurfaceActive: isSurfaceActive)
             .background(palette.cardColor)
     }
 }
@@ -178,11 +181,13 @@ struct BrowserPane: View {
     @State private var paneAvailableHeight: CGFloat = 400
     @StateObject private var webPageAgent = WebPageAgentCoordinator()
     let plannerSession: SAWProjectSession?
+    private let isSurfaceActive: Bool
 
-    init(appModel: AppModel, model: LoginBrowserModel, plannerSession: SAWProjectSession? = nil) {
+    init(appModel: AppModel, model: LoginBrowserModel, plannerSession: SAWProjectSession? = nil, isSurfaceActive: Bool = true) {
         self.appModel = appModel
         self.model = model
         self.plannerSession = plannerSession
+        self.isSurfaceActive = isSurfaceActive
         self.connection = appModel.connection
         self.session = appModel.session
         self.siteRoutes = appModel.siteRoutes
@@ -202,6 +207,29 @@ struct BrowserPane: View {
 
     private var isPageCovered: Bool {
         appModel.isLoungeCoveringPage || appModel.isTabOverviewPresented || !isPaneActive
+    }
+
+    /// The page is fully hidden behind an opaque surface (the lounge overlay, or another screen the host put in front)
+    /// and nothing needs it to keep rendering: no playing media, no running page agent, no capture. Hiding only tells
+    /// WebKit the page is not visible; the web view is neither reloaded nor reparented and wakes up as it was.
+    private var isPageObscured: Bool {
+        guard plannerSession == nil, model.webView != nil, !model.isShowingHome else { return false }
+        // Same condition the overlay uses to actually draw the lounge, so a page is never hidden under nothing.
+        let loungeDrawn = appModel.isLoungePresented && !appModel.isTabOverviewPresented
+            && appModel.lounge?.reader != nil
+        guard loungeDrawn || !isSurfaceActive else { return false }
+        guard !screenshotManager.isCapturing, screenshotManager.captureStatus == nil else { return false }
+        switch webPageAgent.mode {
+        case .idle, .stopped, .completed, .error: break
+        default: return false
+        }
+        return PageAudioController.shared.audioState(for: model.webView) == .silent
+    }
+
+    /// No page tab is open (only the lounge's backing start page exists) and the lounge is actually drawn over it.
+    private var isBackingHomeCoveredByLounge: Bool {
+        plannerSession == nil && model.isShowingHome && appModel.pageTabs.isEmpty
+            && appModel.isLoungePresented && !appModel.isTabOverviewPresented && appModel.lounge?.reader != nil
     }
 
     private var isUnseenRestoration: Bool {
@@ -317,7 +345,11 @@ struct BrowserPane: View {
             GeometryReader { geo in
                 HStack(spacing: 0) {
                     Group {
-                        if model.isShowingHome {
+                        if isBackingHomeCoveredByLounge {
+                            // The placeholder start page behind the lounge is never seen (closing the lounge opens a new
+                            // tab or the favorites home), so its whole tile grid is not built while the lounge is up.
+                            Color.clear
+                        } else if model.isShowingHome {
                             VStack(spacing: 0) {
                                 BrowserHomeQuickActionRow(appModel: appModel, model: model)
                                 BrowserHomeView(appModel: appModel, model: model, preferences: preferences, onOpenNewTab: { target in
@@ -2077,7 +2109,7 @@ struct BrowserPane: View {
         if let wv = model.webView {
             let webContent = LoginWebViewRepresentable(webView: wv, nativeInputAllowed: {
                 isPaneActive && !(plannerSession == nil && (appModel.isTabOverviewPresented || appModel.isLoungePresented))
-            })
+            }, isObscured: isPageObscured)
                 .id(ObjectIdentifier(wv))
                 .onAppear {
                     keepSystemAppearance(wv)

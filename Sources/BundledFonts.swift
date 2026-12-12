@@ -27,10 +27,14 @@ enum BundledFonts {
     static func registerIfNeeded() {
         guard !didRegister else { return }
         didRegister = true
-        guard let dir = Bundle.main.resourceURL?.appendingPathComponent("Fonts") else { return }
+        guard let root = Bundle.main.resourceURL else { return }
+        // 앱에 내장된 확장과 원본을 공유한다. 단독 빌드와 Safari 확장은 각자의 글꼴 폴더를 쓴다.
+        let directories = ["BrowserExtension/Chromium/fonts", "Fonts", "fonts"].map {
+            root.appendingPathComponent($0, isDirectory: true)
+        }
         for (_, info) in files {
-            let url = dir.appendingPathComponent("\(info.file).ttf")
-            guard FileManager.default.fileExists(atPath: url.path) else { continue }
+            let candidates = directories.map { $0.appendingPathComponent("\(info.file).ttf") }
+            guard let url = candidates.first(where: { FileManager.default.fileExists(atPath: $0.path) }) else { continue }
             var error: Unmanaged<CFError>?
             CTFontManagerRegisterFontsForURL(url as CFURL, .process, &error)
         }

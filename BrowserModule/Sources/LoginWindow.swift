@@ -4524,6 +4524,10 @@ class LinkMenuWebView: WKWebView {
 struct LoginWebViewRepresentable: NSViewRepresentable {
     let webView: WKWebView
     var nativeInputAllowed: () -> Bool = { true }
+    /// True while an opaque surface (lounge, another screen) fully covers this page. The container is then hidden in
+    /// place so WebKit treats the page as not visible and stops compositing it; nothing is reloaded, reparented or
+    /// resized, and un-hiding resumes the very same page. Never applied during element fullscreen.
+    var isObscured: Bool = false
 
     final class Container: NSView {
         private(set) var webView: WKWebView?
@@ -4549,6 +4553,12 @@ struct LoginWebViewRepresentable: NSViewRepresentable {
             return super.hitTest(point)
         }
 
+        /// Hides or shows the container only; the web view stays attached at its size so state and scroll are kept.
+        func applyObscured(_ obscured: Bool) {
+            let target = obscured && webView?.fullscreenState == .notInFullscreen
+            if isHidden != target { isHidden = target }
+        }
+
         func attach(_ wv: WKWebView) {
             guard webView !== wv else {
                 reattachIfNeeded()
@@ -4556,7 +4566,11 @@ struct LoginWebViewRepresentable: NSViewRepresentable {
             }
             webView = wv
             observation = wv.observe(\.fullscreenState, options: [.new]) { [weak self] v, _ in
-                guard v.fullscreenState == .notInFullscreen else { return }
+                guard v.fullscreenState == .notInFullscreen else {
+                    // Element fullscreen always wins over the covered state.
+                    DispatchQueue.main.async { if self?.isHidden == true { self?.isHidden = false } }
+                    return
+                }
                 DispatchQueue.main.async { self?.reattachIfNeeded() }
             }
             reattachIfNeeded()
@@ -4577,12 +4591,14 @@ struct LoginWebViewRepresentable: NSViewRepresentable {
         let container = Container()
         container.nativeInputAllowed = nativeInputAllowed
         container.attach(webView)
+        container.applyObscured(isObscured)
         return container
     }
 
     func updateNSView(_ nsView: Container, context: Context) {
         nsView.nativeInputAllowed = nativeInputAllowed
         nsView.attach(webView)
+        nsView.applyObscured(isObscured)
     }
 
     // Take exactly the space offered so the page never drives the window's minimum/ideal size.

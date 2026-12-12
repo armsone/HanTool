@@ -406,9 +406,7 @@ fi
 # 원화 환산 공용 파서(메일 서식 보기의 격리된 WKWebView 스크립트가 읽는 번들 파일 — 브라우저 확장과 같은 fx.js)
 cp "$BROWSER_DIR/shared/fx.js" "$APP_BUNDLE/Contents/Resources/fx.js"
 cp "$ROOT_DIR/Resources/aibi-browser-runtime.js" "$ROOT_DIR/Resources/aibi-providers.json" "$APP_BUNDLE/Contents/Resources/"
-# 화면 번역문 글꼴(고딕/명조/손글씨, 패키지 번들). 앱 실행 중 프로세스 범위로만 등록하며 시스템에 설치하지 않는다.
-mkdir -p "$APP_BUNDLE/Contents/Resources/Fonts"
-cp "$ROOT_DIR/Resources/Fonts"/*.ttf "$ROOT_DIR/Resources/Fonts"/*-OFL.txt "$ROOT_DIR/Resources/Fonts"/*-LICENSE.txt "$APP_BUNDLE/Contents/Resources/Fonts/"
+# 화면 번역도 stage_extension이 BrowserExtension/Chromium/fonts에 넣은 원본 글꼴과 라이선스를 함께 쓴다.
 if [ -d "$ROOT_DIR/Resources/InterfaceIcons" ]; then
   mkdir -p "$APP_BUNDLE/Contents/Resources/InterfaceIcons"
   cp -R "$ROOT_DIR/Resources/InterfaceIcons/"* "$APP_BUNDLE/Contents/Resources/InterfaceIcons/"

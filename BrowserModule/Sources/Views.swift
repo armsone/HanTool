@@ -246,6 +246,12 @@ public struct MainView: View {
     @State private var columnVisibility: NavigationSplitViewVisibility = .detailOnly
     #endif
     @State private var hasOpenedSAW: Bool = false
+    // 설정·다운로드 화면은 처음 열 때 한 번 만들고 그 뒤로는 그대로 둔다(상태·스크롤 유지). 열기 전에는 만들지 않아
+    // 보이지 않는 화면이 AppModel 변경마다 다시 계산되거나 즐겨찾기 아이콘을 미리 받지 않는다.
+    @State private var hasOpenedDownloads: Bool = false
+    @State private var hasOpenedWebSettings: Bool = false
+    @State private var hasOpenedDownloadSettings: Bool = false
+    @State private var hasOpenedPlannerSettings: Bool = false
     @State private var projectRevealToken: Int = 0
     @ObservedObject private var adHide = BrowserAdHideManager.shared
     @ObservedObject private var rateDisplay = NetworkRateDisplayStore.shared
@@ -765,7 +771,7 @@ public struct MainView: View {
                         .allowsHitTesting(false)
 
                     let isBrowserActive = navModel.destination == .browser && hostedToolID == nil
-                    BrowserView(appModel: appModel)
+                    BrowserView(appModel: appModel, isSurfaceActive: isBrowserActive)
                         .frame(width: max(proxy.size.width, 1), alignment: .topLeading)
                         .zIndex(isBrowserActive ? 10 : 0)
                         .opacity(isBrowserActive ? 1 : 0)
@@ -793,49 +799,61 @@ public struct MainView: View {
                         .allowsHitTesting(isAIActive)
                         .accessibilityHidden(!isAIActive)
                     let isDownloadsActive = navModel.destination == .downloads && hostedToolID == nil
-                    Group {
-                        if navModel.downloadTab == .queue {
-                            QueueListView(appModel: appModel)
-                        } else if navModel.downloadTab == .history {
-                            HistoryListView(appModel: appModel)
-                        } else if navModel.downloadTab == .torrent {
-                            TorrentPeerDownloadFlowView(appModel: appModel, isEmbedded: true)
+                    if isDownloadsActive || hasOpenedDownloads {
+                        Group {
+                            if navModel.downloadTab == .queue {
+                                QueueListView(appModel: appModel)
+                            } else if navModel.downloadTab == .history {
+                                HistoryListView(appModel: appModel)
+                            } else if navModel.downloadTab == .torrent {
+                                TorrentPeerDownloadFlowView(appModel: appModel, isEmbedded: true)
+                            }
                         }
+                        .frame(width: max(proxy.size.width, 1), alignment: .topLeading)
+                        .opacity(isDownloadsActive ? 1 : 0)
+                        .allowsHitTesting(isDownloadsActive)
+                        .accessibilityHidden(!isDownloadsActive)
+                        .onAppear { hasOpenedDownloads = true }
                     }
-                    .frame(width: max(proxy.size.width, 1), alignment: .topLeading)
-                    .opacity(isDownloadsActive ? 1 : 0)
-                    .allowsHitTesting(isDownloadsActive)
-                    .accessibilityHidden(!isDownloadsActive)
 
                     let currentSettingsOwner = navModel.settingsOwner ?? .browser
                     let isWebSettingsActive = navModel.destination == .settings && (currentSettingsOwner == .browser || navModel.settingsTab == .webSettings) && hostedToolID == nil
-                    Group {
-                        if isWebSettingsActive && navModel.browserSettingsPane == .history {
-                            VisitHistoryView(appModel: appModel, navModel: navModel, store: appModel.visitHistory)
-                        } else if navModel.browserSettingsPane == .gestures {
-                            GestureCenterView(appModel: appModel)
-                        } else {
-                            SettingsView(appModel: appModel, owner: .browser, browserPane: navModel.browserSettingsPane)
+                    if isWebSettingsActive || hasOpenedWebSettings {
+                        Group {
+                            if isWebSettingsActive && navModel.browserSettingsPane == .history {
+                                VisitHistoryView(appModel: appModel, navModel: navModel, store: appModel.visitHistory)
+                            } else if navModel.browserSettingsPane == .gestures {
+                                GestureCenterView(appModel: appModel)
+                            } else {
+                                SettingsView(appModel: appModel, owner: .browser, browserPane: navModel.browserSettingsPane)
+                            }
                         }
+                        .frame(width: max(proxy.size.width, 1), alignment: .topLeading)
+                        .opacity(isWebSettingsActive ? 1 : 0)
+                        .allowsHitTesting(isWebSettingsActive)
+                        .accessibilityHidden(!isWebSettingsActive)
+                        .onAppear { hasOpenedWebSettings = true }
                     }
-                    .frame(width: max(proxy.size.width, 1), alignment: .topLeading)
-                    .opacity(isWebSettingsActive ? 1 : 0)
-                    .allowsHitTesting(isWebSettingsActive)
-                    .accessibilityHidden(!isWebSettingsActive)
 
                     let isDownloadSettingsActive = navModel.destination == .settings && (currentSettingsOwner == .downloads || navModel.settingsTab == .downloadSettings) && hostedToolID == nil
-                    SettingsView(appModel: appModel, owner: .downloads)
-                        .frame(width: max(proxy.size.width, 1), alignment: .topLeading)
-                        .opacity(isDownloadSettingsActive ? 1 : 0)
-                        .allowsHitTesting(isDownloadSettingsActive)
-                        .accessibilityHidden(!isDownloadSettingsActive)
+                    if isDownloadSettingsActive || hasOpenedDownloadSettings {
+                        SettingsView(appModel: appModel, owner: .downloads)
+                            .frame(width: max(proxy.size.width, 1), alignment: .topLeading)
+                            .opacity(isDownloadSettingsActive ? 1 : 0)
+                            .allowsHitTesting(isDownloadSettingsActive)
+                            .accessibilityHidden(!isDownloadSettingsActive)
+                            .onAppear { hasOpenedDownloadSettings = true }
+                    }
 
                     let isPlannerSettingsActive = navModel.destination == .settings && (currentSettingsOwner == .planner || navModel.settingsTab == .plannerSettings) && hostedToolID == nil
-                    SettingsView(appModel: appModel, owner: .planner)
-                        .frame(width: max(proxy.size.width, 1), alignment: .topLeading)
-                        .opacity(isPlannerSettingsActive ? 1 : 0)
-                        .allowsHitTesting(isPlannerSettingsActive)
-                        .accessibilityHidden(!isPlannerSettingsActive)
+                    if isPlannerSettingsActive || hasOpenedPlannerSettings {
+                        SettingsView(appModel: appModel, owner: .planner)
+                            .frame(width: max(proxy.size.width, 1), alignment: .topLeading)
+                            .opacity(isPlannerSettingsActive ? 1 : 0)
+                            .allowsHitTesting(isPlannerSettingsActive)
+                            .accessibilityHidden(!isPlannerSettingsActive)
+                            .onAppear { hasOpenedPlannerSettings = true }
+                    }
 
                     let isHostToolActive = hostedToolID != nil
                     if let hostTool = toolView {

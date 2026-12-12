@@ -1001,7 +1001,7 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
     /// 로그인·다른 화면은 첫 번만, 연결·서버 오류는 모두 시도한다.
     private static let retryDelays: [Double] = [2, 8]
     /// 만지지 않은 카드가 화면 밖이나 닫힌 라운지에 머문 뒤 웹뷰를 회수하기까지의 유예 시간.
-    private static let reclaimDelay: TimeInterval = 20
+    private static let reclaimDelay: TimeInterval = 8
     /// 같은 웹뷰에서 인플레이스 자동 갱신을 허용하는 횟수. 다음 자동 갱신에서 웹뷰를 새로 만든다.
     private static let inPlaceAutoRefreshLimit = 4
     /// 주차된 로그인 카드의 쿠키 변경 알림을 모아서 확인하는 짧은 지연(초).
@@ -1251,7 +1251,10 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
 
     private static func isWindowOnScreen(_ window: NSWindow?) -> Bool {
         guard let window else { return false }
-        return window.isVisible && !window.isMiniaturized
+        return !NSApp.isHidden
+            && window.isVisible
+            && !window.isMiniaturized
+            && window.occlusionState.contains(.visible)
     }
 
     private func isOnScreen(_ host: HostState) -> Bool {
@@ -1265,7 +1268,7 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
 
     private var isAnyHostEditing: Bool {
         pruneDeadHosts()
-        return hosts.values.contains { $0.isEditing && Self.isWindowOnScreen($0.view?.window) }
+        return hosts.values.contains { $0.isEditing && $0.view != nil }
     }
 
     private var canMountNewWebView: Bool {
@@ -1738,6 +1741,23 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
               (state["dirty"] as? Bool) == false,
               (state["media"] as? Bool) == false else { return }
 
+        if !forVisibleLogin,
+           hasEverRevealed,
+           (state["sessionStorage"] as? Bool) != false {
+            guard isKnownSignedInUnipostDashboard(webView),
+                  !hasEverInteracted,
+                  !hasNonWidgetNavigation,
+                  startedSavedRequest,
+                  !isAnyHostEditing,
+                  !isPosting,
+                  !isProvisional,
+                  methods[ObjectIdentifier(webView)] == "GET",
+                  webView.owner == nil,
+                  !status.isUnavailable else {
+                return
+            }
+        }
+
         if let settled = settledScroll,
            let x = LiveWidgetRenderer.number(state["scrollX"]),
            let y = LiveWidgetRenderer.number(state["scrollY"]),
@@ -1936,13 +1956,12 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
 
     /// 알려진 비조각 UniPost 대시보드가 새 빈 웹뷰와 공유 로그인 저장소만으로 로그인 상태가 확인된 경우에만
     /// sessionStorage 존재와 무관하게 주기적 웹뷰 교체를 허용한다.
-    private func canRecycleSignedInUnipostDashboard(_ webView: LiveWidgetWebView) -> Bool {
+    private func isKnownSignedInUnipostDashboard(_ webView: LiveWidgetWebView) -> Bool {
         guard isUnipostDashboard,
               provenFreshEmptyBootstrap,
               confirmedSignedInDashboard,
               !hasUsedServiceEntry,
               appModel?.session.isClearing != true,
-              isSynchronouslyEligibleForRefreshRecycle(webView),
               let pageURL = URL(string: widget.pageAddress),
               pageURL.fragment == nil,
               let saved = URL(string: widget.url),
@@ -1959,6 +1978,11 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
             return false
         }
         return true
+    }
+
+    private func canRecycleSignedInUnipostDashboard(_ webView: LiveWidgetWebView) -> Bool {
+        isKnownSignedInUnipostDashboard(webView)
+            && isSynchronouslyEligibleForRefreshRecycle(webView)
     }
 
     private func recycleWebViewPreservingCover() {
@@ -3304,6 +3328,18 @@ private final class LiveWidgetMountView: NSView {
     weak var session: LiveWidgetSession?
 
     override var isFlipped: Bool { true }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(windowVisibilityChanged),
+                           name: NSApplication.didHideNotification, object: NSApp)
+        center.addObserver(self, selector: #selector(windowVisibilityChanged),
+                           name: NSApplication.didUnhideNotification, object: NSApp)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
     deinit {
         NotificationCenter.default.removeObserver(self)

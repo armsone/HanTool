@@ -30,7 +30,8 @@ public struct AIServiceSettingsView: View {
         !aiStore.enabledServices.isEmpty
     }
 
-    public var body: some View {
+    /// 비용이 큰 설정 본문. 처음 활성 표시되기 전에는 만들지 않고, 한 번 만든 뒤에는 유지한다.
+    private var settingsContent: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 headerOverviewSection
@@ -49,6 +50,16 @@ public struct AIServiceSettingsView: View {
             }
             .padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    public var body: some View {
+        Group {
+            if isActive || hasRefreshedProbe {
+                settingsContent
+            } else {
+                Color.clear
+            }
         }
         .background(palette.bgColor)
         .background(AILoginProbeSurfaceView().frame(width: 800, height: 680))
