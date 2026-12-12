@@ -165,7 +165,7 @@ public final class HTDHostExport: ObservableObject {
     public func prepareBrowserForAddressEditing() {
         assistantFocusGeneration += 1
         appModel.cancelAwaitsFirstBrowserScreen()
-        appModel.closeLounge()
+        appModel.closeLounge(why: .shiftShortcut)
         if appModel.isTabOverviewPresented {
             appModel.setTabOverviewPresented(false)
         }

@@ -2,6 +2,7 @@ import Foundation
 import Darwin
 import SwiftUI
 import Combine
+import os
 import AppKit
 import WebKit
 import UniformTypeIdentifiers
@@ -588,6 +589,12 @@ public final class AppModel: ObservableObject {
     @Published private(set) var isLoungePresented = false
     private var loungeObservation: AnyCancellable?
     private var playgroundConnectionObservation: AnyCancellable?
+    private var playgroundCheckObservation: AnyCancellable?
+    private var sawFirstSessionCheck = false
+    /// 실행 직후에는 놀이터 로그인을 서버가 확인하기 전이라 `lounge` 가 아직 nil 이다(`isConnected` 는 매 실행 false 로 시작).
+    /// 지난번에 로그인했던 Mac 이면 이 확인이 끝날 때까지 첫 화면을 라운지로 간주해, 되살린 탭이 라운지 뒤에서 미리 불리지 않게 한다.
+    /// 확인이 끝나면(로그인·미로그인·일시 실패 모두) 풀려서, 라운지가 없으면 탭이 보통대로 열린다.
+    @Published private var awaitsFirstSessionVerdict = false
     /// The fixed favorites home owns its address field but is not an open page.
     @Published private(set) var favoritesHome: LoginBrowserModel?
     private var returnToFavoritesHome = false
@@ -610,8 +617,8 @@ public final class AppModel: ObservableObject {
             home.appModel = self
             favoritesHome = home
         }
-        setLoungePresented(false)
-        if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
+        setLoungePresented(false, why: .favoritesHome)
+if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
     }
 
     func pressFavoritesButton() {
@@ -696,6 +703,27 @@ public final class AppModel: ObservableObject {
         extensions.tabClosed(tab)
     }
 
+    /// 라운지 닫힘 진단용 고정 사유 식별자(정적 문자열만 기록한다).
+    enum LoungeCloseReason: String {
+        case store = "store_or_user"
+        case user = "user_close"
+        case shiftShortcut = "shift_shortcut"
+        case toggle = "toggle"
+        case tabSelect = "tab_select"
+        case newTab = "new_tab"
+        case externalURL = "external_url"
+        case tabOverview = "tab_overview"
+        case favoritesHome = "favorites_home"
+        case navigation = "navigation"
+        case authRevoked = "auth_revoked"
+        case noStore = "no_store"
+    }
+    private var pendingLoungeCloseReason: LoungeCloseReason = .store
+    private static let loungeLog = Logger(subsystem: "com.local.screentranslator", category: "lounge")
+    private func logLoungeClosed(_ reason: LoungeCloseReason) {
+        Self.loungeLog.notice("lounge closed: \(reason.rawValue, privacy: .public)")
+    }
+
     func attachLounge(_ store: LoungeStore) {
         _lounge = store
         if lounge != nil, tabs.count == 1, tabs[0].isShowingHome, tabs[0].address.isEmpty { markBackingTab(tabs[0]) }
@@ -707,6 +735,7 @@ public final class AppModel: ObservableObject {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 guard self.lounge != nil else {
+                    if self.isLoungePresented { self.logLoungeClosed(.noStore) }
                     self.isLoungePresented = false
                     return
                 }
@@ -721,13 +750,35 @@ public final class AppModel: ObservableObject {
                     self.isMediaCandidatePresented = false
                     self.browserWindow?.makeFirstResponder(nil)
                 }
+                let wasPresented = self.isLoungePresented
                 self.isLoungePresented = open
                 if !open {
+                    if wasPresented { self.logLoungeClosed(self.pendingLoungeCloseReason) }
+                    self.pendingLoungeCloseReason = .store
                     self.browser.scheduleAutoLoginIfNeeded()
                 }
             }
         }
-        playgroundConnectionObservation = HanstreePlaygroundStore.shared.$isConnected
+        let playground = HanstreePlaygroundStore.shared
+        if !playground.isConnected, awaitsFirstBrowserScreen,
+           UserDefaults.standard.bool(forKey: "hanstreePlaygroundConnected") {
+            awaitsFirstSessionVerdict = true
+            // 확인이 시작도 끝도 하지 않는 경우에도 첫 화면이 영영 비어 있지 않게 한다.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
+                MainActor.assumeIsolated { self?.awaitsFirstSessionVerdict = false }
+            }
+            playgroundCheckObservation = playground.$isChecking
+                .removeDuplicates()
+                .receive(on: RunLoop.main)
+                .sink { [weak self] checking in
+                    MainActor.assumeIsolated {
+                        guard let self, self.awaitsFirstSessionVerdict else { return }
+                        if checking { self.sawFirstSessionCheck = true }
+                        else if self.sawFirstSessionCheck { self.awaitsFirstSessionVerdict = false }
+                    }
+                }
+        }
+        playgroundConnectionObservation = playground.$isConnected
             .removeDuplicates()
             .receive(on: RunLoop.main)
             .sink { [weak self] connected in
@@ -735,6 +786,7 @@ public final class AppModel: ObservableObject {
                     guard let self else { return }
                     self.objectWillChange.send()
                     if connected {
+                        self.awaitsFirstSessionVerdict = false
                         if self.tabs.count == 1, self.tabs[0].isShowingHome, self.tabs[0].address.isEmpty {
                             self.markBackingTab(self.tabs[0])
                         }
@@ -744,6 +796,7 @@ public final class AppModel: ObservableObject {
                     } else {
                         self.revealBackingTab()
                         if self.isLoungePresented {
+                            self.logLoungeClosed(.authRevoked)
                             self.isLoungePresented = false
                         }
                         self._lounge?.close()
@@ -765,7 +818,7 @@ public final class AppModel: ObservableObject {
     private var awaitsFirstBrowserScreen = true
 
     var isLoungeCoveringPage: Bool {
-        isLoungePresented || (awaitsFirstBrowserScreen && lounge != nil)
+        isLoungePresented || (awaitsFirstBrowserScreen && (lounge != nil || awaitsFirstSessionVerdict))
     }
 
     func cancelAwaitsFirstBrowserScreen() {
@@ -779,8 +832,12 @@ public final class AppModel: ObservableObject {
     }
 
     func setLoungePresented(_ presented: Bool) {
+        setLoungePresented(presented, why: .navigation)
+    }
+
+    func setLoungePresented(_ presented: Bool, why: LoungeCloseReason) {
         guard let lounge else {
-            if isLoungePresented { isLoungePresented = false }
+            if isLoungePresented { logLoungeClosed(.noStore); isLoungePresented = false }
             return
         }
         // 열린 페이지가 없으면 라운지를 걷지 않는다(첫 화면 예약도 그대로 둔다).
@@ -794,15 +851,21 @@ public final class AppModel: ObservableObject {
             leaveFavoritesHome()
             lounge.open()
         } else if isLoungePresented {
+            pendingLoungeCloseReason = why
             lounge.close()
+            pendingLoungeCloseReason = .store
         }
     }
 
     /// 사용자가 직접 라운지를 닫을 때만 쓴다. 열린 페이지가 없으면 빈 새 탭 하나를 열어 주소줄에 포커스한다.
     /// 이동에 따른 암묵적 걷기는 `setLoungePresented(false)` 그대로다.
     func closeLounge() {
+        closeLounge(why: .user)
+    }
+
+    func closeLounge(why: LoungeCloseReason) {
         guard lounge != nil, isLoungePresented else { return }
-        if pageTabs.isEmpty { openExplicitBlankTab() } else { setLoungePresented(false) }
+        if pageTabs.isEmpty { openExplicitBlankTab() } else { setLoungePresented(false, why: why) }
     }
 
     /// 사이드바 '브라우저' 제목/'웹 탐색' 선택: 실제 사용자 탭(`pageTabs`)이 있으면 현재(무효면 첫) 탭을,
@@ -821,7 +884,7 @@ public final class AppModel: ObservableObject {
         guard lounge != nil else { return }
         if isLoungePresented {
             let hadPages = !pageTabs.isEmpty
-            closeLounge()
+            closeLounge(why: .toggle)
             if hadPages { requestAddressFocus(for: browser, isExplicit: true) }
         } else {
             setLoungePresented(true)
@@ -1839,7 +1902,7 @@ public final class AppModel: ObservableObject {
 
     public func setTabOverviewPresented(_ presented: Bool) {
         if presented {
-            setLoungePresented(false)
+            setLoungePresented(false, why: .tabOverview)
             if selectedTab != .browser {
                 selectedTab = .browser
             }
@@ -2167,7 +2230,7 @@ public final class AppModel: ObservableObject {
         leaveFavoritesHome()
         let backing = isBackingOnly ? tabs[0] : nil
         revealBackingTab()
-        setLoungePresented(false)
+        setLoungePresented(false, why: .newTab)
         if isTabOverviewPresented {
             isTabOverviewPresented = false
         }
@@ -2231,7 +2294,7 @@ public final class AppModel: ObservableObject {
         if !candidates.isEmpty {
             leaveFavoritesHome()
             revealBackingTab()
-            setLoungePresented(false)
+            setLoungePresented(false, why: .externalURL)
         }
         for url in candidates {
             let current = browser
@@ -2254,7 +2317,7 @@ public final class AppModel: ObservableObject {
     func selectTab(_ id: UUID) {
         leaveFavoritesHome()
         cancelPendingPopupBurstFocus()
-        setLoungePresented(false)
+        setLoungePresented(false, why: .tabSelect)
         if isTabOverviewPresented {
             isTabOverviewPresented = false
         }

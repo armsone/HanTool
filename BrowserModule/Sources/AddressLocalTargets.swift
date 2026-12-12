@@ -150,6 +150,30 @@ struct LocalContactEntry: Identifiable, Equatable {
     let organization: String
     let emails: [String]
     let phones: [PhoneEntry]
+    let searchKeys: [String]
+
+    init(
+        id: String,
+        displayName: String,
+        organization: String,
+        emails: [String],
+        phones: [PhoneEntry]
+    ) {
+        self.id = id
+        self.displayName = displayName
+        self.organization = organization
+        self.emails = emails
+        self.phones = phones
+
+        let nameFolded = AddressText.fold(displayName)
+        var keys = [nameFolded, nameFolded.replacingOccurrences(of: " ", with: ""), AddressText.fold(organization)]
+        keys.append(contentsOf: emails.map { AddressText.fold($0) })
+        for phone in phones {
+            keys.append(AddressText.fold(phone.displayNumber))
+            keys.append(phone.sanitizedNumber)
+        }
+        self.searchKeys = keys.filter { !$0.isEmpty }
+    }
 }
 
 @MainActor
@@ -535,15 +559,7 @@ enum AddressLocalMatcher {
             var subContactGroups: [[AddressLocalTarget]] = []
 
             for c in contacts {
-                let nameFolded = AddressText.fold(c.displayName)
-                let nameNoSpaces = nameFolded.replacingOccurrences(of: " ", with: "")
-                var keys = [nameFolded, nameNoSpaces, AddressText.fold(c.organization)]
-                keys.append(contentsOf: c.emails.map { AddressText.fold($0) })
-                for p in c.phones {
-                    keys.append(AddressText.fold(p.displayNumber))
-                    keys.append(p.sanitizedNumber)
-                }
-                let nonEmptyKeys = keys.filter { !$0.isEmpty }
+                let nonEmptyKeys = c.searchKeys
                 let isExact = nonEmptyKeys.contains { $0 == folded || (!foldedNoSpaces.isEmpty && $0 == foldedNoSpaces) }
                 let isPrefix = !isExact && nonEmptyKeys.contains { $0.hasPrefix(folded) || (!foldedNoSpaces.isEmpty && $0.hasPrefix(foldedNoSpaces)) }
                 let isSub = !isExact && !isPrefix && nonEmptyKeys.contains { $0.contains(folded) || (!foldedNoSpaces.isEmpty && $0.contains(foldedNoSpaces)) }

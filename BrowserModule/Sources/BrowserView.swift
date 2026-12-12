@@ -681,22 +681,25 @@ struct BrowserPane: View {
                                            onChoose: { chooseSlash($0) })
                             .offset(y: 28)
                             .frame(maxWidth: 420)
-                    } else if addressPickerVisible {
-                        AddressLocalAndSearchPicker(query: pickerQuery ?? "",
-                                                    localTargets: localTargets,
-                                                    services: searchRecommendations,
-                                                    contactsState: contactsAffordanceState,
-                                                    maxAvailableHeight: max(60, paneAvailableHeight - 8),
-                                                    selection: $pickerSelection,
-                                                    showsSelection: !localTargets.isEmpty || isDefaultSearchSelection || pickerSelectionText == model.address,
-                                                    allowHoverSelection: !localTargets.isEmpty || isDefaultSearchSelection,
-                                                    onHover: { pickerHovering = $0 },
-                                                    onChooseLocal: { chooseLocalTarget($0) },
-                                                    onChooseSearch: { openSearch(serviceID: $0) },
-                                                    onEnableContacts: { enableContactsSearchFromPicker() },
-                                                    onOpenContactsPrivacy: { openContactsPrivacySettings() })
-                            .offset(y: 28)
-                            .frame(maxWidth: 420)
+                    } else if addressPickerEligible {
+                        let rows = localTargets
+                        if !rows.isEmpty || !searchRecommendations.isEmpty || contactsAffordanceVisible {
+                            AddressLocalAndSearchPicker(query: pickerQuery ?? "",
+                                                        localTargets: rows,
+                                                        services: searchRecommendations,
+                                                        contactsState: contactsAffordanceState,
+                                                        maxAvailableHeight: max(60, paneAvailableHeight - 8),
+                                                        selection: $pickerSelection,
+                                                        showsSelection: !rows.isEmpty || isDefaultSearchSelection || pickerSelectionText == model.address,
+                                                        allowHoverSelection: !rows.isEmpty || isDefaultSearchSelection,
+                                                        onHover: { pickerHovering = $0 },
+                                                        onChooseLocal: { chooseLocalTarget($0) },
+                                                        onChooseSearch: { openSearch(serviceID: $0) },
+                                                        onEnableContacts: { enableContactsSearchFromPicker() },
+                                                        onOpenContactsPrivacy: { openContactsPrivacySettings() })
+                                .offset(y: 28)
+                                .frame(maxWidth: 420)
+                        }
                     }
                 }
                 .accessibilityLabel("사이트 주소")
@@ -852,11 +855,13 @@ struct BrowserPane: View {
         }
     }
 
-    private var addressPickerVisible: Bool {
+    private var addressPickerEligible: Bool {
         guard fieldFocused || pickerHovering else { return false }
         guard !TorrentMagnet.looksLikeMagnetInput(model.address) else { return false }
         return model.address != pickerSuppressedText && pickerQuery != nil && slashChoices.isEmpty
-            && (!localTargets.isEmpty || !searchRecommendations.isEmpty || contactsAffordanceVisible)
+    }
+    private var addressPickerVisible: Bool {
+        return addressPickerEligible && (!localTargets.isEmpty || !searchRecommendations.isEmpty || contactsAffordanceVisible)
     }
 
     /// Rows of the `/` command list for the current field text (empty when the text is not a `/` prefix).
@@ -1425,7 +1430,8 @@ struct BrowserPane: View {
         removePickerKeyMonitor()
         pickerKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             guard isPaneActive else { return event }
-            guard slashListVisible || addressPickerVisible, fieldFocused else { return event }
+            guard fieldFocused, [126,125,36,76,53].contains(event.keyCode) else { return event }
+            guard slashListVisible || addressPickerVisible else { return event }
             let keyWindow = NSApp.keyWindow
             if let eventWindow = event.window, let keyWindow, eventWindow !== keyWindow { return event }
             guard let editor = keyWindow?.firstResponder as? NSTextView, editor.isFieldEditor,

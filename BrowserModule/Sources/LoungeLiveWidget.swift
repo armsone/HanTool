@@ -1076,11 +1076,18 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
         }
         return options.some((opt, i) => opt.selected !== (i === defaultIndex));
     });
+    let sessionStorageInUse = false;
+    try {
+        sessionStorageInUse = !!window.sessionStorage && window.sessionStorage.length > 0;
+    } catch (_) {
+        sessionStorageInUse = false;
+    }
     return {
         focused: focused,
         documentFocused: documentFocused,
         dirty: dirtyInput || dirtyTextArea || dirtySelect,
         media: activeMedia || pip,
+        sessionStorage: sessionStorageInUse,
         scrollX: window.scrollX,
         scrollY: window.scrollY
     };
@@ -1199,6 +1206,14 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
     private var startedSavedRequest = false
     /// 저장한 GET 요청과 그 자동 리다이렉트 외의 이동(POST·사용자/링크/양식/뒤로·앞으로 등)이 있었는지.
     private var hasNonWidgetNavigation = false
+    /// 이 웹뷰에서 포털 서비스 진입 클릭(`enterService`)을 사용했는지.
+    private var hasUsedServiceEntry = false
+    /// 현재 문서가 알려진 UniPost 대시보드이며 `authed` 로그인 표시가 확인되었는지.
+    private var confirmedSignedInDashboard = false
+    /// 새 빈 웹뷰와 공유 로그인 저장소만으로 첫 불러오기에서 로그인된 대시보드 부트스트랩이 확인되었는지.
+    private var provenFreshEmptyBootstrap = false
+    /// 첫 저장 요청이 로그인 증명 자격을 아직 유지하는지.
+    private var firstSavedRequestEligibleForLoginProof = false
 
     init(widget: LiveWidget, showsViewport: Bool = false) {
         self.widget = widget
@@ -1449,8 +1464,10 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
                 return true
             }
             guard isStillEligibleForAutoRefresh() else { return }
-            let shouldRecycle = self.autoRefreshLoadsSinceCreate >= Self.inPlaceAutoRefreshLimit
-                && self.isSynchronouslyEligibleForRefreshRecycle(webView)
+            let isFragmentAutoRefresh = self.isConfirmedSafeFragmentReload(webView)
+            let shouldRecycle = isFragmentAutoRefresh
+                || (self.autoRefreshLoadsSinceCreate >= Self.inPlaceAutoRefreshLimit
+                    && self.isSynchronouslyEligibleForRefreshRecycle(webView))
             let playback: WKMediaPlaybackState? = await LiveWidgetRenderer.bounded(2) { done in
                 webView.requestMediaPlaybackState { done($0) }
             }
@@ -1468,6 +1485,8 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
                 guard isStillEligibleForAutoRefresh() else { return }
             }
             let canRecycleNow: Bool
+            let recyclesViaUnipostDashboard: Bool
+            let canReloadFragmentInPlace: Bool
             if let inspectionState {
                 // 제스처·손쉬운 사용으로 옮긴 스크롤도 되돌리지 않는다.
                 if let settled = self.settledScroll,
@@ -1480,16 +1499,34 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
                 }
                 guard (inspectionState["media"] as? Bool) == false else { return }
                 if shouldRecycle, let recycleState, let playback, playback != .playing {
-                    canRecycleNow = (recycleState["dirty"] as? Bool) == false
+                    let isCleanState = (recycleState["dirty"] as? Bool) == false
                         && (recycleState["documentFocused"] as? Bool) == false
                         && (recycleState["focused"] as? Bool) == false
                         && self.isSynchronouslyEligibleForRefreshRecycle(webView)
+                    let usesSessionStorage = recycleState["sessionStorage"] as? Bool
+                    recyclesViaUnipostDashboard = isCleanState
+                        && usesSessionStorage == true
+                        && !isFragmentAutoRefresh
+                        && self.canRecycleSignedInUnipostDashboard(webView)
+                    canRecycleNow = isCleanState
+                        && (usesSessionStorage == false || recyclesViaUnipostDashboard)
+                    canReloadFragmentInPlace = isCleanState
+                        && usesSessionStorage == true
+                        && isFragmentAutoRefresh
+                        && self.isConfirmedSafeFragmentReload(webView)
                 } else {
                     canRecycleNow = false
+                    recyclesViaUnipostDashboard = false
+                    canReloadFragmentInPlace = false
                 }
             } else {
                 guard playback == WKMediaPlaybackState.none else { return }
                 canRecycleNow = false
+                recyclesViaUnipostDashboard = false
+                canReloadFragmentInPlace = false
+            }
+            if isFragmentAutoRefresh, !canRecycleNow, !canReloadFragmentInPlace {
+                return
             }
             await self.holdFrame(webView)
             guard isStillEligibleForAutoRefresh() else {
@@ -1497,11 +1534,22 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
                 return
             }
             if canRecycleNow {
-                guard self.cover != nil, self.isSynchronouslyEligibleForRefreshRecycle(webView) else {
+                let stillEligible = recyclesViaUnipostDashboard
+                    ? self.canRecycleSignedInUnipostDashboard(webView)
+                    : self.isSynchronouslyEligibleForRefreshRecycle(webView)
+                guard self.cover != nil, stillEligible else {
                     if self.status.generation == generation { self.removeCover() }
                     return
                 }
                 self.recycleWebViewPreservingCover()
+                return
+            }
+            if canReloadFragmentInPlace {
+                guard self.isConfirmedSafeFragmentReload(webView), self.reloadPinnedInPlace() else {
+                    if self.status.generation == generation { self.removeCover() }
+                    return
+                }
+                self.autoRefreshLoadsSinceCreate += 1
                 return
             }
             self.autoRefreshLoadsSinceCreate += 1
@@ -1872,6 +1920,47 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
         return true
     }
 
+    private func isConfirmedSafeFragmentReload(_ webView: LiveWidgetWebView) -> Bool {
+        guard isSynchronouslyEligibleForRefreshRecycle(webView),
+              let pageURL = URL(string: widget.pageAddress),
+              pageURL.fragment != nil,
+              let verifiedURL,
+              webView.url == pageURL,
+              verifiedURL == pageURL,
+              webView.backForwardList.currentItem?.url == pageURL,
+              methods[ObjectIdentifier(webView)] == "GET" else {
+            return false
+        }
+        return true
+    }
+
+    /// 알려진 비조각 UniPost 대시보드가 새 빈 웹뷰와 공유 로그인 저장소만으로 로그인 상태가 확인된 경우에만
+    /// sessionStorage 존재와 무관하게 주기적 웹뷰 교체를 허용한다.
+    private func canRecycleSignedInUnipostDashboard(_ webView: LiveWidgetWebView) -> Bool {
+        guard isUnipostDashboard,
+              provenFreshEmptyBootstrap,
+              confirmedSignedInDashboard,
+              !hasUsedServiceEntry,
+              appModel?.session.isClearing != true,
+              isSynchronouslyEligibleForRefreshRecycle(webView),
+              let pageURL = URL(string: widget.pageAddress),
+              pageURL.fragment == nil,
+              let saved = URL(string: widget.url),
+              saved.fragment == nil,
+              !LiveWidgetRenderer.dashboardPurpose(pageURL).isEmpty,
+              !LiveWidgetRenderer.dashboardPurpose(saved).isEmpty,
+              let verifiedURL,
+              webView.url == verifiedURL,
+              (200..<300).contains(responseStatus),
+              LiveWidgetRenderer.isSameSecureOrigin(saved, verifiedURL),
+              !LiveWidgetRenderer.looksLikeLogin(verifiedURL),
+              !LoginBrowserModel.looksLikeLogoutURL(verifiedURL),
+              !LoginBrowserModel.looksLikeAuthChallengeURL(verifiedURL) else {
+            return false
+        }
+        return true
+    }
+
     private func recycleWebViewPreservingCover() {
         cancelReclaim()
         cancelVisibleLoginReclaim()
@@ -1924,7 +2013,11 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
         hasEverInteracted = false
         hasEverRevealed = false
         startedSavedRequest = false
+        firstSavedRequestEligibleForLoginProof = false
         hasNonWidgetNavigation = false
+        hasUsedServiceEntry = false
+        confirmedSignedInDashboard = false
+        provenFreshEmptyBootstrap = false
         isAutoRefreshing = false
         autoRefreshLoadsSinceCreate = 0
         widgetReloadCount = 0
@@ -2057,20 +2150,7 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
                                                         encodedContentRuleList: json)
     }
 
-    private func loadPinned() {
-        guard let webView, let url = URL(string: widget.pageAddress) else { return }
-        // 조각(#)이 있는 주소를 같은 문서에 다시 열면 새로 불러오지 않으므로 웹뷰를 새로 만든다.
-        if url.fragment != nil, webView.url != nil {
-            if cover != nil, !status.isUnavailable {
-                recycleWebViewPreservingCover()
-                return
-            }
-            dropWebView()
-            status.hasPage = false
-            status.isLoading = false
-            retry()
-            return
-        }
+    private func beginPinnedLoadState(_ webView: LiveWidgetWebView) {
         cancelServiceEntry()
         cancelVisibleLoginReclaim()
         settlingTicket = nil
@@ -2089,12 +2169,37 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
         status.isRetrying = false
         status.isQuietCheck = false
         responseStatus = 200
+        firstSavedRequestEligibleForLoginProof = !startedSavedRequest
         startedSavedRequest = true
+        confirmedSignedInDashboard = false
         if let existingItem = webView.backForwardList.currentItem,
            !hasEverInteracted, !hasNonWidgetNavigation {
             widgetBackItems.add(existingItem)
             widgetReloadCount += 1
         }
+    }
+
+    private func reloadPinnedInPlace() -> Bool {
+        guard let webView, isConfirmedSafeFragmentReload(webView), webView.reload() != nil else { return false }
+        beginPinnedLoadState(webView)
+        return true
+    }
+
+    private func loadPinned() {
+        guard let webView, let url = URL(string: widget.pageAddress) else { return }
+        // 조각(#)이 있는 주소를 같은 문서에 다시 열면 새로 불러오지 않으므로 웹뷰를 새로 만든다.
+        if url.fragment != nil, webView.url != nil {
+            if cover != nil, !status.isUnavailable {
+                recycleWebViewPreservingCover()
+                return
+            }
+            dropWebView()
+            status.hasPage = false
+            status.isLoading = false
+            retry()
+            return
+        }
+        beginPinnedLoadState(webView)
         webView.load(URLRequest(url: url, timeoutInterval: 30))
     }
 
@@ -2170,6 +2275,7 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
     }
 
     private func removeCover() {
+        cover?.image = nil
         cover?.removeFromSuperview()
         cover = nil
     }
@@ -2241,14 +2347,17 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
     private func holdFrame(_ webView: WKWebView) async {
         guard !showsViewport, webView.alphaValue > 0 else { return }
         hasEverRevealed = true
+        let generation = status.generation
         let configuration = WKSnapshotConfiguration()
         configuration.rect = webView.convert(cropView.bounds, from: cropView).intersection(webView.bounds)
+        configuration.afterScreenUpdates = false
         guard configuration.rect.width >= 1, configuration.rect.height >= 1 else { return }
         let size = cropView.bounds.size
         let image: NSImage? = await LiveWidgetRenderer.bounded(1) { done in
             webView.takeSnapshot(with: configuration) { image, _ in done(image) }
         }
-        guard let image, webView === self.webView, cropView.bounds.size == size, !status.isUnavailable else { return }
+        guard let image, status.generation == generation, webView === self.webView,
+              cropView.bounds.size == size, !status.isUnavailable else { return }
         removeCover()
         let view = LiveWidgetCoverView(frame: cropView.bounds)
         view.imageScaling = .scaleAxesIndependently
@@ -2275,6 +2384,9 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
 
     private func showProblem(_ problem: Problem) {
         if status.problem != problem { status.problem = problem }
+        firstSavedRequestEligibleForLoginProof = false
+        confirmedSignedInDashboard = false
+        provenFreshEmptyBootstrap = false
         validated = false
         verifiedURL = nil
         settledScroll = nil
@@ -2389,6 +2501,7 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
             if positioned, self.status.problem == nil {
                 self.validated = true
                 self.hasEverRevealed = true
+                self.recordFreshEmptyBootstrapIfProven()
                 // 이미 보이는 카드는 마지막 배치가 그려진 뒤 위치를 한 번 더 잰다.
                 if webView.alphaValue > 0 {
                     await LiveWidgetRenderer.presented(webView)
@@ -2429,6 +2542,7 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
             onClick: { [weak self, weak webView] in
                 guard let self, self.status.generation == generation, webView === self.webView else { return }
                 self.enteredService = true
+                self.hasUsedServiceEntry = true
                 self.status.isEnteringService = true
             },
             completion: { [weak self, weak webView] outcome in
@@ -2497,10 +2611,37 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
                                     y: LiveWidgetRenderer.number(value["scrollY"]) ?? 0)
             verifiedURL = url
             hasEverRevealed = true
-            if stable { validated = true }
+            confirmedSignedInDashboard = ruled
+                && !login
+                && (value["prompt"] as? Bool) != true
+                && (value["authed"] as? Bool) == true
+                && (200..<300).contains(responseStatus)
+                && (url.map {
+                    LiveWidgetRenderer.isSameSecureOrigin(saved, $0)
+                        && !LiveWidgetRenderer.looksLikeLogin($0)
+                        && !LoginBrowserModel.looksLikeLogoutURL($0)
+                        && !LoginBrowserModel.looksLikeAuthChallengeURL($0)
+                } ?? false)
+            if stable {
+                validated = true
+                recordFreshEmptyBootstrapIfProven()
+            }
         }
         layoutWeb()
         reveal()
+    }
+
+    private func recordFreshEmptyBootstrapIfProven() {
+        guard isUnipostDashboard,
+              confirmedSignedInDashboard,
+              firstSavedRequestEligibleForLoginProof,
+              !hasUsedServiceEntry,
+              !hasEverInteracted,
+              !hasNonWidgetNavigation,
+              isCurrent,
+              appModel?.session.isClearing != true else { return }
+        firstSavedRequestEligibleForLoginProof = false
+        provenFreshEmptyBootstrap = true
     }
 
     // MARK: WKNavigationDelegate
@@ -2719,6 +2860,7 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
             }
         }
         // 새 문서는 같은 주소여도 확인과 위치 맞춤이 끝날 때까지 가린다.
+        confirmedSignedInDashboard = false
         validated = false
         verifiedURL = nil
         mask()
@@ -3585,10 +3727,15 @@ private struct LiveWidgetAutoRefresh: ViewModifier {
             .task(id: TaskKey(sessionID: ObjectIdentifier(session), isVisible: isVisible)) {
                 guard isVisible else { return }
                 session.autoRefresh()
+                let tick = LiveWidgetStore.autoRefreshInterval / 4
+                let stagger = TimeInterval(UInt(bitPattern: ObjectIdentifier(session).hashValue) % 5)
+                var firstSleep = true
                 while !Task.isCancelled {
+                    let delay = firstSleep ? max(1, tick - stagger) : tick
+                    firstSleep = false
                     do {
                         // 보이지 못하는 카드는 곧 다시 확인한다. 정상 카드의 간격은 `autoRefresh` 가 지킨다.
-                        try await Task.sleep(nanoseconds: UInt64(LiveWidgetStore.autoRefreshInterval / 4 * 1_000_000_000))
+                        try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                     } catch {
                         return
                     }
@@ -4317,9 +4464,11 @@ private struct LiveWidgetCard: View {
             }
             if let problem = status.problem {
                 // 다시 확인하는 동안에는 지난 판정을 보이지 않는다.
-                // 로그인이 필요한 카드는 뒤에서 다시 확인해도 안내와 단추를 그대로 둔다.
+                // 로그인 판정도 같다: 화면을 맞추는 중이나 자동 재확인 중에는 아직 확정이 아니므로(늦게 그려지는 화면은
+                // 나중 확인에서 `apply` 가 판정을 거둔다) "로그인이 필요합니다" 를 보이지 않는다. 확인은 끝나는 대로 판정이
+                // 다시 보이고, 로그인·다시 시도 단추는 확인 중에도 그대로 둔다. 뒤에서 하는 조용한 확인은 안내도 그대로 둔다.
                 let needsLogin = problem == .login
-                let checking = !needsLogin && ((status.isLoading && !status.isQuietCheck) || status.isRetrying)
+                let checking = (status.isLoading && !status.isQuietCheck) || status.isRetrying
                 stateBar(status.isEnteringService ? "전자결재 서비스 여는 중…" : checking ? "화면 확인 중…" : problem.message,
                          retries: needsLogin || !status.isLoading || status.isQuietCheck)
             } else if !status.hasPage, let error = status.error {
