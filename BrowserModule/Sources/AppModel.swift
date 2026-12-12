@@ -764,6 +764,10 @@ public final class AppModel: ObservableObject {
     /// 실행 뒤 처음 보이는 한브라 화면은 라운지다(되살린 탭은 뒤에 그대로 있다). 한 번만 정한다.
     private var awaitsFirstBrowserScreen = true
 
+    var isLoungeCoveringPage: Bool {
+        isLoungePresented || (awaitsFirstBrowserScreen && lounge != nil)
+    }
+
     func cancelAwaitsFirstBrowserScreen() {
         awaitsFirstBrowserScreen = false
     }

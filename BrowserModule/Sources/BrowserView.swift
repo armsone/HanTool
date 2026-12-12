@@ -200,6 +200,14 @@ struct BrowserPane: View {
         return isBrowserContext && appModel.displayedBrowser === model
     }
 
+    private var isPageCovered: Bool {
+        appModel.isLoungeCoveringPage || appModel.isTabOverviewPresented || !isPaneActive
+    }
+
+    private var isUnseenRestoration: Bool {
+        plannerSession == nil && !model.hasBeenPresented && ((model.restoresOnActivate && model.holdsPendingAddress) || model.isUnseenPreview)
+    }
+
     private var sessionModeMismatch: Bool {
         guard session.isAlive, session.hasPrimaryStore else { return false }
         let current: Int? = connection.enabled ? connection.generation : nil
@@ -360,7 +368,9 @@ struct BrowserPane: View {
             if plannerSession == nil && isPaneActive {
                 appModel.activeAddressFieldAnchor = addressFieldAnchor
             }
-            model.activate()
+            if !isPageCovered || !isUnseenRestoration {
+                model.activate()
+            }
             webPageAgent.syncContext(tab: model)
             syncExtensionProblemBanner(extensions.problemText)
             syncExtensionNoticeBanner(extensions.notice, revision: extensions.noticeRevision)
@@ -376,7 +386,9 @@ struct BrowserPane: View {
             if plannerSession == nil && isPaneActive {
                 appModel.activeAddressFieldAnchor = addressFieldAnchor
             }
-            model.activate()
+            if !isPageCovered || !isUnseenRestoration {
+                model.activate()
+            }
             addressFlow.cancel()
             webPageAgent.syncContext(tab: model)
         }
@@ -418,6 +430,11 @@ struct BrowserPane: View {
                 fieldFocused = false
                 pickerHovering = false
                 addressFlow.cancel()
+            }
+        }
+        .onChange(of: isPageCovered) {
+            if !isPageCovered && isUnseenRestoration {
+                model.activate()
             }
         }
         .onChange(of: model.isLoading) { _, loading in

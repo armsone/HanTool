@@ -1974,6 +1974,15 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
                 }
                 if let list { configuration.userContentController.add(list) }
             }
+            // 네이버 카페 위젯 세션에서만, 실측된 분석/태그/광고 호스트 4곳의 요청을 막는다.
+            // 잘린 위젯 세션이고 광고 차단이 켜져 있을 때만 적용하며, 오류나 지연이 있으면 규칙 없이 계속한다.
+            if !showsViewport, appModel.preferences.adBlockingEnabled,
+               url.scheme == "https", url.host?.lowercased() == "cafe.naver.com",
+               let list: WKContentRuleList = await LiveWidgetRenderer.bounded(2, { done in
+                   Task { done(await Self.cafeTrackerRuleList()) }
+               }) {
+                configuration.userContentController.add(list)
+            }
             guard generation == status.generation, !isRetired, webView == nil else { return }
             guard canMountNewWebView, parkedLoginSnapshot == nil else {
                 removeCover()
@@ -2022,6 +2031,30 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
             status.isLoading = false
             status.error = error.localizedDescription
         }
+    }
+
+    /// 실측된 호스트만 정확히 일치(대안 `|` 없음, 서브도메인 불허)시키는 차단 규칙. 식별자 조회 후 없으면 컴파일한다.
+    private static let cafeTrackerRuleIdentifier = "LiveWidget.cafe.naver.com.trackers.v2"
+    private static let cafeTrackerHosts = ["ntm.pstatic.net", "nam.veta.naver.com",
+                                           "lcs.naver.com", "scv-cafe.io.naver.com"]
+
+    private static func cafeTrackerRuleList() async -> WKContentRuleList? {
+        let store = WKContentRuleListStore.default()
+        if let found = try? await store?.contentRuleList(forIdentifier: cafeTrackerRuleIdentifier) { return found }
+        let rules = cafeTrackerHosts.map { host in
+            let escaped = host.replacingOccurrences(of: ".", with: "\\.")
+            // 최상위 주소가 카페일 때만, 문서가 아닌 스크립트/raw/ping/fetch 요청만 막는다.
+            let trigger: [String: Any] = [
+                "url-filter": "^https://\(escaped)/",
+                "resource-type": ["script", "raw", "ping", "fetch"],
+                "if-top-url": ["^https://cafe\\.naver\\.com/"]
+            ]
+            return ["trigger": trigger, "action": ["type": "block"]] as [String: Any]
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: rules),
+              let json = String(data: data, encoding: .utf8) else { return nil }
+        return try? await store?.compileContentRuleList(forIdentifier: cafeTrackerRuleIdentifier,
+                                                        encodedContentRuleList: json)
     }
 
     private func loadPinned() {
