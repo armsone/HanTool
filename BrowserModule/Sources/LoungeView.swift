@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import WebKit
+import ImageIO
 
 /// 화면 글자: 제목은 앱에 담긴 명조(등록되지 않았으면 시스템 글꼴), 나머지는 시스템 글꼴.
 enum LoungeType {
@@ -1601,19 +1602,60 @@ private enum LoungePromoAssets {
         )
     ]
 
-    private static let cachedImages: [String: NSImage] = {
-        var loaded: [String: NSImage] = [:]
-        for item in items {
-            if let url = Bundle.main.url(forResource: item.resource, withExtension: item.ext, subdirectory: "LoungePromo"),
-               let image = NSImage(contentsOf: url) {
-                loaded[item.id] = image
-            }
-        }
-        return loaded
-    }()
+    /// 이 그림을 쓰는 곳은 BookmarkTileView 의 28×28pt 아이콘 칸(.resizable().scaledToFill(), 사각형 클립) 하나뿐이다
+    /// (promoCategory 카드와 loungeAccountPhoto). 그 칸이 바뀌면 아래 두 값도 함께 맞춘다.
+    static let cardIconPoints: CGFloat = 28
+    /// 보호할 최대 화면 배율. 맥의 실제 최대는 2x 이고 4x 까지 잡아도 한 장이 약 50~65KB 라 여유분이 싸다.
+    static let maxBackingScale: CGFloat = 4
+
+    /// 카드가 처음 그려질 때 그 카드의 그림만 읽는다(예전에는 첫 접근에서 여섯 장을 한꺼번에 읽었다).
+    /// 값이 nil 이면 파일이 없다는 결과도 기억해 같은 파일을 다시 찾지 않는다.
+    private static var loadedImages: [String: NSImage?] = [:]
 
     static func image(for item: LoungePromoCardItem) -> NSImage? {
-        cachedImages[item.id] ?? (item.id == "hanstree" ? NSImage(systemSymbolName: "globe", accessibilityDescription: nil) : nil)
+        if let known = loadedImages[item.id] { return known }
+        var image: NSImage?
+        if let url = Bundle.main.url(forResource: item.resource, withExtension: item.ext, subdirectory: "LoungePromo") {
+            image = cardThumbnail(at: url) ?? NSImage(contentsOf: url)
+        }
+        if image == nil, item.id == "hanstree" {
+            image = NSImage(systemSymbolName: "globe", accessibilityDescription: nil)
+        }
+        loadedImages[item.id] = .some(image)
+        return image
+    }
+
+    /// 28pt 칸을 aspect-fill 로 채우는 데 필요한 만큼만 ImageIO 로 줄여 읽는다.
+    /// - 짧은 변이 28pt × maxBackingScale(=112px) 이상이 되도록 긴 변을 정한다(세로 사진도 칸을 모자람 없이 채운다).
+    /// - 원본보다 키우지 않는다(작은 아이콘은 원래 크기 그대로).
+    /// - EXIF 방향은 WithTransform 으로 반영하고, 원본 전체 디코드는 캐시하지 않는다(ShouldCache=false).
+    ///   썸네일만 만들 때 바로 디코드해(CacheImmediately) 그리는 순간에 큰 비트맵이 생기지 않게 한다.
+    /// 실패하면 nil 을 돌려 호출한 쪽이 원래 방식(NSImage(contentsOf:))으로 대신한다.
+    private static func cardThumbnail(at url: URL) -> NSImage? {
+        let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions),
+              CGImageSourceGetCount(source) > 0,
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, sourceOptions) as? [CFString: Any],
+              let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
+              let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue,
+              width > 0, height > 0 else { return nil }
+        let longSide = max(width, height)
+        let shortSide = min(width, height)
+        let neededShort = (cardIconPoints * maxBackingScale).rounded(.up)
+        // 짧은 변이 neededShort 가 되는 긴 변. 이미 작으면 원본 크기를 넘지 않게 자른다.
+        let maxPixel = min(longSide, (neededShort * longSide / shortSide).rounded(.up))
+        let options = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceShouldCache: false,
+            kCGImageSourceThumbnailMaxPixelSize: Int(maxPixel)
+        ] as CFDictionary
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options) else { return nil }
+        // 점 크기는 픽셀 ÷ maxBackingScale: 화면 배율에 맞춰 SwiftUI 가 28pt 로 맞춰 그린다.
+        return NSImage(cgImage: cgImage,
+                       size: NSSize(width: CGFloat(cgImage.width) / maxBackingScale,
+                                    height: CGFloat(cgImage.height) / maxBackingScale))
     }
 }
 

@@ -595,8 +595,9 @@ enum LiveWidgetRenderer {
         }
     }
 
-    static func evaluate(_ webView: WKWebView, _ body: String, arguments: [String: Any]) async -> [String: Any]? {
-        await bounded(5) { done in
+    static func evaluate(_ webView: WKWebView, _ body: String, arguments: [String: Any],
+                         timeout: Double = 5) async -> [String: Any]? {
+        await bounded(timeout) { done in
             webView.callAsyncJavaScript(body, arguments: arguments, in: nil, in: world) { result in
                 if case .success(let value) = result { done(value as? [String: Any]) } else { done(nil) }
             }
@@ -985,6 +986,14 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
         if (event.detail > 1) return;
         relay.postMessage(link.href);
     }, true);
+    for (const type of ['input', 'change']) {
+        window.addEventListener(type, (event) => {
+            if (!event.isTrusted) return;
+            const relay = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.hanLiveWidgetLink;
+            if (window.hanLiveWidgetOff || !relay) return;
+            relay.postMessage({ use: true });
+        }, true);
+    }
     """
     /// 누른 뒤 이 시간 안에 시작한 이동은 그 클릭의 이동으로 본다.
     private static let clickNavigationInterval: TimeInterval = 5
@@ -993,6 +1002,15 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
     private static let retryDelays: [Double] = [2, 8]
     /// 만지지 않은 카드가 화면 밖이나 닫힌 라운지에 머문 뒤 웹뷰를 회수하기까지의 유예 시간.
     private static let reclaimDelay: TimeInterval = 20
+    /// 같은 웹뷰에서 인플레이스 자동 갱신을 허용하는 횟수. 다음 자동 갱신에서 웹뷰를 새로 만든다.
+    private static let inPlaceAutoRefreshLimit = 4
+    /// 주차된 로그인 카드의 쿠키 변경 알림을 모아서 확인하는 짧은 지연(초).
+    private static let parkedCookieDebounceDelay: TimeInterval = 0.5
+    /// 무관한 사이트 쿠키 변경이 이어질 때 주차된 카드의 재시도 간격(초).
+    private static let parkedCookieBackoffDelays: [TimeInterval] = [0, 30, 60, 120, 300]
+    /// 쿠키 알림으로 관측되지 않는 인증 변화에 대한 드문 상한 폴백 간격(초)과 최대 횟수.
+    private static let parkedFallbackInterval: TimeInterval = 900
+    private static let parkedFallbackLimit = 2
 
     private struct HostState {
         weak var view: LiveWidgetMountView?
@@ -1000,15 +1018,35 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
         var isEditing: Bool
     }
 
-    private static let reclaimCheckScript = """
+    private static let activeMediaScriptSnippet = """
+    const activeMedia = Array.from(document.querySelectorAll('audio, video')).some((m) => {
+        if (!m.paused && !m.ended && m.readyState > 0) return true;
+        if (m.webkitPresentationMode === 'picture-in-picture' || m.webkitPresentationMode === 'fullscreen') return true;
+        if (m.srcObject && typeof m.srcObject.getTracks === 'function'
+            && m.srcObject.getTracks().some((t) => t.readyState === 'live')) return true;
+        return false;
+    });
+    const pip = !!(document.pictureInPictureElement || document.fullscreenElement || document.webkitFullscreenElement);
+
+    """
+
+    private static let inPlaceCheckScript = activeMediaScriptSnippet + """
+    return {
+        media: activeMedia || pip,
+        scrollX: window.scrollX,
+        scrollY: window.scrollY
+    };
+    """
+
+    private static let reclaimCheckScript = activeMediaScriptSnippet + """
     const active = document.activeElement;
     const isEditable = (node) => {
         if (!node || node === document.body || node === document.documentElement) return false;
         const tag = (node.tagName || '').toUpperCase();
         return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !!node.isContentEditable;
     };
-    const focused = isEditable(active)
-        || (document.hasFocus() && !!active && active !== document.body && active !== document.documentElement);
+    const documentFocused = document.hasFocus() && !!active && active !== document.body && active !== document.documentElement;
+    const focused = isEditable(active) || documentFocused;
     const dirtyInput = Array.from(document.querySelectorAll('input')).some((el) => {
         const t = (el.getAttribute('type') || el.type || 'text').toLowerCase();
         if (['hidden', 'submit', 'button', 'reset', 'image'].includes(t)) return false;
@@ -1038,16 +1076,9 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
         }
         return options.some((opt, i) => opt.selected !== (i === defaultIndex));
     });
-    const activeMedia = Array.from(document.querySelectorAll('audio, video')).some((m) => {
-        if (!m.paused && !m.ended && m.readyState > 0) return true;
-        if (m.webkitPresentationMode === 'picture-in-picture' || m.webkitPresentationMode === 'fullscreen') return true;
-        if (m.srcObject && typeof m.srcObject.getTracks === 'function'
-            && m.srcObject.getTracks().some((t) => t.readyState === 'live')) return true;
-        return false;
-    });
-    const pip = !!(document.pictureInPictureElement || document.fullscreenElement || document.webkitFullscreenElement);
     return {
         focused: focused,
+        documentFocused: documentFocused,
         dirty: dirtyInput || dirtyTextArea || dirtySelect,
         media: activeMedia || pip,
         scrollX: window.scrollX,
@@ -1132,9 +1163,34 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
     private var serviceEntry: LiveWidgetServiceEntry?
     /// 서비스 링크를 이미 눌렀다. 저장한 화면이 확인되거나 사용자가 새로 고침할 때까지 다시 누르지 않는다.
     private var enteredService = false
+    private struct LoginChangeSnapshot: Equatable {
+        var route: BrowsingRoute
+        var managerGeneration: Int?
+        var proxyGeneration: Int?
+        var autoLoginRevision: Int
+        var storeID: ObjectIdentifier?
+        var loginHost: String?
+    }
+
     private var hosts: [ObjectIdentifier: HostState] = [:]
     private var reclaimTicket = 0
     private var reclaimTask: Task<Void, Never>?
+    private var visibleLoginReclaimTicket = 0
+    private var visibleLoginReclaimTask: Task<Void, Never>?
+    private var settlingTicket: Int?
+    /// 보이는 `.login` 카드의 웹뷰를 비운 뒤, 로그인/설정/연결 상태가 실제로 바뀔 때까지 재생성을 보류한다.
+    private var parkedLoginSnapshot: LoginChangeSnapshot?
+    private weak var parkedCookieStore: WKHTTPCookieStore?
+    private var lastParkedCheck = Date.distantPast
+    private var lastParkedCookieWake = Date.distantPast
+    private var hasPendingParkedCookieChange = false
+    private var parkedCookieRetryCount = 0
+    private var parkedFallbackCount = 0
+    private var parkedCookieDebounceTask: Task<Void, Never>?
+    private var isAutoRefreshing = false
+    private var autoRefreshLoadsSinceCreate = 0
+    private var widgetReloadCount = 0
+    private var widgetBackItems = NSHashTable<WKBackForwardListItem>.weakObjects()
     /// 이 웹뷰가 생성된 뒤 사용자가 한 번이라도 조작했는지(다시 불러와도 초기화하지 않는다).
     private var hasEverInteracted = false
     /// 이 웹뷰가 한 번이라도 화면에 노출되었거나 저장 화면으로 확인되었는지.
@@ -1170,6 +1226,7 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
     func goBack() {
         used = true
         hasEverInteracted = true
+        cancelVisibleLoginReclaim()
         webView?.goBack()
     }
 
@@ -1230,7 +1287,11 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
                 cancelReclaim()
                 if cropView.superview !== view { view.adopt(cropView) }
                 if let appModel, webView == nil {
-                    mount(appModel: appModel)
+                    if parkedLoginSnapshot != nil {
+                        checkParkedLoginRecoveryIfNeeded()
+                    } else {
+                        mount(appModel: appModel)
+                    }
                 } else if stale {
                     reattached()
                 }
@@ -1271,7 +1332,7 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
             return
         }
         if webView == nil {
-            guard canMountNewWebView, !attempted else { return }
+            guard canMountNewWebView, !attempted, parkedLoginSnapshot == nil else { return }
             attempted = true
             Task { @MainActor [weak self] in await self?.prepare() }
         } else if needsPosition, !touched {
@@ -1311,6 +1372,7 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
         enteredService = false
         retryCount = 0
         unavailableChecks = 0
+        unparkLogin(resettingBackoff: true)
         if webView == nil {
             retry()
         } else if !isCurrent {
@@ -1320,9 +1382,25 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
         }
     }
 
+    private func isWebViewFirstResponder(_ webView: WKWebView, in window: NSWindow) -> Bool {
+        guard let responder = window.firstResponder as? NSView else { return false }
+        return responder === webView || responder.isDescendant(of: webView)
+    }
+
+    private func markUsed() {
+        touched = true
+        used = true
+        hasEverInteracted = true
+        cancelVisibleLoginReclaim()
+    }
+
     /// 만지지 않았고 입력 중이 아닌 카드만 다시 불러온다.
     func autoRefresh() {
         guard serviceEntry == nil else { return }
+        if webView == nil, parkedLoginSnapshot != nil {
+            checkParkedLoginRecoveryIfNeeded()
+            return
+        }
         // 고정 화면이 아니던 카드는 브라우저에서 로그인하고 돌아오면 곧 다시 확인한다.
         let backoff = min(5 * pow(2, Double(min(unavailableChecks, 4))), LiveWidgetStore.autoRefreshInterval)
         let interval = status.isUnavailable ? backoff : LiveWidgetStore.autoRefreshInterval - 5
@@ -1341,28 +1419,92 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
             status.isQuietCheck = true
             return
         }
-        guard !used else { return }
-        if let responder = window.firstResponder as? NSView, responder.isDescendant(of: webView) { return }
+        guard !used, !touched, !isAutoRefreshing,
+              !isWebViewFirstResponder(webView, in: window),
+              webView.cameraCaptureState == .none,
+              webView.microphoneCaptureState == .none else { return }
         let generation = status.generation
+        let startedLastLoad = lastLoad
+        isAutoRefreshing = true
         Task { @MainActor [weak self, weak webView] in
-            guard let self, let webView, self.status.generation == generation else { return }
-            // 제스처·손쉬운 사용으로 옮긴 스크롤도 되돌리지 않는다.
-            if let settled = self.settledScroll,
-               let value = await LiveWidgetRenderer.evaluate(webView, "return { x: window.scrollX, y: window.scrollY };",
-                                                             arguments: [:]),
-               self.status.generation == generation,
-               let x = LiveWidgetRenderer.number(value["x"]), let y = LiveWidgetRenderer.number(value["y"]),
-               abs(x - settled.x) > 2 || abs(y - settled.y) > 2 {
-                self.used = true
-                self.hasEverInteracted = true
-                return
+            defer {
+                if let self, self.status.generation == generation {
+                    self.isAutoRefreshing = false
+                }
             }
-            guard self.webView === webView, self.status.generation == generation, !self.used else { return }
+            guard let self, let webView else { return }
+            @MainActor func isStillEligibleForAutoRefresh() -> Bool {
+                guard self.webView === webView,
+                      self.status.generation == generation,
+                      self.lastLoad == startedLastLoad,
+                      !self.status.isUnavailable,
+                      !self.used, !self.touched,
+                      let window = webView.window,
+                      window.attachedSheet == nil,
+                      !self.isWebViewFirstResponder(webView, in: window),
+                      webView.cameraCaptureState == .none,
+                      webView.microphoneCaptureState == .none else {
+                    return false
+                }
+                return true
+            }
+            guard isStillEligibleForAutoRefresh() else { return }
+            let shouldRecycle = self.autoRefreshLoadsSinceCreate >= Self.inPlaceAutoRefreshLimit
+                && self.isSynchronouslyEligibleForRefreshRecycle(webView)
+            let playback: WKMediaPlaybackState? = await LiveWidgetRenderer.bounded(2) { done in
+                webView.requestMediaPlaybackState { done($0) }
+            }
+            guard isStillEligibleForAutoRefresh(), playback != .playing else { return }
+            let recycleState: [String: Any]? = shouldRecycle
+                ? await LiveWidgetRenderer.evaluate(webView, Self.reclaimCheckScript, arguments: [:], timeout: 2)
+                : nil
+            guard isStillEligibleForAutoRefresh() else { return }
+            let inspectionState: [String: Any]?
+            if let recycleState {
+                inspectionState = recycleState
+            } else {
+                inspectionState = await LiveWidgetRenderer.evaluate(webView, Self.inPlaceCheckScript,
+                                                                    arguments: [:], timeout: 2)
+                guard isStillEligibleForAutoRefresh() else { return }
+            }
+            let canRecycleNow: Bool
+            if let inspectionState {
+                // 제스처·손쉬운 사용으로 옮긴 스크롤도 되돌리지 않는다.
+                if let settled = self.settledScroll,
+                   let x = LiveWidgetRenderer.number(inspectionState["scrollX"]),
+                   let y = LiveWidgetRenderer.number(inspectionState["scrollY"]),
+                   abs(x - settled.x) > 2 || abs(y - settled.y) > 2 {
+                    self.used = true
+                    self.hasEverInteracted = true
+                    return
+                }
+                guard (inspectionState["media"] as? Bool) == false else { return }
+                if shouldRecycle, let recycleState, let playback, playback != .playing {
+                    canRecycleNow = (recycleState["dirty"] as? Bool) == false
+                        && (recycleState["documentFocused"] as? Bool) == false
+                        && (recycleState["focused"] as? Bool) == false
+                        && self.isSynchronouslyEligibleForRefreshRecycle(webView)
+                } else {
+                    canRecycleNow = false
+                }
+            } else {
+                guard playback == WKMediaPlaybackState.none else { return }
+                canRecycleNow = false
+            }
             await self.holdFrame(webView)
-            guard self.webView === webView, self.status.generation == generation, !self.used else {
+            guard isStillEligibleForAutoRefresh() else {
                 if self.status.generation == generation { self.removeCover() }
                 return
             }
+            if canRecycleNow {
+                guard self.cover != nil, self.isSynchronouslyEligibleForRefreshRecycle(webView) else {
+                    if self.status.generation == generation { self.removeCover() }
+                    return
+                }
+                self.recycleWebViewPreservingCover()
+                return
+            }
+            self.autoRefreshLoadsSinceCreate += 1
             self.loadPinned()
         }
     }
@@ -1373,6 +1515,7 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
         methods = [:]
         attempted = false
         retryCount = 0
+        unparkLogin(resettingBackoff: true)
         status = Status(generation: status.generation + 1)
     }
 
@@ -1403,9 +1546,38 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
         reclaimTask = nil
     }
 
-    private func isSynchronouslyEligible(webView: LiveWidgetWebView) -> Bool {
+    private func cancelVisibleLoginReclaim() {
+        visibleLoginReclaimTicket += 1
+        visibleLoginReclaimTask?.cancel()
+        visibleLoginReclaimTask = nil
+    }
+
+    private func scheduleVisibleLoginReclaimIfNeeded() {
+        guard !showsViewport, !isRetired, hasOnScreenHost, !isAnyHostEditing,
+              status.problem == .login, !status.isRetrying, retryCount >= 1,
+              let webView, isSynchronouslyEligible(webView: webView, allowVisibleLogin: true) else { return }
+        guard visibleLoginReclaimTask == nil else { return }
+        visibleLoginReclaimTicket += 1
+        let ticket = visibleLoginReclaimTicket
+        let generation = status.generation
+        visibleLoginReclaimTask = Task { @MainActor [weak self, weak webView] in
+            guard let self, ticket == self.visibleLoginReclaimTicket else { return }
+            defer {
+                if ticket == self.visibleLoginReclaimTicket {
+                    self.visibleLoginReclaimTask = nil
+                }
+            }
+            guard !self.isRetired, self.status.generation == generation,
+                  let webView, webView === self.webView else { return }
+            await self.reclaimIfEligible(webView: webView, ticket: ticket, generation: generation,
+                                         forVisibleLogin: true)
+        }
+    }
+
+    private func isSynchronouslyEligible(webView: LiveWidgetWebView, allowVisibleLogin: Bool = false) -> Bool {
         guard !showsViewport, !isRetired,
-              !hasOnScreenHost, !isAnyHostEditing,
+              !isAnyHostEditing,
+              (allowVisibleLogin ? hasOnScreenHost : !hasOnScreenHost),
               LiveWidgetRegionEditor.editingWidgetID != widget.id,
               BrowserPreferences.validateWebURL(widget.pageAddress) != nil,
               URL(string: widget.pageAddress) != nil,
@@ -1414,6 +1586,7 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
               widget.width > 0, widget.height > 0, widget.pageZoom > 0,
               !touched, !used, lastClick == .distantPast,
               !isPosting, !isProvisional,
+              !pinnedLoad, settlingTicket == nil,
               !status.isLoading, !webView.isLoading,
               !status.isRetrying, !status.isEnteringService,
               serviceEntry == nil,
@@ -1434,7 +1607,18 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
                 return false
             }
         }
-        if status.isUnavailable {
+        if allowVisibleLogin {
+            guard status.problem == .login,
+                  !hasEverInteracted, !hasEverRevealed, !status.hasPage,
+                  !validated, !stale, verifiedURL == nil,
+                  webView.alphaValue == 0, cover == nil,
+                  !needsPosition, retryCount >= 1,
+                  let currentURL = webView.url, documentURL == currentURL,
+                  startedSavedRequest, !hasNonWidgetNavigation,
+                  methods[ObjectIdentifier(webView)] == nil || methods[ObjectIdentifier(webView)] == "GET" else {
+                return false
+            }
+        } else if status.isUnavailable {
             guard !validated, verifiedURL == nil else { return false }
         } else if validated || stale {
             guard let verifiedURL, webView.url == verifiedURL,
@@ -1483,22 +1667,26 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
         return true
     }
 
-    private func reclaimIfEligible(webView: LiveWidgetWebView, ticket: Int, generation: Int) async {
-        guard ticket == reclaimTicket, !isRetired, status.generation == generation,
-              webView === self.webView, isSynchronouslyEligible(webView: webView) else { return }
+    private func reclaimIfEligible(webView: LiveWidgetWebView, ticket: Int, generation: Int,
+                                   forVisibleLogin: Bool = false) async {
+        func stillValid() -> Bool {
+            let matchesTicket = forVisibleLogin ? (ticket == visibleLoginReclaimTicket) : (ticket == reclaimTicket)
+            return matchesTicket && !isRetired && status.generation == generation && webView === self.webView
+                && isSynchronouslyEligible(webView: webView, allowVisibleLogin: forVisibleLogin)
+        }
+        guard stillValid() else { return }
 
         let playback: WKMediaPlaybackState? = await LiveWidgetRenderer.bounded(2) { done in
             webView.requestMediaPlaybackState { done($0) }
         }
-        guard ticket == reclaimTicket, !isRetired, status.generation == generation,
-              webView === self.webView, isSynchronouslyEligible(webView: webView) else { return }
-        guard let playback, playback != .playing else { return }
+        guard stillValid(), let playback, playback != .playing else { return }
 
         guard let state = await LiveWidgetRenderer.evaluate(webView, Self.reclaimCheckScript, arguments: [:]),
-              ticket == reclaimTicket, !isRetired, status.generation == generation,
-              webView === self.webView, isSynchronouslyEligible(webView: webView) else { return }
+              stillValid() else { return }
 
-        guard (state["focused"] as? Bool) == false,
+        let allowAutoFocus = status.problem == .login && !hasEverRevealed && !hasEverInteracted && webView.alphaValue == 0
+        let focused = allowAutoFocus ? (state["documentFocused"] as? Bool) : (state["focused"] as? Bool)
+        guard focused == false,
               (state["dirty"] as? Bool) == false,
               (state["media"] as? Bool) == false else { return }
 
@@ -1509,11 +1697,21 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
             return
         }
 
-        reclaim()
+        if forVisibleLogin {
+            guard let appModel,
+                  let snapshot = currentLoginChangeSnapshot(appModel: appModel, extraHost: webView.url?.host),
+                  stillValid() else { return }
+            let cookieStore = webView.configuration.websiteDataStore.httpCookieStore
+            reclaim(parkingLoginSnapshot: snapshot, cookieStore: cookieStore)
+        } else {
+            reclaim()
+        }
     }
 
-    private func reclaim() {
+    private func reclaim(parkingLoginSnapshot: LoginChangeSnapshot? = nil,
+                         cookieStore: WKHTTPCookieStore? = nil) {
         cancelReclaim()
+        cancelVisibleLoginReclaim()
         let preservedProblem: Problem? = status.problem == .login ? .login : nil
         let updatedAt = status.updatedAt
         dropWebView()
@@ -1521,9 +1719,175 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
         attempted = false
         retryCount = 0
         unavailableChecks = 0
+        unparkLogin(resettingBackoff: parkingLoginSnapshot == nil)
+        parkedLoginSnapshot = parkingLoginSnapshot
+        lastParkedCheck = parkingLoginSnapshot == nil ? .distantPast : Date()
+        if parkingLoginSnapshot != nil, let cookieStore {
+            parkedCookieStore = cookieStore
+            LiveWidgetParkedCookieMonitor.shared.attach(self, to: cookieStore)
+        }
         status = Status(generation: status.generation + 1,
                         problem: preservedProblem,
                         updatedAt: updatedAt)
+    }
+
+    private func unparkLogin(resettingBackoff: Bool) {
+        parkedCookieDebounceTask?.cancel()
+        parkedCookieDebounceTask = nil
+        LiveWidgetParkedCookieMonitor.shared.detach(self, from: parkedCookieStore)
+        parkedCookieStore = nil
+        parkedLoginSnapshot = nil
+        hasPendingParkedCookieChange = false
+        if resettingBackoff {
+            parkedCookieRetryCount = 0
+            parkedFallbackCount = 0
+            lastParkedCookieWake = .distantPast
+            lastParkedCheck = .distantPast
+        }
+    }
+
+    private func currentLoginChangeSnapshot(appModel: AppModel, extraHost: String?) -> LoginChangeSnapshot? {
+        guard let url = URL(string: widget.pageAddress) else { return nil }
+        let currentRoute = appModel.route(forHost: url.host)
+        let managerGeneration = appModel.connectionManager(for: currentRoute)?.generation
+        let primary = appModel.isPrimaryRoute(currentRoute)
+        let session = appModel.session
+        let proxyGeneration = primary ? session.proxyGeneration : session.alternateProxyGeneration
+        let store: WKWebsiteDataStore? = primary
+            ? (session.hasPrimaryStore ? session.dataStore : nil)
+            : session.alternateStore
+        return LoginChangeSnapshot(route: currentRoute,
+                                   managerGeneration: managerGeneration,
+                                   proxyGeneration: proxyGeneration,
+                                   autoLoginRevision: appModel.autoLoginSettingsRevision,
+                                   storeID: store.map(ObjectIdentifier.init),
+                                   loginHost: extraHost?.lowercased())
+    }
+
+    fileprivate func parkedCookieStoreDidChange(_ cookieStore: WKHTTPCookieStore) {
+        guard !showsViewport, !isRetired, webView == nil,
+              parkedLoginSnapshot != nil, cookieStore === parkedCookieStore else { return }
+        hasPendingParkedCookieChange = true
+        guard hasOnScreenHost, !isAnyHostEditing,
+              parkedCookieRetryCount == 0, parkedCookieDebounceTask == nil else { return }
+        let generation = status.generation
+        parkedCookieDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(Self.parkedCookieDebounceDelay * 1_000_000_000))
+            guard let self, !Task.isCancelled else { return }
+            self.parkedCookieDebounceTask = nil
+            guard self.status.generation == generation else { return }
+            self.checkParkedLoginRecoveryIfNeeded()
+        }
+    }
+
+    private func checkParkedLoginRecoveryIfNeeded() {
+        guard !showsViewport, !isRetired, webView == nil,
+              hasOnScreenHost, !isAnyHostEditing,
+              let appModel, !appModel.session.isClearing,
+              let parked = parkedLoginSnapshot else { return }
+        let current = currentLoginChangeSnapshot(appModel: appModel, extraHost: parked.loginHost)
+        if current != parked {
+            unparkLogin(resettingBackoff: true)
+            retryCount = 0
+            unavailableChecks = 0
+            retry()
+            return
+        }
+        let now = Date()
+        if hasPendingParkedCookieChange {
+            let index = min(parkedCookieRetryCount, Self.parkedCookieBackoffDelays.count - 1)
+            let cooldown = Self.parkedCookieBackoffDelays[index]
+            guard now.timeIntervalSince(lastParkedCookieWake) >= cooldown else { return }
+            unparkLogin(resettingBackoff: false)
+            lastParkedCookieWake = now
+            parkedCookieRetryCount += 1
+            lastParkedCheck = now
+            retryCount = 0
+            unavailableChecks = 0
+            retry()
+            return
+        }
+        guard parkedFallbackCount < Self.parkedFallbackLimit,
+              now.timeIntervalSince(lastParkedCheck) >= Self.parkedFallbackInterval else { return }
+        unparkLogin(resettingBackoff: false)
+        parkedFallbackCount += 1
+        lastParkedCheck = now
+        retryCount = 0
+        unavailableChecks = 0
+        retry()
+    }
+
+    private func hasOnlyKnownWidgetHistory(_ webView: LiveWidgetWebView, saved: URL) -> Bool {
+        let backList = webView.backForwardList.backList
+        if backList.isEmpty && historyDepth == 0 { return true }
+        guard backList.count <= widgetReloadCount else { return false }
+        return backList.allSatisfy { item in
+            if widgetBackItems.contains(item) { return true }
+            let url = item.url
+            guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return false }
+            if url == verifiedURL || url.absoluteString == widget.pageAddress { return true }
+            return LiveWidgetRenderer.isSamePage(saved, url) && LiveWidgetRenderer.keepsRoute(saved, url)
+        }
+    }
+
+    private func isSynchronouslyEligibleForRefreshRecycle(_ webView: LiveWidgetWebView) -> Bool {
+        guard !showsViewport, !isRetired,
+              hasOnScreenHost, !isAnyHostEditing,
+              LiveWidgetRegionEditor.editingWidgetID != widget.id,
+              cropView.window != nil, cropView.bounds.width >= 1, cropView.bounds.height >= 1,
+              isCurrent,
+              BrowserPreferences.validateWebURL(widget.pageAddress) != nil,
+              URL(string: widget.pageAddress) != nil,
+              let saved = URL(string: widget.url),
+              widget.viewportWidth >= 8, widget.viewportHeight >= 8,
+              widget.viewportWidth <= 10_000, widget.viewportHeight <= 10_000,
+              widget.width > 0, widget.height > 0, widget.pageZoom > 0,
+              !status.isUnavailable, validated, !stale, status.hasPage,
+              webView.alphaValue > 0,
+              let verifiedURL, webView.url == verifiedURL,
+              documentURL == nil || documentURL == verifiedURL,
+              settledScroll != nil,
+              !touched, !used, !hasEverInteracted, lastClick == .distantPast,
+              startedSavedRequest, !hasNonWidgetNavigation,
+              !isPosting, !isProvisional, !pinnedLoad, settlingTicket == nil,
+              !status.isLoading, !webView.isLoading,
+              !status.isRetrying, !status.isEnteringService,
+              serviceEntry == nil,
+              webView.owner == nil,
+              methods[ObjectIdentifier(webView)] == nil || methods[ObjectIdentifier(webView)] == "GET",
+              !webView.canGoForward,
+              webView.backForwardList.forwardList.isEmpty,
+              hasOnlyKnownWidgetHistory(webView, saved: saved),
+              webView.cameraCaptureState == .none,
+              webView.microphoneCaptureState == .none,
+              let window = webView.window,
+              Self.isWindowOnScreen(window),
+              window.attachedSheet == nil else {
+            return false
+        }
+        if let responder = window.firstResponder as? NSView,
+           responder === webView || responder.isDescendant(of: webView) {
+            return false
+        }
+        return true
+    }
+
+    private func recycleWebViewPreservingCover() {
+        cancelReclaim()
+        cancelVisibleLoginReclaim()
+        dropWebView(keepingCover: true)
+        methods = [:]
+        attempted = true
+        retryCount = 0
+        unavailableChecks = 0
+        status.generation += 1
+        status.error = nil
+        status.warning = nil
+        status.notice = nil
+        status.isRetrying = false
+        status.isQuietCheck = false
+        status.isLoading = true
+        Task { @MainActor [weak self] in await self?.prepare() }
     }
 
     private func retry() {
@@ -1538,8 +1902,10 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
         status.isEnteringService = false
     }
 
-    private func dropWebView() {
+    private func dropWebView(keepingCover: Bool = false) {
         cancelServiceEntry()
+        cancelVisibleLoginReclaim()
+        settlingTicket = nil
         settleTicket += 1
         needsPosition = false
         settledScroll = nil
@@ -1559,7 +1925,11 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
         hasEverRevealed = false
         startedSavedRequest = false
         hasNonWidgetNavigation = false
-        removeCover()
+        isAutoRefreshing = false
+        autoRefreshLoadsSinceCreate = 0
+        widgetReloadCount = 0
+        widgetBackItems.removeAllObjects()
+        if !keepingCover { removeCover() }
         guard let webView else { return }
         webView.stopLoading()
         webView.navigationDelegate = nil
@@ -1605,7 +1975,9 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
                 if let list { configuration.userContentController.add(list) }
             }
             guard generation == status.generation, !isRetired, webView == nil else { return }
-            guard canMountNewWebView else {
+            guard canMountNewWebView, parkedLoginSnapshot == nil else {
+                removeCover()
+                if status.hasPage { status.hasPage = false }
                 attempted = false
                 status.isLoading = false
                 return
@@ -1622,25 +1994,30 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
             view.uiDelegate = self
             view.alphaValue = 0
             view.onUse = { [weak self] in
-                self?.touched = true
-                self?.used = true
-                self?.hasEverInteracted = true
+                self?.markUsed()
             }
             view.onClick = { [weak self] in
                 self?.lastClick = Date()
                 self?.hasEverInteracted = true
+                self?.cancelVisibleLoginReclaim()
             }
             view.menuProvider = { [weak self] in self?.menuProvider?() }
             urlObservation = view.observe(\.url, options: [.new]) { [weak self] view, _ in
                 MainActor.assumeIsolated { self?.urlChanged(view) }
             }
-            cropView.addSubview(view)
+            if let cover, cover.superview === cropView {
+                cropView.addSubview(view, positioned: .below, relativeTo: cover)
+            } else {
+                cropView.addSubview(view)
+            }
             webView = view
-            status.hasPage = false
+            if cover == nil { status.hasPage = false }
             layoutWeb()
             loadPinned()
         } catch {
             guard generation == status.generation, !isRetired else { return }
+            removeCover()
+            if status.hasPage { status.hasPage = false }
             status.problem = nil
             status.isLoading = false
             status.error = error.localizedDescription
@@ -1651,6 +2028,10 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
         guard let webView, let url = URL(string: widget.pageAddress) else { return }
         // 조각(#)이 있는 주소를 같은 문서에 다시 열면 새로 불러오지 않으므로 웹뷰를 새로 만든다.
         if url.fragment != nil, webView.url != nil {
+            if cover != nil, !status.isUnavailable {
+                recycleWebViewPreservingCover()
+                return
+            }
             dropWebView()
             status.hasPage = false
             status.isLoading = false
@@ -1658,6 +2039,8 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
             return
         }
         cancelServiceEntry()
+        cancelVisibleLoginReclaim()
+        settlingTicket = nil
         settleTicket += 1
         touched = false
         used = false
@@ -1674,6 +2057,11 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
         status.isQuietCheck = false
         responseStatus = 200
         startedSavedRequest = true
+        if let existingItem = webView.backForwardList.currentItem,
+           !hasEverInteracted, !hasNonWidgetNavigation {
+            widgetBackItems.add(existingItem)
+            widgetReloadCount += 1
+        }
         webView.load(URLRequest(url: url, timeoutInterval: 30))
     }
 
@@ -1845,6 +2233,9 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
         if status.problem == nil {
             retryCount = 0
             unavailableChecks = 0
+            parkedCookieRetryCount = 0
+            parkedFallbackCount = 0
+            lastParkedCookieWake = .distantPast
         }
         scheduleReclaimIfNeeded()
     }
@@ -1856,11 +2247,13 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
         settledScroll = nil
         mask()
         removeCover()
+        if status.hasPage { status.hasPage = false }
     }
 
     /// 저장한 주소를 GET 으로 다시 연다. 그 사이 다른 불러오기가 시작되면 그만둔다.
     private func scheduleRetry(limit: Int = .max) {
         guard !showsViewport, webView != nil, retryCount < min(limit, Self.retryDelays.count) else { return }
+        cancelVisibleLoginReclaim()
         let delay = Self.retryDelays[retryCount]
         retryCount += 1
         status.isRetrying = true
@@ -1878,8 +2271,10 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
     /// 새 문서마다 한 번: 늦게 채워지는 페이지를 위해 위치가 두 번 연속 같아질 때까지 맞춘다. 사용자가 만지면 멈춘다.
     private func settle() {
         guard serviceEntry == nil, let saved = URL(string: widget.url) else { return }
+        cancelVisibleLoginReclaim()
         settleTicket += 1
         let ticket = settleTicket
+        settlingTicket = ticket
         status.isRetrying = false
         let arguments: [String: Any] = [
             "scrollX": widget.scrollX, "scrollY": widget.scrollY,
@@ -1890,6 +2285,11 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
         ]
         let expectedWidth = widget.viewportWidth / max(0.1, widget.pageZoom)
         Task { @MainActor [weak self] in
+            defer {
+                if let self, ticket == self.settlingTicket {
+                    self.settlingTicket = nil
+                }
+            }
             let start = Date()
             var previous: [Double] = []
             var positioned = false
@@ -1963,12 +2363,16 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
                     guard ticket == self.settleTicket, webView === self.webView else { return }
                 }
             }
+            if ticket == self.settlingTicket { self.settlingTicket = nil }
             self.finishLoad()
             switch self.status.problem {
             case nil: self.enteredService = false
             case .changed? where self.enterService(): break
             case .login?, .changed?: self.scheduleRetry(limit: 1)
             default: self.scheduleRetry()
+            }
+            if self.status.problem == .login, !self.status.isRetrying, self.retryCount >= 1 {
+                self.scheduleVisibleLoginReclaimIfNeeded()
             }
         }
     }
@@ -1979,6 +2383,7 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
               let webView, webView.window != nil, (200..<300).contains(responseStatus),
               let saved = URL(string: widget.pageAddress), LiveWidgetServiceEntry.isWorkflowDashboard(saved),
               let current = webView.url, LiveWidgetServiceEntry.isPortal(current) else { return false }
+        cancelVisibleLoginReclaim()
         let currentRoute = route
         let generation = status.generation
         serviceEntry = LiveWidgetServiceEntry.start(
@@ -2253,11 +2658,16 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-        if webView === self.webView { isProvisional = true }
+        if webView === self.webView {
+            isProvisional = true
+            cancelVisibleLoginReclaim()
+        }
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         guard webView === self.webView, let saved = URL(string: widget.url) else { return }
+        cancelVisibleLoginReclaim()
+        settlingTicket = nil
         isProvisional = false
         documentURL = webView.url
         historyDepth = webView.backForwardList.backList.count
@@ -2294,6 +2704,8 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         guard webView === self.webView else { return }
+        cancelVisibleLoginReclaim()
+        settlingTicket = nil
         settleTicket += 1
         pinnedLoad = false
         refuse(webView, "페이지가 중단되었습니다. 새로 고침해 주세요.")
@@ -2421,24 +2833,33 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
                 guard routed || pushed, click == self.lastClick else { return }
                 self.openInBrowser(url)
                 if pushed, view.canGoBack { view.goBack() } else { self.restorePinned() }
-            } else if !self.pinnedLoad, let saved = URL(string: self.widget.url),
-                      self.status.isUnavailable || !LiveWidgetRenderer.isSamePage(saved, url) {
-                // 스스로 다른 화면이 되었거나 저장한 화면으로 돌아온 문서: 저장한 영역이 있는지 다시 확인한다.
-                if !LiveWidgetRenderer.isSamePage(saved, url) {
-                    self.validated = false
-                    self.touched = false
-                    self.mask()
-                    self.removeCover()
+            } else {
+                if pushed, !self.pinnedLoad {
+                    self.hasNonWidgetNavigation = true
                 }
-                self.settle()
+                if !self.pinnedLoad, let saved = URL(string: self.widget.url),
+                   self.status.isUnavailable || !LiveWidgetRenderer.isSamePage(saved, url) {
+                    // 스스로 다른 화면이 되었거나 저장한 화면으로 돌아온 문서: 저장한 영역이 있는지 다시 확인한다.
+                    if !LiveWidgetRenderer.isSamePage(saved, url) {
+                        self.validated = false
+                        self.touched = false
+                        self.mask()
+                        self.removeCover()
+                    }
+                    self.settle()
+                }
             }
         }
     }
 
     /// 카드에서 누른 링크: 카드의 주소·입력·스크롤은 두고 브라우저의 새 탭에서 GET 으로 연다.
     fileprivate func openLink(_ message: WKScriptMessage) {
-        guard let source = message.webView, source === webView,
-              let raw = message.body as? String, let url = URL(string: raw) else { return }
+        guard let source = message.webView, source === webView else { return }
+        if let payload = message.body as? [String: Any], (payload["use"] as? Bool) == true {
+            markUsed()
+            return
+        }
+        guard let raw = message.body as? String, let url = URL(string: raw) else { return }
         used = true
         hasEverInteracted = true
         openInBrowser(url)
@@ -2514,6 +2935,93 @@ private final class LiveWidgetLinkRelay: NSObject, WKScriptMessageHandler {
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         MainActor.assumeIsolated { session?.openLink(message) }
+    }
+}
+
+/// 주차된 `.login` 카드가 같은 저장소의 쿠키 변경 알림만 받아 재확인하게 하는 공유 관찰자.
+@MainActor
+private final class LiveWidgetParkedCookieMonitor {
+    static let shared = LiveWidgetParkedCookieMonitor()
+
+    private final class Observer: NSObject, WKHTTPCookieStoreObserver {
+        func cookiesDidChange(in cookieStore: WKHTTPCookieStore) {
+            let storeID = ObjectIdentifier(cookieStore)
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    LiveWidgetParkedCookieMonitor.shared.notify(storeID: storeID)
+                }
+            } else {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        LiveWidgetParkedCookieMonitor.shared.notify(storeID: storeID)
+                    }
+                }
+            }
+        }
+    }
+
+    private struct Entry {
+        weak var store: WKHTTPCookieStore?
+        let observer: Observer
+        let sessions: NSHashTable<LiveWidgetSession>
+    }
+
+    private var entries: [ObjectIdentifier: Entry] = [:]
+
+    func attach(_ session: LiveWidgetSession, to cookieStore: WKHTTPCookieStore) {
+        let key = ObjectIdentifier(cookieStore)
+        if let existing = entries[key], existing.store === cookieStore {
+            if !existing.sessions.contains(session) {
+                existing.sessions.add(session)
+            }
+            return
+        }
+        if let stale = entries.removeValue(forKey: key), let oldStore = stale.store {
+            oldStore.remove(stale.observer)
+        }
+        let observer = Observer()
+        let sessions = NSHashTable<LiveWidgetSession>.weakObjects()
+        sessions.add(session)
+        entries[key] = Entry(store: cookieStore, observer: observer, sessions: sessions)
+        cookieStore.add(observer)
+    }
+
+    func detach(_ session: LiveWidgetSession, from cookieStore: WKHTTPCookieStore?) {
+        if let cookieStore {
+            let key = ObjectIdentifier(cookieStore)
+            if let entry = entries[key] {
+                entry.sessions.remove(session)
+                prune(key: key, entry: entry)
+            }
+            return
+        }
+        for (key, entry) in entries {
+            entry.sessions.remove(session)
+            prune(key: key, entry: entry)
+        }
+    }
+
+    private func prune(key: ObjectIdentifier, entry: Entry) {
+        if entry.store == nil || entry.sessions.allObjects.isEmpty {
+            entry.store?.remove(entry.observer)
+            entries.removeValue(forKey: key)
+        }
+    }
+
+    private func notify(storeID: ObjectIdentifier) {
+        guard let entry = entries[storeID], let store = entry.store else {
+            entries.removeValue(forKey: storeID)
+            return
+        }
+        let targets = entry.sessions.allObjects
+        guard !targets.isEmpty else {
+            store.remove(entry.observer)
+            entries.removeValue(forKey: storeID)
+            return
+        }
+        for session in targets {
+            session.parkedCookieStoreDidChange(store)
+        }
     }
 }
 
