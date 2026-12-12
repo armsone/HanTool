@@ -764,7 +764,13 @@ private enum LiveWidgetLoginReturn {
                 if !forLogin {
                     guard sawLogin else { continue }
                     if LiveWidgetRenderer.isSamePage(target, url), LiveWidgetRenderer.keepsRoute(target, url) {
-                        guard isFocusedCurrentTab(tab, webView: webView, appModel: appModel) else { continue }
+                        settledChecks = url == settledURL ? settledChecks + 1 : 1
+                        settledURL = url
+                        guard settledChecks >= 2,
+                              isFocusedCurrentTab(tab, webView: webView, appModel: appModel) else { continue }
+                        if authed, state["prompt"] as? Bool != true, isUnipostDashboard, isUnipostFamily(url) {
+                            LiveWidgetSession.wakeParkedUnipostLogins(appModel: appModel)
+                        }
                         return
                     }
                     settledChecks = url == settledURL ? settledChecks + 1 : 1
@@ -773,6 +779,9 @@ private enum LiveWidgetLoginReturn {
                         // 늦게 그려지는 로그인 칸을 놓치지 않게 같은 첫 화면이 몇 초 이어질 때만 옮긴다.
                         guard settledChecks >= 5,
                               isFocusedCurrentTab(tab, webView: webView, appModel: appModel) else { continue }
+                        if authed, state["prompt"] as? Bool != true, isUnipostDashboard, isUnipostFamily(url) {
+                            LiveWidgetSession.wakeParkedUnipostLogins(appModel: appModel)
+                        }
                         webView.load(URLRequest(url: target))
                         return
                     }
@@ -815,8 +824,8 @@ private enum LiveWidgetLoginReturn {
                 if LiveWidgetRenderer.isSamePage(target, url), LiveWidgetRenderer.keepsRoute(target, url) {
                     guard settledChecks >= 2,
                           isFocusedCurrentTab(tab, webView: webView, appModel: appModel) else { continue }
-                    sourceSession?.refresh()
-                    appModel.completeLoungeLoginRestore(tabID: tab.tabID)
+                    finishLoginRestore(sourceSession, appModel: appModel, tabID: tab.tabID,
+                                       wakesUnipost: isUnipostCard && isUnipostFamily(url))
                     return
                 }
                 if isHome(url, of: target, isUnipostDashboard: isUnipostDashboard) {
@@ -831,8 +840,8 @@ private enum LiveWidgetLoginReturn {
                     } else if isUnipostDashboard {
                         guard settledChecks >= 2,
                               isFocusedCurrentTab(tab, webView: webView, appModel: appModel) else { continue }
-                        sourceSession?.refresh()
-                        appModel.completeLoungeLoginRestore(tabID: tab.tabID)
+                        finishLoginRestore(sourceSession, appModel: appModel, tabID: tab.tabID,
+                                       wakesUnipost: isUnipostCard && isUnipostFamily(url))
                         return
                     }
                 }
@@ -842,6 +851,17 @@ private enum LiveWidgetLoginReturn {
                 }
             }
         }
+    }
+
+    /// 로그인 복귀 새로 고침. 유니포스트 대시보드 전체 새로 고침이 원본 카드를 이미 포함하면 한 번만 다시 불러온다.
+    private static func finishLoginRestore(_ source: LiveWidgetSession?, appModel: AppModel, tabID: UUID,
+                                           wakesUnipost: Bool) {
+        let refreshedAllUnipost = appModel.completeLoungeLoginRestore(tabID: tabID)
+        if !(refreshedAllUnipost && source?.isUnipostDashboard == true) {
+            source?.refresh()
+        }
+        // 표지가 없어도(refreshedAllUnipost == false) 확인된 로그인이면 멈춰 둔 유니포스트 카드를 깨운다. 이미 깨운 카드는 조건에서 빠진다.
+        if wakesUnipost { LiveWidgetSession.wakeParkedUnipostLogins(appModel: appModel) }
     }
 
     private static func isFocusedCurrentTab(_ tab: LoginBrowserModel, webView: WKWebView, appModel: AppModel) -> Bool {
@@ -886,7 +906,7 @@ private enum LiveWidgetLoginReturn {
         return url
     }
 
-    private static func isUnipostFamily(_ url: URL) -> Bool {
+    fileprivate static func isUnipostFamily(_ url: URL) -> Bool {
         guard url.scheme?.lowercased() == "https",
               url.user == nil, url.password == nil,
               url.port == nil || url.port == 443,
@@ -1106,6 +1126,27 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
         for session in all.allObjects {
             guard !session.showsViewport, !session.isRetired, session.isUnipostDashboard else { continue }
             session.refresh()
+        }
+    }
+
+    /// 보통 탭에서 확인된 로그인 성공 뒤, 로그인 문제로 멈춰 둔 유니포스트 카드만 깨운다.
+    /// 웹뷰가 없고 멈춤 기록이 있는 카드만 대상이며, 열려 있거나 건강하거나 진행 중인 카드는 건드리지 않는다.
+    /// 계정·쿠키·자동 로그인은 바꾸지 않고, 다음 보일 때 기존 흐름으로 공유 로그인을 일반 GET으로 확인한다.
+    static func wakeParkedUnipostLogins(appModel: AppModel) {
+        for session in all.allObjects {
+            guard session.appModel === appModel,
+                  !session.showsViewport, !session.isRetired,
+                  session.status.problem == .login,
+                  session.webView == nil,
+                  session.parkedLoginSnapshot != nil,
+                  session.isUnipostDashboard,
+                  let url = URL(string: session.widget.pageAddress),
+                  LiveWidgetLoginReturn.isUnipostFamily(url)
+            else { continue }
+            session.unparkLogin(resettingBackoff: true)
+            session.retryCount = 0
+            session.unavailableChecks = 0
+            session.retry()
         }
     }
 

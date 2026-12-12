@@ -972,8 +972,10 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         loungeLoginRestoreTabIDs.insert(tabID)
     }
 
-    func completeLoungeLoginRestore(tabID: UUID) {
-        guard loungeLoginRestoreTabIDs.remove(tabID) != nil else { return }
+    /// 유니포스트 대시보드 카드를 모두 새로 고쳤으면 true.
+    @discardableResult
+    func completeLoungeLoginRestore(tabID: UUID) -> Bool {
+        guard loungeLoginRestoreTabIDs.remove(tabID) != nil else { return false }
         if lounge != nil,
            selectedTab == .browser,
            !isTabOverviewPresented,
@@ -990,6 +992,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             }
         }
         LiveWidgetSession.refreshUnipostDashboards()
+        return true
     }
 
     var loungeTabRoom: Int { max(0, Self.maxSessionTabs - pageTabs.count) }
