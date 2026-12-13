@@ -417,7 +417,8 @@ enum LiveWidgetRenderer {
         result.authed = page.includes('로그아웃') || page.includes('logout');
         result.inPage = page.includes(purpose);
         result.prompt = !result.authed && buttons.concat(all('a, button, [role=button]')).some((node) =>
-            ['로그인', 'login', 'signin', '로그인|회원가입'].includes(squash(node.value || node.innerText)));
+            [node.value, node.innerText].some((label) =>
+                ['로그인', 'login', 'signin', '로그인|회원가입'].includes(squash(label))));
         const inside = (r) => r.width > 0 && r.height > 0 && r.left < left + width && r.right > left
             && r.top < top + height && r.bottom > top;
         const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);

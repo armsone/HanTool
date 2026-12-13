@@ -235,6 +235,8 @@ public final class BrowserPreferences: ObservableObject {
     public static let maxCategories = 30
     public static let maxCategoryNameLength = 50
     public static let maxURLLength = 4096
+    /// 계정 동기화로 받을 수 있는 주소 길이(서버 형식 한도). 받은 값을 다시 읽을 때도 같은 한도를 써서 버리지 않는다.
+    static let maxSyncedURLLength = 8192
     public static let maxTitleLength = 200
     public static let maxFileSizeBytes = 512 * 1024
 
@@ -290,8 +292,12 @@ public final class BrowserPreferences: ObservableObject {
     // MARK: - Validation
 
     public static func validateWebURL(_ raw: String) -> String? {
+        validateWebURL(raw, maxLength: maxURLLength)
+    }
+
+    static func validateWebURL(_ raw: String, maxLength: Int) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.count <= maxURLLength else { return nil }
+        guard !trimmed.isEmpty, trimmed.count <= maxLength else { return nil }
         guard !trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { return nil }
         guard var comps = URLComponents(string: trimmed),
               let scheme = comps.scheme?.lowercased(),
@@ -331,32 +337,38 @@ public final class BrowserPreferences: ObservableObject {
             let decoded = try JSONDecoder().decode(BrowserPreferencesData.self, from: data)
 
             var validCategories: [BookmarkCategory] = []
+            var seenCategoryIDs = Set<UUID>()
             for cat in decoded.categories.prefix(Self.maxCategories) {
                 let safeName = Self.sanitizeCategoryName(cat.name)
-                guard !safeName.isEmpty else { continue }
+                guard !safeName.isEmpty, seenCategoryIDs.insert(cat.id).inserted else { continue }
                 validCategories.append(BookmarkCategory(id: cat.id, name: safeName, createdAt: cat.createdAt))
             }
             self.categories = validCategories
 
             var validBookmarks: [BookmarkItem] = []
+            var seenBookmarkIDs = Set<UUID>()
             for item in decoded.bookmarks.prefix(Self.maxBookmarks) {
-                guard let validURL = Self.validateWebURL(item.url) else { continue }
+                guard seenBookmarkIDs.insert(item.id).inserted,
+                      let validURL = Self.validateWebURL(item.url, maxLength: Self.maxSyncedURLLength) else { continue }
                 let safeTitle = Self.sanitizeTitle(item.title, fallback: item.host)
                 let validCatID = (item.categoryID != nil && validCategories.contains { $0.id == item.categoryID }) ? item.categoryID : nil
                 validBookmarks.append(BookmarkItem(id: item.id, title: safeTitle, url: validURL, createdAt: item.createdAt, categoryID: validCatID))
             }
             self.bookmarks = validBookmarks
             if validBookmarks.count != decoded.bookmarks.count || validCategories.count != decoded.categories.count
-                || (decoded.startPageMode == .customURL && Self.validateWebURL(decoded.customHomeURL) == nil)
-                || (decoded.newTabStartPageMode == .customURL && Self.validateWebURL(decoded.newTabCustomHomeURL ?? "") == nil) {
+                || (decoded.startPageMode == .customURL
+                    && Self.validateWebURL(decoded.customHomeURL, maxLength: Self.maxSyncedURLLength) == nil)
+                || (decoded.newTabStartPageMode == .customURL
+                    && Self.validateWebURL(decoded.newTabCustomHomeURL ?? "", maxLength: Self.maxSyncedURLLength) == nil) {
                 syncHealth = .damaged
             }
 
-            (self.startPageMode, self.customHomeURL) = Self.validatedStartPage(decoded.startPageMode, decoded.customHomeURL)
+            (self.startPageMode, self.customHomeURL) = Self.validatedStartPage(decoded.startPageMode, decoded.customHomeURL,
+                                                                                   maxURLLength: Self.maxSyncedURLLength)
             // First run after the split: the user's existing choice is restored into both entries unchanged.
             if let tabMode = decoded.newTabStartPageMode {
                 (self.newTabStartPageMode, self.newTabCustomHomeURL) =
-                    Self.validatedStartPage(tabMode, decoded.newTabCustomHomeURL ?? "")
+                    Self.validatedStartPage(tabMode, decoded.newTabCustomHomeURL ?? "", maxURLLength: Self.maxSyncedURLLength)
             } else {
                 self.newTabStartPageMode = self.startPageMode
                 self.newTabCustomHomeURL = self.customHomeURL
@@ -411,7 +423,9 @@ public final class BrowserPreferences: ObservableObject {
     func applySynced(categories newCategories: [BookmarkCategory], bookmarks newBookmarks: [BookmarkItem],
                      newWindow: (mode: StartPageMode, url: String), newTab: (mode: StartPageMode, url: String),
                      mouseGestures: Bool, autoRetryTLS newAutoRetry: Bool, adBlocking: Bool) -> Bool {
-        guard newCategories.count <= Self.maxCategories, newBookmarks.count <= Self.maxBookmarks else { return false }
+        guard newCategories.count <= Self.maxCategories, newBookmarks.count <= Self.maxBookmarks,
+              Set(newCategories.map(\.id)).count == newCategories.count,
+              Set(newBookmarks.map(\.id)).count == newBookmarks.count else { return false }
         var categoryList: [BookmarkCategory] = []
         for cat in newCategories {
             let name = Self.sanitizeCategoryName(cat.name)
@@ -421,14 +435,14 @@ public final class BrowserPreferences: ObservableObject {
         let categoryIDs = Set(categoryList.map { $0.id })
         var bookmarkList: [BookmarkItem] = []
         for item in newBookmarks {
-            guard let url = Self.validateWebURL(item.url) else { return false }
+            guard let url = Self.validateWebURL(item.url, maxLength: Self.maxSyncedURLLength) else { return false }
             bookmarkList.append(BookmarkItem(id: item.id, title: Self.sanitizeTitle(item.title, fallback: item.host), url: url,
                                              createdAt: item.createdAt,
                                              categoryID: item.categoryID.flatMap { categoryIDs.contains($0) ? $0 : nil }))
         }
         var pages: [(StartPageMode, String)] = []
         for page in [newWindow, newTab] {
-            let valid = Self.validatedStartPage(page.mode, page.url)
+            let valid = Self.validatedStartPage(page.mode, page.url, maxURLLength: Self.maxSyncedURLLength)
             guard valid.0 == page.mode else { return false }
             pages.append(valid)
         }
@@ -852,6 +866,64 @@ public final class BrowserPreferences: ObservableObject {
         return false
     }
 
+    /// 사이트별 맞춤 설정 동기화(`SiteCustomizationSync`) 결과를 한 번에 적용한다. 주어진 호스트·페이지만 그 목록으로
+    /// 바꾸고(빈 목록 = 그 호스트·페이지 삭제) 나머지는 그대로 둔다. 하나라도 규칙·한도에 맞지 않거나 저장에 실패하면
+    /// 아무것도 바꾸지 않는다. 이미 기록된 페이지의 호스트는 덮어쓰지 않는다(`associateAdHidePage` 와 같은 원칙).
+    func applySyncedAdHide(sites: [String: [AdHideSiteEntry]], pages: [String: SyncedAdHidePage]) -> Bool {
+        for (host, entries) in sites {
+            guard Self.isValidAdHideHost(host), entries.count <= Self.maxAdHideSelectorsPerPage,
+                  entries.allSatisfy(Self.isValidAdHideSiteEntry),
+                  Set(entries.map { $0.selector }).count == entries.count else { return false }
+        }
+        for (key, page) in pages {
+            guard Self.isValidAdHideKey(key), page.selectors.count <= Self.maxAdHideSelectorsPerPage,
+                  page.selectors.allSatisfy(Self.isValidAdHideSelector), Set(page.selectors).count == page.selectors.count,
+                  page.host.map({ Self.isValidAdHideHost($0) }) ?? true else { return false }
+        }
+        let now = Date().timeIntervalSince1970
+        var nextSite = adHideSiteRules
+        for host in sites.keys.sorted() {
+            let entries = sites[host] ?? []
+            if let index = nextSite.firstIndex(where: { $0.host == host }) {
+                if entries.isEmpty {
+                    nextSite.remove(at: index)
+                } else if nextSite[index].entries != entries {
+                    nextSite[index].entries = entries
+                    nextSite[index].updatedAt = now
+                }
+            } else if !entries.isEmpty {
+                nextSite.append(AdHideSiteRule(host: host, entries: entries, updatedAt: now))
+            }
+        }
+        var nextPage = adHideRules
+        for key in pages.keys.sorted() {
+            guard let page = pages[key] else { continue }
+            if let index = nextPage.firstIndex(where: { $0.key == key }) {
+                if page.selectors.isEmpty {
+                    nextPage.remove(at: index)
+                } else {
+                    let host = nextPage[index].host ?? page.host
+                    if nextPage[index].selectors != page.selectors || nextPage[index].host != host {
+                        nextPage[index].selectors = page.selectors
+                        nextPage[index].host = host
+                        nextPage[index].updatedAt = now
+                    }
+                }
+            } else if !page.selectors.isEmpty {
+                nextPage.append(AdHideRule(key: key, selectors: page.selectors, updatedAt: now, host: page.host))
+            }
+        }
+        guard nextSite.count <= Self.maxAdHideSites, nextPage.count <= Self.maxAdHidePages else { return false }
+        guard nextSite != adHideSiteRules || nextPage != adHideRules else { return true }
+        let previousPage = adHideRules, previousSite = adHideSiteRules
+        adHideRules = nextPage
+        adHideSiteRules = nextSite
+        if persist() { return true }
+        adHideRules = previousPage
+        adHideSiteRules = previousSite
+        return false
+    }
+
     // MARK: - Categories Management
 
     public static func sanitizeCategoryName(_ raw: String) -> String {
@@ -876,11 +948,13 @@ public final class BrowserPreferences: ObservableObject {
             return nil
         }
         let cat = BookmarkCategory(name: safe)
+        let previous = categories
         categories.append(cat)
         errorMessage = nil
         if persist() {
             return cat
         } else {
+            categories = previous
             return nil
         }
     }
@@ -937,14 +1011,19 @@ public final class BrowserPreferences: ObservableObject {
             errorMessage = "이미 존재하는 카테고리 이름입니다."
             return false
         }
+        let previous = categories
         categories[idx].name = safe
         errorMessage = nil
-        return persist()
+        if persist() { return true }
+        categories = previous
+        return false
     }
 
     @discardableResult
     public func removeCategory(id: UUID) -> Bool {
         guard let idx = categories.firstIndex(where: { $0.id == id }) else { return false }
+        let prevCategories = categories
+        let prevBookmarks = bookmarks
         categories.remove(at: idx)
         for i in bookmarks.indices {
             if bookmarks[i].categoryID == id {
@@ -952,7 +1031,10 @@ public final class BrowserPreferences: ObservableObject {
             }
         }
         errorMessage = nil
-        return persist()
+        if persist() { return true }
+        categories = prevCategories
+        bookmarks = prevBookmarks
+        return false
     }
 
     public func canMoveCategory(id: UUID, by offset: Int) -> Bool {
@@ -1041,7 +1123,10 @@ public final class BrowserPreferences: ObservableObject {
         bookmarks[idx].categoryID = categoryID
         errorMessage = nil
         let after = bookmarks[idx]
-        guard persist() else { return false }
+        guard persist() else {
+            bookmarks[idx] = before
+            return false
+        }
         onUserPlacement?(before, after)
         return true
     }
@@ -1073,6 +1158,7 @@ public final class BrowserPreferences: ObservableObject {
         let safeCatID = (categoryID != nil && categories.contains { $0.id == categoryID }) ? categoryID : nil
 
         // 공유 코드로 가져오면 같은 주소가 여러 분류에 있을 수 있다: 요청한 분류의 항목을 먼저 고른다.
+        let previous = bookmarks
         var before: BookmarkItem?
         let after: BookmarkItem
         if let existingIndex = bookmarks.firstIndex(where: { $0.url == validURL && $0.categoryID == safeCatID })
@@ -1089,7 +1175,10 @@ public final class BrowserPreferences: ObservableObject {
             after = item
         }
         errorMessage = nil
-        guard persist() else { return false }
+        guard persist() else {
+            bookmarks = previous
+            return false
+        }
         onUserPlacement?(before, after)
         return true
     }
@@ -1097,27 +1186,36 @@ public final class BrowserPreferences: ObservableObject {
     @discardableResult
     public func removeBookmark(id: UUID) -> Bool {
         guard let idx = bookmarks.firstIndex(where: { $0.id == id }) else { return false }
+        let previous = bookmarks
         bookmarks.remove(at: idx)
         errorMessage = nil
-        return persist()
+        if persist() { return true }
+        bookmarks = previous
+        return false
     }
 
     @discardableResult
     public func removeBookmark(url: String) -> Bool {
         guard let validURL = Self.validateWebURL(url) else { return false }
         guard let idx = bookmarks.firstIndex(where: { $0.url == validURL }) else { return false }
+        let previous = bookmarks
         bookmarks.remove(at: idx)
         errorMessage = nil
-        return persist()
+        if persist() { return true }
+        bookmarks = previous
+        return false
     }
 
     @discardableResult
     public func renameBookmark(id: UUID, newTitle: String) -> Bool {
         guard let idx = bookmarks.firstIndex(where: { $0.id == id }) else { return false }
         let safeTitle = Self.sanitizeTitle(newTitle, fallback: bookmarks[idx].host)
+        let previous = bookmarks[idx]
         bookmarks[idx].title = safeTitle
         errorMessage = nil
-        return persist()
+        if persist() { return true }
+        bookmarks[idx] = previous
+        return false
     }
 
     @discardableResult
@@ -1190,10 +1288,13 @@ public final class BrowserPreferences: ObservableObject {
         guard let from = bookmarks.firstIndex(where: { $0.id == id }) else { return false }
         let to = min(max(destination, 0), bookmarks.count - 1)
         guard to != from else { return true }
+        let previous = bookmarks
         let item = bookmarks.remove(at: from)
         bookmarks.insert(item, at: to)
         errorMessage = nil
-        return persist()
+        if persist() { return true }
+        bookmarks = previous
+        return false
     }
 
     /// Moves a bookmark to the slot of another one (drag and drop onto a tile).
@@ -1226,6 +1327,7 @@ public final class BrowserPreferences: ObservableObject {
             guard categories.contains(where: { $0.id == catID }) else { return false }
         }
 
+        let previous = bookmarks
         var item = bookmarks.remove(at: currentIdx)
         let before = item
         item.categoryID = targetCategoryID
@@ -1271,15 +1373,18 @@ public final class BrowserPreferences: ObservableObject {
         let finalIndex = min(max(insertIndex, 0), bookmarks.count)
         bookmarks.insert(item, at: finalIndex)
         errorMessage = nil
-        guard persist() else { return false }
+        guard persist() else {
+            bookmarks = previous
+            return false
+        }
         onUserPlacement?(before, item)
         return true
     }
 
     // MARK: - Home / Start Page Settings
 
-    private static func validatedStartPage(_ mode: StartPageMode, _ url: String) -> (StartPageMode, String) {
-        if mode == .customURL, let valid = validateWebURL(url) { return (.customURL, valid) }
+    private static func validatedStartPage(_ mode: StartPageMode, _ url: String, maxURLLength: Int = maxURLLength) -> (StartPageMode, String) {
+        if mode == .customURL, let valid = validateWebURL(url, maxLength: maxURLLength) { return (.customURL, valid) }
         return (.builtInHome, "")
     }
 

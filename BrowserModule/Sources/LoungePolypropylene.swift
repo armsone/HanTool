@@ -57,7 +57,8 @@ final class LoungePolypropyleneStore: ObservableObject {
     func refresh(force: Bool = false) {
         guard !loading else { return }
         let minInterval = force ? 60 : Self.refreshInterval
-        guard Date().timeIntervalSince(fetchedAt ?? .distantPast) >= minInterval else {
+        let elapsedSinceFetch = Date().timeIntervalSince(fetchedAt ?? .distantPast)
+        guard elapsedSinceFetch < 0 || elapsedSinceFetch >= minInterval else {
             refreshMonthlyIfNeeded()
             refreshRecentDailyIfNeeded()
             return
@@ -181,7 +182,10 @@ final class LoungePolypropyleneStore: ObservableObject {
     }
 
     private static func merge(existing: [LoungePPPoint], incoming: [LoungePPPoint], overwriteExisting: Bool = true) -> [LoungePPPoint] {
-        var byDate = Dictionary(uniqueKeysWithValues: existing.map { ($0.date, $0.price) })
+        var byDate: [Date: Double] = [:]
+        for point in existing {
+            byDate[point.date] = point.price
+        }
         for point in incoming where point.price.isFinite && point.price > 0 {
             if overwriteExisting || byDate[point.date] == nil {
                 byDate[point.date] = point.price
@@ -534,6 +538,9 @@ struct LoungePolypropyleneCard: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             store.refresh()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .loungeCommodityRefresh)) { _ in
+            store.refresh(force: true)
         }
     }
 

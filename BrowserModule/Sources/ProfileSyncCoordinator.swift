@@ -18,7 +18,9 @@ enum ProfileFetchResult {
 
 enum ProfilePushResult: Equatable {
     case saved(revision: Int, epoch: String)
-    case conflict, signedOut, accountChanged, unavailable, rejected
+    case conflict, signedOut, accountChanged, unavailable
+    /// `field` = 서버가 형식 검사에서 멈춘 칸 이름(설정 키·목록 이름). 값은 담지 않는다.
+    case rejected(field: String)
 }
 
 @MainActor
@@ -26,6 +28,125 @@ protocol ProfileTransport: AnyObject {
     /// `expected` 계정이 아니면 아무 자료도 돌려주지 않는다.
     func fetch(expected: String?) async -> ProfileFetchResult
     func push(expected: String, baseRevision: Int, document: Data) async -> ProfilePushResult
+}
+
+enum HanaVaultNamespace: String, CaseIterable, Sendable {
+    case siteCredentials = "site-credentials"
+    case siteCustomizations = "site-customizations.v1"
+}
+
+struct HanaVaultRemote {
+    var account: String
+    var accountName: String
+    var revision: Int
+    /// 서버에서 내려준 계정별 암호화 키. 동기화 1회 동안 메모리에만 두고 저장·로그·UI에 남기지 않는다.
+    var key: SymmetricKey
+    var devices: [String: Data]
+}
+
+enum HanaVaultFetchResult {
+    case ok(HanaVaultRemote)
+    case signedOut
+    case accountChanged
+    case unavailable
+    case unsupported
+    case invalid
+    case tooLarge
+}
+
+enum HanaVaultPushResult: Equatable {
+    case saved(revision: Int)
+    case conflict
+    case signedOut
+    case accountChanged
+    case unavailable
+    case unsupported
+    case rejected
+}
+
+@MainActor
+protocol HanaVaultTransport: AnyObject {
+    func fetchVault(namespace: HanaVaultNamespace, expected: String?) async -> HanaVaultFetchResult
+    func pushVault(
+        namespace: HanaVaultNamespace,
+        expected: String,
+        baseRevision: Int,
+        fileId: String,
+        encryptedCombined: Data
+    ) async -> HanaVaultPushResult
+}
+
+enum HanaVaultCrypto {
+    static let maxRawSlotBytes = 2 * 1024 * 1024
+    static let maxPlaintextBytes = maxRawSlotBytes - 28
+    static let maxDevicesPerNamespace = 16
+    static let maxEncodedNamespaceBytes = 12 * 1024 * 1024
+
+    static func isValidOwner(_ owner: String) -> Bool {
+        if owner == "master" { return true }
+        guard owner.hasPrefix("account:") else { return false }
+        let accountId = String(owner.dropFirst("account:".count))
+        return !accountId.isEmpty && accountId.utf8.count <= 256 &&
+            accountId.unicodeScalars.allSatisfy { scalar in
+                scalar.value >= 0x20 && scalar.value != 0x7F && scalar != "|"
+            }
+    }
+
+    static func buildAAD(owner: String, namespace: HanaVaultNamespace, fileId: String) -> Data? {
+        guard isValidOwner(owner), HanaEncryptedSyncStorage.isValidOpaqueFileId(fileId) else { return nil }
+        return Data("hanbra-v1|\(owner)|\(namespace.rawValue)|\(fileId)".utf8)
+    }
+
+    static func encrypt(
+        plaintext: Data,
+        key: SymmetricKey,
+        owner: String,
+        namespace: HanaVaultNamespace,
+        fileId: String
+    ) -> Data? {
+        guard plaintext.count <= maxPlaintextBytes,
+              let aad = buildAAD(owner: owner, namespace: namespace, fileId: fileId) else { return nil }
+        let nonce = AES.GCM.Nonce()
+        guard let sealed = try? AES.GCM.seal(plaintext, using: key, nonce: nonce, authenticating: aad),
+              let combined = sealed.combined,
+              combined.count >= 28,
+              combined.count <= maxRawSlotBytes else { return nil }
+        return combined
+    }
+
+    static func decrypt(
+        combined: Data,
+        key: SymmetricKey,
+        owner: String,
+        namespace: HanaVaultNamespace,
+        fileId: String
+    ) -> Data? {
+        guard combined.count >= 28, combined.count <= maxRawSlotBytes,
+              let aad = buildAAD(owner: owner, namespace: namespace, fileId: fileId),
+              let box = try? AES.GCM.SealedBox(combined: combined),
+              let plaintext = try? AES.GCM.open(box, using: key, authenticating: aad),
+              plaintext.count <= maxPlaintextBytes else { return nil }
+        return plaintext
+    }
+
+    static func encodedDevicesBytes(existing: [String: Data], replacingFileId: String, with payloadBase64Count: Int) -> Int {
+        var total = 2
+        var replaced = false
+        for (fileId, raw) in existing {
+            let valueLen = (fileId == replacingFileId) ? payloadBase64Count : base64EncodedLength(byteCount: raw.count)
+            if fileId == replacingFileId { replaced = true }
+            total += fileId.utf8.count + valueLen + 6
+        }
+        if !replaced {
+            total += replacingFileId.utf8.count + payloadBase64Count + 6
+        }
+        return total
+    }
+
+    static func base64EncodedLength(byteCount: Int) -> Int {
+        guard byteCount > 0 else { return 0 }
+        return ((byteCount + 2) / 3) * 4
+    }
 }
 
 enum ProfileLocalHealth {
@@ -91,6 +212,8 @@ private struct ProfileSyncState: Codable, Equatable {
     var needsReplace = false
     /// 다음에는 이전 기준 없이(삭제를 전파하지 않고) 합친다.
     var rebase = false
+    /// 사용자가 직접 일시정지했는지. nil 이면 예전 기록(계정이 있었는데 끈 경우만 일시정지로 본다).
+    var userPaused: Bool? = nil
 }
 
 private struct ProfileAccountRecord: Codable {
@@ -113,10 +236,21 @@ final class ProfileSyncCoordinator: ObservableObject {
     @Published private(set) var accountName = ""
     /// 비밀값처럼 보여 이 Mac 에만 두는 항목 수.
     @Published private(set) var heldCount = 0
+    /// 이 Mac 에만 두는 설정의 이름(값은 담지 않는다).
+    @Published private(set) var heldSettingNames: [String] = []
+    let credentialSync: SiteCredentialSyncCoordinator
+    /// 사이트별 맞춤 설정·앱 별명 동기화. 앱이 만든 뒤 넣어 준다.
+    var siteCustomization: SiteCustomizationSync? {
+        didSet {
+            configureSiteCustomization()
+            siteCustomization?.refreshStatus()
+        }
+    }
 
     private let directory: URL
     private let local: ProfileLocal
     private let transport: ProfileTransport
+    private weak var vaultTransport: HanaVaultTransport?
     private var state = ProfileSyncState()
     private var generation = 0
     private var busy = false
@@ -131,17 +265,74 @@ final class ProfileSyncCoordinator: ObservableObject {
     private var accountsURL: URL { directory.appendingPathComponent("accounts", isDirectory: true) }
     private var backupsURL: URL { directory.appendingPathComponent("backups", isDirectory: true) }
 
-    init(directory: URL, local: ProfileLocal, transport: ProfileTransport) {
+    init(directory: URL, local: ProfileLocal, transport: ProfileTransport, vaultTransport: HanaVaultTransport? = nil) {
         self.directory = directory
         self.local = local
         self.transport = transport
+        self.vaultTransport = vaultTransport ?? (transport as? HanaVaultTransport)
+        self.credentialSync = SiteCredentialSyncCoordinator(directory: directory, vaultTransport: self.vaultTransport)
         loadState()
         _ = checkHealth()
+        if state.needsReplace || state.owner == nil {
+            credentialSync.clearConsentForAccountChange()
+        }
         isEnabled = state.enabled
         status = state.enabled ? .ready : .off
+        configureCredentialSyncCallbacks()
+        refreshCredentialSyncGate()
+    }
+
+    var isExplicitlyPaused: Bool {
+        if let paused = state.userPaused { return paused }
+        return !state.enabled && state.owner != nil
+    }
+
+    var canAutoEnable: Bool {
+        !state.enabled && !state.needsReplace && !isExplicitlyPaused
     }
 
     // MARK: - 켜기 · 끄기 · 계정 바꾸기
+
+    func syncOrAutoEnable() async {
+        if state.enabled {
+            await sync()
+        } else if canAutoEnable {
+            await autoEnableIfSignedIn()
+        }
+    }
+
+    /// 첫 유효한 하나 로그인 때 별도 설정 없이 자동으로 동기화를 켠다. 사용자가 일시정지했거나 다른 계정 전환 확인이 필요하면 켜지 않는다.
+    func autoEnableIfSignedIn() async {
+        guard canAutoEnable, !busy, !switching else { return }
+        generation += 1
+        let mine = generation
+        guard checkHealth() else { _ = report(Self.damagedStatus); return }
+        let result = await transport.fetch(expected: nil)
+        guard mine == generation, canAutoEnable else { return }
+        guard case .ok(let remote) = result else {
+            if case .signedOut = result {
+                _ = report(.signedOut)
+            } else if case .unavailable = result {
+                _ = report(.offline)
+            } else {
+                _ = report(Self.status(for: result))
+            }
+            return
+        }
+        accountName = remote.accountName
+        if let existingOwner = state.owner, existingOwner != remote.account {
+            _ = report(.otherAccount)
+            return
+        }
+        var next = state
+        next.owner = remote.account
+        next.enabled = true
+        next.userPaused = false
+        guard save(next) else { _ = report(.failed("동기화 설정을 저장하지 못했습니다.")); return }
+        status = .ready
+        refreshCredentialSyncGate()
+        await sync()
+    }
 
     func enable() async -> ProfileEnableOutcome {
         generation += 1
@@ -155,22 +346,28 @@ final class ProfileSyncCoordinator: ObservableObject {
         }
         accountName = remote.accountName
         if state.needsReplace || (state.owner != nil && state.owner != remote.account) {
+            // 사용자가 '바꾸기'를 확인할 때(replaceLocal)만 이전 계정 보류 상태를 정리한다. 취소하면 그대로 둔다.
             return .needsReplace(account: remote.account, name: remote.accountName)
         }
         var next = state
         next.owner = remote.account
         next.enabled = true
+        next.userPaused = false
         guard save(next) else { return .failed(report(.failed("동기화 설정을 저장하지 못했습니다."))) }
         status = .ready
+        refreshCredentialSyncGate()
         await sync()
         return .enabled
     }
 
     func disable() {
         generation += 1
+        credentialSync.cancelPending()
         var next = state
         next.enabled = false
+        next.userPaused = true
         if save(next) { status = .off } else { status = .failed("동기화 설정을 저장하지 못했습니다.") }
+        refreshCredentialSyncGate()
     }
 
     /// 사용자가 확인한 뒤에만: 지금 설정을 원래 계정용으로 보관하고, 이 Mac 을 `account` 의 설정으로 바꾼다.
@@ -186,6 +383,8 @@ final class ProfileSyncCoordinator: ObservableObject {
         guard mine == generation else { return false }
         guard case .ok(let remote) = result, remote.account == account else { _ = report(Self.status(for: result)); return false }
         if let document = remote.document, !ProfileSchema.isValid(document) { _ = report(Self.invalidStatus); return false }
+        credentialSync.clearConsentForAccountChange(preserveExistingLocalHold: true)
+        siteCustomization?.resetForAccountChange()
         let current = local.snapshot()
         let failure = ProfileSyncStatus.failed("지금 설정을 보관하지 못해 계정을 바꾸지 않았습니다.")
         guard backup(current) else { _ = report(failure); return false }
@@ -211,11 +410,12 @@ final class ProfileSyncCoordinator: ObservableObject {
             guard save(record) else { _ = report(failure); return false }
         }
         guard local.apply(start) else { _ = report(.failed("이 Mac 설정을 바꾸지 못했습니다. 다시 시도해 주세요.")); return false }
-        guard save(ProfileSyncState(enabled: true, owner: account)) else { _ = report(failure); return false }
+        guard save(ProfileSyncState(enabled: true, owner: account, userPaused: false)) else { _ = report(failure); return false }
         record.stash = nil
         _ = save(record)
         accountName = remote.accountName
         status = .ready
+        refreshCredentialSyncGate()
         await sync()
         return true
     }
@@ -229,7 +429,61 @@ final class ProfileSyncCoordinator: ObservableObject {
         next.rebase = true
         guard save(next) else { return }
         status = .ready
+        refreshCredentialSyncGate()
         await sync()
+    }
+
+    /// 안내 유예를 건너뛰고 지금 맞추거나, 일시정지한 사이트 계정 동기화를 다시 켠다.
+    func approveFirstCredentialUpload() async {
+        refreshCredentialSyncGate()
+        guard credentialSync.approveFirstUpload() else { return }
+        await syncCredentialsNow()
+    }
+
+    /// 이 Mac에서 사이트 아이디·비밀번호 동기화만 멈춘다. 브라우저 설정·사이트별 설정 동기화는 그대로 둔다.
+    func pauseCredentialSync() {
+        refreshCredentialSyncGate()
+        credentialSync.pauseCredentialSync()
+    }
+
+    func syncCredentialsNow() async {
+        refreshCredentialSyncGate()
+        guard state.enabled, credentialSync.isSyncPermitted else { return }
+        if busy {
+            again = true
+            credentialSync.markAgainIfBusy()
+            return
+        }
+        await credentialSync.sync()
+    }
+
+    /// '지금 맞추기'(사이트별 설정): 계정을 다시 확인하고 바뀐 것이 없어도 계정 보관소에서 읽는다.
+    func syncSiteCustomizationNow() async {
+        refreshCredentialSyncGate()
+        guard state.enabled, let siteCustomization, siteCustomization.isActive else { return }
+        siteCustomization.markDue()
+        if busy {
+            again = true
+            return
+        }
+        await siteCustomization.syncIfDue()
+    }
+
+    /// 이 Mac 의 광고 가림 규칙·앱 별명이 바뀌었을 때. 이미 확인된 계정으로만 맞춘다.
+    func syncSiteCustomizationIfChanged() async {
+        refreshCredentialSyncGate()
+        guard state.enabled, !state.needsReplace, let siteCustomization, siteCustomization.isActive else { return }
+        if busy {
+            // 맞추는 중에 바뀐 것은 놓치지 않고 이번 맞추기가 끝난 뒤 한 번 더 맞춘다.
+            siteCustomization.markDue()
+            again = true
+            return
+        }
+        guard local.health() != .damaged else { return }
+        switch status {
+        case .ready, .synced, .offline, .unsupported, .failed, .recordDamaged: await siteCustomization.syncIfDue()
+        default: break
+        }
     }
 
     // MARK: - 맞추기
@@ -251,12 +505,22 @@ final class ProfileSyncCoordinator: ObservableObject {
         defer { busy = false }
         repeat {
             again = false
+            let mine = generation
             await pass()
+            // 사이트별 설정은 자체 계정 보관소로 계정을 다시 확인하므로, 브라우저 설정 문서 맞추기가 실패해도(서버 형식·한도·오프라인 등)
+            // 같은 확인된 계정이면 이어서 맞춘다. 이 Mac 설정 파일이 손상됐으면 빠진 항목이 삭제로 전파되지 않게 건너뛴다.
+            if mine == generation, state.enabled, !state.needsReplace, local.health() != .damaged,
+               let siteCustomization, siteCustomization.isActive {
+                await siteCustomization.syncIfDue()
+            }
         } while again && state.enabled
     }
 
     private func pass() async {
-        guard state.enabled, !state.needsReplace, let owner = state.owner else { return }
+        guard state.enabled, !state.needsReplace, let owner = state.owner else {
+            refreshCredentialSyncGate()
+            return
+        }
         let mine = generation
         guard checkHealth() else { _ = report(Self.damagedStatus); return }
         for _ in 0..<4 {
@@ -296,7 +560,9 @@ final class ProfileSyncCoordinator: ObservableObject {
                 case .signedOut: _ = report(.signedOut); return
                 case .accountChanged: _ = report(.otherAccount); return
                 case .unavailable: _ = report(.offline); return
-                case .rejected: _ = report(.failed("서버가 설정을 받지 않았습니다. 이 Mac 설정은 그대로입니다.")); return
+                case .rejected(let field):
+                    let where_ = field.isEmpty ? "" : " (서버 검사 항목: \(ProfileSchema.settingDisplayName(field)))"
+                    _ = report(.failed("서버가 설정을 받지 않았습니다\(where_). 이 Mac 설정은 그대로입니다.")); return
                 }
             }
 
@@ -324,9 +590,14 @@ final class ProfileSyncCoordinator: ObservableObject {
             }
             local.acknowledgeHealth()
             heldCount = held.itemCount + held.settings.count
+            heldSettingNames = held.settings.sorted().map(ProfileSchema.settingDisplayName)
             // 방금 적용한 상태. 왕복 중에 바꾼 것이 남아 있으면 곧 다시 보낸다.
             if current != snapshot { again = true; lastSettled = nil } else { lastSettled = local.snapshot() }
             status = .synced(Date())
+            refreshCredentialSyncGate()
+            if credentialSync.isSyncPermitted, mine == generation {
+                await credentialSync.sync()
+            }
             return
         }
         _ = report(.failed("다른 기기와 동시에 바뀌었습니다. 잠시 후 다시 맞춥니다."))
@@ -347,6 +618,9 @@ final class ProfileSyncCoordinator: ObservableObject {
     }
 
     private static func status(for error: Error) -> ProfileSyncStatus {
+        if case ProfileMergeError.aliasLimit = error {
+            return .failed("한 사이트의 별칭이 합쳐서 10개를 넘어 동기화를 멈췄습니다. 별칭을 줄인 뒤 다시 맞춰 주세요.")
+        }
         if case ProfileMergeError.limit(let list) = error {
             return .failed("합치면 \(list.displayName) 한도를 넘어 아무것도 바꾸지 않았습니다. 항목을 줄인 뒤 다시 맞춰 주세요.")
         }
@@ -355,7 +629,94 @@ final class ProfileSyncCoordinator: ObservableObject {
 
     private func report(_ value: ProfileSyncStatus) -> ProfileSyncStatus {
         status = value
+        refreshCredentialSyncGate()
         return value
+    }
+
+    private static func ownerHash(for account: String) -> String {
+        SHA256.hash(data: Data(account.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func configureCredentialSyncCallbacks() {
+        credentialSync.onFirstUploadGraceElapsed = { [weak self] in
+            guard let self else { return }
+            Task { @MainActor in await self.syncCredentialsNow() }
+        }
+        credentialSync.onAuthFailure = { [weak self] failure in
+            guard let self else { return }
+            switch failure {
+            case .signedOut:
+                _ = self.report(.signedOut)
+            case .otherAccount:
+                _ = self.report(.otherAccount)
+            }
+        }
+    }
+
+    private func configureSiteCustomization() {
+        siteCustomization?.configure(vaultTransport: vaultTransport) { [weak self] failure in
+            guard let self else { return }
+            switch failure {
+            case .signedOut:
+                _ = self.report(.signedOut)
+            case .otherAccount:
+                _ = self.report(.otherAccount)
+            }
+        }
+    }
+
+    private func refreshCredentialSyncGate() {
+        applyCredentialSyncGate()
+        applySiteCustomizationGate()
+    }
+
+    private func applyCredentialSyncGate() {
+        if !state.enabled || state.needsReplace || state.owner == nil || state.owner?.isEmpty == true {
+            if state.needsReplace {
+                credentialSync.clearConsentForAccountChange()
+            }
+            credentialSync.setGate(.hanaSyncOff, confirmedOwner: nil, confirmedOwnerHash: nil)
+            return
+        }
+        guard let owner = state.owner, !owner.isEmpty else {
+            credentialSync.setGate(.hanaSyncOff, confirmedOwner: nil, confirmedOwnerHash: nil)
+            return
+        }
+        let ownerHash = Self.ownerHash(for: owner)
+        switch status {
+        case .off:
+            credentialSync.setGate(.hanaSyncOff, confirmedOwner: nil, confirmedOwnerHash: nil)
+        case .signedOut:
+            credentialSync.setGate(.signedOut, confirmedOwner: owner, confirmedOwnerHash: ownerHash)
+        case .otherAccount:
+            // 잠시 다른 계정으로 로그인한 상태: 멈추기만 한다. 이 Mac 설정의 계정이 실제로 바뀔 때만 정리한다.
+            credentialSync.setGate(.otherAccount, confirmedOwner: nil, confirmedOwnerHash: nil)
+        case .ready, .syncing, .synced, .offline, .unsupported, .recordDamaged, .failed:
+            credentialSync.setGate(.allowed, confirmedOwner: owner, confirmedOwnerHash: ownerHash)
+        }
+    }
+
+    private func applySiteCustomizationGate() {
+        guard let siteCustomization else { return }
+        if !state.enabled || state.needsReplace || state.owner == nil || state.owner?.isEmpty == true {
+            siteCustomization.setGate(owner: nil, ownerHash: nil, statusHint: .off)
+            return
+        }
+        guard let owner = state.owner, !owner.isEmpty else {
+            siteCustomization.setGate(owner: nil, ownerHash: nil, statusHint: .off)
+            return
+        }
+        let ownerHash = Self.ownerHash(for: owner)
+        switch status {
+        case .off:
+            siteCustomization.setGate(owner: nil, ownerHash: nil, statusHint: .off)
+        case .signedOut:
+            siteCustomization.setGate(owner: nil, ownerHash: nil, statusHint: .signedOut)
+        case .otherAccount:
+            siteCustomization.setGate(owner: nil, ownerHash: nil, statusHint: .otherAccount)
+        case .ready, .syncing, .synced, .offline, .unsupported, .recordDamaged, .failed:
+            siteCustomization.setGate(owner: owner, ownerHash: ownerHash, statusHint: .allowed)
+        }
     }
 
     private func checkHealth() -> Bool {
@@ -428,6 +789,7 @@ final class ProfileSyncCoordinator: ObservableObject {
         guard write(next, to: stateURL) else { return false }
         state = next
         isEnabled = next.enabled
+        refreshCredentialSyncGate()
         return true
     }
 

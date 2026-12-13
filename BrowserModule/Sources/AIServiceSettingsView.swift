@@ -40,6 +40,12 @@ public struct AIServiceSettingsView: View {
 
                 selectedServiceBanner
 
+                if aiStore.syncHealth == .damaged {
+                    Text("AI 서비스 설정 파일이 바뀌었거나 일부를 읽지 못했습니다. 원본을 보호하기 위해 저장을 멈췄습니다. 앱을 다시 열어 설정을 확인해 주세요.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+
                 curatedServicesSection
 
                 customServicesSection

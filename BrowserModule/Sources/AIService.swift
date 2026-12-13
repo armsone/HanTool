@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import HTTThemeCore
 import OSLog
 import SwiftUI
@@ -189,8 +190,9 @@ public final class AIServiceStore: ObservableObject {
     @Published public private(set) var enabledServiceIDs: Set<String> = []
 
     private let storeURL: URL
+    private var lastStoredData: Data?
     /// 계정 동기화용: 파일 없이 시작했거나 온전히 읽지 못했는지.
-    private(set) var syncHealth: ProfileLocalHealth = .ok
+    @Published private(set) var syncHealth: ProfileLocalHealth = .ok
 
     public init(storeDirectory: URL) {
         self.storeURL = storeDirectory.appendingPathComponent("ai-services.json")
@@ -227,26 +229,24 @@ public final class AIServiceStore: ObservableObject {
     }
 
     public func setServiceEnabled(id: String, enabled: Bool) {
+        guard allServices.contains(where: { $0.id == id }), enabledServiceIDs.contains(id) != enabled else { return }
+        let previous = (enabledServiceIDs, selectedServiceID)
         if enabled {
-            guard allServices.contains(where: { $0.id == id }) else { return }
             enabledServiceIDs.insert(id)
-            persist()
         } else {
-            guard enabledServiceIDs.contains(id) else { return }
             enabledServiceIDs.remove(id)
-            if selectedServiceID == id {
-                if let next = allServices.first(where: { enabledServiceIDs.contains($0.id) }) {
-                    selectedServiceID = next.id
-                }
+            if selectedServiceID == id, let next = allServices.first(where: { enabledServiceIDs.contains($0.id) }) {
+                selectedServiceID = next.id
             }
-            persist()
         }
+        if !persist() { (enabledServiceIDs, selectedServiceID) = previous }
     }
 
     public func selectService(id: String) {
         guard allServices.contains(where: { $0.id == id }) else { return }
+        let previous = selectedServiceID
         selectedServiceID = id
-        persist()
+        if !persist() { selectedServiceID = previous }
     }
 
     public static func validateCustom(name: String, urlString: String, existing: [AIService], editingID: String? = nil) -> Result<(name: String, url: String), AIServiceValidationError> {
@@ -316,25 +316,29 @@ public final class AIServiceStore: ObservableObject {
                 isCurated: false
             )
             customServices.append(newService)
-            persist()
+            guard persist() else {
+                customServices.removeLast()
+                return "설정을 저장할 수 없어 서비스를 추가하지 않았습니다. 기존 파일을 확인해 주세요."
+            }
             return nil
         }
     }
 
     public func removeCustomService(id: String) {
         guard let index = customServices.firstIndex(where: { $0.id == id }) else { return }
+        let previous = (customServices, enabledServiceIDs, selectedServiceID)
         customServices.remove(at: index)
         enabledServiceIDs.remove(id)
         if selectedServiceID == id {
             selectedServiceID = allServices.first(where: { enabledServiceIDs.contains($0.id) })?.id ?? CuratedAIServices.hanaID
         }
-        persist()
+        if !persist() { (customServices, enabledServiceIDs, selectedServiceID) = previous }
     }
 
     /// 파일 없이 시작한 상태를 파일로 남긴다. 읽지 못한 파일은 건드리지 않는다.
     func materializeForSync() {
         guard syncHealth == .fresh else { return }
-        if FileManager.default.fileExists(atPath: storeURL.path) || persist() { syncHealth = .ok }
+        persist()
     }
 
     /// 동기화 결과를 적용한다. 규칙에 맞지 않는 서비스가 있거나 저장에 실패하면 아무것도 바꾸지 않는다.
@@ -343,7 +347,7 @@ public final class AIServiceStore: ObservableObject {
         guard custom.count <= Self.maxCustomServices else { return false }
         var valid: [AIService] = []
         for s in custom {
-            guard s.id.hasPrefix("custom-"),
+            guard s.id.hasPrefix("custom-"), !valid.contains(where: { $0.id == s.id }),
                   case .success(let val) = Self.validateCustom(name: s.name, urlString: s.homeURL, existing: CuratedAIServices.all + valid, editingID: s.id) else { return false }
             valid.append(AIService(id: s.id, name: val.name, homeURL: val.url, serviceDescription: s.serviceDescription,
                                    restrictions: "공식 웹 로그인 필요 · 수동 웹 대화", isCurated: false))
@@ -362,18 +366,38 @@ public final class AIServiceStore: ObservableObject {
 
     @discardableResult
     private func persist() -> Bool {
+        // Never replace an unreadable or partly decoded catalog with a filtered subset.
+        guard syncHealth != .damaged else { return false }
         var data = AIServiceStorageData()
         data.selectedServiceID = selectedServiceID
         data.customServices = customServices
         data.enabledServiceIDs = Array(enabledServiceIDs)
 
-        var written = false
-        if let encoded = try? JSONEncoder().encode(data) {
-            written = (try? encoded.write(to: storeURL, options: .atomic)) != nil
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: storeURL.path)
+        guard let encoded = try? JSONEncoder().encode(data) else { return false }
+        let files = FileManager.default
+        let staging = storeURL.deletingLastPathComponent().appendingPathComponent(".ai-services-\(UUID().uuidString)")
+        do {
+            try encoded.write(to: staging, options: .withoutOverwriting)
+            defer { try? files.removeItem(at: staging) }
+            try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: staging.path)
+            if let lastStoredData {
+                guard (try? Data(contentsOf: storeURL)) == lastStoredData else {
+                    syncHealth = .damaged
+                    return false
+                }
+                _ = try files.replaceItemAt(storeURL, withItemAt: staging, options: .usingNewMetadataOnly)
+            } else {
+                // Exclusive first publication: a file restored after launch must win.
+                try files.linkItem(at: staging, to: storeURL)
+            }
+        } catch {
+            if lastStoredData == nil && files.fileExists(atPath: storeURL.path) { syncHealth = .damaged }
+            return false
         }
+        lastStoredData = encoded
         HTDBrowserDefaults.standard.set(selectedServiceID, forKey: Self.selectedServiceStorageKey)
-        return written
+        syncHealth = .ok
+        return true
     }
 
     private func load() {
@@ -382,13 +406,15 @@ public final class AIServiceStore: ObservableObject {
         }
         guard FileManager.default.fileExists(atPath: storeURL.path) else { syncHealth = .fresh; return }
         guard let data = try? Data(contentsOf: storeURL),
-              let decoded = try? JSONDecoder().decode(AIServiceStorageData.self, from: data) else {
+              let decoded = try? JSONDecoder().decode(AIServiceStorageData.self, from: data), decoded.version == 1 else {
             syncHealth = .damaged
             return
         }
         var valid: [AIService] = []
+        lastStoredData = data
         for s in decoded.customServices.prefix(Self.maxCustomServices) {
-            if case .success(let val) = Self.validateCustom(name: s.name, urlString: s.homeURL, existing: CuratedAIServices.all + valid, editingID: s.id) {
+            if s.id.hasPrefix("custom-"), !valid.contains(where: { $0.id == s.id }),
+               case .success(let val) = Self.validateCustom(name: s.name, urlString: s.homeURL, existing: CuratedAIServices.all + valid, editingID: s.id) {
                 valid.append(AIService(
                     id: s.id,
                     name: val.name,
@@ -415,6 +441,33 @@ public final class AIServiceStore: ObservableObject {
     }
 }
 
+/// Both panel hosts use one preference, including half-window widths above 900 pt.
+@MainActor
+final class AssistantPanelWidth: ObservableObject {
+    static let shared = AssistantPanelWidth()
+    @Published private(set) var value: CGFloat
+
+    private init() {
+        let saved = CGFloat(HTDBrowserDefaults.standard.double(forKey: ThirdPartyAIPanelHost.storageKey))
+        value = Self.valid(saved) ? saved : ThirdPartyAIPanelHost.defaultWidth
+    }
+
+    private static func valid(_ width: CGFloat) -> Bool {
+        width.isFinite && width >= ThirdPartyAIPanelHost.minWidth && width < CGFloat(Int.max)
+    }
+
+    func update(_ width: CGFloat) {
+        guard Self.valid(width), width != value else { return }
+        value = width
+        HTDBrowserDefaults.standard.set(Double(width), forKey: ThirdPartyAIPanelHost.storageKey)
+    }
+
+    static func limit(for availableWidth: CGFloat) -> CGFloat {
+        let availableSpace = max(324, availableWidth - 200 - 320 - 16)
+        return min(max(ThirdPartyAIPanelHost.maxWidth, availableWidth / 2), availableSpace)
+    }
+}
+
 // MARK: - Unprivileged Third-Party AI Panel Host
 
 /// Manages an unprivileged, isolated WKWebView for ordinary third-party AI chat providers.
@@ -427,7 +480,11 @@ public final class ThirdPartyAIPanelHost: NSObject, ObservableObject, WKNavigati
     public static let maxWidth: CGFloat = 900
     public static let storageKey = "HanaPanelWidth"
 
-    @Published public var preferredWidth: CGFloat
+    private var widthObserver: AnyCancellable?
+    public var preferredWidth: CGFloat {
+        get { AssistantPanelWidth.shared.value }
+        set { AssistantPanelWidth.shared.update(newValue) }
+    }
     @Published public var isLoading: Bool = false
     @Published public var statusMessage: String? = nil
     @Published public var currentService: AIService? = nil
@@ -455,16 +512,11 @@ public final class ThirdPartyAIPanelHost: NSObject, ObservableObject, WKNavigati
     private var plannerConfigKey: String?
 
     public init(dataStore: WKWebsiteDataStore = .default()) {
-        let saved = HTDBrowserDefaults.standard.double(forKey: Self.storageKey)
-        if saved >= Self.minWidth && saved <= Self.maxWidth {
-            self.preferredWidth = CGFloat(saved)
-        } else {
-            self.preferredWidth = Self.defaultWidth
-            HTDBrowserDefaults.standard.set(Double(Self.defaultWidth), forKey: Self.storageKey)
-        }
-
         self.currentDataStore = dataStore
         super.init()
+        widthObserver = AssistantPanelWidth.shared.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
     }
 
     private func makeWebView(for store: WKWebsiteDataStore) -> WKWebView {
@@ -518,15 +570,11 @@ public final class ThirdPartyAIPanelHost: NSObject, ObservableObject, WKNavigati
     }
 
     public func setPreferredWidth(_ width: CGFloat) {
-        let clamped = min(max(Self.minWidth, width), Self.maxWidth)
-        self.preferredWidth = clamped
-        HTDBrowserDefaults.standard.set(Double(clamped), forKey: Self.storageKey)
+        preferredWidth = max(Self.minWidth, width)
     }
 
     public func effectiveWidth(forAvailableWidth available: CGFloat) -> CGFloat {
-        let maxAllowed = max(324, available - 200 - 320 - 16)
-        let upper = min(max(Self.maxWidth, available / 2), maxAllowed)
-        return min(max(Self.minWidth, preferredWidth), upper)
+        min(max(Self.minWidth, preferredWidth), AssistantPanelWidth.limit(for: available))
     }
 
     public func load(service: AIService) {
@@ -966,24 +1014,26 @@ public struct AIPanelDivider: View {
         self.availableWidth = availableWidth
     }
 
+    private var displayedWidth: CGFloat {
+        min(preferredWidth, AssistantPanelWidth.limit(for: availableWidth))
+    }
+
     public var body: some View {
         AIPanelNativeResizeDivider(
             onBegan: {
-                dragStartWidth = preferredWidth
+                dragStartWidth = displayedWidth
             },
             onChanged: { delta in
-                let start = dragStartWidth ?? preferredWidth
+                let start = dragStartWidth ?? displayedWidth
                 let newWidth = start - delta
-                let clamped = min(max(ThirdPartyAIPanelHost.minWidth, newWidth), ThirdPartyAIPanelHost.maxWidth)
+                let clamped = min(max(ThirdPartyAIPanelHost.minWidth, newWidth), AssistantPanelWidth.limit(for: availableWidth))
                 preferredWidth = clamped
-                HTDBrowserDefaults.standard.set(Double(clamped), forKey: ThirdPartyAIPanelHost.storageKey)
             },
             onEnded: { delta in
-                let start = dragStartWidth ?? preferredWidth
+                let start = dragStartWidth ?? displayedWidth
                 let newWidth = start - delta
-                let clamped = min(max(ThirdPartyAIPanelHost.minWidth, newWidth), ThirdPartyAIPanelHost.maxWidth)
+                let clamped = min(max(ThirdPartyAIPanelHost.minWidth, newWidth), AssistantPanelWidth.limit(for: availableWidth))
                 preferredWidth = clamped
-                HTDBrowserDefaults.standard.set(Double(clamped), forKey: ThirdPartyAIPanelHost.storageKey)
                 dragStartWidth = nil
             },
             onDoubleClick: {
@@ -995,24 +1045,21 @@ public struct AIPanelDivider: View {
                         preferredWidth = ThirdPartyAIPanelHost.defaultWidth
                     }
                 }
-                HTDBrowserDefaults.standard.set(Double(preferredWidth), forKey: ThirdPartyAIPanelHost.storageKey)
             }
         )
         .frame(width: 16)
         .frame(maxHeight: .infinity)
         .accessibilityElement()
         .accessibilityLabel("비서 대화창 너비 조절 핸들")
-        .accessibilityValue("\(Int(preferredWidth))픽셀")
+        .accessibilityValue("\(Int(displayedWidth))픽셀")
         .accessibilityAdjustableAction { direction in
             switch direction {
             case .increment:
-                let next = min(preferredWidth + 20, ThirdPartyAIPanelHost.maxWidth)
+                let next = min(displayedWidth + 20, AssistantPanelWidth.limit(for: availableWidth))
                 preferredWidth = next
-                HTDBrowserDefaults.standard.set(Double(next), forKey: ThirdPartyAIPanelHost.storageKey)
             case .decrement:
-                let next = max(preferredWidth - 20, ThirdPartyAIPanelHost.minWidth)
+                let next = max(displayedWidth - 20, ThirdPartyAIPanelHost.minWidth)
                 preferredWidth = next
-                HTDBrowserDefaults.standard.set(Double(next), forKey: ThirdPartyAIPanelHost.storageKey)
             @unknown default:
                 break
             }

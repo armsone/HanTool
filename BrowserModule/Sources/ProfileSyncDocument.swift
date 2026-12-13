@@ -217,6 +217,17 @@ enum ProfileSchema {
     static let sidebarSections = ["browser", "downloads", "planner", "translation", "inputHelper", "macManagement", "usbDrives", "server", "clipboardHistory", "settings", "help"]
     /// 배열 값이지만 순서 없는 집합으로 병합하는 설정.
     static let setSettings: Set<String> = ["sidebar.openSections", "aiSites.enabled"]
+    /// 서버가 받는 라운지 시장 위젯 ID.
+    static let serverMarketIDs: Set<String> = ["usd", "jpy", "gold", "sales", "php", "eur", "cny", "kospi", "kosdaq"]
+    /// 보류 안내에 보여 줄 설정 이름(값은 보여 주지 않는다).
+    static func settingDisplayName(_ key: String) -> String {
+        switch key {
+        case "lounge.market.selected": return "라운지 시장 위젯 선택"
+        case "lounge.market.order": return "라운지 시장 위젯 순서"
+        case "lounge.market.period": return "라운지 시장 위젯 기간"
+        default: return key
+        }
+    }
     static let startPageSettings = ["startPage.newWindow", "startPage.newTab"]
     private static let boolSettings: Set<String> = [
         "mouseGestures", "adBlocking", "autoRetryTLS", "directions", "departFromCurrentLocation", "autoShorts",
@@ -229,6 +240,7 @@ enum ProfileSchema {
         "shortcut.browser": ["off", "command", "shift"],
         "shortcut.assistant": ["off", "command", "shift"],
         "ccmb.dataSource": ["nas", "localMac"],
+        // 서버(browser-profile.mjs)가 받는 값과 같아야 한다. 서버가 모르는 값(halfYear 등)은 이 Mac 에만 둔다.
         "lounge.market.period": ["week", "month", "year"],
         "lounge.widgetDisplay": ["shown", "hidden"],
         "appearance.iconStyle": ["simple", "dimension", "realistic"],
@@ -256,7 +268,9 @@ enum ProfileSchema {
         }
         if key == "lounge.market.selected" || key == "lounge.market.order" {
             guard let text = value.stringValue else { return false }
-            let allowed: Set<String> = ["usd", "jpy", "gold", "sales", "php", "eur", "cny", "kospi", "kosdaq", "btc", "eth", "pp", "wti"]
+            // 서버(browser-profile.mjs checkMarketIDs)가 받는 ID 와 정확히 같아야 한다. 서버가 모르는 ID(btc·eth·pp·wti 등)가
+            // 들어 있으면 문서 전체가 400 으로 거절되어 즐겨찾기·주소창 별명까지 멈추므로, 그 설정만 이 Mac 에 보류한다.
+            let allowed: Set<String> = ProfileSchema.serverMarketIDs
             let ids = text.split(separator: ",").map(String.init)
             return text.utf16.count <= 512 && !ProfileSafety.containsSecretFormat(text)
                 && Set(ids).count == ids.count && ids.allSatisfy(allowed.contains)
@@ -396,6 +410,7 @@ enum ProfileSchema {
 
 enum ProfileMergeError: Error, Equatable {
     case limit(SyncList)
+    case aliasLimit
 }
 
 struct ProfileMergeResult {
@@ -464,7 +479,10 @@ enum ProfileMerge {
             let factory = index(defaults[list])
             var merged: [String: SyncRecord] = [:]
             for id in Set(l.keys).union(r.keys) where !heldIDs.contains(id) {
-                var value = mergeRecord(base: b[id], local: l[id], remote: r[id], fallback: factory[id])
+                var value = mergeRecord(list: list, base: b[id], local: l[id], remote: r[id], fallback: factory[id])
+                if list == .searchSites, let aliases = value?["aliases"]?.strings, aliases.count > 10 {
+                    throw ProfileMergeError.aliasLimit
+                }
                 // 기본 사이트는 지워지지 않는다.
                 if value == nil, factory[id] != nil, list == .searchSites { value = l[id] ?? r[id] }
                 if let value { merged[id] = value }
@@ -479,8 +497,8 @@ enum ProfileMerge {
             next[list] = order.compactMap { heldIDs.contains($0) ? b[$0] : merged[$0] }
         }
 
-        normalize(&upload, protecting: held)
-        normalize(&local, protecting: held)
+        normalize(&upload, protecting: held, defaults: defaults)
+        normalize(&local, protecting: held, defaults: defaults)
         for list in SyncList.allCases {
             let heldIDs = held.items[list] ?? []
             let uploaded = index(upload[list])
@@ -504,11 +522,11 @@ enum ProfileMerge {
 
     private static func identity(_ r: SyncRecord, _ list: SyncList) -> String {
         switch list {
-        case .categories: return r.text("name")
+        case .categories: return r.text("name").precomposedStringWithCanonicalMapping
         // 같은 주소라도 분류가 다르면 다른 항목이다(카테고리 ID 는 먼저 맞춰 옮긴 값).
         case .bookmarks: return WebPageKey.make(r.text("url")) + "\n" + r.text("categoryID")
-        case .searchSites: return [fold(r.text("name")), r.text("homeURL"), r.text("searchTemplate")].joined(separator: "\n")
-        case .aiSites: return [fold(r.text("name")), r.text("url")].joined(separator: "\n")
+        case .searchSites: return [fold(r.text("name")), WebPageKey.make(r.text("homeURL")), r.text("searchTemplate")].joined(separator: "\n")
+        case .aiSites: return [fold(r.text("name")), WebPageKey.make(r.text("url"))].joined(separator: "\n")
         }
     }
 
@@ -544,6 +562,9 @@ enum ProfileMerge {
             // 즐겨찾기는 같은 분류에서 적힌 주소까지 같은 것을 먼저 맞추고, 남은 것을 같은 페이지끼리 맞춘다.
             var keys: [(SyncRecord) -> String] = [{ identity($0, list) }]
             if list == .bookmarks { keys.insert({ $0.text("url") + "\n" + $0.text("categoryID") }, at: 0) }
+            if list == .searchSites {
+                keys.insert({ [fold($0.text("name")), $0.text("homeURL"), $0.text("searchTemplate")].joined(separator: "\n") }, at: 0)
+            }
             var taken: Set<String> = []
             for keyOf in keys {
                 var candidates: [String: [String]] = [:]
@@ -617,18 +638,86 @@ enum ProfileMerge {
         return result
     }
 
-    private static func mergeRecord(base: SyncRecord?, local: SyncRecord?, remote: SyncRecord?, fallback: SyncRecord?) -> SyncRecord? {
+    private static func mergeAliases(base: [String], local: [String], remote: [String]) -> [String] {
+        if local == base { return remote }
+        if remote == base { return local }
+
+        let baseFolded = Set(base.map(fold))
+        let localFolded = Set(local.map(fold))
+        let removedByLocal = baseFolded.subtracting(localFolded)
+
+        var localByFold: [String: String] = [:]
+        for alias in local {
+            let key = fold(alias)
+            if localByFold[key] == nil { localByFold[key] = alias }
+        }
+        var baseByFold: [String: String] = [:]
+        for alias in base {
+            let key = fold(alias)
+            if baseByFold[key] == nil { baseByFold[key] = alias }
+        }
+
+        var result: [String] = []
+        var seen: Set<String> = []
+        for alias in remote {
+            let key = fold(alias)
+            guard !removedByLocal.contains(key), seen.insert(key).inserted else { continue }
+            if let baseSpelling = baseByFold[key], alias == baseSpelling,
+               let localSpelling = localByFold[key], localSpelling != baseSpelling {
+                result.append(localSpelling)
+            } else {
+                result.append(alias)
+            }
+        }
+        for alias in local {
+            let key = fold(alias)
+            guard !baseFolded.contains(key), seen.insert(key).inserted else { continue }
+            result.append(alias)
+        }
+        return result
+    }
+
+    private static func mergeRecord(list: SyncList, base: SyncRecord?, local: SyncRecord?, remote: SyncRecord?, fallback: SyncRecord?) -> SyncRecord? {
         guard let base else {
             guard let local else { return remote }
             guard let remote else { return local }
-            if let fallback, remote == fallback { return local }
+            if let fallback {
+                if local == fallback { return remote }
+                if remote == fallback { return local }
+                var merged = remote
+                for (field, value) in local {
+                    if list == .searchSites, field == "aliases" {
+                        merged["aliases"] = .stringList(mergeAliases(base: fallback["aliases"]?.strings ?? [],
+                                                                     local: value.strings ?? [],
+                                                                     remote: remote["aliases"]?.strings ?? []))
+                    } else if value != fallback[field], remote[field] == fallback[field] {
+                        merged[field] = value
+                    }
+                }
+                return merged
+            }
+            if list == .searchSites {
+                var merged = remote
+                merged["aliases"] = .stringList(mergeAliases(base: [],
+                                                             local: local["aliases"]?.strings ?? [],
+                                                             remote: remote["aliases"]?.strings ?? []))
+                return merged
+            }
             return remote
         }
         if local == base { return remote }
         if remote == base { return local }
         guard let local else { return remote }
         guard var merged = remote else { return local }
-        for (field, value) in local where value != base[field] { merged[field] = value }
+        for (field, value) in local where value != base[field] {
+            if list == .searchSites, field == "aliases" {
+                merged["aliases"] = .stringList(mergeAliases(base: base["aliases"]?.strings ?? [],
+                                                             local: value.strings ?? [],
+                                                             remote: remote?["aliases"]?.strings ?? []))
+            } else {
+                merged[field] = value
+            }
+        }
         return merged
     }
 
@@ -659,40 +748,81 @@ enum ProfileMerge {
     }
 
     /// 병합으로 생긴 모순(사라진 카테고리, 겹친 이름)을 정리한다. 항목은 버리지 않는다.
-    private static func normalize(_ doc: inout SyncDocument, protecting held: SyncHeld = SyncHeld()) {
-        func uniqueNames(_ list: SyncList, max: Int, reserved: Set<String>, folding: (String) -> String) {
-            var taken = reserved
+    private static func normalize(_ doc: inout SyncDocument, protecting held: SyncHeld = SyncHeld(), defaults: SyncDocument = SyncDocument()) {
+        func disambiguate(_ name: String, max: Int, taken: Set<String>, folding: (String) -> String) -> String {
+            var n = 2
+            var candidate = name
+            repeat {
+                let suffix = " (\(n))"
+                candidate = String(name.prefix(max - suffix.count)) + suffix
+                n += 1
+            } while taken.contains(folding(candidate))
+            return candidate
+        }
+
+        func uniqueNames(_ list: SyncList, max: Int, folding: (String) -> String) {
+            let heldIDs = held.items[list] ?? []
+            var taken = Set(doc[list].filter { heldIDs.contains($0.syncID) }.map { folding($0.text("name")) })
+            if list == .searchSites {
+                let factoryNames = Dictionary(defaults[.searchSites].map { ($0.syncID, $0.text("name")) }, uniquingKeysWith: { first, _ in first })
+                let builtinNames = Set(doc[.searchSites].filter { ProfileSchema.builtinSites.contains($0.syncID) }.map { folding($0.text("name")) })
+                taken.formUnion(builtinNames)
+                for record in doc[.searchSites] where heldIDs.contains(record.syncID) && ProfileSchema.builtinSites.contains(record.syncID) {
+                    for alias in record["aliases"]?.strings ?? [] {
+                        taken.insert(folding(alias))
+                    }
+                }
+                var builtinTaken = Set(doc[.searchSites].filter { heldIDs.contains($0.syncID) }.map { folding($0.text("name")) })
+                doc[.searchSites] = doc[.searchSites].map { record in
+                    guard ProfileSchema.builtinSites.contains(record.syncID), !heldIDs.contains(record.syncID) else { return record }
+                    var record = record
+                    var name = record.text("name")
+                    if builtinTaken.contains(folding(name)) {
+                        if let factoryName = factoryNames[record.syncID], !builtinTaken.contains(folding(factoryName)), !taken.contains(folding(factoryName)) {
+                            name = factoryName
+                        } else {
+                            name = disambiguate(name, max: max, taken: builtinTaken.union(taken), folding: folding)
+                        }
+                        record["name"] = .string(name)
+                    }
+                    builtinTaken.insert(folding(name))
+                    taken.insert(folding(name))
+                    return record
+                }
+            }
             doc[list] = doc[list].map { record in
                 var record = record
                 var name = record.text("name")
-                if taken.contains(folding(name)), !(held.items[list]?.contains(record.syncID) ?? false),
-                   !ProfileSchema.builtinSites.contains(record.syncID) {
-                    var n = 2
-                    var candidate = name
-                    repeat {
-                        let suffix = " (\(n))"
-                        candidate = String(name.prefix(max - suffix.count)) + suffix
-                        n += 1
-                    } while taken.contains(folding(candidate))
-                    name = candidate
+                let isProtected = heldIDs.contains(record.syncID) || (list == .searchSites && ProfileSchema.builtinSites.contains(record.syncID))
+                if taken.contains(folding(name)), !isProtected {
+                    name = disambiguate(name, max: max, taken: taken, folding: folding)
                     record["name"] = .string(name)
                 }
                 taken.insert(folding(name))
                 return record
             }
         }
-        uniqueNames(.categories, max: 50, reserved: [], folding: { $0 })
-        let builtinNames = Set(doc[.searchSites].filter { ProfileSchema.builtinSites.contains($0.syncID) }.map { fold($0.text("name")) })
-        uniqueNames(.searchSites, max: 40, reserved: builtinNames, folding: fold)
-        uniqueNames(.aiSites, max: 40, reserved: [], folding: fold)
+        uniqueNames(.categories, max: 50, folding: { $0 })
+        uniqueNames(.searchSites, max: 40, folding: fold)
+        uniqueNames(.aiSites, max: 40, folding: fold)
 
-        // 별칭은 한 사이트만 쓸 수 있다: 이름이 먼저, 그다음 앞선 사이트의 별칭.
+        // 별칭은 한 사이트만 쓸 수 있다: 이름이 먼저, 그다음 앞선 사이트의 별칭(이 Mac에만 둔 항목 포함).
         var taken = Set(doc[.searchSites].map { fold($0.text("name")) })
+        for record in doc[.searchSites] where held.items[.searchSites]?.contains(record.syncID) ?? false {
+            for alias in record["aliases"]?.strings ?? [] {
+                taken.insert(fold(alias))
+            }
+        }
         doc[.searchSites] = doc[.searchSites].map { record in
-            guard let aliases = record["aliases"]?.strings, !(held.items[.searchSites]?.contains(record.syncID) ?? false) else { return record }
-            let own = fold(record.text("name"))
             var record = record
-            record["aliases"] = .stringList(aliases.filter { fold($0) == own || taken.insert(fold($0)).inserted })
+            if !(held.items[.searchSites]?.contains(record.syncID) ?? false) {
+                if record.text("searchTemplate").isEmpty {
+                    record["recommended"] = .bool(false)
+                }
+                if let aliases = record["aliases"]?.strings {
+                    record["aliases"] = .stringList(aliases.filter { taken.insert(fold($0)).inserted })
+                }
+            }
             return record
         }
 

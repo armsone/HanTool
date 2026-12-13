@@ -73,12 +73,12 @@ private final class TrailingHintMenuItemView: NSView {
         NSLayoutConstraint.activate([
             heightAnchor.constraint(equalToConstant: 24),
 
-            iconImageView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            iconImageView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 32),
             iconImageView.centerYAnchor.constraint(equalTo: centerYAnchor),
             iconImageView.widthAnchor.constraint(equalToConstant: hasImage ? 16 : 0),
             iconImageView.heightAnchor.constraint(equalToConstant: hasImage ? 16 : 0),
 
-            titleLabel.leadingAnchor.constraint(equalTo: iconImageView.trailingAnchor, constant: hasImage ? 8 : 0),
+            titleLabel.leadingAnchor.constraint(equalTo: iconImageView.trailingAnchor, constant: hasImage ? 6 : 0),
             titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
             titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: hintLabel.leadingAnchor, constant: -12),
 

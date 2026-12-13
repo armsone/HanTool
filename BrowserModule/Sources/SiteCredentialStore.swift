@@ -1,8 +1,11 @@
 import SwiftUI
+import Combine
 import WebKit
 import Security
 import Darwin
 import AppKit
+import CryptoKit
+import CommonCrypto
 
 /// Site-specific credential storage reusing GoogleAutofill patterns.
 ///
@@ -25,8 +28,13 @@ import AppKit
 /// - Never logs secrets or passwords.
 public enum SiteCredentialStore {
     public static let service = "com.hanstree.HttpsDown.site-autofill"
+    public static let didChangeNotification = Notification.Name("SiteCredentialStoreDidChangeNotification")
+    public static let didSyncNotification = Notification.Name("SiteCredentialStoreDidSyncNotification")
     private static let accountsIndexKey = "siteAutofillAccountsIndex" // [Origin: [Username]]
     private static let autoLoginIndexKey = "siteAutofillAutoLoginAccounts" // [Origin: [Username]]
+    private static let syncMetadataKey = "siteAutofillSyncMetadata" // [AccountKey: LocalMutationMeta]
+    private static let syncStateLock = NSRecursiveLock()
+    private static var lastMutationTimestampMs: Int64 = 0
 
     public struct Record: Codable {
         public var origin: String
@@ -283,6 +291,7 @@ public enum SiteCredentialStore {
         }
         guard status == errSecSuccess else { return false }
 
+        syncStateLock.lock()
         var idx = index
         var userList = idx[canonical] ?? []
         if !userList.contains(cleanUsername) {
@@ -290,6 +299,9 @@ public enum SiteCredentialStore {
             idx[canonical] = userList
             index = idx
         }
+        recordLocalMutationLocked(origin: canonical, username: cleanUsername, deleted: false)
+        syncStateLock.unlock()
+        postNotificationOnMain(didChangeNotification)
         return true
     }
 
@@ -315,6 +327,7 @@ public enum SiteCredentialStore {
         let status = SecItemUpdate(q as CFDictionary, attributesToUpdate as CFDictionary)
         guard status == errSecSuccess else { return false }
 
+        syncStateLock.lock()
         let wasAutoLogin = isAutoLoginEnabled(origin: canonical, username: cleanOld)
         var idx = index
         if var userList = idx[canonical] {
@@ -330,6 +343,10 @@ public enum SiteCredentialStore {
             setAutoLoginEnabled(false, origin: canonical, username: cleanOld)
             setAutoLoginEnabled(true, origin: canonical, username: cleanNew)
         }
+        recordLocalMutationLocked(origin: canonical, username: cleanOld, deleted: true)
+        recordLocalMutationLocked(origin: canonical, username: cleanNew, deleted: false)
+        syncStateLock.unlock()
+        postNotificationOnMain(didChangeNotification)
         return true
     }
 
@@ -362,6 +379,8 @@ public enum SiteCredentialStore {
 
         guard status == errSecSuccess || status == errSecItemNotFound else { return status }
 
+        syncStateLock.lock()
+        let existedInIndex = (index[trimmedOrigin]?.contains(trimmedUser) == true)
         setAutoLoginEnabled(false, origin: trimmedOrigin, username: trimmedUser)
 
         var idx = index
@@ -374,6 +393,238 @@ public enum SiteCredentialStore {
             }
             index = idx
         }
+        if status == errSecSuccess || existedInIndex {
+            recordLocalMutationLocked(origin: trimmedOrigin, username: trimmedUser, deleted: true)
+        }
+        syncStateLock.unlock()
+        if status == errSecSuccess || existedInIndex {
+            postNotificationOnMain(didChangeNotification)
+        }
+        return errSecSuccess
+    }
+
+    // MARK: - Sync Support (Indexed Entries Only; No Secrets Stored in UserDefaults)
+
+    struct LocalMutationMeta: Codable, Equatable, Sendable {
+        var origin: String
+        var username: String
+        var updatedAtMs: Int64
+        var deleted: Bool
+        var revisionId: String
+    }
+
+    struct IndexedEntry: Sendable {
+        let accountKey: String
+        let origin: String
+        let username: String
+    }
+
+    private static var syncMetadata: [String: Data] {
+        get { HTDBrowserDefaults.standard.dictionary(forKey: syncMetadataKey) as? [String: Data] ?? [:] }
+        set { HTDBrowserDefaults.standard.set(newValue, forKey: syncMetadataKey) }
+    }
+
+    static func accountKey(origin: String, username: String) -> String {
+        keychainAccountKey(origin: origin, username: username)
+    }
+
+    private static func nextTimestampMsLocked() -> Int64 {
+        let wall = Int64(Date().timeIntervalSince1970 * 1000)
+        let next = max(wall, lastMutationTimestampMs + 1)
+        lastMutationTimestampMs = next
+        return next
+    }
+
+    private static func recordLocalMutationLocked(
+        origin: String,
+        username: String,
+        deleted: Bool,
+        updatedAtMs: Int64? = nil,
+        revisionId: String? = nil
+    ) {
+        let ts = updatedAtMs ?? nextTimestampMsLocked()
+        if ts > lastMutationTimestampMs {
+            lastMutationTimestampMs = ts
+        }
+        let meta = LocalMutationMeta(
+            origin: origin,
+            username: username,
+            updatedAtMs: ts,
+            deleted: deleted,
+            revisionId: revisionId ?? UUID().uuidString
+        )
+        guard let encoded = try? JSONEncoder().encode(meta) else { return }
+        var map = syncMetadata
+        map[keychainAccountKey(origin: origin, username: username)] = encoded
+        syncMetadata = map
+    }
+
+    private static func postNotificationOnMain(_ name: Notification.Name) {
+        if Thread.isMainThread {
+            NotificationCenter.default.post(name: name, object: nil)
+        } else {
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: name, object: nil)
+            }
+        }
+    }
+
+    static func postDidSyncNotification() {
+        postNotificationOnMain(didSyncNotification)
+    }
+
+    static func localMutationSnapshot() -> [String: LocalMutationMeta] {
+        syncStateLock.lock()
+        let raw = syncMetadata
+        syncStateLock.unlock()
+
+        let decoder = JSONDecoder()
+        var decoded: [String: LocalMutationMeta] = [:]
+        for (key, data) in raw {
+            if let meta = try? decoder.decode(LocalMutationMeta.self, from: data) {
+                decoded[key] = meta
+            }
+        }
+        return decoded
+    }
+
+    static func indexedEntriesSnapshot() -> [IndexedEntry] {
+        syncStateLock.lock()
+        let currentIndex = index
+        syncStateLock.unlock()
+
+        var entries: [IndexedEntry] = []
+        for origin in currentIndex.keys.sorted() {
+            for username in currentIndex[origin] ?? [] {
+                entries.append(IndexedEntry(
+                    accountKey: keychainAccountKey(origin: origin, username: username),
+                    origin: origin,
+                    username: username
+                ))
+            }
+        }
+        return entries
+    }
+
+    /// Reads only non-secret Keychain attributes (`kSecReturnAttributes`) for an indexed entry.
+    static func localItemModificationTimestampMs(origin: String, username: String) -> Int64? {
+        let trimmedOrigin = origin.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedOrigin.isEmpty, !trimmedUser.isEmpty else { return nil }
+
+        var q = query(origin: trimmedOrigin, username: trimmedUser)
+        q[kSecReturnAttributes as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        var out: CFTypeRef?
+        let status = SecItemCopyMatching(q as CFDictionary, &out)
+        guard status == errSecSuccess, let attrs = out as? [String: Any] else { return nil }
+        if let mod = attrs[kSecAttrModificationDate as String] as? Date {
+            return Int64(mod.timeIntervalSince1970 * 1000)
+        }
+        if let created = attrs[kSecAttrCreationDate as String] as? Date {
+            return Int64(created.timeIntervalSince1970 * 1000)
+        }
+        return 0
+    }
+
+    /// Applies a credential pulled from encrypted shared-folder sync into local Keychain without enabling auto-login or re-triggering local change notifications.
+    static func upsertLocalFromSync(
+        origin: String,
+        username: String,
+        password: String,
+        updatedAtMs: Int64,
+        revisionId: String
+    ) -> Bool {
+        guard origin.utf8.count <= 2048,
+              let url = URL(string: origin),
+              let canonical = canonicalOrigin(for: url),
+              canonical == origin else { return false }
+        let cleanUsername = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanUsername.isEmpty, cleanUsername.utf8.count <= 512,
+              !password.isEmpty,
+              let passwordData = password.data(using: .utf8),
+              passwordData.count <= 4096 else { return false }
+
+        var q = query(origin: canonical, username: cleanUsername)
+        var status = SecItemUpdate(q as CFDictionary, [kSecValueData as String: passwordData] as CFDictionary)
+        if status == errSecItemNotFound {
+            q[kSecValueData as String] = passwordData
+            q[kSecAttrLabel as String] = "한툴 사이트 계정"
+            q[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+            status = SecItemAdd(q as CFDictionary, nil)
+        }
+        guard status == errSecSuccess else { return false }
+
+        syncStateLock.lock()
+        var idx = index
+        var userList = idx[canonical] ?? []
+        let existedInIndex = userList.contains(cleanUsername)
+        if !existedInIndex {
+            userList.append(cleanUsername)
+            idx[canonical] = userList
+            index = idx
+            // Imported entries must never inherit stale or unsafe auto-login flags.
+            setAutoLoginEnabled(false, origin: canonical, username: cleanUsername)
+        }
+        recordLocalMutationLocked(
+            origin: canonical,
+            username: cleanUsername,
+            deleted: false,
+            updatedAtMs: updatedAtMs,
+            revisionId: revisionId
+        )
+        syncStateLock.unlock()
+        return true
+    }
+
+    /// Applies a deletion synced from encrypted shared-folder sync into local Keychain without re-triggering local change notifications.
+    static func deleteLocalFromSync(
+        origin: String,
+        username: String,
+        updatedAtMs: Int64,
+        revisionId: String
+    ) -> OSStatus {
+        let trimmedOrigin = origin.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedOrigin.isEmpty, !trimmedUser.isEmpty else { return errSecParam }
+
+        let q = query(origin: trimmedOrigin, username: trimmedUser)
+        var status = SecItemDelete(q as CFDictionary)
+        if status == errSecInvalidOwnerEdit {
+            let account = keychainAccountKey(origin: trimmedOrigin, username: trimmedUser)
+            var itemRef: SecKeychainItem?
+            let findStatus = SecKeychainFindGenericPassword(
+                nil,
+                UInt32(service.utf8.count), service,
+                UInt32(account.utf8.count), account,
+                nil, nil, &itemRef
+            )
+            if findStatus == errSecSuccess, let itemRef {
+                status = SecKeychainItemDelete(itemRef)
+            }
+        }
+        guard status == errSecSuccess || status == errSecItemNotFound else { return status }
+
+        syncStateLock.lock()
+        setAutoLoginEnabled(false, origin: trimmedOrigin, username: trimmedUser)
+        var idx = index
+        if var userList = idx[trimmedOrigin] {
+            userList.removeAll { $0 == trimmedUser }
+            if userList.isEmpty {
+                idx.removeValue(forKey: trimmedOrigin)
+            } else {
+                idx[trimmedOrigin] = userList
+            }
+            index = idx
+        }
+        recordLocalMutationLocked(
+            origin: trimmedOrigin,
+            username: trimmedUser,
+            deleted: true,
+            updatedAtMs: updatedAtMs,
+            revisionId: revisionId
+        )
+        syncStateLock.unlock()
         return errSecSuccess
     }
 }
@@ -1543,6 +1794,9 @@ struct SiteCredentialManagementSheet: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willResignActiveNotification)) { _ in
             dismissRevealedSecret()
         }
+        .onReceive(NotificationCenter.default.publisher(for: SiteCredentialStore.didSyncNotification)) { _ in
+            refreshData()
+        }
         .onChange(of: usernameInput) { _ in
             clearRevealedPassword()
         }
@@ -1849,6 +2103,1907 @@ struct SiteCredentialManagementSheet: View {
             if currentPb.changeCount == capturedCount {
                 currentPb.clearContents()
             }
+        }
+    }
+}
+
+// MARK: - Reusable Encrypted Shared-Folder Storage & Site Credential Sync
+
+public enum HanaEncryptedSyncStorage {
+    public static let minPassphraseLength = 12
+    public static let maxPassphraseUTF8Bytes = 512
+    public static let pbkdf2SaltBytes = 32
+    public static let pbkdf2KeyBytes = 32
+    public static let defaultPBKDF2Iterations: UInt32 = 600_000
+    public static let minPBKDF2Iterations: UInt32 = 300_000
+    public static let maxPBKDF2Iterations: UInt32 = 2_000_000
+    public static let maxPlaintextBytes = 4 * 1024 * 1024
+    public static let maxEncryptedEnvelopeBytes = 8 * 1024 * 1024
+    public static let maxDeviceFilesPerScope = 32
+
+    private static let rootDirectoryName = "HanstreeEncryptedSync"
+    private static let fileExtension = "hsync"
+
+    public enum PassphraseValidationError: Error, Equatable, Sendable {
+        case empty
+        case tooLong
+        case tooShort
+        case tooWeak
+
+        public var message: String {
+            switch self {
+            case .empty:
+                return "동기화 전용 암호를 입력해 주세요."
+            case .tooLong:
+                return "동기화 암호가 너무 깁니다. 512바이트 이하로 입력해 주세요."
+            case .tooShort:
+                return "동기화 암호는 12자 이상이어야 합니다."
+            case .tooWeak:
+                return "영문 대·소문자, 숫자, 기호 중 3종류 이상(또는 16자 이상 2종류 이상)을 조합한 강한 암호를 입력해 주세요."
+            }
+        }
+    }
+
+    public enum StorageError: Error, Equatable, Sendable {
+        case invalidPassphrase(PassphraseValidationError)
+        case invalidOwnerScope
+        case invalidNamespace
+        case invalidDeviceId
+        case folderUnavailable
+        case authenticationFailed
+        case invalidFormat
+        case inputTooLarge
+        case cryptoFailed
+        case ioFailed
+    }
+
+    public struct DecryptedDevicePayload: Equatable, Sendable {
+        public let fileId: String
+        public let data: Data
+
+        public init(fileId: String, data: Data) {
+            self.fileId = fileId
+            self.data = data
+        }
+    }
+
+    public struct DevicePayloadReadResult: Equatable, Sendable {
+        public let payloads: [DecryptedDevicePayload]
+        public let hasPendingCloudDownloads: Bool
+
+        public init(payloads: [DecryptedDevicePayload], hasPendingCloudDownloads: Bool) {
+            self.payloads = payloads
+            self.hasPendingCloudDownloads = hasPendingCloudDownloads
+        }
+    }
+
+    private struct EncryptedEnvelope: Codable {
+        var v: Int
+        var i: UInt32
+        var s: Data
+        var d: Data
+    }
+
+    public static func validatePassphrase(_ passphrase: String) -> PassphraseValidationError? {
+        if passphrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return .empty
+        }
+        if passphrase.utf8.count > maxPassphraseUTF8Bytes {
+            return .tooLong
+        }
+        if passphrase.count < minPassphraseLength {
+            return .tooShort
+        }
+
+        var hasLower = false
+        var hasUpper = false
+        var hasOtherLetter = false
+        var hasDigit = false
+        var hasSymbol = false
+
+        for scalar in passphrase.unicodeScalars {
+            if CharacterSet.lowercaseLetters.contains(scalar) {
+                hasLower = true
+            } else if CharacterSet.uppercaseLetters.contains(scalar) {
+                hasUpper = true
+            } else if CharacterSet.letters.contains(scalar) {
+                hasOtherLetter = true
+            } else if CharacterSet.decimalDigits.contains(scalar) {
+                hasDigit = true
+            } else if !CharacterSet.controlCharacters.contains(scalar) {
+                hasSymbol = true
+            }
+        }
+
+        let letterWithoutCase = (!hasLower && !hasUpper && hasOtherLetter)
+        let classCount = [hasLower, hasUpper, letterWithoutCase, hasDigit, hasSymbol].filter { $0 }.count
+        if classCount >= 3 || (passphrase.count >= 16 && classCount >= 2) {
+            return nil
+        }
+        return .tooWeak
+    }
+
+    public static func isValidOwnerHash(_ ownerHash: String) -> Bool {
+        guard ownerHash.count == 64 else { return false }
+        return ownerHash.unicodeScalars.allSatisfy {
+            ($0.value >= 48 && $0.value <= 57) || ($0.value >= 97 && $0.value <= 102)
+        }
+    }
+
+    public static func isValidOpaqueFileId(_ fileId: String) -> Bool {
+        guard fileId.count == 32 else { return false }
+        return fileId.unicodeScalars.allSatisfy {
+            ($0.value >= 48 && $0.value <= 57) || ($0.value >= 97 && $0.value <= 102)
+        }
+    }
+
+    public static func opaqueId(domain: String, parts: [String]) -> String {
+        var material = Data("hanstree.opaque.v1".utf8)
+        appendLengthPrefixed(domain, to: &material)
+        for part in parts {
+            appendLengthPrefixed(part, to: &material)
+        }
+        let digest = SHA256.hash(data: material)
+        return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
+    public static func scopeDirectory(in rootFolderURL: URL, ownerHash: String, namespace: String) -> URL {
+        let rootDir = rootFolderURL.appendingPathComponent(rootDirectoryName, isDirectory: true)
+        let scopeId = opaqueId(domain: "scope.v1", parts: [ownerHash, namespace])
+        return rootDir.appendingPathComponent(scopeId, isDirectory: true)
+    }
+
+    public static func deviceFileId(ownerHash: String, namespace: String, deviceId: String) -> String {
+        opaqueId(domain: "device.v1", parts: [ownerHash, namespace, deviceId])
+    }
+
+    public static func encrypt(
+        plaintext: Data,
+        passphrase: String,
+        ownerHash: String,
+        namespace: String,
+        fileId: String
+    ) throws -> Data {
+        guard isValidOwnerHash(ownerHash) else { throw StorageError.invalidOwnerScope }
+        guard !namespace.isEmpty, namespace.utf8.count <= 128 else { throw StorageError.invalidNamespace }
+        guard isValidOpaqueFileId(fileId) else { throw StorageError.invalidDeviceId }
+        guard !passphrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              passphrase.utf8.count <= maxPassphraseUTF8Bytes else {
+            throw StorageError.invalidPassphrase(.empty)
+        }
+        guard plaintext.count <= maxPlaintextBytes else { throw StorageError.inputTooLarge }
+
+        var salt = Data(count: pbkdf2SaltBytes)
+        let saltStatus = salt.withUnsafeMutableBytes { raw -> OSStatus in
+            guard let base = raw.baseAddress else { return errSecAllocate }
+            return SecRandomCopyBytes(kSecRandomDefault, pbkdf2SaltBytes, base)
+        }
+        guard saltStatus == errSecSuccess else { throw StorageError.cryptoFailed }
+
+        let iterations = defaultPBKDF2Iterations
+        let key = try deriveKey(passphrase: passphrase, salt: salt, iterations: iterations)
+        let aad = buildAAD(
+            version: 1,
+            ownerHash: ownerHash,
+            namespace: namespace,
+            fileId: fileId,
+            iterations: iterations,
+            salt: salt
+        )
+
+        let combined: Data
+        do {
+            let nonce = AES.GCM.Nonce()
+            let sealed = try AES.GCM.seal(plaintext, using: key, nonce: nonce, authenticating: aad)
+            guard let rawCombined = sealed.combined else { throw StorageError.cryptoFailed }
+            combined = rawCombined
+        } catch let err as StorageError {
+            throw err
+        } catch {
+            throw StorageError.cryptoFailed
+        }
+
+        let envelope = EncryptedEnvelope(v: 1, i: iterations, s: salt, d: combined)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let encoded = try? encoder.encode(envelope),
+              encoded.count <= maxEncryptedEnvelopeBytes else {
+            throw StorageError.inputTooLarge
+        }
+        return encoded
+    }
+
+    public static func decrypt(
+        envelopeData: Data,
+        passphrase: String,
+        ownerHash: String,
+        namespace: String,
+        fileId: String
+    ) throws -> Data {
+        guard isValidOwnerHash(ownerHash) else { throw StorageError.invalidOwnerScope }
+        guard !namespace.isEmpty, namespace.utf8.count <= 128 else { throw StorageError.invalidNamespace }
+        guard isValidOpaqueFileId(fileId) else { throw StorageError.invalidDeviceId }
+        guard !passphrase.isEmpty, passphrase.utf8.count <= maxPassphraseUTF8Bytes else {
+            throw StorageError.authenticationFailed
+        }
+        guard envelopeData.count <= maxEncryptedEnvelopeBytes else { throw StorageError.inputTooLarge }
+
+        let envelope: EncryptedEnvelope
+        do {
+            envelope = try JSONDecoder().decode(EncryptedEnvelope.self, from: envelopeData)
+        } catch {
+            throw StorageError.invalidFormat
+        }
+
+        guard envelope.v == 1,
+              envelope.i >= minPBKDF2Iterations,
+              envelope.i <= maxPBKDF2Iterations,
+              envelope.s.count == pbkdf2SaltBytes,
+              envelope.d.count >= 28,
+              envelope.d.count <= maxPlaintextBytes + 28 else {
+            throw StorageError.invalidFormat
+        }
+
+        let key = try deriveKey(passphrase: passphrase, salt: envelope.s, iterations: envelope.i)
+        let aad = buildAAD(
+            version: envelope.v,
+            ownerHash: ownerHash,
+            namespace: namespace,
+            fileId: fileId,
+            iterations: envelope.i,
+            salt: envelope.s
+        )
+
+        let plaintext: Data
+        do {
+            let box = try AES.GCM.SealedBox(combined: envelope.d)
+            plaintext = try AES.GCM.open(box, using: key, authenticating: aad)
+        } catch {
+            throw StorageError.authenticationFailed
+        }
+
+        guard plaintext.count <= maxPlaintextBytes else { throw StorageError.inputTooLarge }
+        return plaintext
+    }
+
+    public static func isValidSyncRootDirectory(_ url: URL) -> Bool {
+        let standardized = url.standardizedFileURL.path
+        guard !standardized.isEmpty, standardized != "/" else { return false }
+        let forbidden: Set<String> = [
+            "/System", "/Library", "/Applications", "/usr", "/bin",
+            "/sbin", "/private", "/var", "/dev", "/Volumes",
+            NSHomeDirectory()
+        ]
+        guard !forbidden.contains(standardized) else { return false }
+        guard let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+              values.isDirectory == true,
+              values.isSymbolicLink != true else {
+            return false
+        }
+        return true
+    }
+
+    public static func writeDevicePayload(
+        _ payload: Data,
+        toFolder rootFolderURL: URL,
+        ownerHash: String,
+        namespace: String,
+        deviceId: String,
+        passphrase: String
+    ) throws {
+        guard isValidSyncRootDirectory(rootFolderURL) else { throw StorageError.folderUnavailable }
+        guard isValidOwnerHash(ownerHash) else { throw StorageError.invalidOwnerScope }
+        guard !namespace.isEmpty, namespace.utf8.count <= 128 else { throw StorageError.invalidNamespace }
+        guard !deviceId.isEmpty, deviceId.utf8.count <= 128 else { throw StorageError.invalidDeviceId }
+
+        let rootDir = rootFolderURL.appendingPathComponent(rootDirectoryName, isDirectory: true)
+        let scopeDir = scopeDirectory(in: rootFolderURL, ownerHash: ownerHash, namespace: namespace)
+        do {
+            try ensureSafeDirectory(rootDir)
+            try ensureSafeDirectory(scopeDir)
+        } catch let err as StorageError {
+            throw err
+        } catch {
+            throw StorageError.ioFailed
+        }
+
+        let fileId = deviceFileId(ownerHash: ownerHash, namespace: namespace, deviceId: deviceId)
+        let fileURL = scopeDir.appendingPathComponent("\(fileId).\(fileExtension)", isDirectory: false)
+        if FileManager.default.fileExists(atPath: fileURL.path) {
+            if let values = try? fileURL.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey]),
+               values.isSymbolicLink == true || values.isRegularFile == false {
+                throw StorageError.ioFailed
+            }
+        }
+
+        let encrypted = try encrypt(
+            plaintext: payload,
+            passphrase: passphrase,
+            ownerHash: ownerHash,
+            namespace: namespace,
+            fileId: fileId
+        )
+
+        do {
+            try encrypted.write(to: fileURL, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+        } catch {
+            throw StorageError.ioFailed
+        }
+    }
+
+    public static func readAllDevicePayloads(
+        inFolder rootFolderURL: URL,
+        ownerHash: String,
+        namespace: String,
+        passphrase: String
+    ) throws -> DevicePayloadReadResult {
+        guard isValidSyncRootDirectory(rootFolderURL) else { throw StorageError.folderUnavailable }
+        guard isValidOwnerHash(ownerHash) else { throw StorageError.invalidOwnerScope }
+        guard !namespace.isEmpty, namespace.utf8.count <= 128 else { throw StorageError.invalidNamespace }
+        guard !passphrase.isEmpty, passphrase.utf8.count <= maxPassphraseUTF8Bytes else {
+            throw StorageError.authenticationFailed
+        }
+
+        let rootDir = rootFolderURL.appendingPathComponent(rootDirectoryName, isDirectory: true)
+        let scopeDir = scopeDirectory(in: rootFolderURL, ownerHash: ownerHash, namespace: namespace)
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: scopeDir.path) else {
+            return DevicePayloadReadResult(payloads: [], hasPendingCloudDownloads: false)
+        }
+        guard isSafeExistingDirectory(rootDir), isSafeExistingDirectory(scopeDir) else {
+            throw StorageError.folderUnavailable
+        }
+
+        let items: [URL]
+        do {
+            items = try fm.contentsOfDirectory(
+                at: scopeDir,
+                includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey],
+                options: [.skipsSubdirectoryDescendants]
+            )
+        } catch {
+            throw StorageError.ioFailed
+        }
+
+        var hasPendingCloudDownloads = false
+        var syncFiles: [(fileId: String, url: URL)] = []
+
+        for url in items.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            let name = url.lastPathComponent
+            if name.hasPrefix(".") && name.hasSuffix(".icloud") && name.contains(".\(fileExtension)") {
+                hasPendingCloudDownloads = true
+                try? fm.startDownloadingUbiquitousItem(at: url)
+                continue
+            }
+            guard !name.hasPrefix("."), url.pathExtension == fileExtension else { continue }
+            let stem = url.deletingPathExtension().lastPathComponent
+            guard isValidOpaqueFileId(stem) else { continue }
+
+            let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+            guard values?.isSymbolicLink != true, values?.isRegularFile == true else {
+                throw StorageError.invalidFormat
+            }
+            if let fileSize = values?.fileSize, fileSize > maxEncryptedEnvelopeBytes {
+                throw StorageError.inputTooLarge
+            }
+            syncFiles.append((fileId: stem, url: url))
+        }
+
+        guard syncFiles.count <= maxDeviceFilesPerScope else {
+            throw StorageError.inputTooLarge
+        }
+
+        var payloads: [DecryptedDevicePayload] = []
+        payloads.reserveCapacity(syncFiles.count)
+        for entry in syncFiles {
+            let rawData: Data
+            do {
+                rawData = try Data(contentsOf: entry.url)
+            } catch {
+                throw StorageError.ioFailed
+            }
+            let plaintext = try decrypt(
+                envelopeData: rawData,
+                passphrase: passphrase,
+                ownerHash: ownerHash,
+                namespace: namespace,
+                fileId: entry.fileId
+            )
+            payloads.append(DecryptedDevicePayload(fileId: entry.fileId, data: plaintext))
+        }
+
+        return DevicePayloadReadResult(payloads: payloads, hasPendingCloudDownloads: hasPendingCloudDownloads)
+    }
+
+    public static func createFolderBookmark(for url: URL) -> Data? {
+        if let scoped = try? url.bookmarkData(
+            options: .withSecurityScope,
+            includingResourceValuesForKeys: nil,
+            relativeTo: nil
+        ) {
+            return scoped
+        }
+        return try? url.bookmarkData(
+            options: [],
+            includingResourceValuesForKeys: nil,
+            relativeTo: nil
+        )
+    }
+
+    public static func resolveFolderBookmark(_ data: Data) -> (url: URL, refreshedBookmark: Data?)? {
+        var stale = false
+        if let url = try? URL(
+            resolvingBookmarkData: data,
+            options: [.withSecurityScope, .withoutUI],
+            relativeTo: nil,
+            bookmarkDataIsStale: &stale
+        ) {
+            return (url, stale ? createFolderBookmark(for: url) : nil)
+        }
+        stale = false
+        if let url = try? URL(
+            resolvingBookmarkData: data,
+            options: [.withoutUI],
+            relativeTo: nil,
+            bookmarkDataIsStale: &stale
+        ) {
+            return (url, stale ? createFolderBookmark(for: url) : nil)
+        }
+        return nil
+    }
+
+    public static func withFolderAccess<T>(
+        bookmarkData: Data?,
+        fallbackPath: String?,
+        _ work: (URL, Data?) throws -> T
+    ) throws -> T {
+        let resolvedURL: URL
+        let refreshed: Data?
+        if let bookmarkData, let res = resolveFolderBookmark(bookmarkData) {
+            resolvedURL = res.url
+            refreshed = res.refreshedBookmark
+        } else if let fallbackPath, !fallbackPath.isEmpty {
+            // 표시용 경로(~/...)를 실제 절대 경로로 바꾸고, 상대 경로는 절대 사용하지 않는다.
+            let expanded = (fallbackPath as NSString).expandingTildeInPath
+            guard expanded.hasPrefix("/") else { throw StorageError.folderUnavailable }
+            resolvedURL = URL(fileURLWithPath: expanded, isDirectory: true)
+            refreshed = createFolderBookmark(for: resolvedURL)
+        } else {
+            throw StorageError.folderUnavailable
+        }
+
+        let didStart = resolvedURL.startAccessingSecurityScopedResource()
+        defer {
+            if didStart {
+                resolvedURL.stopAccessingSecurityScopedResource()
+            }
+        }
+        guard isValidSyncRootDirectory(resolvedURL) else {
+            throw StorageError.folderUnavailable
+        }
+        return try work(resolvedURL, refreshed)
+    }
+
+    @discardableResult
+    public static func savePassphrase(
+        _ passphrase: String,
+        service: String,
+        account: String,
+        label: String
+    ) -> OSStatus {
+        guard !service.isEmpty, !account.isEmpty,
+              let data = passphrase.data(using: .utf8),
+              !data.isEmpty,
+              data.count <= maxPassphraseUTF8Bytes else {
+            return errSecParam
+        }
+
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        let updateAttrs: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrLabel as String: label,
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        ]
+        var status = SecItemUpdate(query as CFDictionary, updateAttrs as CFDictionary)
+        if status == errSecInvalidOwnerEdit {
+            _ = deletePassphrase(service: service, account: account)
+            status = errSecItemNotFound
+        }
+        if status == errSecItemNotFound {
+            var addQuery = query
+            for (k, v) in updateAttrs {
+                addQuery[k] = v
+            }
+            status = SecItemAdd(addQuery as CFDictionary, nil)
+        }
+        return status
+    }
+
+    public static func readPassphrase(
+        service: String,
+        account: String
+    ) -> (status: OSStatus, passphrase: String?) {
+        guard !service.isEmpty, !account.isEmpty else { return (errSecParam, nil) }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var out: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &out)
+        guard status == errSecSuccess else {
+            return (status, nil)
+        }
+        guard let data = out as? Data,
+              data.count <= maxPassphraseUTF8Bytes,
+              let passphrase = String(data: data, encoding: .utf8),
+              !passphrase.isEmpty else {
+            return (errSecDecode, nil)
+        }
+        return (errSecSuccess, passphrase)
+    }
+
+    @discardableResult
+    public static func deletePassphrase(service: String, account: String) -> OSStatus {
+        guard !service.isEmpty, !account.isEmpty else { return errSecParam }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        var status = SecItemDelete(query as CFDictionary)
+        if status == errSecInvalidOwnerEdit {
+            var itemRef: SecKeychainItem?
+            let findStatus = SecKeychainFindGenericPassword(
+                nil,
+                UInt32(service.utf8.count), service,
+                UInt32(account.utf8.count), account,
+                nil, nil, &itemRef
+            )
+            if findStatus == errSecSuccess, let itemRef {
+                status = SecKeychainItemDelete(itemRef)
+            }
+        }
+        return (status == errSecItemNotFound) ? errSecSuccess : status
+    }
+
+    private static func deriveKey(passphrase: String, salt: Data, iterations: UInt32) throws -> SymmetricKey {
+        let passwordData = Data(passphrase.utf8)
+        guard !passwordData.isEmpty, !salt.isEmpty else { throw StorageError.cryptoFailed }
+
+        var derived = Data(count: pbkdf2KeyBytes)
+        let derivedCount = derived.count
+        let status: Int32 = passwordData.withUnsafeBytes { passRaw in
+            salt.withUnsafeBytes { saltRaw in
+                derived.withUnsafeMutableBytes { outRaw in
+                    let passPtr = passRaw.bindMemory(to: Int8.self).baseAddress
+                    let saltPtr = saltRaw.bindMemory(to: UInt8.self).baseAddress
+                    let outPtr = outRaw.bindMemory(to: UInt8.self).baseAddress
+                    return CCKeyDerivationPBKDF(
+                        CCPBKDFAlgorithm(kCCPBKDF2),
+                        passPtr,
+                        passwordData.count,
+                        saltPtr,
+                        salt.count,
+                        CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256),
+                        iterations,
+                        outPtr,
+                        derivedCount
+                    )
+                }
+            }
+        }
+        defer { derived.resetBytes(in: 0..<derived.count) }
+
+        guard status == kCCSuccess else {
+            throw StorageError.cryptoFailed
+        }
+        return SymmetricKey(data: derived)
+    }
+
+    private static func buildAAD(
+        version: Int,
+        ownerHash: String,
+        namespace: String,
+        fileId: String,
+        iterations: UInt32,
+        salt: Data
+    ) -> Data {
+        var data = Data("hanstree.encrypted-sync.aad.v1".utf8)
+        appendLengthPrefixed(String(version), to: &data)
+        appendLengthPrefixed(ownerHash, to: &data)
+        appendLengthPrefixed(namespace, to: &data)
+        appendLengthPrefixed(fileId, to: &data)
+        appendLengthPrefixed(String(iterations), to: &data)
+        var saltLen = UInt32(salt.count).bigEndian
+        withUnsafeBytes(of: &saltLen) { data.append(contentsOf: $0) }
+        data.append(salt)
+        return data
+    }
+
+    private static func appendLengthPrefixed(_ string: String, to data: inout Data) {
+        let utf8 = Data(string.utf8)
+        var len = UInt32(utf8.count).bigEndian
+        withUnsafeBytes(of: &len) { data.append(contentsOf: $0) }
+        data.append(utf8)
+    }
+
+    private static func ensureSafeDirectory(_ url: URL) throws {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: url.path) {
+            guard isSafeExistingDirectory(url) else {
+                throw StorageError.folderUnavailable
+            }
+            return
+        }
+        try fm.createDirectory(
+            at: url,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+    }
+
+    private static func isSafeExistingDirectory(_ url: URL) -> Bool {
+        guard let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]) else {
+            return false
+        }
+        return values.isDirectory == true && values.isSymbolicLink != true
+    }
+}
+
+public enum SiteCredentialSyncStatus: Equatable {
+    case off
+    case waitingForHanaSync
+    case signedOut
+    case otherAccount
+    case awaitingFirstUploadApproval(Int)
+    case paused
+    case needsSetup
+    case needsPassphrase
+    case folderUnavailable
+    case wrongPassphrase
+    case offline
+    case unsupported
+    case ready
+    case syncing
+    case synced(Date)
+    case failed(String)
+
+    public var message: String {
+        switch self {
+        case .off:
+            return "꺼짐"
+        case .waitingForHanaSync:
+            return "하나 계정 로그인을 확인하면 자동으로 맞춥니다."
+        case .signedOut:
+            return "하나 로그인이 필요합니다. 로그인하면 사이트 아이디·비밀번호를 이어서 맞춥니다."
+        case .otherAccount:
+            return "하나 계정이 바뀌어 이전 계정의 사이트 로그인 정보 동기화를 멈췄습니다."
+        case .awaitingFirstUploadApproval(let count):
+            return "이 Mac에 저장된 사이트 계정 \(count)개를 잠시 후 하나 계정에 암호화해 자동으로 맞춥니다. 원하지 않으면 지금 일시정지하세요."
+        case .paused:
+            return "이 Mac에서 사이트 아이디·비밀번호 동기화를 일시정지했습니다. 저장된 항목은 그대로입니다."
+        case .needsSetup, .needsPassphrase, .folderUnavailable, .wrongPassphrase:
+            return "하나 계정에 로그인하면 자동으로 맞춥니다."
+        case .offline:
+            return "서버에 연결하지 못했습니다. 저장된 변경은 남겨 두었다가 다시 맞춥니다."
+        case .unsupported:
+            return "서버가 아직 계정 보관소 동기화를 지원하지 않습니다. 이 Mac의 저장 계정은 그대로입니다."
+        case .ready:
+            return "켜짐 · 곧 맞춥니다"
+        case .syncing:
+            return "하나 계정과 사이트 아이디·비밀번호 맞추는 중…"
+        case .synced(let date):
+            return "마지막으로 맞춘 시각 " + date.formatted(date: .abbreviated, time: .shortened)
+        case .failed(let why):
+            return why
+        }
+    }
+}
+
+public enum SiteCredentialSyncEnableOutcome: Equatable {
+    case enabled
+    case failed(String)
+}
+
+enum SiteCredentialSyncGate: Equatable {
+    case hanaSyncOff
+    case signedOut
+    case otherAccount
+    case allowed
+}
+
+/// `SiteCredentialStore`에 앱이 직접 저장한 사이트 아이디·비밀번호를
+/// 하나 계정 보관소(`/api/browser-profile-vault/site-credentials`)를 통해 AES-GCM으로 암호화해 동기화한다.
+@MainActor
+public final class SiteCredentialSyncCoordinator: ObservableObject {
+    public enum VaultAuthFailure: Equatable {
+        case signedOut
+        case otherAccount
+    }
+
+    @Published public private(set) var isEnabled: Bool = false
+    @Published public private(set) var status: SiteCredentialSyncStatus = .off
+    @Published public private(set) var folderDisplayPath: String?
+    @Published public private(set) var hasConfirmedOwner: Bool = false
+    @Published public private(set) var credentialsEnabled: Bool = false
+    @Published public private(set) var needsFirstUploadApproval: Bool = false
+    @Published public private(set) var pendingFirstUploadCount: Int = 0
+
+    var onAuthFailure: ((VaultAuthFailure) -> Void)?
+
+    private static let maxLocalFileBytes = 4 * 1024 * 1024
+    private static let maxItemsPerDeviceFile = 2000
+    private static let maxCasAttempts = 4
+
+    private struct SyncStateFile: Codable, Equatable {
+        var version: Int = 2
+        var enabled: Bool = false
+        var deviceId: String = UUID().uuidString
+        var consentedOwnerHash: String?
+        var folderBookmarkData: Data?
+        var folderDisplayPath: String?
+        var credentials: Bool?
+        /// 하나 계정 보관소 동기화가 처음 확인·승인된 계정 해시 목록.
+        var approvedVaultOwnerHashes: [String]?
+        /// 계정 전환 전부터 이 Mac에 있던 항목. 새 계정으로 자동 업로드하지 않는다.
+        var priorAccountHeldKeys: [String: String]?
+        /// 사용자가 이 Mac에서 사이트 계정 동기화를 직접 일시정지한 계정 해시 목록. 자동으로 다시 켜지 않는다.
+        var pausedVaultOwnerHashes: [String]?
+    }
+
+    /// 처음 자동으로 올리기 전, 안내를 보고 일시정지할 수 있도록 기다리는 시간.
+    static let firstUploadGraceSeconds: TimeInterval = 20
+    private var firstUploadGraceUntil: [String: Date] = [:]
+    /// 첫 업로드 안내가 실제로 화면에 표시된 계정 해시. 표시되기 전에는 유예가 끝나지 않는다.
+    private var firstUploadNoticeShownOwners: Set<String> = []
+    private var firstUploadGraceTask: Task<Void, Never>?
+    /// 유예가 끝나 자동으로 이어서 맞출 때 부른다.
+    var onFirstUploadGraceElapsed: (() -> Void)?
+
+    private struct LedgerEntry: Codable, Equatable {
+        var origin: String
+        var username: String
+        var localUpdatedAtMs: Int64
+        var localRevisionId: String
+        var localWriterDeviceId: String = ""
+        var deleted: Bool
+        var dirty: Bool
+        var wasSynced: Bool
+        var syncedUpdatedAtMs: Int64
+        var syncedRevisionId: String
+        var syncedWriterDeviceId: String = ""
+        var ignoredTombstoneMs: Int64 = 0
+    }
+
+    private struct LedgerFile: Codable, Equatable {
+        var version: Int = 2
+        var entries: [String: LedgerEntry] = [:]
+    }
+
+    private struct SyncCredentialItem: Codable, Equatable, Sendable {
+        var origin: String
+        var username: String
+        var password: String?
+        var updatedAtMs: Int64
+        var deleted: Bool
+        var revisionId: String
+        var writerDeviceId: String
+    }
+
+    private struct DeviceCredentialSnapshot: Codable, Equatable, Sendable {
+        var version: Int = 1
+        var deviceId: String
+        var exportedAtMs: Int64
+        var items: [SyncCredentialItem]
+    }
+
+    private let directory: URL
+    private weak var vaultTransport: HanaVaultTransport?
+    private var state = SyncStateFile()
+    private var pauseSavePending = false
+    private var ledger = LedgerFile()
+    private var gate: SiteCredentialSyncGate = .hanaSyncOff
+    private var confirmedOwner: String?
+    private var confirmedOwnerHash: String?
+    private var generation = 0
+    private var busy = false
+    private var again = false
+
+    private var stateURL: URL { directory.appendingPathComponent("credential-sync-state.json") }
+    private var ledgerURL: URL { directory.appendingPathComponent("credential-sync-ledger.json") }
+
+    init(directory: URL, vaultTransport: HanaVaultTransport? = nil) {
+        self.directory = directory
+        self.vaultTransport = vaultTransport
+        loadState()
+        loadLedger()
+        isEnabled = false
+        credentialsEnabled = false
+        folderDisplayPath = nil
+        updateStatusForGate()
+    }
+
+    private static let maxPassesPerSync = 3
+
+    var isSyncPermitted: Bool {
+        gate == .allowed &&
+        confirmedOwner != nil &&
+        !isPausedForCurrentOwner &&
+        isApproved(ownerHash: confirmedOwnerHash)
+    }
+
+    var pendingApprovalOwnerHash: String? { firstUploadGraceOwnerHash }
+
+    public var activeOwnerHash: String? {
+        guard isSyncPermitted, let ownerHash = confirmedOwnerHash else { return nil }
+        return ownerHash
+    }
+
+    func markAgainIfBusy() {
+        if busy { again = true }
+    }
+
+    func setGate(_ newGate: SiteCredentialSyncGate, confirmedOwnerHash newOwnerHash: String?) {
+        setGate(newGate, confirmedOwner: nil, confirmedOwnerHash: newOwnerHash)
+    }
+
+    func setGate(_ newGate: SiteCredentialSyncGate, confirmedOwner newOwner: String?, confirmedOwnerHash newOwnerHash: String?) {
+        let cleanOwner = newOwner.flatMap { HanaVaultCrypto.isValidOwner($0) ? $0 : nil }
+        let cleanHash = newOwnerHash.flatMap { HanaEncryptedSyncStorage.isValidOwnerHash($0) ? $0 : nil }
+
+        if let consented = state.consentedOwnerHash,
+           let cleanHash,
+           consented != cleanHash {
+            clearConsentForAccountChange(markOtherAccount: true, preserveExistingLocalHold: true)
+        }
+
+        let changed = (gate != newGate) || (confirmedOwner != cleanOwner) || (confirmedOwnerHash != cleanHash)
+        gate = newGate
+        confirmedOwner = cleanOwner
+        confirmedOwnerHash = cleanHash
+        hasConfirmedOwner = (newGate == .allowed && cleanOwner != nil && cleanHash != nil)
+
+        if newGate == .allowed, let cleanHash {
+            evaluateFirstUploadGate(ownerHash: cleanHash)
+        } else {
+            needsFirstUploadApproval = false
+            pendingFirstUploadCount = 0
+            isEnabled = false
+            credentialsEnabled = false
+        }
+
+        if changed && newGate != .allowed {
+            generation += 1
+        }
+        updateStatusForGate()
+    }
+
+    /// 지금 확인된 계정으로 바로 맞춘다(안내 유예를 건너뛰거나 일시정지를 푼다).
+    @discardableResult
+    func approveFirstUpload() -> Bool {
+        guard gate == .allowed, let ownerHash = confirmedOwnerHash else { return false }
+        guard persistApproval(ownerHash: ownerHash) else {
+            status = .failed("사이트 계정 동기화 설정을 저장하지 못했습니다.")
+            return false
+        }
+        firstUploadGraceUntil[ownerHash] = nil
+        needsFirstUploadApproval = false
+        pendingFirstUploadCount = 0
+        isEnabled = true
+        credentialsEnabled = true
+        status = .ready
+        return true
+    }
+
+    /// 이 Mac에서 지금 계정의 사이트 계정 동기화만 일시정지한다. 저장 항목과 서버 자료는 그대로 둔다.
+    func pauseCredentialSync() {
+        generation += 1
+        again = false
+        if let ownerHash = confirmedOwnerHash {
+            firstUploadGraceUntil[ownerHash] = nil
+            var paused = state.pausedVaultOwnerHashes ?? []
+            if !paused.contains(ownerHash) { paused.append(ownerHash) }
+            var next = state
+            next.pausedVaultOwnerHashes = paused
+            next.approvedVaultOwnerHashes = (state.approvedVaultOwnerHashes ?? []).filter { $0 != ownerHash }
+            if next.consentedOwnerHash == ownerHash { next.credentials = false }
+            // 저장이 실패해도 이 실행에서는 즉시 차단한다. 다음 동기화 때 최신 상태로 다시 저장한다.
+            state = next
+            pauseSavePending = !write(state, to: stateURL)
+        }
+        needsFirstUploadApproval = false
+        pendingFirstUploadCount = 0
+        isEnabled = false
+        credentialsEnabled = false
+        status = pauseStatus
+    }
+
+    private var pauseStatus: SiteCredentialSyncStatus {
+        pauseSavePending
+            ? .failed("동기화는 멈췄지만 일시정지 설정을 저장하지 못했습니다. 앱을 닫기 전에 저장 공간을 확인하고 다시 저장해 주세요.")
+            : .paused
+    }
+
+    var needsPauseSaveRetry: Bool { pauseSavePending && isPausedForCurrentOwner }
+
+    func retryPauseSave() {
+        guard needsPauseSaveRetry else { return }
+        pauseSavePending = !write(state, to: stateURL)
+        updateStatusForGate()
+    }
+
+    var isPausedForCurrentOwner: Bool {
+        guard let ownerHash = confirmedOwnerHash else { return false }
+        return isPaused(ownerHash: ownerHash)
+    }
+
+    public func setCredentialsEnabled(_ on: Bool) {
+        if on {
+            approveFirstUpload()
+        } else {
+            pauseCredentialSync()
+        }
+    }
+
+    private func persistApproval(ownerHash: String) -> Bool {
+        var approved = state.approvedVaultOwnerHashes ?? []
+        if !approved.contains(ownerHash) { approved.append(ownerHash) }
+        var next = state
+        next.version = 2
+        next.enabled = true
+        next.consentedOwnerHash = ownerHash
+        next.credentials = true
+        next.approvedVaultOwnerHashes = approved
+        let paused = (state.pausedVaultOwnerHashes ?? []).filter { $0 != ownerHash }
+        next.pausedVaultOwnerHashes = paused.isEmpty ? nil : paused
+        guard next == state || write(next, to: stateURL) else { return false }
+        if next != state { pauseSavePending = false }
+        state = next
+        return true
+    }
+
+    private func isPaused(ownerHash: String) -> Bool {
+        if (state.pausedVaultOwnerHashes ?? []).contains(ownerHash) { return true }
+        // 1.61.20에서 같은 계정의 사이트 계정 동기화를 직접 끈 기기는 그대로 멈춰 둔다.
+        if state.consentedOwnerHash == ownerHash, state.credentials == false,
+           !(state.approvedVaultOwnerHashes ?? []).contains(ownerHash) {
+            return true
+        }
+        return false
+    }
+
+    private func scheduleFirstUploadGraceEnd(ownerHash: String, until: Date) {
+        firstUploadGraceTask?.cancel()
+        let delay = max(0.5, until.timeIntervalSinceNow + 0.5)
+        firstUploadGraceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled, let self else { return }
+            guard self.firstUploadGraceUntil[ownerHash] != nil,
+                  self.confirmedOwnerHash == ownerHash, self.gate == .allowed else { return }
+            self.onFirstUploadGraceElapsed?()
+        }
+    }
+
+    public func disable() {
+        generation += 1
+        again = false
+        isEnabled = false
+        credentialsEnabled = false
+        needsFirstUploadApproval = false
+        pendingFirstUploadCount = 0
+        status = .off
+    }
+
+    func clearConsentForAccountChange(markOtherAccount: Bool = false, preserveExistingLocalHold: Bool = false) {
+        let hadState = state.enabled || state.consentedOwnerHash != nil || !(state.approvedVaultOwnerHashes ?? []).isEmpty
+        generation += 1
+        again = false
+        firstUploadGraceUntil = [:]
+        firstUploadNoticeShownOwners = []
+        firstUploadGraceTask?.cancel()
+        firstUploadGraceTask = nil
+
+        var heldKeys = state.priorAccountHeldKeys ?? [:]
+        if preserveExistingLocalHold {
+            let indexed = SiteCredentialStore.indexedEntriesSnapshot()
+            let mutations = SiteCredentialStore.localMutationSnapshot()
+            for entry in indexed {
+                heldKeys[entry.accountKey] = mutations[entry.accountKey]?.revisionId ?? "__existing__"
+            }
+        }
+
+        var next = state
+        next.version = 2
+        next.enabled = false
+        next.consentedOwnerHash = nil
+        next.credentials = nil
+        next.approvedVaultOwnerHashes = nil
+        next.priorAccountHeldKeys = heldKeys.isEmpty ? nil : heldKeys
+        if next.deviceId.isEmpty {
+            next.deviceId = UUID().uuidString
+        }
+        _ = write(next, to: stateURL)
+        state = next
+        ledger = LedgerFile()
+        _ = saveLedger()
+        isEnabled = false
+        credentialsEnabled = false
+        needsFirstUploadApproval = false
+        pendingFirstUploadCount = 0
+        if markOtherAccount && hadState {
+            status = .otherAccount
+        } else {
+            updateStatusForGate()
+        }
+    }
+
+    func cancelPending() {
+        generation += 1
+        again = false
+    }
+
+    private func isApproved(ownerHash: String?) -> Bool {
+        guard let ownerHash else { return false }
+        return (state.approvedVaultOwnerHashes ?? []).contains(ownerHash)
+    }
+
+    /// 확인된 같은 하나 계정 로그인만으로 자동으로 켠다. 별도 승인 단추는 없다.
+    /// 사용자가 일시정지한 계정은 그대로 멈춰 두고, 처음 올릴 항목이 있으면 짧게 안내·일시정지 기회를 준 뒤 이어서 맞춘다.
+    /// 이전 계정에서 남아 있던 항목(priorAccountHeldKeys)은 이 경로로도 올리지 않는다.
+    private func evaluateFirstUploadGate(ownerHash: String) {
+        needsFirstUploadApproval = false
+        if isPaused(ownerHash: ownerHash) {
+            retryPauseSave()
+            firstUploadGraceUntil[ownerHash] = nil
+            pendingFirstUploadCount = 0
+            isEnabled = false
+            credentialsEnabled = false
+            return
+        }
+        if isApproved(ownerHash: ownerHash) {
+            pendingFirstUploadCount = 0
+            isEnabled = true
+            credentialsEnabled = true
+            return
+        }
+
+        // 기존 1.61.20에서 이미 같은 계정의 아이디·비밀번호 동기화를 켰던 기기, 또는 올릴 항목이 없는 기기는 바로 이어간다.
+        let continuedFromLegacy = state.enabled && state.consentedOwnerHash == ownerHash && (state.credentials ?? true)
+        let uploadableCount = uploadableLocalCredentialCount()
+        let now = Date()
+        if !continuedFromLegacy && uploadableCount > 0 {
+            let until = firstUploadGraceUntil[ownerHash] ?? now.addingTimeInterval(Self.firstUploadGraceSeconds)
+            let noticeShown = firstUploadNoticeShownOwners.contains(ownerHash)
+            // 안내가 실제로 표시되기 전에는 유예가 끝나지 않는다(보이는 창이 없으면 표시될 때까지 올리지 않는다).
+            if until > now || !noticeShown {
+                if firstUploadGraceUntil[ownerHash] == nil {
+                    firstUploadGraceUntil[ownerHash] = until
+                    if noticeShown { scheduleFirstUploadGraceEnd(ownerHash: ownerHash, until: until) }
+                }
+                pendingFirstUploadCount = uploadableCount
+                isEnabled = true
+                credentialsEnabled = true
+                return
+            }
+        }
+
+        firstUploadGraceUntil[ownerHash] = nil
+        guard persistApproval(ownerHash: ownerHash) else {
+            pendingFirstUploadCount = 0
+            isEnabled = false
+            credentialsEnabled = false
+            return
+        }
+        pendingFirstUploadCount = 0
+        isEnabled = true
+        credentialsEnabled = true
+    }
+
+    /// 처음 올리기 전 안내 중인지(이 동안에는 아무것도 보내지 않는다).
+    var isInFirstUploadGrace: Bool {
+        guard let ownerHash = confirmedOwnerHash, let until = firstUploadGraceUntil[ownerHash] else { return false }
+        return until > Date() || !firstUploadNoticeShownOwners.contains(ownerHash)
+    }
+
+    /// 첫 업로드 안내가 화면에 표시되었음을 알린다. 이때부터 유예 시간을 다시 센다.
+    func markFirstUploadNoticeShown() {
+        guard gate == .allowed, let ownerHash = confirmedOwnerHash,
+              firstUploadGraceUntil[ownerHash] != nil,
+              firstUploadNoticeShownOwners.insert(ownerHash).inserted else { return }
+        let until = Date().addingTimeInterval(Self.firstUploadGraceSeconds)
+        firstUploadGraceUntil[ownerHash] = until
+        scheduleFirstUploadGraceEnd(ownerHash: ownerHash, until: until)
+    }
+
+    var firstUploadGraceOwnerHash: String? {
+        isInFirstUploadGrace ? confirmedOwnerHash : nil
+    }
+
+    private func uploadableLocalCredentialCount() -> Int {
+        let indexed = SiteCredentialStore.indexedEntriesSnapshot()
+        guard !indexed.isEmpty else { return 0 }
+        let held = state.priorAccountHeldKeys ?? [:]
+        if held.isEmpty { return indexed.count }
+        let mutations = SiteCredentialStore.localMutationSnapshot()
+        return indexed.filter { entry in
+            guard let heldRev = held[entry.accountKey] else { return true }
+            let currentRev = mutations[entry.accountKey]?.revisionId ?? "__existing__"
+            return currentRev != heldRev
+        }.count
+    }
+
+    func sync() async {
+        guard gate == .allowed, let ownerHash = confirmedOwnerHash else {
+            updateStatusForGate()
+            return
+        }
+        evaluateFirstUploadGate(ownerHash: ownerHash)
+        guard isSyncPermitted else {
+            updateStatusForGate()
+            return
+        }
+        if busy {
+            again = true
+            return
+        }
+        busy = true
+        defer { busy = false }
+        var passes = 0
+        repeat {
+            again = false
+            passes += 1
+            await pass()
+        } while again && passes < Self.maxPassesPerSync && isSyncPermitted
+    }
+
+    private func updateStatusForGate() {
+        switch gate {
+        case .hanaSyncOff:
+            status = .off
+        case .signedOut:
+            status = .signedOut
+        case .otherAccount:
+            status = .otherAccount
+        case .allowed:
+            if isPausedForCurrentOwner {
+                status = pauseStatus
+                return
+            }
+            if isInFirstUploadGrace {
+                status = .awaitingFirstUploadApproval(pendingFirstUploadCount)
+                return
+            }
+            if !isSyncPermitted {
+                status = .waitingForHanaSync
+                return
+            }
+            switch status {
+            case .off, .waitingForHanaSync, .signedOut, .otherAccount, .awaitingFirstUploadApproval, .paused,
+                 .needsSetup, .needsPassphrase, .folderUnavailable, .wrongPassphrase:
+                status = .ready
+            case .offline, .unsupported, .ready, .syncing, .synced, .failed:
+                break
+            }
+        }
+    }
+
+    private func pass() async {
+        guard gate == .allowed,
+              let owner = confirmedOwner,
+              let ownerHash = confirmedOwnerHash,
+              isApproved(ownerHash: ownerHash),
+              let vaultTransport else {
+            updateStatusForGate()
+            return
+        }
+
+        let mine = generation
+        let myDeviceId = state.deviceId
+        let myFileId = HanaEncryptedSyncStorage.deviceFileId(
+            ownerHash: ownerHash,
+            namespace: HanaVaultNamespace.siteCredentials.rawValue,
+            deviceId: myDeviceId
+        )
+        guard HanaEncryptedSyncStorage.isValidOpaqueFileId(myFileId) else {
+            status = .failed("동기화 기기 식별자를 확인하지 못해 멈췄습니다. 기존 항목은 그대로 유지됩니다.")
+            return
+        }
+
+        for _ in 0..<Self.maxCasAttempts {
+            guard mine == generation, gate == .allowed, confirmedOwner == owner, confirmedOwnerHash == ownerHash else {
+                updateStatusForGate()
+                return
+            }
+            status = .syncing
+
+            let fetchResult = await vaultTransport.fetchVault(namespace: .siteCredentials, expected: owner)
+            guard mine == generation, gate == .allowed, confirmedOwner == owner, confirmedOwnerHash == ownerHash else {
+                updateStatusForGate()
+                return
+            }
+
+            let remote: HanaVaultRemote
+            switch fetchResult {
+            case .ok(let value):
+                remote = value
+            case .signedOut:
+                status = .signedOut
+                onAuthFailure?(.signedOut)
+                return
+            case .accountChanged:
+                status = .otherAccount
+                onAuthFailure?(.otherAccount)
+                return
+            case .unavailable:
+                status = .offline
+                return
+            case .unsupported:
+                status = .unsupported
+                return
+            case .tooLarge:
+                status = .failed("하나 계정에 저장된 사이트 계정 크기가 허용 한도를 넘어 적용하지 않았습니다.")
+                return
+            case .invalid:
+                status = .failed("하나 계정에 저장된 사이트 계정 형식이 맞지 않아 적용하지 않았습니다. 기존 항목은 그대로 유지됩니다.")
+                return
+            }
+
+            var remoteByKey: [String: SyncCredentialItem] = [:]
+            var myDeviceFileItems: [String: SyncCredentialItem]?
+            let decoder = JSONDecoder()
+
+            for (fileId, combined) in remote.devices.sorted(by: { $0.key < $1.key }) {
+                guard let plaintext = HanaVaultCrypto.decrypt(
+                    combined: combined,
+                    key: remote.key,
+                    owner: owner,
+                    namespace: .siteCredentials,
+                    fileId: fileId
+                ) else {
+                    status = .failed("하나 계정의 암호화된 사이트 계정을 풀지 못해 적용하지 않았습니다. 기존 항목은 그대로 유지됩니다.")
+                    return
+                }
+                guard let snapshot = try? decoder.decode(DeviceCredentialSnapshot.self, from: plaintext),
+                      snapshot.version == 1,
+                      !snapshot.deviceId.isEmpty,
+                      snapshot.deviceId.utf8.count <= 128,
+                      snapshot.items.count <= Self.maxItemsPerDeviceFile else {
+                    status = .failed("동기화 보관소의 사이트 계정 형식이 올바르지 않아 적용하지 않았습니다. 기존 항목은 그대로 유지됩니다.")
+                    return
+                }
+
+                var perFileMap: [String: SyncCredentialItem] = [:]
+                for rawItem in snapshot.items {
+                    guard let cleanItem = Self.validatedItem(rawItem) else {
+                        status = .failed("동기화 보관소의 항목 값이 허용 범위를 벗어나 적용하지 않았습니다. 기존 항목은 그대로 유지됩니다.")
+                        return
+                    }
+                    let key = SiteCredentialStore.accountKey(origin: cleanItem.origin, username: cleanItem.username)
+                    if let existingInFile = perFileMap[key] {
+                        if Self.isNewerItem(cleanItem, than: existingInFile) {
+                            perFileMap[key] = cleanItem
+                        }
+                    } else {
+                        perFileMap[key] = cleanItem
+                    }
+
+                    if let existingRemote = remoteByKey[key] {
+                        if Self.isNewerItem(cleanItem, than: existingRemote) {
+                            remoteByKey[key] = cleanItem
+                        }
+                    } else {
+                        remoteByKey[key] = cleanItem
+                    }
+                }
+
+                if fileId == myFileId {
+                    myDeviceFileItems = perFileMap
+                }
+            }
+
+            // 계정 전환 전부터 이 Mac에 있던 항목(priorAccountHeldKeys)은 새 계정에 같은 키가 있어도 보류를 풀지 않는다.
+            // 사용자가 전환 뒤 이 Mac에서 직접 고친 경우에만(applyLocalMutationIfAllowed) 보류가 풀린다.
+
+            reconcileLocalIntoLedger()
+            _ = saveLedger()
+
+            let allKeys = Set(ledger.entries.keys).union(remoteByKey.keys).sorted()
+            let mutationsAtStart = SiteCredentialStore.localMutationSnapshot()
+            var anyLocalApplied = false
+            var firstLocalError: OSStatus?
+
+            for key in allKeys {
+                guard mine == generation, gate == .allowed, confirmedOwner == owner, confirmedOwnerHash == ownerHash else {
+                    _ = saveLedger()
+                    updateStatusForGate()
+                    return
+                }
+
+                if let mutation = mutationsAtStart[key] {
+                    applyLocalMutationIfAllowed(mutation, forKey: key)
+                }
+                // 보류 중인 이전 계정 항목: 새 계정으로 올리지도, 새 계정 값으로 이 Mac 항목을 덮어쓰지도 않는다.
+                if ledger.entries[key] == nil, state.priorAccountHeldKeys?[key] != nil {
+                    continue
+                }
+                let local = ledger.entries[key]
+                let remoteItem = remoteByKey[key]
+
+                switch (local, remoteItem) {
+                case (.some(var entry), .none):
+                    if entry.deleted {
+                        entry.dirty = false
+                        entry.wasSynced = false
+                        ledger.entries[key] = entry
+                    } else {
+                        entry.dirty = true
+                        ledger.entries[key] = entry
+                    }
+
+                case (.none, .some(let remoteItem)):
+                    if remoteItem.deleted {
+                        ledger.entries[key] = LedgerEntry(
+                            origin: remoteItem.origin,
+                            username: remoteItem.username,
+                            localUpdatedAtMs: remoteItem.updatedAtMs,
+                            localRevisionId: remoteItem.revisionId,
+                            localWriterDeviceId: remoteItem.writerDeviceId,
+                            deleted: true,
+                            dirty: false,
+                            wasSynced: true,
+                            syncedUpdatedAtMs: remoteItem.updatedAtMs,
+                            syncedRevisionId: remoteItem.revisionId,
+                            syncedWriterDeviceId: remoteItem.writerDeviceId
+                        )
+                    } else if let password = remoteItem.password {
+                        if SiteCredentialStore.upsertLocalFromSync(
+                            origin: remoteItem.origin,
+                            username: remoteItem.username,
+                            password: password,
+                            updatedAtMs: remoteItem.updatedAtMs,
+                            revisionId: remoteItem.revisionId
+                        ) {
+                            ledger.entries[key] = LedgerEntry(
+                                origin: remoteItem.origin,
+                                username: remoteItem.username,
+                                localUpdatedAtMs: remoteItem.updatedAtMs,
+                                localRevisionId: remoteItem.revisionId,
+                                localWriterDeviceId: remoteItem.writerDeviceId,
+                                deleted: false,
+                                dirty: false,
+                                wasSynced: true,
+                                syncedUpdatedAtMs: remoteItem.updatedAtMs,
+                                syncedRevisionId: remoteItem.revisionId,
+                                syncedWriterDeviceId: remoteItem.writerDeviceId
+                            )
+                            anyLocalApplied = true
+                        } else if firstLocalError == nil {
+                            firstLocalError = errSecIO
+                        }
+                    }
+
+                case (.some(var entry), .some(let remoteItem)):
+                    if !entry.dirty && entry.wasSynced &&
+                        remoteItem.revisionId == entry.syncedRevisionId &&
+                        remoteItem.updatedAtMs == entry.syncedUpdatedAtMs {
+                        continue
+                    }
+                    if entry.localUpdatedAtMs == remoteItem.updatedAtMs &&
+                        remoteItem.revisionId == entry.localRevisionId {
+                        entry.dirty = false
+                        entry.wasSynced = true
+                        entry.syncedUpdatedAtMs = remoteItem.updatedAtMs
+                        entry.syncedRevisionId = remoteItem.revisionId
+                        entry.syncedWriterDeviceId = remoteItem.writerDeviceId
+                        if entry.localWriterDeviceId.isEmpty {
+                            entry.localWriterDeviceId = remoteItem.writerDeviceId
+                        }
+                        ledger.entries[key] = entry
+                        continue
+                    }
+
+                    if shouldRemoteWin(local: entry, remote: remoteItem) {
+                        if remoteItem.deleted {
+                            if !entry.wasSynced && !entry.deleted {
+                                if entry.ignoredTombstoneMs < remoteItem.updatedAtMs {
+                                    entry.ignoredTombstoneMs = remoteItem.updatedAtMs
+                                    entry.dirty = false
+                                    ledger.entries[key] = entry
+                                }
+                                continue
+                            }
+                            if let newer = mutationsAtStart[key],
+                               newer.updatedAtMs > remoteItem.updatedAtMs {
+                                again = true
+                                continue
+                            }
+                            let delStatus = SiteCredentialStore.deleteLocalFromSync(
+                                origin: entry.origin,
+                                username: entry.username,
+                                updatedAtMs: remoteItem.updatedAtMs,
+                                revisionId: remoteItem.revisionId
+                            )
+                            if delStatus == errSecSuccess {
+                                entry.deleted = true
+                                entry.dirty = false
+                                entry.wasSynced = true
+                                entry.localUpdatedAtMs = remoteItem.updatedAtMs
+                                entry.localRevisionId = remoteItem.revisionId
+                                entry.localWriterDeviceId = remoteItem.writerDeviceId
+                                entry.syncedUpdatedAtMs = remoteItem.updatedAtMs
+                                entry.syncedRevisionId = remoteItem.revisionId
+                                entry.syncedWriterDeviceId = remoteItem.writerDeviceId
+                                ledger.entries[key] = entry
+                                anyLocalApplied = true
+                            } else if firstLocalError == nil {
+                                firstLocalError = delStatus
+                            }
+                        } else if let password = remoteItem.password {
+                            if let newer = mutationsAtStart[key],
+                               newer.updatedAtMs > remoteItem.updatedAtMs {
+                                again = true
+                                continue
+                            }
+                            if SiteCredentialStore.upsertLocalFromSync(
+                                origin: remoteItem.origin,
+                                username: remoteItem.username,
+                                password: password,
+                                updatedAtMs: remoteItem.updatedAtMs,
+                                revisionId: remoteItem.revisionId
+                            ) {
+                                entry.deleted = false
+                                entry.dirty = false
+                                entry.wasSynced = true
+                                entry.localUpdatedAtMs = remoteItem.updatedAtMs
+                                entry.localRevisionId = remoteItem.revisionId
+                                entry.localWriterDeviceId = remoteItem.writerDeviceId
+                                entry.syncedUpdatedAtMs = remoteItem.updatedAtMs
+                                entry.syncedRevisionId = remoteItem.revisionId
+                                entry.syncedWriterDeviceId = remoteItem.writerDeviceId
+                                entry.ignoredTombstoneMs = 0
+                                ledger.entries[key] = entry
+                                anyLocalApplied = true
+                            } else if firstLocalError == nil {
+                                firstLocalError = errSecIO
+                            }
+                        }
+                    } else {
+                        if entry.deleted && !entry.wasSynced {
+                            entry.dirty = false
+                            ledger.entries[key] = entry
+                            continue
+                        }
+                    }
+
+                case (.none, .none):
+                    break
+                }
+            }
+
+            var outgoingItemsByKey: [String: SyncCredentialItem] = [:]
+            var exportedKeys: [(key: String, updatedAtMs: Int64, revisionId: String, writerDeviceId: String, deleted: Bool)] = []
+
+            for key in ledger.entries.keys.sorted() {
+                guard let entry = ledger.entries[key] else { continue }
+                if entry.deleted {
+                    guard entry.wasSynced || entry.dirty else { continue }
+                    let writer = entry.localWriterDeviceId.isEmpty ? myDeviceId : entry.localWriterDeviceId
+                    let item = SyncCredentialItem(
+                        origin: entry.origin,
+                        username: entry.username,
+                        password: nil,
+                        updatedAtMs: entry.localUpdatedAtMs,
+                        deleted: true,
+                        revisionId: entry.localRevisionId,
+                        writerDeviceId: writer
+                    )
+                    outgoingItemsByKey[key] = item
+                    exportedKeys.append((key, entry.localUpdatedAtMs, entry.localRevisionId, writer, true))
+                } else {
+                    guard let rec = SiteCredentialStore.read(origin: entry.origin, username: entry.username) else {
+                        continue
+                    }
+                    let writer = entry.localWriterDeviceId.isEmpty ? myDeviceId : entry.localWriterDeviceId
+                    let item = SyncCredentialItem(
+                        origin: entry.origin,
+                        username: entry.username,
+                        password: rec.password,
+                        updatedAtMs: entry.localUpdatedAtMs,
+                        deleted: false,
+                        revisionId: entry.localRevisionId,
+                        writerDeviceId: writer
+                    )
+                    outgoingItemsByKey[key] = item
+                    exportedKeys.append((key, entry.localUpdatedAtMs, entry.localRevisionId, writer, false))
+                }
+            }
+
+            if outgoingItemsByKey.count > Self.maxItemsPerDeviceFile {
+                _ = saveLedger()
+                if anyLocalApplied {
+                    SiteCredentialStore.postDidSyncNotification()
+                }
+                status = .failed("동기화할 계정 수가 허용 한도(\(Self.maxItemsPerDeviceFile)개)를 넘어 올리지 않았습니다.")
+                return
+            }
+
+            let needsWrite = (myDeviceFileItems == nil) || (myDeviceFileItems != outgoingItemsByKey)
+            if needsWrite {
+                if remote.devices[myFileId] == nil && remote.devices.count >= HanaVaultCrypto.maxDevicesPerNamespace {
+                    _ = saveLedger()
+                    if anyLocalApplied {
+                        SiteCredentialStore.postDidSyncNotification()
+                    }
+                    status = .failed("이 계정의 동기화 기기 수 한도(\(HanaVaultCrypto.maxDevicesPerNamespace)대)를 넘어 올리지 못했습니다.")
+                    return
+                }
+
+                let sortedItems = outgoingItemsByKey.keys.sorted().compactMap { outgoingItemsByKey[$0] }
+                let snapshot = DeviceCredentialSnapshot(
+                    version: 1,
+                    deviceId: myDeviceId,
+                    exportedAtMs: Int64(Date().timeIntervalSince1970 * 1000),
+                    items: sortedItems
+                )
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.sortedKeys]
+                guard let payloadData = try? encoder.encode(snapshot),
+                      payloadData.count <= HanaVaultCrypto.maxPlaintextBytes,
+                      let encrypted = HanaVaultCrypto.encrypt(
+                          plaintext: payloadData,
+                          key: remote.key,
+                          owner: owner,
+                          namespace: .siteCredentials,
+                          fileId: myFileId
+                      ) else {
+                    _ = saveLedger()
+                    if anyLocalApplied {
+                        SiteCredentialStore.postDidSyncNotification()
+                    }
+                    status = .failed("동기화 데이터 크기가 허용 한도를 넘어 올리지 않았습니다.")
+                    return
+                }
+
+                let projectedBytes = HanaVaultCrypto.encodedDevicesBytes(
+                    existing: remote.devices,
+                    replacingFileId: myFileId,
+                    with: HanaVaultCrypto.base64EncodedLength(byteCount: encrypted.count)
+                )
+                guard projectedBytes <= HanaVaultCrypto.maxEncodedNamespaceBytes else {
+                    _ = saveLedger()
+                    if anyLocalApplied {
+                        SiteCredentialStore.postDidSyncNotification()
+                    }
+                    status = .failed("동기화 보관소 전체 크기 한도를 넘어 올리지 않았습니다.")
+                    return
+                }
+
+                let pushResult = await vaultTransport.pushVault(
+                    namespace: .siteCredentials,
+                    expected: owner,
+                    baseRevision: remote.revision,
+                    fileId: myFileId,
+                    encryptedCombined: encrypted
+                )
+
+                guard mine == generation, gate == .allowed, confirmedOwner == owner, confirmedOwnerHash == ownerHash else {
+                    _ = saveLedger()
+                    updateStatusForGate()
+                    return
+                }
+
+                switch pushResult {
+                case .saved:
+                    let latestMutations = SiteCredentialStore.localMutationSnapshot()
+                    for item in exportedKeys {
+                        if let newer = latestMutations[item.key], newer.updatedAtMs > item.updatedAtMs {
+                            again = true
+                            continue
+                        }
+                        if var entry = ledger.entries[item.key] {
+                            entry.dirty = false
+                            if !item.deleted && entry.ignoredTombstoneMs > 0 &&
+                                item.updatedAtMs <= entry.ignoredTombstoneMs {
+                                ledger.entries[item.key] = entry
+                                continue
+                            }
+                            entry.wasSynced = true
+                            entry.syncedUpdatedAtMs = item.updatedAtMs
+                            entry.syncedRevisionId = item.revisionId
+                            entry.syncedWriterDeviceId = item.writerDeviceId
+                            if !item.deleted {
+                                entry.ignoredTombstoneMs = 0
+                            }
+                            ledger.entries[item.key] = entry
+                        }
+                    }
+                case .conflict:
+                    _ = saveLedger()
+                    if anyLocalApplied {
+                        SiteCredentialStore.postDidSyncNotification()
+                    }
+                    continue
+                case .signedOut:
+                    _ = saveLedger()
+                    if anyLocalApplied {
+                        SiteCredentialStore.postDidSyncNotification()
+                    }
+                    status = .signedOut
+                    onAuthFailure?(.signedOut)
+                    return
+                case .accountChanged:
+                    _ = saveLedger()
+                    if anyLocalApplied {
+                        SiteCredentialStore.postDidSyncNotification()
+                    }
+                    status = .otherAccount
+                    onAuthFailure?(.otherAccount)
+                    return
+                case .unavailable:
+                    _ = saveLedger()
+                    if anyLocalApplied {
+                        SiteCredentialStore.postDidSyncNotification()
+                    }
+                    status = .offline
+                    return
+                case .unsupported:
+                    _ = saveLedger()
+                    if anyLocalApplied {
+                        SiteCredentialStore.postDidSyncNotification()
+                    }
+                    status = .unsupported
+                    return
+                case .rejected:
+                    _ = saveLedger()
+                    if anyLocalApplied {
+                        SiteCredentialStore.postDidSyncNotification()
+                    }
+                    status = .failed("서버가 사이트 계정 변경을 받지 않았습니다. 이 Mac의 항목은 그대로입니다.")
+                    return
+                }
+            }
+
+            _ = saveLedger()
+            if anyLocalApplied {
+                SiteCredentialStore.postDidSyncNotification()
+            }
+            if let err = firstLocalError {
+                status = .failed(Self.errorMessage(for: err))
+            } else {
+                status = .synced(Date())
+            }
+            return
+        }
+
+        _ = saveLedger()
+        status = .failed("다른 기기와 동시에 바뀌었습니다. 잠시 후 다시 맞춥니다.")
+    }
+
+    private func shouldRemoteWin(local: LedgerEntry, remote: SyncCredentialItem) -> Bool {
+        if !local.dirty && local.wasSynced &&
+            remote.revisionId != local.syncedRevisionId &&
+            remote.updatedAtMs >= local.localUpdatedAtMs {
+            return true
+        }
+        if remote.updatedAtMs != local.localUpdatedAtMs {
+            return remote.updatedAtMs > local.localUpdatedAtMs
+        }
+        let localWriter = local.localWriterDeviceId.isEmpty ? state.deviceId : local.localWriterDeviceId
+        if remote.writerDeviceId != localWriter {
+            return remote.writerDeviceId > localWriter
+        }
+        return remote.revisionId > local.localRevisionId
+    }
+
+    private static func isNewerItem(_ lhs: SyncCredentialItem, than rhs: SyncCredentialItem) -> Bool {
+        if lhs.updatedAtMs != rhs.updatedAtMs {
+            return lhs.updatedAtMs > rhs.updatedAtMs
+        }
+        if lhs.writerDeviceId != rhs.writerDeviceId {
+            return lhs.writerDeviceId > rhs.writerDeviceId
+        }
+        return lhs.revisionId > rhs.revisionId
+    }
+
+    private static func validatedItem(_ item: SyncCredentialItem) -> SyncCredentialItem? {
+        guard item.origin.utf8.count <= 2048,
+              let url = URL(string: item.origin),
+              SiteCredentialStore.canonicalOrigin(for: url) == item.origin else {
+            return nil
+        }
+        let cleanUser = item.username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanUser.isEmpty, cleanUser.utf8.count <= 512 else { return nil }
+        guard !item.revisionId.isEmpty, item.revisionId.utf8.count <= 128 else { return nil }
+        guard !item.writerDeviceId.isEmpty, item.writerDeviceId.utf8.count <= 128 else { return nil }
+        if item.deleted {
+            var copy = item
+            copy.username = cleanUser
+            copy.password = nil
+            return copy
+        } else {
+            guard let password = item.password,
+                  !password.isEmpty,
+                  password.utf8.count <= 4096 else {
+                return nil
+            }
+            var copy = item
+            copy.username = cleanUser
+            return copy
+        }
+    }
+
+    private func reconcileLocalIntoLedger() {
+        let indexed = SiteCredentialStore.indexedEntriesSnapshot()
+        let mutations = SiteCredentialStore.localMutationSnapshot()
+        let indexedByKey = Dictionary(uniqueKeysWithValues: indexed.map { ($0.accountKey, $0) })
+
+        for (key, mutation) in mutations {
+            applyLocalMutationIfAllowed(mutation, forKey: key)
+        }
+
+        for entry in indexed {
+            if let heldRev = state.priorAccountHeldKeys?[entry.accountKey] {
+                let currentRev = mutations[entry.accountKey]?.revisionId ?? "__existing__"
+                if currentRev == heldRev {
+                    continue
+                }
+                releasePriorAccountHold(forKey: entry.accountKey)
+            }
+            if let existing = ledger.entries[entry.accountKey], !existing.deleted {
+                continue
+            }
+            guard let modMs = SiteCredentialStore.localItemModificationTimestampMs(
+                origin: entry.origin,
+                username: entry.username
+            ) else {
+                continue
+            }
+            let prev = ledger.entries[entry.accountKey]
+            ledger.entries[entry.accountKey] = LedgerEntry(
+                origin: entry.origin,
+                username: entry.username,
+                localUpdatedAtMs: modMs,
+                localRevisionId: UUID().uuidString,
+                localWriterDeviceId: state.deviceId,
+                deleted: false,
+                dirty: true,
+                wasSynced: prev?.wasSynced ?? false,
+                syncedUpdatedAtMs: prev?.syncedUpdatedAtMs ?? 0,
+                syncedRevisionId: prev?.syncedRevisionId ?? "",
+                syncedWriterDeviceId: prev?.syncedWriterDeviceId ?? ""
+            )
+        }
+
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        for key in Array(ledger.entries.keys) {
+            guard let existing = ledger.entries[key], !existing.deleted else { continue }
+            if indexedByKey[key] == nil {
+                var updated = existing
+                updated.deleted = true
+                updated.localUpdatedAtMs = max(nowMs, existing.localUpdatedAtMs + 1)
+                updated.localRevisionId = UUID().uuidString
+                updated.localWriterDeviceId = state.deviceId
+                updated.dirty = existing.wasSynced
+                ledger.entries[key] = updated
+            }
+        }
+    }
+
+    private func releasePriorAccountHold(forKey key: String) {
+        guard var held = state.priorAccountHeldKeys, held.removeValue(forKey: key) != nil else { return }
+        var next = state
+        next.priorAccountHeldKeys = held.isEmpty ? nil : held
+        if write(next, to: stateURL) {
+            state = next
+        }
+    }
+
+    private func applyLocalMutationIfAllowed(_ mutation: SiteCredentialStore.LocalMutationMeta, forKey key: String) {
+        if let heldRev = state.priorAccountHeldKeys?[key] {
+            if mutation.revisionId == heldRev {
+                return
+            }
+            releasePriorAccountHold(forKey: key)
+        }
+        applyLocalMutation(mutation, forKey: key)
+    }
+
+    private func applyLocalMutation(_ mutation: SiteCredentialStore.LocalMutationMeta, forKey key: String) {
+        if var existing = ledger.entries[key] {
+            if mutation.revisionId != existing.localRevisionId &&
+                mutation.updatedAtMs >= existing.localUpdatedAtMs {
+                existing.localUpdatedAtMs = mutation.updatedAtMs
+                existing.localRevisionId = mutation.revisionId
+                existing.localWriterDeviceId = state.deviceId
+                existing.deleted = mutation.deleted
+                existing.dirty = (existing.syncedRevisionId != mutation.revisionId)
+                ledger.entries[key] = existing
+            }
+        } else {
+            ledger.entries[key] = LedgerEntry(
+                origin: mutation.origin,
+                username: mutation.username,
+                localUpdatedAtMs: mutation.updatedAtMs,
+                localRevisionId: mutation.revisionId,
+                localWriterDeviceId: state.deviceId,
+                deleted: mutation.deleted,
+                dirty: true,
+                wasSynced: false,
+                syncedUpdatedAtMs: 0,
+                syncedRevisionId: "",
+                syncedWriterDeviceId: ""
+            )
+        }
+    }
+
+    private static func errorMessage(for status: OSStatus) -> String {
+        switch status {
+        case errSecAuthFailed, errSecInteractionNotAllowed:
+            return "이 Mac의 키체인 잠금을 확인하지 못해 잠시 멈췄습니다. 저장된 항목은 유지되며 다시 시도합니다."
+        default:
+            return "로컬 키체인에 접근하지 못했습니다 (오류 코드: \(status))."
+        }
+    }
+
+    // MARK: - 파일
+
+    private func loadState() {
+        guard FileManager.default.fileExists(atPath: stateURL.path),
+              let data = try? read(stateURL),
+              let decoded = try? JSONDecoder().decode(SyncStateFile.self, from: data),
+              decoded.version == 2 else {
+            return
+        }
+        state = decoded
+        if state.deviceId.isEmpty {
+            state.deviceId = UUID().uuidString
+        }
+    }
+
+    private func loadLedger() {
+        guard FileManager.default.fileExists(atPath: ledgerURL.path),
+              let data = try? read(ledgerURL),
+              let decoded = try? JSONDecoder().decode(LedgerFile.self, from: data),
+              decoded.version == 2 else {
+            return
+        }
+        ledger = decoded
+    }
+
+    @discardableResult
+    private func saveLedger() -> Bool {
+        write(ledger, to: ledgerURL)
+    }
+
+    private func read(_ url: URL) throws -> Data {
+        let size = (try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.intValue ?? 0
+        guard size <= Self.maxLocalFileBytes else { throw CocoaError(.fileReadTooLarge) }
+        return try Data(contentsOf: url)
+    }
+
+    private func write<T: Encodable>(_ value: T, to url: URL) -> Bool {
+        do {
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            try encoder.encode(value).write(to: url, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            return true
+        } catch {
+            NSLog("[SiteCredentialSync] could not write sync metadata file")
+            return false
         }
     }
 }

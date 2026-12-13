@@ -6,21 +6,18 @@ import SwiftUI
 public final class SidebarUsageStore: ObservableObject {
     public static let shared = SidebarUsageStore()
     @Published public private(set) var remaining: [Double?] = [nil, nil, nil, nil]
-    @Published private(set) var localRemaining: [Double?] = [nil, nil]
+    @Published private(set) var exaoneRemaining: Double?
 
     public func update(_ values: [Double?]) {
         guard values.count == 4 else { return }
         if values != remaining { remaining = values }
-        refreshLocalQuotas()
+        refreshExaoneQuota()
     }
 
-    func refreshLocalQuotas() {
+    func refreshExaoneQuota() {
         let now = Date().timeIntervalSince1970
-        let updated = [
-            Self.readLocalQuota(fileName: "hasa-quota.json", now: now),
-            Self.readLocalQuota(fileName: "exaone-quota.json", now: now)
-        ]
-        if updated != localRemaining { localRemaining = updated }
+        let updated = Self.readExaoneQuota(now: now)
+        if updated != exaoneRemaining { exaoneRemaining = updated }
     }
 
     private struct LocalQuotaSnapshot: Decodable {
@@ -29,11 +26,11 @@ public final class SidebarUsageStore: ObservableObject {
         let remaining: Double
     }
 
-    private static func readLocalQuota(fileName: String, now: TimeInterval) -> Double? {
+    private static func readExaoneQuota(now: TimeInterval) -> Double? {
         let url = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".config", isDirectory: true)
-            .appendingPathComponent("hasa-agent", isDirectory: true)
-            .appendingPathComponent(fileName, isDirectory: false)
+            .appendingPathComponent("exaone-agent", isDirectory: true)
+            .appendingPathComponent("exaone-quota.json", isDirectory: false)
         guard let data = try? Data(contentsOf: url),
               let snapshot = try? JSONDecoder().decode(LocalQuotaSnapshot.self, from: data),
               snapshot.observedAt.isFinite,
@@ -55,7 +52,6 @@ private let sidebarUsageRows: [(full: String, short: String, url: URL)] = [
     ("Claude 세션", "CL", URL(string: "https://claude.ai/settings/usage")!),
     ("Gemini 1", "G1", URL(string: "https://gemini.google.com/usage")!),
     ("Gemini 2", "G2", URL(string: "https://gemini.google.com/usage")!),
-    ("HASA", "HS", URL(string: "https://open.hasa.re.kr/account/dev-keys")!),
     ("EXAONE", "EX", URL(string: "https://docs.exaone.ai/ko/docs/rate-limits")!)
 ]
 
@@ -101,7 +97,7 @@ struct SidebarUsageSection: View {
             Button {
                 isExpanded.toggle()
                 if isExpanded {
-                    store.refreshLocalQuotas()
+                    store.refreshExaoneQuota()
                 }
             } label: {
                 HStack(spacing: 0) {
@@ -128,7 +124,7 @@ struct SidebarUsageSection: View {
                     ForEach(0..<sidebarUsageRows.count, id: \.self) { index in
                         let isLocal = index >= store.remaining.count
                         let value = isLocal
-                            ? store.localRemaining[index - store.remaining.count]
+                            ? store.exaoneRemaining
                             : store.remaining[index]
                         let percentText = sidebarUsagePercentText(value, isLocal: isLocal)
                         let row = sidebarUsageRows[index]
@@ -182,7 +178,7 @@ struct SidebarUsageSection: View {
             }
         }
         .onAppear {
-            store.refreshLocalQuotas()
+            store.refreshExaoneQuota()
         }
     }
 }

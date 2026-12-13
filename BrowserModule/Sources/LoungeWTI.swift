@@ -1,24 +1,36 @@
 import SwiftUI
 
+extension Notification.Name {
+    static let loungeCommodityRefresh = Notification.Name("loungeCommodityRefresh")
+}
+
 struct LoungeWTICard: View {
     let period: LoungeFXPeriod
     let onOpen: (() -> Void)?
 
     @State private var quote: WTIQuote?
-    @State private var points: [LoungeMarketGraphPoint] = []
+    private static let cacheKey = "lounge.market.wti.v1"
     @State private var error: String?
     @State private var isLoading = false
     @Environment(\.bkPalette) private var palette
 
-    struct WTIQuote: Equatable {
+    struct WTIQuote: Codable {
         let price: Double
-        let time: Date?
+        let time: Date
         let changePercent: Double?
+        let fetchedAt: Date
+        let history: [Date: Double]
+
+        func isValid(at now: Date) -> Bool {
+            time.timeIntervalSince1970 > 0 && time <= now && fetchedAt <= now &&
+            history.count <= 400 && history.keys.allSatisfy { $0 <= now && $0.timeIntervalSince1970 > 0 }
+        }
     }
 
     private var visiblePoints: [LoungeMarketGraphPoint] {
         let domain = period.dateDomain()
-        return LoungeDailyCarry.series(points.map { (date: $0.date, value: $0.value) }, in: domain)
+        let points = (quote?.history ?? [:]).sorted { $0.key < $1.key }
+        return LoungeDailyCarry.series(points.map { (date: $0.key, value: $0.value) }, in: domain)
     }
 
     var body: some View {
@@ -31,7 +43,7 @@ struct LoungeWTICard: View {
                 Button {
                     onOpen?()
                 } label: {
-                    Text("Investing.com")
+                    Text("상세 ↗")
                         .font(.system(size: 9))
                         .foregroundColor(palette.mutedColor)
                         .lineLimit(1)
@@ -39,6 +51,7 @@ struct LoungeWTICard: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Investing.com에서 WTI 원유 선물 보기")
+                .help("Investing.com에서 상세 보기")
             }
 
             if let quote {
@@ -50,15 +63,17 @@ struct LoungeWTICard: View {
                         .font(.system(size: 9)).foregroundColor(palette.mutedColor)
                         .lineLimit(1)
                 }
-                if let change = quote.changePercent {
-                    let percent = abs(change).formatted(.number.precision(.fractionLength(2)))
+                if let raw = quote.changePercent {
+                    let percent = abs(raw).formatted(.number.precision(.fractionLength(2)).locale(Locale(identifier: "ko_KR")))
+                    let change = percent == "0.00" ? 0 : raw
                     Text("\(change > 0 ? "▲" : change < 0 ? "▼" : "―")\(percent)%")
                         .font(.system(size: 11, weight: .semibold)).monospacedDigit()
                         .foregroundColor(change > 0 ? palette.dangerColor
                             : change < 0 ? Palette.color(palette.isDark ? 0x8ab4ff : 0x2f5f9e) : palette.mutedColor)
                         .lineLimit(1)
                 }
-                Text("\(quote.time.map { "\(Self.stamp.string(from: $0)) 기준" } ?? "")\(error != nil ? (quote.time == nil ? "지연" : " · 지연") : "")")
+                let delayed = error != nil || Date().timeIntervalSince(quote.time) > 86400
+                Text("Yahoo · \(Self.stamp.string(from: quote.time))\(delayed ? " · 지연" : "")")
                     .font(.system(size: 9)).foregroundColor(palette.mutedColor)
                     .lineLimit(1).minimumScaleFactor(0.8)
                     .help("Yahoo Finance(CL=F)")
@@ -67,12 +82,12 @@ struct LoungeWTICard: View {
                     .font(.system(size: 9)).foregroundColor(palette.mutedColor)
             }
 
-            if let error {
+            if let error, quote == nil {
                 Text(error)
                     .font(.system(size: 9)).foregroundColor(palette.dangerColor)
                     .lineLimit(1).minimumScaleFactor(0.8)
                 Button("다시 시도") {
-                    Task { await load() }
+                    Task { await load(force: true) }
                 }
                 .buttonStyle(.lounge).controlSize(.mini).disabled(isLoading)
             }
@@ -93,6 +108,12 @@ struct LoungeWTICard: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel("WTI 원유 선물")
         .loungeMarketCardAction(onOpen)
+        .onReceive(NotificationCenter.default.publisher(for: .loungeCommodityRefresh)) { _ in
+            Task { await load(force: true) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            Task { await load() }
+        }
         .task {
             while !Task.isCancelled {
                 await load()
@@ -109,14 +130,27 @@ struct LoungeWTICard: View {
         return f
     }()
 
-    private func load() async {
+    @MainActor private func load(force: Bool = false) async {
+        guard !isLoading else { return }
+        let now = Date()
+        if quote == nil, let data = HTDBrowserDefaults.standard.data(forKey: Self.cacheKey),
+           let cached = try? JSONDecoder().decode(WTIQuote.self, from: data), cached.isValid(at: now) {
+            quote = cached
+        }
+        if let quote, quote.isValid(at: now), !force, error == nil,
+           now.timeIntervalSince(quote.fetchedAt) < 15 * 60 { return }
         isLoading = true
         defer { isLoading = false }
         do {
             let result = try await Self.fetch()
             if Task.isCancelled { return }
-            quote = result.quote
-            points = result.points
+            if let quote, quote.isValid(at: Date()), result.time < quote.time {
+                throw URLError(.cannotParseResponse)
+            }
+            quote = result
+            if let data = try? JSONEncoder().encode(result) {
+                HTDBrowserDefaults.standard.set(data, forKey: Self.cacheKey)
+            }
             error = nil
         } catch is CancellationError {
             return
@@ -127,17 +161,44 @@ struct LoungeWTICard: View {
         }
     }
 
-    private static func fetch() async throws -> (quote: WTIQuote, points: [LoungeMarketGraphPoint]) {
+    private final class NoRedirect: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest) async -> URLRequest? { nil }
+    }
+
+    private static let session: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.urlCredentialStorage = nil
+        configuration.urlCache = nil
+        configuration.timeoutIntervalForResource = 30
+        return URLSession(configuration: configuration)
+    }()
+
+    private static func fetch() async throws -> WTIQuote {
         guard let url = URL(string: "https://query1.finance.yahoo.com/v8/finance/chart/CL%3DF?interval=1d&range=1y") else {
             throw URLError(.badURL)
         }
         var request = URLRequest(url: url)
         request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
         request.timeoutInterval = 15
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+        let (bytes, response) = try await session.bytes(for: request, delegate: NoRedirect())
+        defer { bytes.task.cancel() }
+        let limit = 256 * 1024
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+              http.url == url, http.expectedContentLength <= Int64(limit) else {
             throw URLError(.badServerResponse)
         }
+        var data = Data()
+        for try await byte in bytes {
+            guard data.count < limit else { throw URLError(.dataLengthExceedsMaximum) }
+            data.append(byte)
+        }
+        return try decode(data, now: Date())
+    }
+
+    private static func decode(_ data: Data, now: Date) throws -> WTIQuote {
         let decoded = try JSONDecoder().decode(YahooResponse.self, from: data)
         guard let item = decoded.chart.result?.first,
               item.meta.symbol == "CL=F",
@@ -145,7 +206,9 @@ struct LoungeWTICard: View {
               let price = item.meta.regularMarketPrice, price.isFinite else {
             throw URLError(.cannotParseResponse)
         }
-        let time = item.meta.regularMarketTime.map { Date(timeIntervalSince1970: $0) }
+        guard let timestamp = item.meta.regularMarketTime, timestamp > 0,
+              timestamp <= now.timeIntervalSince1970 else { throw URLError(.cannotParseResponse) }
+        let time = Date(timeIntervalSince1970: timestamp)
         let change = item.meta.regularMarketChangePercent.flatMap { $0.isFinite ? $0 : nil }
 
         let closes = item.indicators?.quote?.first?.close ?? []
@@ -155,11 +218,12 @@ struct LoungeWTICard: View {
             ?? TimeZone(identifier: "America/New_York")!
         var byDay: [Date: Double] = [:]
         for (stamp, close) in zip(item.timestamp ?? [], closes) {
-            guard let close, close.isFinite else { continue }
+            guard let close, close.isFinite, stamp > 0, stamp <= now.timeIntervalSince1970 else { continue }
             byDay[LoungeChartRange.civilDay(Date(timeIntervalSince1970: stamp), in: zone)] = close
         }
-        let history = byDay.sorted { $0.key < $1.key }.map { LoungeMarketGraphPoint(date: $0.key, value: $0.value) }
-        return (WTIQuote(price: price, time: time, changePercent: change), history)
+        let result = WTIQuote(price: price, time: time, changePercent: change, fetchedAt: now, history: byDay)
+        guard result.isValid(at: now) else { throw URLError(.cannotParseResponse) }
+        return result
     }
 
     // MARK: - Codable

@@ -726,7 +726,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
 
     func attachLounge(_ store: LoungeStore) {
         _lounge = store
-        if lounge != nil, tabs.count == 1, tabs[0].isShowingHome, tabs[0].address.isEmpty { markBackingTab(tabs[0]) }
+        if awaitsFirstBrowserScreen, lounge != nil, tabs.count == 1, tabs[0].isShowingHome, tabs[0].address.isEmpty { markBackingTab(tabs[0]) }
         store.canClose = { [weak self] in self?.isBackingOnly != true || self?.favoritesHome != nil }
         store.onUserClose = { [weak self] in self?.closeLounge() }
         store.onNotice = { [weak self] text in self?.browser.notice = text }
@@ -787,7 +787,10 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                     self.objectWillChange.send()
                     if connected {
                         self.awaitsFirstSessionVerdict = false
-                        if self.tabs.count == 1, self.tabs[0].isShowingHome, self.tabs[0].address.isEmpty {
+                        if self.isAIPanelOpen, self.activeAIPanelIsHana, self.thirdPartyAIHost.isPanelOpen {
+                            self.setAIPanelOpen(true)
+                        }
+                        if self.awaitsFirstBrowserScreen, self.tabs.count == 1, self.tabs[0].isShowingHome, self.tabs[0].address.isEmpty {
                             self.markBackingTab(self.tabs[0])
                         }
                         if self.awaitsFirstBrowserScreen {
@@ -800,10 +803,12 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                             self.isLoungePresented = false
                         }
                         self._lounge?.close()
-                        let wasHanaPanel = self.isAIPanelOpen && self.activeAIPanelIsHana
+                        // selectedService already reflects the disconnected fallback here.
+                        let wasHanaPanel = self.isAIPanelOpen && (self.temporaryShowHanaPanel
+                            || HanaPanelHost.shared.isPanelOpen || self.aiServices.selectedServiceID == CuratedAIServices.hanaID)
                         self.temporaryShowHanaPanel = false
                         if wasHanaPanel {
-                            if !self.aiServices.enabledServices.isEmpty && !self.aiServices.selectedService.isHana {
+                            if self.aiServices.enabledServices.contains(where: { $0.id == self.aiServices.selectedService.id }) {
                                 self.setAIPanelOpen(true)
                             } else {
                                 self.setAIPanelOpen(false)
@@ -815,14 +820,14 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
     }
 
     /// 실행 뒤 처음 보이는 한브라 화면은 라운지다(되살린 탭은 뒤에 그대로 있다). 한 번만 정한다.
-    private var awaitsFirstBrowserScreen = true
+    @Published private var awaitsFirstBrowserScreen = true
 
     var isLoungeCoveringPage: Bool {
         isLoungePresented || (awaitsFirstBrowserScreen && (lounge != nil || awaitsFirstSessionVerdict))
     }
 
     func cancelAwaitsFirstBrowserScreen() {
-        awaitsFirstBrowserScreen = false
+        if awaitsFirstBrowserScreen { awaitsFirstBrowserScreen = false }
     }
 
     /// 한브라 화면이 보일 때마다 부른다. 그보다 먼저 사용자가 주소·탭을 직접 골랐으면 그 선택을 덮지 않는다.
@@ -837,12 +842,14 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
 
     func setLoungePresented(_ presented: Bool, why: LoungeCloseReason) {
         guard let lounge else {
+            // Explicit navigation during the initial connection check wins even without a store.
+            if !presented { cancelAwaitsFirstBrowserScreen() }
             if isLoungePresented { logLoungeClosed(.noStore); isLoungePresented = false }
             return
         }
         // 열린 페이지가 없으면 라운지를 걷지 않는다(첫 화면 예약도 그대로 둔다).
         if !presented && isBackingOnly && favoritesHome == nil { return }
-        awaitsFirstBrowserScreen = false
+        cancelAwaitsFirstBrowserScreen()
         if presented {
             if pageTabs.isEmpty {
                 returnToFavoritesHome = false
@@ -2292,13 +2299,16 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         let candidates = Array(valid.prefix(Self.maxExternalURLsPerRequest))
         var opened = 0
         // Saved tabs come first, so these addresses open on top of them in either launch order.
+        guard !candidates.isEmpty else { return (0, rawURLs.count) }
         restoreBrowserSessionIfNeeded()
-        selectedTab = .browser
-        if !candidates.isEmpty {
-            leaveFavoritesHome()
-            revealBackingTab()
-            setLoungePresented(false, why: .externalURL)
+        guard browser.isShowingHome || tabs.count < Self.maxOpenTabs else {
+            browser.notice = "열린 탭이 \(Self.maxOpenTabs)개라 일부 주소를 열지 못했습니다. 탭을 닫고 다시 열어 주세요."
+            return (0, rawURLs.count)
         }
+        selectedTab = .browser
+        leaveFavoritesHome()
+        revealBackingTab()
+        setLoungePresented(false, why: .externalURL)
         for url in candidates {
             let current = browser
             if current.isShowingHome {   // blank/home tab: open() drops its stale home view
@@ -2318,13 +2328,19 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
 
     /// Switching only changes which tab is shown: no page, view, candidate list or session is touched.
     func selectTab(_ id: UUID) {
+        guard let next = tabs.first(where: { $0.tabID == id }) else { return }
         leaveFavoritesHome()
         cancelPendingPopupBurstFocus()
         setLoungePresented(false, why: .tabSelect)
         if isTabOverviewPresented {
             isTabOverviewPresented = false
         }
-        guard id != selectedTabID, let next = tabs.first(where: { $0.tabID == id }) else { return }
+        guard id != selectedTabID else {
+            if !next.hasBeenPresented && (next.restoresOnActivate || next.isUnseenPreview) {
+                next.activate()
+            }
+            return
+        }
         previewRequests.remove(id)
         previewLoads.removeValue(forKey: id)
         previewRouteWaits.removeValue(forKey: id)
@@ -2460,6 +2476,8 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         if open && aiServices.enabledServices.isEmpty && !temporaryShowHanaPanel {
             selectedTab = .ai
             isAIPanelOpen = false
+            HanaPanelHost.shared.isPanelOpen = false
+            thirdPartyAIHost.isPanelOpen = false
             return
         }
 

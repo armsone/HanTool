@@ -188,7 +188,8 @@ struct GlobalAssistantDock: View {
 
     private var isDockOpen: Bool {
         let isHana = appModel.activeAIPanelIsHana || (HanstreePlaygroundStore.shared.isConnected && hanaHost.isPanelOpen)
-        return isHana ? (appModel.isAIPanelOpen && HanstreePlaygroundStore.shared.isConnected && hanaHost.isPanelOpen) : appModel.isAIPanelOpen
+        guard appModel.isAIPanelOpen else { return false }
+        return isHana ? (HanstreePlaygroundStore.shared.isConnected && hanaHost.isPanelOpen) : thirdPartyHost.isPanelOpen
     }
 
     private var isNativeInputAllowed: Bool {
@@ -330,16 +331,7 @@ struct GlobalAssistantDock: View {
                 }
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResizeNotification)) { note in
-            if let win = note.object as? NSWindow,
-               win === NSApp.mainWindow || (NSApp.mainWindow == nil && win === NSApp.keyWindow) {
-                windowWidth = win.frame.width
-            }
-        }
         .onAppear {
-            if let win = NSApp.mainWindow ?? NSApp.keyWindow {
-                windowWidth = win.frame.width
-            }
             bindHanaDelegation()
             bindAssistantHandoff()
 

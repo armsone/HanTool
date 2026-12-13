@@ -276,12 +276,14 @@ final class SiteCredentialCapture: NSObject, WKScriptMessageHandler {
                 if (!target) return;
                 if (window.location.protocol !== 'https:' && window.location.protocol !== 'http:') return;
                 var labels = [target.innerText || target.value || '', target.getAttribute('aria-label') || '', target.getAttribute('title') || ''];
-                var attr = ((target.getAttribute('href') || '') + ' ' + (target.id || '') + ' ' + (target.name || '')).toLowerCase();
+                var attrs = [target.getAttribute('href') || '', target.id || '', target.name || ''];
                 var isLogoutText = labels.some(function(s) {
                     var t = s.trim().toLowerCase();
                     return t === '로그아웃' || t === 'logout' || t === 'log out' || t === 'sign out' || t === 'signout' || t === 'logoff';
                 });
-                var isLogoutAttr = /(?:^|[\\/_\\-?&=])(logout|log[-_]?out|sign[-_]?out|logoff)(?:$|[\\/_\\-?&=])/.test(attr);
+                var isLogoutAttr = attrs.some(function(attr) {
+                    return /(?:^|[\\/_\\-?&=])(logout|log[-_]?out|sign[-_]?out|logoff)(?:$|[\\/_\\-?&=])/i.test(attr.trim());
+                });
                 if (!isLogoutText && !isLogoutAttr) return;
                 try {
                     window.webkit.messageHandlers.siteCredentialCapture.postMessage({

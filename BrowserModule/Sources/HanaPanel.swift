@@ -115,8 +115,6 @@ final class HanaPanelHost: ObservableObject {
 
     static let defaultWidth: CGFloat = 400
     static let minWidth: CGFloat = 320
-    static let maxWidth: CGFloat = 900
-    static let storageKey = "HanaPanelWidth"
 
     static let trustedHost = "hanstree.synology.me"
     static let trustedPort = 5443
@@ -133,7 +131,11 @@ final class HanaPanelHost: ObservableObject {
             }
         }
     }
-    @Published var preferredWidth: CGFloat
+    private var widthObserver: AnyCancellable?
+    var preferredWidth: CGFloat {
+        get { AssistantPanelWidth.shared.value }
+        set { AssistantPanelWidth.shared.update(newValue) }
+    }
     @Published var isLoading: Bool = false
     @Published var isBridgeReady: Bool = false
     @Published var statusMessage: String? = nil
@@ -197,14 +199,6 @@ final class HanaPanelHost: ObservableObject {
 
     @MainActor
     private init() {
-        let saved = HTDBrowserDefaults.standard.double(forKey: Self.storageKey)
-        if saved >= Self.minWidth && saved <= Self.maxWidth {
-            self.preferredWidth = CGFloat(saved)
-        } else {
-            self.preferredWidth = Self.defaultWidth
-            HTDBrowserDefaults.standard.set(Double(Self.defaultWidth), forKey: Self.storageKey)
-        }
-
         let initialStore = HanstreePlaygroundStore.shared.activeStore
         let delegationHandler = HanaDelegationMessageHandler()
         self.delegationHandler = delegationHandler
@@ -215,6 +209,9 @@ final class HanaPanelHost: ObservableObject {
             delegationHandler: delegationHandler
         )
         self.webView = wv
+        widthObserver = AssistantPanelWidth.shared.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
 
         delegationHandler.host = self
         self.locationHandler = HanaLocationScriptMessageHandler(host: self)
@@ -288,15 +285,11 @@ final class HanaPanelHost: ObservableObject {
     }
 
     func setPreferredWidth(_ width: CGFloat) {
-        let clamped = min(max(Self.minWidth, width), Self.maxWidth)
-        self.preferredWidth = clamped
-        HTDBrowserDefaults.standard.set(Double(clamped), forKey: Self.storageKey)
+        preferredWidth = max(Self.minWidth, width)
     }
 
     func effectiveWidth(forAvailableWidth available: CGFloat) -> CGFloat {
-        let maxAllowed = max(324, available - 200 - 320 - 16)
-        let upper = min(max(Self.maxWidth, available / 2), maxAllowed)
-        return min(max(Self.minWidth, preferredWidth), upper)
+        min(max(Self.minWidth, preferredWidth), AssistantPanelWidth.limit(for: available))
     }
 
     /// Determines whether the embedded Hana panel currently has focus within the given window.
@@ -2361,21 +2354,25 @@ struct HanaPanelDivider: View {
     @State private var isHovering: Bool = false
     @State private var hasPushedCursor: Bool = false
 
+    private var displayedWidth: CGFloat {
+        min(host.preferredWidth, AssistantPanelWidth.limit(for: availableWidth))
+    }
+
     var body: some View {
         HanaNativeResizeDivider(
             onBegan: {
-                dragStartWidth = host.preferredWidth
+                dragStartWidth = displayedWidth
             },
             onChanged: { delta in
-                let start = dragStartWidth ?? host.preferredWidth
+                let start = dragStartWidth ?? displayedWidth
                 let newWidth = start - delta
-                let clamped = min(max(HanaPanelHost.minWidth, newWidth), HanaPanelHost.maxWidth)
+                let clamped = min(max(HanaPanelHost.minWidth, newWidth), AssistantPanelWidth.limit(for: availableWidth))
                 host.setPreferredWidth(clamped)
             },
             onEnded: { delta in
-                let start = dragStartWidth ?? host.preferredWidth
+                let start = dragStartWidth ?? displayedWidth
                 let newWidth = start - delta
-                let clamped = min(max(HanaPanelHost.minWidth, newWidth), HanaPanelHost.maxWidth)
+                let clamped = min(max(HanaPanelHost.minWidth, newWidth), AssistantPanelWidth.limit(for: availableWidth))
                 host.setPreferredWidth(clamped)
                 dragStartWidth = nil
             },
@@ -2388,7 +2385,6 @@ struct HanaPanelDivider: View {
                         host.preferredWidth = HanaPanelHost.defaultWidth
                     }
                 }
-                HTDBrowserDefaults.standard.set(Double(host.preferredWidth), forKey: HanaPanelHost.storageKey)
             },
             lineColor: Palette.nsColor(palette.border2)
         )
@@ -2396,13 +2392,13 @@ struct HanaPanelDivider: View {
         .frame(maxHeight: .infinity)
         .accessibilityElement()
         .accessibilityLabel("하나 대화창 너비 조절 핸들")
-        .accessibilityValue("\(Int(host.preferredWidth))픽셀")
+        .accessibilityValue("\(Int(displayedWidth))픽셀")
         .accessibilityAdjustableAction { direction in
             switch direction {
             case .increment:
-                host.setPreferredWidth(min(host.preferredWidth + 20, HanaPanelHost.maxWidth))
+                host.setPreferredWidth(min(displayedWidth + 20, AssistantPanelWidth.limit(for: availableWidth)))
             case .decrement:
-                host.setPreferredWidth(max(host.preferredWidth - 20, HanaPanelHost.minWidth))
+                host.setPreferredWidth(max(displayedWidth - 20, HanaPanelHost.minWidth))
             @unknown default:
                 break
             }

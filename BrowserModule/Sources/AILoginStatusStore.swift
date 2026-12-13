@@ -903,11 +903,8 @@ final class AILoginWindowCoordinator: NSObject, WKNavigationDelegate, WKUIDelega
         popupWindow.isReleasedWhenClosed = false
 
         childPopups.append(popupWindow)
-        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: popupWindow, queue: .main) { [weak self, weak popupWindow] _ in
-            guard let self = self, let w = popupWindow else { return }
-            self.childPopups.removeAll { $0 === w }
-            self.scheduleCheck()
-        }
+        NotificationCenter.default.addObserver(self, selector: #selector(childPopupWillClose(_:)),
+                                               name: NSWindow.willCloseNotification, object: popupWindow)
 
         popupWindow.center()
         popupWindow.makeKeyAndOrderFront(nil)
@@ -915,13 +912,15 @@ final class AILoginWindowCoordinator: NSObject, WKNavigationDelegate, WKUIDelega
         return child
     }
 
+    @objc private func childPopupWillClose(_ notification: Notification) {
+        guard let popup = notification.object as? NSWindow else { return }
+        NotificationCenter.default.removeObserver(self, name: NSWindow.willCloseNotification, object: popup)
+        childPopups.removeAll { $0 === popup }
+        scheduleCheck()
+    }
+
     func webViewDidClose(_ webView: WKWebView) {
-        for w in childPopups where w.contentView === webView {
-            w.close()
-            childPopups.removeAll { $0 === w }
-            scheduleCheck()
-            break
-        }
+        childPopups.first { $0.contentView === webView }?.close()
     }
 }
 

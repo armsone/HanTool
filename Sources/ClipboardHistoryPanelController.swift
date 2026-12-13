@@ -433,7 +433,6 @@ public final class ClipboardHistoryPanelController: NSObject, ObservableObject {
         }
         if activePane != pane {
             activePane = pane
-            keyboardNavigating = true
         }
         return true
     }

@@ -276,6 +276,7 @@ struct LoungeWorkspaceView: View {
             Button {
                 reader.retryIfFailed()
                 LoungeFXStore.shared.refresh(force: true)
+                NotificationCenter.default.post(name: .loungeCommodityRefresh, object: nil)
                 refreshLoungeSales(appModel: appModel)
                 Task { await store.refresh(force: true) }
             } label: {

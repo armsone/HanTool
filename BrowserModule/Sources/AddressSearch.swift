@@ -519,15 +519,15 @@ final class AddressSearchStore: ObservableObject {
     /// 동기화 결과를 적용한다. 규칙에 맞지 않는 사이트가 하나라도 있으면 아무것도 바꾸지 않는다.
     /// 이 Mac 의 앱 바로가기는 그대로 둔다.
     func applySynced(services next: [AddressService], directions: Bool, depart: Bool) -> Bool {
-        guard !unreadableFilePending else { return false }
+        guard !unreadableFilePending, Set(next.map { $0.id }).count == next.count else { return false }
         for s in next {
             let template = s.searchTemplate
             guard s.isBuiltin || s.id.hasPrefix("custom-"), Self.aliasProblem(s.name) == nil,
                   s.aliases.count <= Self.maxAliasesPerService, s.aliases.allSatisfy({ Self.aliasProblem($0) == nil }),
-                  BrowserPreferences.validateWebURL(s.homeURL) != nil,
+                  BrowserPreferences.validateWebURL(s.homeURL, maxLength: BrowserPreferences.maxSyncedURLLength) != nil,
                   template.isEmpty || AddressTemplate.validate(template) == nil else { return false }
         }
-        let clean = Self.sanitized(next)
+        let clean = Self.sanitized(next, maxURLLength: BrowserPreferences.maxSyncedURLLength)
         guard Set(next.map { $0.id }).isSubset(of: Set(clean.map { $0.id })) else { return false }
         return commit(services: clean, directions: directions, depart: depart) == nil
     }
@@ -835,10 +835,11 @@ final class AddressSearchStore: ObservableObject {
                 throw ValidationError(message: "too large")
             }
             let decoded = try JSONDecoder().decode(AddressSearchData.self, from: try Data(contentsOf: storeURL))
-            services = Self.sanitized(decoded.services)
+            services = Self.sanitized(decoded.services, maxURLLength: BrowserPreferences.maxSyncedURLLength)
             let aliasCounts = Dictionary(services.map { ($0.id, $0.aliases.count) }, uniquingKeysWith: { first, _ in first })
             // 저장된 사이트나 별칭이 빠졌으면 '삭제'로 동기화하지 않는다.
-            if decoded.services.contains(where: { (aliasCounts[$0.id] ?? -1) < $0.aliases.count }) {
+            if Set(decoded.services.map(\.id)).count != decoded.services.count
+                || decoded.services.contains(where: { (aliasCounts[$0.id] ?? -1) < $0.aliases.count }) {
                 syncHealth = .damaged
             }
             directionsEnabled = decoded.directionsEnabled
@@ -901,7 +902,7 @@ final class AddressSearchStore: ObservableObject {
     /// Stored services → usable ones: all built-ins always exist (a bad field falls back to its default),
     /// custom ones with an invalid field are dropped, and an alias another service already took is removed.
     /// Built-ins are checked first (they keep their names); the saved list order is then restored.
-    private static func sanitized(_ stored: [AddressService]) -> [AddressService] {
+    private static func sanitized(_ stored: [AddressService], maxURLLength: Int = BrowserPreferences.maxURLLength) -> [AddressService] {
         var taken = Set<String>()
         var result: [AddressService] = []
 
@@ -910,6 +911,16 @@ final class AddressSearchStore: ObservableObject {
             if aliasProblem(name) != nil || taken.contains(AddressText.fold(name)) {
                 guard let fallback else { return nil }
                 name = fallback.name
+                if taken.contains(AddressText.fold(name)) {
+                    var n = 2
+                    var candidate = name
+                    repeat {
+                        let suffix = " (\(n))"
+                        candidate = String(name.prefix(AddressText.maxNameLength - suffix.count)) + suffix
+                        n += 1
+                    } while taken.contains(AddressText.fold(candidate))
+                    name = candidate
+                }
             }
             var out = AddressService(id: s.id, name: name, homeURL: "", enabled: s.enabled)
             var keys: Set<String> = [AddressText.fold(name)]
@@ -918,7 +929,7 @@ final class AddressSearchStore: ObservableObject {
                 let k = AddressText.fold(t)
                 if aliasProblem(t) == nil, !taken.contains(k), keys.insert(k).inserted { out.aliases.append(t) }
             }
-            if let home = BrowserPreferences.validateWebURL(s.homeURL) {
+            if let home = BrowserPreferences.validateWebURL(s.homeURL, maxLength: maxURLLength) {
                 out.homeURL = home
             } else if let fallback {
                 out.homeURL = fallback.homeURL

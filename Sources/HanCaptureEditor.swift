@@ -2838,6 +2838,24 @@ private final class CaptureSaveDragNSButton: NSButton, NSDraggingSource {
     var makeFile: () -> (URL, Data)? = { nil }
     var onSuccessfulDrop: (() -> Void)? = nil
     private var pendingOnSuccessfulDrop: (() -> Void)?
+    private var pendingDragFile: URL?
+    private static var dragFiles: Set<URL> = []
+    private static let terminationObserver = NotificationCenter.default.addObserver(
+        forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+    ) { _ in
+        MainActor.assumeIsolated {
+            for file in CaptureSaveDragNSButton.dragFiles {
+                CaptureSaveDragNSButton.removeDragFile(file)
+            }
+        }
+    }
+
+    private static func removeDragFile(_ url: URL) {
+        guard dragFiles.remove(url) != nil else { return }
+        // 직접 생성한 파일과 빈 폴더만 정리한다.
+        _ = unlink(url.path)
+        _ = rmdir(url.deletingLastPathComponent().path)
+    }
 
     @objc func saveClick() {
         save?()
@@ -2855,7 +2873,14 @@ private final class CaptureSaveDragNSButton: NSButton, NSDraggingSource {
                 return
             }
             guard hypot(p.x - start.x, p.y - start.y) >= 4 else { continue }
-            guard let (url, data) = makeFile(), let image = NSImage(data: data) else { return }
+            guard let (url, data) = makeFile() else { return }
+            _ = Self.terminationObserver
+            Self.dragFiles.insert(url)
+            guard let image = NSImage(data: data) else {
+                Self.removeDragFile(url)
+                return
+            }
+            pendingDragFile = url
             let item = NSPasteboardItem()
             item.setString(url.absoluteString, forType: .fileURL)
             item.setData(data, forType: .png)
@@ -2875,6 +2900,17 @@ private final class CaptureSaveDragNSButton: NSButton, NSDraggingSource {
     }
 
     func draggingSession(_ session: NSDraggingSession, endedAt point: NSPoint, operation: NSDragOperation) {
+        if let url = pendingDragFile {
+            pendingDragFile = nil
+            if operation == .copy {
+                // 드롭 대상 앱이 종료 통지 뒤에 파일을 읽는 경우도 있다.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 300) {
+                    CaptureSaveDragNSButton.removeDragFile(url)
+                }
+            } else {
+                Self.removeDragFile(url)
+            }
+        }
         if operation == .copy {
             pendingOnSuccessfulDrop?()
         }

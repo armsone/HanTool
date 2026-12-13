@@ -66,7 +66,9 @@ private final class HanRegionSelectionController {
                 self?.finish(with: appKitGlobalRect)
             }
             overlay.contentView = selectionView
+            overlay.initialFirstResponder = selectionView
             overlay.makeKeyAndOrderFront(nil)
+            overlay.makeFirstResponder(selectionView)
             windows.append(overlay)
         }
         NSApp.activate(ignoringOtherApps: true)
@@ -475,8 +477,9 @@ final class HanCaptureStudio: NSObject, NSWindowDelegate {
 
     @MainActor
     func startRecordingPicker(fromHotkey: Bool = false) {
-        dismissRecordingPicker()
         let vm = ensureViewModel()
+        guard recordingPicker?.isVisible != true, !vm.isCapturePendingOrSelecting else { return }
+        dismissRecordingPicker()
         if vm.recorder.isSessionActive || vm.recorder.activeDraft?.isExporting == true {
             vm.selectedTab = .recording
             presentStudioWindowOnMain()
@@ -1317,14 +1320,14 @@ final class HanCaptureStudioViewModel: ObservableObject {
     }
 
     func startDisplayRecording() {
-        guard !recorder.isSessionActive, recorder.activeDraft?.isExporting != true else { return }
+        guard !isCapturePendingOrSelecting, !recorder.isSessionActive, recorder.activeDraft?.isExporting != true else { return }
         guard confirmDiscardExistingRecordingDraftIfNeeded(confirmTitle: "버리고 새 녹화") else { return }
         refreshDisplays()
         recorder.startRecording(descriptor: currentSelectedDisplay, requireClickTracking: true)
     }
 
     func startRegionRecording(restoreStudioOnlyIfWasVisible: Bool? = nil) {
-        guard !recorder.isSessionActive, recorder.activeDraft?.isExporting != true, regionSelector == nil else { return }
+        guard !isCapturePendingOrSelecting, !recorder.isSessionActive, recorder.activeDraft?.isExporting != true else { return }
         guard confirmDiscardExistingRecordingDraftIfNeeded(confirmTitle: "버리고 새 녹화") else { return }
         refreshDisplays()
         let wasVisible = restoreStudioOnlyIfWasVisible ?? (isStudioWindowVisible?() ?? false)
