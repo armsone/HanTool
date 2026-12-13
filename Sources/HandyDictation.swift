@@ -314,7 +314,9 @@ final class HandyDictationController: NSObject {
     private static func accessibilityReady() -> Bool {
         guard AXIsProcessTrusted() else { return false }
         var value: CFTypeRef?
-        let err = AXUIElementCopyAttributeValue(AXUIElementCreateSystemWide(), kAXFocusedUIElementAttribute as CFString, &value)
+        let systemWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(systemWide, 0.25)
+        let err = AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &value)
         return err != .apiDisabled && err != .notImplemented
     }
 

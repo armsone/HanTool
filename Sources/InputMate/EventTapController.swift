@@ -10,6 +10,13 @@ final class EventTapController {
     var onKeyDown: ((CGEvent) -> Bool)?
     var onEmergencyUnlock: (() -> Void)?
     var shouldBlock: ((CGEventType) -> Bool)?
+    /// 메인 스레드가 바빠 키 이벤트를 처리하지 못해 그대로 통과시킨 경우, 메인 스레드가 풀린 뒤 한 번 호출된다.
+    /// 교정 엔진 등 키 순서를 추적하는 상태가 어긋나므로 초기화하는 용도다.
+    var onKeyboardEventSkipped: (() -> Void)?
+
+    /// 키보드 탭이 메인 스레드를 기다리는 최대 시간. 메인 스레드가 이 시간 안에 해당 키 처리를 시작하지 못하면
+    /// 키는 변경 없이 즉시 통과한다. 이미 처리를 시작한 키는 끝날 때까지 기다리므로 중복 처리나 이중 입력이 없다.
+    static let keyboardMainThreadStartDeadline: TimeInterval = 0.04
 
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
@@ -18,6 +25,10 @@ final class EventTapController {
     private var buttonBlockStates: [Int64: Bool] = [:]
     private var lastCallbackEndNanos: UInt64 = 0
     private var lastCallbackDurationMs: UInt64 = 0
+    // 키보드 탭은 시스템 전체 키 입력을 동기로 거치므로 메인 스레드 정체와 분리된 전용 스레드의 런루프에서 처리한다.
+    private let stateLock = NSLock()
+    private var keyboardThread: Thread?
+    private var keyboardRunLoop: CFRunLoop?
 
     var isRunning: Bool { eventTap != nil && keyboardEventTap != nil }
 
@@ -52,7 +63,7 @@ final class EventTapController {
             place: .headInsertEventTap,
             options: .defaultTap,
             eventsOfInterest: keyboardMask,
-            callback: trackpadGuardEventCallback,
+            callback: keyboardGuardEventCallback,
             userInfo: Unmanaged.passUnretained(self).toOpaque()
         ) else {
             CGEvent.tapEnable(tap: tap, enable: false)
@@ -62,20 +73,60 @@ final class EventTapController {
 
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
         let keyboardSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, keyboardTap, 0)
+
+        // 키보드 탭 전용 스레드: 런루프가 준비될 때까지 기다린 뒤 소스를 등록한다.
+        let ready = DispatchSemaphore(value: 0)
+        let box = RunLoopBox()
+        let thread = Thread {
+            box.runLoop = CFRunLoopGetCurrent()
+            // 소스가 없으면 런루프가 바로 끝나므로, 소스 등록 전까지 유지할 빈 포트를 둔다.
+            var keepAlive = CFRunLoopSourceContext()
+            keepAlive.perform = { _ in }
+            let anchor = CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &keepAlive)
+            CFRunLoopAddSource(CFRunLoopGetCurrent(), anchor, .commonModes)
+            ready.signal()
+            CFRunLoopRun()
+            CFRunLoopRemoveSource(CFRunLoopGetCurrent(), anchor, .commonModes)
+        }
+        thread.name = "com.hantool.InputMate.KeyboardTap"
+        thread.qualityOfService = .userInteractive
+        thread.start()
+        guard ready.wait(timeout: .now() + 2) == .success, let keyboardLoop = box.runLoop else {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CGEvent.tapEnable(tap: keyboardTap, enable: false)
+            CFMachPortInvalidate(tap)
+            CFMachPortInvalidate(keyboardTap)
+            return false
+        }
+
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        CFRunLoopAddSource(CFRunLoopGetMain(), keyboardSource, .commonModes)
-        CGEvent.tapEnable(tap: tap, enable: true)
-        CGEvent.tapEnable(tap: keyboardTap, enable: true)
+        CFRunLoopAddSource(keyboardLoop, keyboardSource, .commonModes)
+        CFRunLoopWakeUp(keyboardLoop)
+        stateLock.lock()
         eventTap = tap
         runLoopSource = source
         keyboardEventTap = keyboardTap
         keyboardRunLoopSource = keyboardSource
+        keyboardThread = thread
+        keyboardRunLoop = keyboardLoop
+        stateLock.unlock()
+        CGEvent.tapEnable(tap: tap, enable: true)
+        CGEvent.tapEnable(tap: keyboardTap, enable: true)
         return true
     }
 
+    private final class RunLoopBox: @unchecked Sendable {
+        var runLoop: CFRunLoop?
+    }
+
     func stop() {
+        stateLock.lock()
+        let loop = keyboardRunLoop
+        keyboardRunLoop = nil
+        keyboardThread = nil
+        stateLock.unlock()
         if let source = keyboardRunLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            if let loop { CFRunLoopRemoveSource(loop, source, .commonModes) }
         }
         if let source = runLoopSource {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
@@ -88,11 +139,82 @@ final class EventTapController {
             CGEvent.tapEnable(tap: eventTap, enable: false)
             CFMachPortInvalidate(eventTap)
         }
+        stateLock.lock()
         keyboardRunLoopSource = nil
         keyboardEventTap = nil
+        stateLock.unlock()
         runLoopSource = nil
         eventTap = nil
         buttonBlockStates.removeAll()
+        if let loop { CFRunLoopStop(loop) }
+    }
+
+    fileprivate func handleTapDisabled(type: CGEventType, nowNanos: UInt64) {
+        let pointerDisabled = eventTap.map { !CGEvent.tapIsEnabled(tap: $0) } ?? false
+        let keyboardDisabled = keyboardTapSnapshot().map { !CGEvent.tapIsEnabled(tap: $0) } ?? false
+        let tapKind: String
+        switch (pointerDisabled, keyboardDisabled) {
+        case (true, true): tapKind = "both"
+        case (true, false): tapKind = "pointer"
+        case (false, true): tapKind = "keyboard"
+        case (false, false): tapKind = "unknown"
+        }
+        let sinceLastEndMs = lastCallbackEndNanos > 0 && nowNanos >= lastCallbackEndNanos
+            ? (nowNanos - lastCallbackEndNanos) / 1_000_000
+            : 0
+        eventTapLogger.warning(
+            "Event tap disabled by system (type: \(type.rawValue, privacy: .public), tap: \(tapKind, privacy: .public), lastCallbackMs: \(self.lastCallbackDurationMs, privacy: .public), sinceLastEndMs: \(sinceLastEndMs, privacy: .public)), re-enabling"
+        )
+        buttonBlockStates.removeAll()
+        if let eventTap {
+            CGEvent.tapEnable(tap: eventTap, enable: true)
+        }
+        if let keyboardTap = keyboardTapSnapshot() {
+            CGEvent.tapEnable(tap: keyboardTap, enable: true)
+        }
+    }
+
+    fileprivate func keyboardTapSnapshot() -> CFMachPort? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return keyboardEventTap
+    }
+
+    /// 키보드 탭 전용 스레드에서 호출된다. 키 처리는 메인 스레드 상태를 쓰므로 메인으로 넘기되,
+    /// 메인이 `keyboardMainThreadStartDeadline` 안에 시작하지 못하면 이벤트를 변경 없이 통과시켜 시스템 전체 키 입력이 밀리지 않게 한다.
+    fileprivate func handleKeyboard(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            // 재활성화는 스레드 안전하며 즉시 해야 하므로 여기서 하고, 로그와 포인터 탭 복구는 메인에서 한다.
+            if let keyboardTap = keyboardTapSnapshot() {
+                CGEvent.tapEnable(tap: keyboardTap, enable: true)
+            }
+            let nowNanos = DispatchTime.now().uptimeNanoseconds
+            DispatchQueue.main.async { [weak self] in
+                self?.handleTapDisabled(type: type, nowNanos: nowNanos)
+                self?.onKeyboardEventSkipped?()
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
+        // 키를 뗀 이벤트는 어떤 처리기도 상태를 바꾸거나 소비하지 않으므로 메인 스레드를 거치지 않는다.
+        if type == .keyUp { return Unmanaged.passUnretained(event) }
+
+        let handoff = KeyboardHandoff()
+        let unmanagedEvent = Unmanaged.passUnretained(event)
+        DispatchQueue.main.async { [self] in
+            guard handoff.claim() else {
+                // 시간 안에 시작하지 못해 이미 통과된 키다. 키 순서를 추적하는 상태만 안전하게 비운다.
+                if type == .keyDown { self.onKeyboardEventSkipped?() }
+                return
+            }
+            let result = self.handle(proxy: proxy, type: type, event: unmanagedEvent.takeUnretainedValue())
+            handoff.finish(consumed: result == nil)
+        }
+
+        if handoff.waitForClaim(deadline: Self.keyboardMainThreadStartDeadline) {
+            return handoff.waitForResult() ? nil : unmanagedEvent
+        }
+        return unmanagedEvent
     }
 
     fileprivate func handle(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
@@ -101,28 +223,7 @@ final class EventTapController {
         defer { InputDelayDiagnostics.shared.end(diagnosticsActivity, diagnosticsStart) }
         let nowNanos = DispatchTime.now().uptimeNanoseconds
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            let pointerDisabled = eventTap.map { !CGEvent.tapIsEnabled(tap: $0) } ?? false
-            let keyboardDisabled = keyboardEventTap.map { !CGEvent.tapIsEnabled(tap: $0) } ?? false
-            let tapKind: String
-            switch (pointerDisabled, keyboardDisabled) {
-            case (true, true): tapKind = "both"
-            case (true, false): tapKind = "pointer"
-            case (false, true): tapKind = "keyboard"
-            case (false, false): tapKind = "unknown"
-            }
-            let sinceLastEndMs = lastCallbackEndNanos > 0 && nowNanos >= lastCallbackEndNanos
-                ? (nowNanos - lastCallbackEndNanos) / 1_000_000
-                : 0
-            eventTapLogger.warning(
-                "Event tap disabled by system (type: \(type.rawValue, privacy: .public), tap: \(tapKind, privacy: .public), lastCallbackMs: \(self.lastCallbackDurationMs, privacy: .public), sinceLastEndMs: \(sinceLastEndMs, privacy: .public)), re-enabling"
-            )
-            buttonBlockStates.removeAll()
-            if let eventTap {
-                CGEvent.tapEnable(tap: eventTap, enable: true)
-            }
-            if let keyboardEventTap {
-                CGEvent.tapEnable(tap: keyboardEventTap, enable: true)
-            }
+            handleTapDisabled(type: type, nowNanos: nowNanos)
             return Unmanaged.passUnretained(event)
         }
 
@@ -192,4 +293,62 @@ private func trackpadGuardEventCallback(
     guard let userInfo else { return Unmanaged.passUnretained(event) }
     let controller = Unmanaged<EventTapController>.fromOpaque(userInfo).takeUnretainedValue()
     return controller.handle(proxy: proxy, type: type, event: event)
+}
+
+private func keyboardGuardEventCallback(
+    proxy: CGEventTapProxy,
+    type: CGEventType,
+    event: CGEvent,
+    userInfo: UnsafeMutableRawPointer?
+) -> Unmanaged<CGEvent>? {
+    guard let userInfo else { return Unmanaged.passUnretained(event) }
+    let controller = Unmanaged<EventTapController>.fromOpaque(userInfo).takeUnretainedValue()
+    return controller.handleKeyboard(proxy: proxy, type: type, event: event)
+}
+
+/// 키보드 탭 스레드와 메인 스레드 사이의 한 번짜리 인계. 메인이 먼저 시작하면(claim) 탭 스레드는 끝날 때까지 기다리고,
+/// 탭 스레드가 먼저 포기하면(abandon) 메인은 그 이벤트를 건드리지 않는다. 둘 중 한쪽만 이긴다.
+private final class KeyboardHandoff: @unchecked Sendable {
+    private enum State { case pending, running, abandoned }
+    private let lock = NSLock()
+    private var state = State.pending
+    private var consumed = false
+    private let claimed = DispatchSemaphore(value: 0)
+    private let finished = DispatchSemaphore(value: 0)
+
+    /// 메인 스레드: 아직 포기되지 않았을 때만 처리를 시작한다.
+    func claim() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard state == .pending else { return false }
+        state = .running
+        claimed.signal()
+        return true
+    }
+
+    func finish(consumed: Bool) {
+        lock.lock()
+        self.consumed = consumed
+        lock.unlock()
+        finished.signal()
+    }
+
+    /// 탭 스레드: 마감 안에 메인이 시작했으면 true. 아니면 포기를 시도하고, 그 사이 메인이 시작했다면 true.
+    func waitForClaim(deadline: TimeInterval) -> Bool {
+        if claimed.wait(timeout: .now() + deadline) == .success { return true }
+        lock.lock()
+        defer { lock.unlock() }
+        if state == .pending {
+            state = .abandoned
+            return false
+        }
+        return true
+    }
+
+    func waitForResult() -> Bool {
+        finished.wait()
+        lock.lock()
+        defer { lock.unlock() }
+        return consumed
+    }
 }

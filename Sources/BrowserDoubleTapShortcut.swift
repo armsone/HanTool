@@ -29,6 +29,24 @@ enum BrowserDoubleTapModifier: String, CaseIterable, Identifiable {
     }
 }
 
+/// 보조키 두 번 탭 제스처의 공통 판정 기준(한브라·비서·클립보드 감지기가 함께 쓴다).
+enum ModifierTapGesture {
+    /// 한 번 누른 키를 이 시간 안에 떼야 '탭'이다. 다른 입력 없이 이보다 오래 누르면 탭이 아니다.
+    static let maxTapDuration: TimeInterval = 0.5
+
+    /// 첫 탭을 뗀 뒤 두 번째 누름까지의 허용 간격. 사용자가 시스템 설정에서 정한 더블클릭 간격을 따르되 너무 짧거나 길지 않게 제한한다.
+    @MainActor
+    static var maxTapInterval: TimeInterval {
+        min(max(NSEvent.doubleClickInterval, 0.5), 0.8)
+    }
+
+    /// 판정에 쓰는 보조키 비트. 상태로 유지되는 Caps Lock은 켜져 있어도 보조키 조합이 아니므로 제외한다
+    /// (포함하면 Caps Lock이 켜진 동안 모든 탭이 '다른 보조키가 눌림'으로 취소된다).
+    static func effectiveFlags(_ flags: NSEvent.ModifierFlags) -> NSEvent.ModifierFlags {
+        flags.intersection(.deviceIndependentFlagsMask).subtracting(.capsLock)
+    }
+}
+
 /// 한브라 및 비서 호출용 전역 보조키 2회 연속 탭 제스처 감지기.
 /// - 한브라 / 비서 각각 Command 두 번, Shift 두 번 또는 사용 안 함 선택 가능.
 /// - 기존 단일 설정(BrowserDoubleTapModifier)에서 양쪽 모두 같은 기존 값으로 기본 설정.
@@ -44,8 +62,8 @@ final class BrowserDoubleTapShortcut: ObservableObject {
     private let browserUserDefaultsKey = "BrowserDoubleTapBrowserModifier"
     private let assistantUserDefaultsKey = "BrowserDoubleTapAssistantModifier"
 
-    private let maxTapDuration: TimeInterval = 0.35
-    private let maxTapInterval: TimeInterval = 0.35
+    private var maxTapDuration: TimeInterval { ModifierTapGesture.maxTapDuration }
+    private var maxTapInterval: TimeInterval { ModifierTapGesture.maxTapInterval }
 
     @Published var browserModifier: BrowserDoubleTapModifier {
         didSet {
@@ -90,6 +108,7 @@ final class BrowserDoubleTapShortcut: ObservableObject {
 
     private var phase: GesturePhase = .idle
     private var lastHandledEventTimestamp: TimeInterval = -1.0
+    private var lastHandledEventSignature: (keyCode: UInt16, flags: UInt) = (0, 0)
     private var isStarted = false
 
     // 같은 키 지정 시 첫 호출은 항상 주소줄, 다음은 비서, 다음은 주소줄 순환
@@ -116,7 +135,14 @@ final class BrowserDoubleTapShortcut: ObservableObject {
     }
 
     func updateAccessibilityStatus() {
-        isAccessibilityTrusted = AXIsProcessTrusted()
+        let trusted = AXIsProcessTrusted()
+        let becameTrusted = trusted && !isAccessibilityTrusted
+        isAccessibilityTrusted = trusted
+        // 권한을 허용하기 전에 만든 전역 모니터는 허용 뒤에도 이벤트를 받지 못할 수 있으므로 다시 등록한다.
+        if becameTrusted && isStarted {
+            removeMonitors()
+            installMonitors()
+        }
     }
 
     func start() {
@@ -132,6 +158,13 @@ final class BrowserDoubleTapShortcut: ObservableObject {
         ) { [weak self] _ in
             self?.updateAccessibilityStatus()
         }
+
+        installMonitors()
+    }
+
+    private func installMonitors() {
+        // 재등록 시 중복 모니터가 남지 않게 기존 모니터를 먼저 제거한다.
+        removeMonitors()
 
         // 1. flagsChanged (보조키 누름/뗌 감지)
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
@@ -169,12 +202,7 @@ final class BrowserDoubleTapShortcut: ObservableObject {
         guard isStarted else { return }
         isStarted = false
 
-        if let m = localMonitor { NSEvent.removeMonitor(m); localMonitor = nil }
-        if let m = globalMonitor { NSEvent.removeMonitor(m); globalMonitor = nil }
-        if let m = localKeyMonitor { NSEvent.removeMonitor(m); localKeyMonitor = nil }
-        if let m = globalKeyMonitor { NSEvent.removeMonitor(m); globalKeyMonitor = nil }
-        if let m = localMouseMonitor { NSEvent.removeMonitor(m); localMouseMonitor = nil }
-        if let m = globalMouseMonitor { NSEvent.removeMonitor(m); globalMouseMonitor = nil }
+        removeMonitors()
 
         if let obs = activationObserver {
             NotificationCenter.default.removeObserver(obs)
@@ -182,6 +210,15 @@ final class BrowserDoubleTapShortcut: ObservableObject {
         }
 
         resetGesture()
+    }
+
+    private func removeMonitors() {
+        if let m = localMonitor { NSEvent.removeMonitor(m); localMonitor = nil }
+        if let m = globalMonitor { NSEvent.removeMonitor(m); globalMonitor = nil }
+        if let m = localKeyMonitor { NSEvent.removeMonitor(m); localKeyMonitor = nil }
+        if let m = globalKeyMonitor { NSEvent.removeMonitor(m); globalKeyMonitor = nil }
+        if let m = localMouseMonitor { NSEvent.removeMonitor(m); localMouseMonitor = nil }
+        if let m = globalMouseMonitor { NSEvent.removeMonitor(m); globalMouseMonitor = nil }
     }
 
     func resetGesture() {
@@ -195,14 +232,18 @@ final class BrowserDoubleTapShortcut: ObservableObject {
             return
         }
 
-        // local/global 모니터가 동일 이벤트를 중복 처리하지 않도록 방지
+        // local/global 모니터가 동일 이벤트를 중복 처리하지 않도록 방지.
+        // 시각만 같은 서로 다른 이벤트(두 보조키 동시 입력 등)를 버리지 않도록 키 코드와 플래그까지 같을 때만 중복으로 본다.
         let timestamp = event.timestamp
-        if timestamp == lastHandledEventTimestamp {
+        let keyCode = event.keyCode
+        let signature = (keyCode: keyCode, flags: event.modifierFlags.rawValue)
+        if timestamp == lastHandledEventTimestamp,
+           signature.keyCode == lastHandledEventSignature.keyCode,
+           signature.flags == lastHandledEventSignature.flags {
             return
         }
         lastHandledEventTimestamp = timestamp
-
-        let keyCode = event.keyCode
+        lastHandledEventSignature = signature
 
         // 물리 키코드 확인:
         // Command: 54 (오른쪽 Command), 55 (왼쪽 Command)
@@ -225,7 +266,7 @@ final class BrowserDoubleTapShortcut: ObservableObject {
             return
         }
 
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let flags = ModifierTapGesture.effectiveFlags(event.modifierFlags)
         let isPressed = flags.contains(targetFlag)
 
         // 대상 보조키 이외에 다른 보조키(Option, Control 등)가 함께 켜져 있는지 확인

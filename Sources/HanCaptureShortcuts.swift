@@ -238,6 +238,60 @@ private let hanCaptureShortcutTapCallback: CGEventTapCallBack = { _, type, event
     return state.handleEvent(type: type, event: event)
 }
 
+/// 캡처 단축키 폴백 탭 전용 런루프 스레드.
+/// 기본 탭(defaultTap)은 시스템 전체의 모든 키 입력을 콜백이 끝날 때까지 붙잡아 두므로,
+/// 메인 스레드 런루프에 올리면 메인이 바쁠 때 모든 키 입력이 같이 밀린다. 콜백은 잠금만 쓰는 순수 판정이라
+/// 전용 스레드에서 처리하고, 실제 캡처 실행만 메인으로 넘긴다.
+private final class CaptureTapRunLoopThread: @unchecked Sendable {
+    private let lock = NSLock()
+    private var runLoop: CFRunLoop?
+    private var thread: Thread?
+    /// 스레드가 끝날 때까지 상태 객체를 붙들어 두어 탭 콜백이 해제된 userInfo를 읽지 않게 한다.
+    private let retainedState: AnyObject
+
+    init(retaining state: AnyObject) {
+        self.retainedState = state
+    }
+
+    /// 스레드를 시작하고 런루프가 준비되면 반환한다. 준비하지 못하면 nil.
+    func start() -> CFRunLoop? {
+        let ready = DispatchSemaphore(value: 0)
+        let state = retainedState
+        let thread = Thread { [weak self] in
+            let loop = CFRunLoopGetCurrent()
+            // 탭 소스를 붙이기 전에 런루프가 끝나지 않도록 유지용 소스를 둔다.
+            var context = CFRunLoopSourceContext()
+            context.perform = { _ in }
+            let anchor = CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &context)
+            CFRunLoopAddSource(loop, anchor, .commonModes)
+            self?.lock.lock()
+            self?.runLoop = loop
+            self?.lock.unlock()
+            ready.signal()
+            CFRunLoopRun()
+            CFRunLoopRemoveSource(loop, anchor, .commonModes)
+            withExtendedLifetime(state) {}
+        }
+        thread.name = "com.hantool.HanCaptureShortcuts.EventTap"
+        thread.qualityOfService = .userInteractive
+        thread.start()
+        guard ready.wait(timeout: .now() + 2) == .success else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        self.thread = thread
+        return runLoop
+    }
+
+    func stop() {
+        lock.lock()
+        let loop = runLoop
+        runLoop = nil
+        thread = nil
+        lock.unlock()
+        if let loop { CFRunLoopStop(loop) }
+    }
+}
+
 @MainActor
 final class HanCaptureShortcuts: ObservableObject {
     static let shared = HanCaptureShortcuts()
@@ -252,6 +306,8 @@ final class HanCaptureShortcuts: ObservableObject {
     private var carbonHotKeys: [HanCaptureShortcutAction: GlobalHotKey] = [:]
     private var tapState: CaptureEventTapState?
     private var runLoopSource: CFRunLoopSource?
+    private var tapRunLoop: CFRunLoop?
+    private var tapThread: CaptureTapRunLoopThread?
     private var workspaceObservers: [NSObjectProtocol] = []
     private var isStarted = false
 
@@ -420,7 +476,7 @@ final class HanCaptureShortcuts: ObservableObject {
         carbonHotKeys.removeAll()
 
         if let source = runLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            CFRunLoopRemoveSource(tapRunLoop ?? CFRunLoopGetMain(), source, .commonModes)
             runLoopSource = nil
         }
 
@@ -428,6 +484,10 @@ final class HanCaptureShortcuts: ObservableObject {
             state.invalidate()
             tapState = nil
         }
+
+        tapThread?.stop()
+        tapThread = nil
+        tapRunLoop = nil
     }
 
     private func installEventTap(for actions: [HanCaptureShortcutAction]) -> HanCaptureShortcutMethod? {
@@ -485,9 +545,21 @@ final class HanCaptureShortcuts: ObservableObject {
             }
         }
 
+        // 전용 스레드 런루프에 올려 메인 스레드 정체가 시스템 전체 키 입력으로 번지지 않게 한다.
+        // 스레드를 만들지 못하는 비정상 상황에서만 기존처럼 메인 런루프를 쓴다.
+        let thread = CaptureTapRunLoopThread(retaining: state)
+        let loop = thread.start()
         self.tapState = state
         self.runLoopSource = source
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        if let loop {
+            self.tapThread = thread
+            self.tapRunLoop = loop
+            CFRunLoopAddSource(loop, source, .commonModes)
+            CFRunLoopWakeUp(loop)
+        } else {
+            thread.stop()
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        }
         CGEvent.tapEnable(tap: tap, enable: true)
         return method
     }

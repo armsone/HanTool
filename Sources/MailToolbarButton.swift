@@ -139,6 +139,8 @@ final class MailToolbarButton: NSObject, NSWindowDelegate {
 
     private func value(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
         var result: CFTypeRef?
+        // 메일 앱이 응답하지 않아도 0.25초 주기 메인 스레드 폴링이 기본 6초 대기에 묶이지 않게 한다.
+        AXUIElementSetMessagingTimeout(element, 0.08)
         guard AXUIElementCopyAttributeValue(element, attribute as CFString, &result) == .success else { return nil }
         return result
     }

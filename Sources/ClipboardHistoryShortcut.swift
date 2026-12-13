@@ -11,8 +11,8 @@ import Combine
 public final class ClipboardHistoryShortcut: ObservableObject {
     public static let shared = ClipboardHistoryShortcut()
 
-    private let maxTapDuration: TimeInterval = 0.35
-    private let maxTapInterval: TimeInterval = 0.35
+    private var maxTapDuration: TimeInterval { ModifierTapGesture.maxTapDuration }
+    private var maxTapInterval: TimeInterval { ModifierTapGesture.maxTapInterval }
 
     @Published public private(set) var isEnabled: Bool = true
     @Published public private(set) var isAccessibilityTrusted: Bool = false
@@ -26,6 +26,7 @@ public final class ClipboardHistoryShortcut: ObservableObject {
 
     private var phase: Phase = .idle
     private var lastHandledEventTimestamp: TimeInterval = 0
+    private var lastHandledEventSignature: (keyCode: UInt16, flags: UInt) = (0, 0)
 
     private var localMonitor: Any?
     private var globalMonitor: Any?
@@ -42,7 +43,14 @@ public final class ClipboardHistoryShortcut: ObservableObject {
     }
 
     public func checkAccessibility() {
-        isAccessibilityTrusted = AXIsProcessTrusted()
+        let trusted = AXIsProcessTrusted()
+        let becameTrusted = trusted && !isAccessibilityTrusted
+        isAccessibilityTrusted = trusted
+        // 권한을 허용하기 전에 만든 전역 모니터는 허용 뒤에도 이벤트를 받지 못할 수 있으므로 다시 등록한다.
+        if becameTrusted && isStarted {
+            removeMonitors()
+            installMonitors()
+        }
     }
 
     public func start() {
@@ -60,6 +68,13 @@ public final class ClipboardHistoryShortcut: ObservableObject {
                 self?.checkAccessibility()
             }
         }
+
+        installMonitors()
+    }
+
+    private func installMonitors() {
+        // 재등록 시 중복 모니터가 남지 않게 기존 모니터를 먼저 제거한다.
+        removeMonitors()
 
         // 1. flagsChanged (Shift, Command 등 보조키 상태 변화 감시)
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
@@ -97,12 +112,7 @@ public final class ClipboardHistoryShortcut: ObservableObject {
         guard isStarted else { return }
         isStarted = false
 
-        if let m = localMonitor { NSEvent.removeMonitor(m); localMonitor = nil }
-        if let m = globalMonitor { NSEvent.removeMonitor(m); globalMonitor = nil }
-        if let m = localKeyMonitor { NSEvent.removeMonitor(m); localKeyMonitor = nil }
-        if let m = globalKeyMonitor { NSEvent.removeMonitor(m); globalKeyMonitor = nil }
-        if let m = localMouseMonitor { NSEvent.removeMonitor(m); localMouseMonitor = nil }
-        if let m = globalMouseMonitor { NSEvent.removeMonitor(m); globalMouseMonitor = nil }
+        removeMonitors()
 
         if let obs = activationObserver {
             NotificationCenter.default.removeObserver(obs)
@@ -110,6 +120,15 @@ public final class ClipboardHistoryShortcut: ObservableObject {
         }
 
         resetGesture()
+    }
+
+    private func removeMonitors() {
+        if let m = localMonitor { NSEvent.removeMonitor(m); localMonitor = nil }
+        if let m = globalMonitor { NSEvent.removeMonitor(m); globalMonitor = nil }
+        if let m = localKeyMonitor { NSEvent.removeMonitor(m); localKeyMonitor = nil }
+        if let m = globalKeyMonitor { NSEvent.removeMonitor(m); globalKeyMonitor = nil }
+        if let m = localMouseMonitor { NSEvent.removeMonitor(m); localMouseMonitor = nil }
+        if let m = globalMouseMonitor { NSEvent.removeMonitor(m); globalMouseMonitor = nil }
     }
 
     public func resetGesture() {
@@ -122,15 +141,20 @@ public final class ClipboardHistoryShortcut: ObservableObject {
             return
         }
 
+        // 시각만 같은 서로 다른 이벤트를 버리지 않도록 키 코드와 플래그까지 같을 때만 중복으로 본다.
         let timestamp = event.timestamp
-        if timestamp == lastHandledEventTimestamp {
+        let keyCode = event.keyCode
+        let signature = (keyCode: keyCode, flags: event.modifierFlags.rawValue)
+        if timestamp == lastHandledEventTimestamp,
+           signature.keyCode == lastHandledEventSignature.keyCode,
+           signature.flags == lastHandledEventSignature.flags {
             return
         }
         lastHandledEventTimestamp = timestamp
+        lastHandledEventSignature = signature
 
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-
-        let keyCode = event.keyCode
+        // 상태로 유지되는 Caps Lock은 보조키 조합이 아니므로 제외한다.
+        let flags = ModifierTapGesture.effectiveFlags(event.modifierFlags)
 
         // 유효한 Command 물리 키코드:
         // 54: 오른쪽 Command, 55: 왼쪽 Command
