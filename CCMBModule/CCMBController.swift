@@ -1299,6 +1299,7 @@ final class AppDelegate: NSObject, NSMenuDelegate {
     private var nextCodexRefreshAt = Date()
     private var nextClaudeRefreshAt = Date()
     private var nextGeminiRefreshAt = Date()
+    private var didScheduleGeminiStaleRetry = false
     private var nextGrokRefreshAt = Date()
     private var resetVerificationDates: [SmartProvider: Date] = [:]
     private var resetVerificationWorkItems: [SmartProvider: [DispatchWorkItem]] = [:]
@@ -2049,7 +2050,9 @@ final class AppDelegate: NSObject, NSMenuDelegate {
         }
         if refreshCodex { nextCodexRefreshAt = now.addingTimeInterval(refreshInterval) }
         if refreshClaude { nextClaudeRefreshAt = now.addingTimeInterval(claudeRefreshInterval) }
-        if refreshGemini { nextGeminiRefreshAt = now.addingTimeInterval(geminiRefreshInterval) }
+        if refreshGemini {
+            nextGeminiRefreshAt = isNASMode ? nextCodexRefreshAt : now.addingTimeInterval(geminiRefreshInterval)
+        }
         if refreshGrok { nextGrokRefreshAt = now.addingTimeInterval(grokRefreshInterval) }
         updateNextAutoRefreshAt()
         scheduleNextAutoRefresh()
@@ -2069,13 +2072,20 @@ final class AppDelegate: NSObject, NSMenuDelegate {
         setDetailTitle("자동 가져오기 중...", for: updatedItem)
         statusItem.button?.setAccessibilityValue("사용량 업데이트 중")
         updateCountdown()
-        if refreshCodex { refreshCodexUsage() }
-        if refreshClaude { refreshClaudeUsage() }
-        if refreshGemini {
-            refreshGeminiUsage()
-            // Gemini 온라인 자동 수집은 중단한다. CLI 세션/주간만 갱신한다.
+        if isNASMode {
+            if refreshCodex || refreshClaude || refreshGemini {
+                refreshAllFromNAS(force: false, scheduled: true)
+            }
+            if refreshGrok { refreshGrokUsage() }
+        } else {
+            if refreshCodex { refreshCodexUsage() }
+            if refreshClaude { refreshClaudeUsage() }
+            if refreshGemini {
+                refreshGeminiUsage()
+                // Gemini 온라인 자동 수집은 중단한다. CLI 세션/주간만 갱신한다.
+            }
+            if refreshGrok { refreshGrokUsage() }
         }
-        if refreshGrok { refreshGrokUsage() }
     }
 
     /// Background/global quiet refresh of the Gemini web snapshot. Skipped
@@ -2979,7 +2989,7 @@ final class AppDelegate: NSObject, NSMenuDelegate {
     /// 이어도 다른 서비스 값에는 영향이 없다. 연결 실패는 결코 이 Mac 직접
     /// 조회로 자동 전환되지 않으며, 마지막 값/오래됨 표시만 남긴다. NAS 값은
     /// 로컬 기록·공유 파일·iCloud 업로드로 흘러가지 않는다.
-    func refreshAllFromNAS(force: Bool) {
+    func refreshAllFromNAS(force: Bool, scheduled: Bool = false) {
         guard isNASMode else { return }
         guard NASConfig.isValidTarget(CCMBPreferences.shared.serverTarget) else {
             nasState.applyFailure(label: "놀이터 주소 미설정")
@@ -2989,7 +2999,7 @@ final class AppDelegate: NSObject, NSMenuDelegate {
             return
         }
         let requestedGeneration = dataSourceGeneration
-        let minimumInterval: TimeInterval = force ? 0 : Self.nasRefreshInterval
+        let minimumInterval: TimeInterval = (force || scheduled) ? 0 : Self.nasRefreshInterval
         NASFourServiceClient.fetchIfDue(minimumInterval: minimumInterval) { [weak self] outcome in
             guard let self else { return }
             guard self.acceptsResult(from: .nas, generation: requestedGeneration, kind: "nas_snapshot") else { return }
@@ -3002,6 +3012,26 @@ final class AppDelegate: NSObject, NSMenuDelegate {
                 self.diagnosticLog.log("nas_snapshot_applied", [
                     "okServices": .int(snapshot.entries.filter(\.ok).count)
                 ])
+                let staleOrFailedGemini = snapshot.entries.filter {
+                    guard ($0.id == .gemini || $0.id == .gemini2), (!$0.ok || $0.stale) else { return false }
+                    if let code = $0.error?.code, code != "refresh_failed", code != "not_collected" {
+                        return false
+                    }
+                    return true
+                }
+                if staleOrFailedGemini.isEmpty {
+                    self.didScheduleGeminiStaleRetry = false
+                } else if !self.didScheduleGeminiStaleRetry, !self.isStopped, !self.isSleepGateClosed {
+                    let now = Date()
+                    let defaultRetryAt = now.addingTimeInterval(45)
+                    let policyRetryAt = staleOrFailedGemini.compactMap { $0.refreshPolicy?.nextRefreshAt }.max()
+                    let retryAt = max(defaultRetryAt, policyRetryAt ?? defaultRetryAt)
+                    if retryAt < self.nextGeminiRefreshAt {
+                        self.didScheduleGeminiStaleRetry = true
+                        self.nextGeminiRefreshAt = retryAt
+                        self.scheduleNextAutoRefresh()
+                    }
+                }
             case .skippedInFlight, .skippedThrottled:
                 return
             case .failure(let error):
