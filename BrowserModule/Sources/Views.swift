@@ -3,6 +3,44 @@ import HTTThemeCore
 import AppKit
 import Combine
 
+/// 이 뷰가 속한 창의 전체화면 진입/해제를 알려 준다(다른 창의 전체화면은 무시).
+fileprivate struct HTTFullScreenObserver: NSViewRepresentable {
+    var onChange: (Bool) -> Void
+
+    func makeNSView(context: Context) -> ObserverView {
+        let view = ObserverView()
+        view.onChange = onChange
+        return view
+    }
+
+    func updateNSView(_ nsView: ObserverView, context: Context) {
+        nsView.onChange = onChange
+    }
+
+    final class ObserverView: NSView {
+        var onChange: (Bool) -> Void = { _ in }
+        private var tokens: [NSObjectProtocol] = []
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            tokens.forEach { NotificationCenter.default.removeObserver($0) }
+            tokens = []
+            guard let window else { return }
+            let center = NotificationCenter.default
+            tokens.append(center.addObserver(forName: NSWindow.willEnterFullScreenNotification, object: window, queue: .main) { [weak self] _ in
+                self?.onChange(true)
+            })
+            tokens.append(center.addObserver(forName: NSWindow.didExitFullScreenNotification, object: window, queue: .main) { [weak self] _ in
+                self?.onChange(false)
+            })
+            let isFull = window.styleMask.contains(.fullScreen)
+            DispatchQueue.main.async { [weak self] in self?.onChange(isFull) }
+        }
+
+        deinit { tokens.forEach { NotificationCenter.default.removeObserver($0) } }
+    }
+}
+
 fileprivate struct SidebarDividerStyleInstaller: NSViewRepresentable {
     var onDoubleClick: () -> Void = {}
     var preferredWidth: CGFloat?
@@ -230,9 +268,23 @@ public struct MainView: View {
     @AppStorage("hantool.sidebar.preferredExpandedWidth") private var preferredSidebarWidth: Double = 0
     @State private var dragStartWidth: CGFloat?
     @State private var dragWidth: CGFloat?
-    private var isPreviewing: Bool { !isSidebarExpanded && (isSidebarHovered || dragStartWidth != nil) }
+    // 전체화면: 왼쪽 메뉴를 완전히 숨기고(여백 없음) 왼쪽 끝 hover 때만 펼친다. 일반창 상태(isSidebarExpanded)는 건드리지 않는다.
+    @State private var isWindowFullScreen: Bool = false
+    @State private var fullScreenHideWork: DispatchWorkItem?
+    private var isPreviewing: Bool { (!isSidebarExpanded || isWindowFullScreen) && (isSidebarHovered || dragStartWidth != nil) }
+    private func setFullScreenHover(_ hovering: Bool) {
+        fullScreenHideWork?.cancel()
+        fullScreenHideWork = nil
+        if hovering {
+            isSidebarHovered = true
+        } else {
+            let work = DispatchWorkItem { isSidebarHovered = false }
+            fullScreenHideWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+        }
+    }
     private var displaySidebarWidth: CGFloat {
-        if isSidebarExpanded { return expandedSidebarWidth }
+        if isSidebarExpanded && !isWindowFullScreen { return expandedSidebarWidth }
         return dragWidth ?? (preferredSidebarWidth > 0 ? min(260, max(200, preferredSidebarWidth)) : expandedSidebarWidth)
     }
     private var columnVisibility: NavigationSplitViewVisibility {
@@ -286,7 +338,9 @@ public struct MainView: View {
         #if HTT_HOST
         ZStack(alignment: .topLeading) {
             HSplitView {
-                if isSidebarExpanded {
+                if isWindowFullScreen {
+                    EmptyView()
+                } else if isSidebarExpanded {
                     Color.clear
                         .frame(minWidth: 200, idealWidth: 220, maxWidth: 260, maxHeight: .infinity)
                         .background(
@@ -334,7 +388,9 @@ public struct MainView: View {
             }, isCompact: !isSidebarExpanded && !isPreviewing, isHoverPreviewing: isPreviewing, contentWidth: displaySidebarWidth, onToggleSidebar: {
                 columnVisibility = (columnVisibility == .detailOnly) ? .all : .detailOnly
             })
-            .frame(width: (isSidebarExpanded || isPreviewing) ? displaySidebarWidth : (collapsedRailWidth > 0 ? collapsedRailWidth : 60), alignment: .leading)
+            .frame(width: isWindowFullScreen
+                   ? (isPreviewing ? displaySidebarWidth : 0)
+                   : ((isSidebarExpanded || isPreviewing) ? displaySidebarWidth : (collapsedRailWidth > 0 ? collapsedRailWidth : 60)), alignment: .leading)
             .frame(maxHeight: .infinity, alignment: .topLeading)
             .clipped()
             .overlay(alignment: .trailing) {
@@ -361,15 +417,35 @@ public struct MainView: View {
             .shadow(color: isPreviewing ? Color.black.opacity(0.18) : Color.clear, radius: 8, x: 3, y: 0)
             .contentShape(Rectangle())
             .onHover { hovering in
-                if !isSidebarExpanded {
+                if isWindowFullScreen {
+                    setFullScreenHover(hovering)
+                } else if !isSidebarExpanded {
                     isSidebarHovered = hovering
                 }
             }
             .zIndex(100)
+
+            if isWindowFullScreen && !isPreviewing {
+                Color.clear
+                    .frame(width: 6)
+                    .frame(maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .onHover { if $0 { setFullScreenHover(true) } }
+                    .zIndex(101)
+                    .accessibilityHidden(true)
+            }
         }
         .onDisappear {
             isSidebarHovered = false
+            fullScreenHideWork?.cancel()
         }
+        .background(HTTFullScreenObserver { isFull in
+            guard isFull != isWindowFullScreen else { return }
+            fullScreenHideWork?.cancel()
+            isSidebarHovered = false
+            isWindowFullScreen = isFull
+            if isFull { sidebarEdgeX = 0 }
+        }.frame(width: 0, height: 0).allowsHitTesting(false).accessibilityHidden(true))
         .frame(minWidth: 860, idealWidth: 1120, maxWidth: .infinity,
                minHeight: 560, idealHeight: 760, maxHeight: .infinity)
         .background(

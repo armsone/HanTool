@@ -23,16 +23,27 @@ struct SyncedAppAlias: Codable, Equatable {
     var displayName: String
 }
 
+/// 다른 Mac 으로 보내는 폴더 바로가기. 홈 안은 홈 기준 상대경로, 홈 밖(/Volumes 등)은 안전 검증한 절대경로. 경로 문자열만 보낸다.
+struct SyncedFolderShortcut: Codable, Equatable {
+    var id: String
+    var alias: String
+    var aliases: [String]
+    /// 홈 기준 상대경로(홈 자체는 빈 문자열) 또는 "/" 로 시작하는 홈 밖 절대경로.
+    var path: String
+}
+
 /// 항목 하나의 내용. 종류마다 정해진 필드만 채운다(`SiteCustomizationSync.key(for:)` 가 모양을 확인한다).
 /// - 사이트 규칙: `host` + `entry`
 /// - 페이지 규칙: `page`(페이지 주소 SHA-256) + `selector` (+ 확인된 `host`)
 /// - 앱 별명: `app`
+/// - 폴더 바로가기: `folder`
 struct SiteCustomizationPayload: Codable, Equatable {
     var host: String? = nil
     var entry: AdHideSiteEntry? = nil
     var page: String? = nil
     var selector: String? = nil
     var app: SyncedAppAlias? = nil
+    var folder: SyncedFolderShortcut? = nil
 }
 
 /// 공유 파일 안의 기록 하나. `payload == nil` 은 삭제(묘비).
@@ -132,9 +143,10 @@ final class SiteCustomizationSync: ObservableObject {
 
     /// 동작 안내 설명.
     static let optInDescription = """
-    광고 가림 규칙(페이지별·사이트별)과 주소창 앱 별명을 하나 계정에 로그인된 동안 자동으로 맞춥니다.
-    페이지는 주소 원문 대신 해시로, 사이트는 호스트 이름만 저장합니다. 앱 경로와 입력 단계는 보내지 않으며, \
-    다른 Mac 에서 온 앱 별명은 이 Mac 에서 앱을 직접 골라 추가하기 전까지 실행되지 않습니다.
+    광고 가림 규칙(페이지별·사이트별), 주소창 앱 별명, 폴더 바로가기를 하나 계정에 로그인된 동안 자동으로 맞춥니다.
+    페이지는 주소 원문 대신 해시로, 사이트는 호스트 이름만 저장합니다. 폴더는 홈 폴더 기준 상대경로만 보내고 \
+    앱 경로와 입력 단계는 보내지 않습니다. 다른 Mac 에서 온 앱 별명은 이 Mac 에 같은 앱이 설치돼 있으면 자동으로 추가되며(앱을 실행하지는 않습니다), \
+    설치돼 있지 않으면 앱을 설치하거나 직접 골라 추가할 때까지 기다립니다.
     처음 맞출 때는 이 Mac 의 지금 규칙을 합치기만 하고 아무것도 지우지 않으며, 이후 추가·수정·삭제가 항목별로 맞춰집니다.
     """
 
@@ -537,6 +549,12 @@ final class SiteCustomizationSync: ObservableObject {
                         }
                         continue
                     }
+                    // 예전에 제안으로만 남아 있던 앱 별명(이 Mac 에 없고 닫지도 않음)은 자동으로 추가한다.
+                    if l == nil, b.local == nil, r.record.payload?.app != nil, !local.frozen.contains(key),
+                       (account.dismissed[key] ?? Int64.min) < r.record.clock {
+                        applies.append((key: key, record: r.record))
+                        continue
+                    }
                     let localChanged = l?.digest != b.local
                     let remoteChanged = r.record.clock != b.clock || remoteDigest != b.digest
                     if !localChanged && !remoteChanged { continue }
@@ -771,8 +789,18 @@ final class SiteCustomizationSync: ObservableObject {
                 let shortcut = store.appShortcuts.first { $0.id == localID }
                 if let app = record.payload?.app {
                     guard let shortcut else {
-                        // 이 Mac 에 없는 앱 별명은 제안으로만 남긴다(등록·실행하지 않음).
-                        applied.insert(key)
+                        // 이 Mac 에 없는 앱 별명: 같은 앱이 설치돼 있으면 자동으로 추가한다(실행하지 않음, 입력 단계 없음).
+                        if let appURL = Self.installedAppURL(for: app),
+                           store.addAppShortcut(alias: app.alias, appURL: appURL) == nil,
+                           let created = store.appShortcuts.first(where: {
+                               AddressText.fold($0.alias) == AddressText.fold(app.alias)
+                           }) {
+                            links[atomID] = created.id
+                            applied.insert(key)
+                        } else {
+                            // 앱이 없거나 별명이 겹치면 이번에는 적용하지 않고 다음에 다시 시도한다(제안은 그대로 남는다).
+                            deferred += 1
+                        }
                         continue
                     }
                     // 이름만 바꾼다. 앱 경로·입력 단계는 이 Mac 의 것을 그대로 둔다.
@@ -785,6 +813,61 @@ final class SiteCustomizationSync: ObservableObject {
                     }
                 } else if let shortcut {
                     if store.deleteAppShortcut(id: shortcut.id) == nil {
+                        links[atomID] = nil
+                        applied.insert(key)
+                    } else {
+                        deferred += 1
+                    }
+                } else {
+                    links[atomID] = nil
+                    applied.insert(key)
+                }
+            } else if let atomID = Self.parseFolderKey(key) {
+                let localID = links[atomID] ?? atomID
+                let existing = store.folderShortcuts.first { $0.id == localID }
+                if let folder = record.payload?.folder {
+                    let target = Self.resolveFolderPath(folder.path)
+                    let targetIsDirectory = target != nil
+                    if let existing {
+                        // 별명과 경로를 맞춘다. 폴더가 지금 없어도(미연결 NAS) 바로가기는 유지하고 연결 후 열린다.
+                        let sameNames = existing.alias == folder.alias && existing.aliases == folder.aliases
+                        let currentURL = URL(fileURLWithPath: existing.folderPath)
+                        let nextURL = (targetIsDirectory ? target : nil) ?? currentURL
+                        let samePath = currentURL.standardizedFileURL.path == nextURL.standardizedFileURL.path
+                        if (sameNames && samePath)
+                            || store.updateFolderShortcut(id: existing.id, alias: folder.alias,
+                                                          aliasesText: folder.aliases.joined(separator: ","),
+                                                          folderURL: nextURL, allowMissing: true) == nil {
+                            applied.insert(key)
+                        } else {
+                            deferred += 1
+                        }
+                    } else if let target, targetIsDirectory {
+                        let targetPath = target.standardizedFileURL.path
+                        let linked = Set(links.values)
+                        if let sameFolder = store.folderShortcuts.first(where: {
+                            !linked.contains($0.id) && URL(fileURLWithPath: $0.folderPath).standardizedFileURL.path == targetPath
+                        }) {
+                            // 같은 폴더를 이미 따로 등록했으면 새로 만들지 않고 연결만 한다(별명은 이 Mac 것을 유지).
+                            links[atomID] = sameFolder.id
+                            applied.insert(key)
+                        } else if store.addFolderShortcut(alias: folder.alias, aliasesText: folder.aliases.joined(separator: ","),
+                                                          folderURL: target, allowMissing: true) == nil,
+                                  let created = store.folderShortcuts.first(where: {
+                                      URL(fileURLWithPath: $0.folderPath).standardizedFileURL.path == targetPath
+                                          && AddressText.fold($0.alias) == AddressText.fold(folder.alias)
+                                  }) {
+                            links[atomID] = created.id
+                            applied.insert(key)
+                        } else {
+                            deferred += 1
+                        }
+                    } else {
+                        // 이 Mac 에 없는 폴더는 만들지 않고 다음에 다시 확인한다.
+                        deferred += 1
+                    }
+                } else if let existing {
+                    if store.deleteFolderShortcut(id: existing.id) == nil {
                         links[atomID] = nil
                         applied.insert(key)
                     } else {
@@ -856,6 +939,89 @@ final class SiteCustomizationSync: ObservableObject {
         if saveState(next) { appOffers.removeAll { $0.id == offerID } }
     }
 
+    /// 제안된 앱이 이 Mac 에 설치돼 있으면 그 위치를 돌려준다(열지 않는다). 번들 ID 가 있으면 같은 앱이어야 한다.
+    static func installedAppURL(for app: SyncedAppAlias) -> URL? {
+        func matches(_ url: URL) -> Bool {
+            var isDir: ObjCBool = false
+            guard url.pathExtension.lowercased() == "app",
+                  FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue,
+                  let bundle = Bundle(url: url) else { return false }
+            return app.bundleIdentifier.isEmpty || bundle.bundleIdentifier == app.bundleIdentifier
+        }
+        if !app.bundleIdentifier.isEmpty,
+           let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: app.bundleIdentifier), matches(url) {
+            return url
+        }
+        let name = app.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, !name.contains("/") else { return nil }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let roots = [URL(fileURLWithPath: "/Applications"), URL(fileURLWithPath: "/System/Applications"),
+                     URL(fileURLWithPath: "/Applications/Utilities"), home.appendingPathComponent("Applications")]
+        for root in roots {
+            let candidate = root.appendingPathComponent(name + ".app")
+            if matches(candidate) { return candidate }
+        }
+        return nil
+    }
+
+    /// 홈 기준 상대경로를 이 Mac 의 절대경로로 푼다. 홈 밖으로 나가는 경로는 거부한다.
+    static func resolveHomeRelative(_ relative: String) -> URL? {
+        guard isValidRelativePath(relative) else { return nil }
+        let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL
+        let url = relative.isEmpty ? home : home.appendingPathComponent(relative).standardizedFileURL
+        guard url.path == home.path || url.path.hasPrefix(home.path + "/") else { return nil }
+        return url
+    }
+
+    /// 이 Mac 의 절대경로를 홈 기준 상대경로로 바꾼다. 홈 밖이면 nil.
+    static func homeRelativePath(_ absolute: String) -> String? {
+        let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
+        let path = URL(fileURLWithPath: absolute).standardizedFileURL.path
+        if path == home { return "" }
+        guard path.hasPrefix(home + "/") else { return nil }
+        let relative = String(path.dropFirst(home.count + 1))
+        return isValidRelativePath(relative) ? relative : nil
+    }
+
+    static func isValidRelativePath(_ value: String) -> Bool {
+        guard value.utf8.count <= 1024, !value.hasPrefix("/"), !value.hasPrefix("~"),
+              value.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else { return false }
+        if value.isEmpty { return true }
+        return !value.split(separator: "/", omittingEmptySubsequences: false)
+            .contains { $0.isEmpty || $0 == "." || $0 == ".." }
+    }
+
+    /// 동기화 경로를 이 Mac 의 절대경로로 푼다. "/" 로 시작하면 홈 밖 절대경로(/Volumes 등), 아니면 홈 기준 상대경로.
+    /// 폴더가 지금 없어도(미연결 NAS 등) 풀어 준다. 형식이 안전하지 않으면 nil.
+    static func resolveFolderPath(_ path: String) -> URL? {
+        if path.hasPrefix("/") {
+            guard isValidAbsolutePath(path) else { return nil }
+            return URL(fileURLWithPath: path).standardizedFileURL
+        }
+        return resolveHomeRelative(path)
+    }
+
+    /// 이 Mac 의 절대경로를 동기화 경로로 바꾼다. 홈 안이면 상대경로, 홈 밖이면 안전한 절대경로. 안전하지 않으면 nil.
+    static func syncFolderPath(_ absolute: String) -> String? {
+        if let relative = homeRelativePath(absolute) { return relative }
+        guard absolute.hasPrefix("/") else { return nil }
+        let path = URL(fileURLWithPath: absolute).standardizedFileURL.path
+        return isValidAbsolutePath(path) ? path : nil
+    }
+
+    /// 파일 내용·권한 없이 경로 문자열만 검증한다. 루트("/"), ".", "..", 빈 구성요소, 제어문자는 거부한다.
+    static func isValidAbsolutePath(_ value: String) -> Bool {
+        guard value.hasPrefix("/"), value.count > 1, value.utf8.count <= 1024,
+              value.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else { return false }
+        return !value.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
+            .contains { $0.isEmpty || $0 == "." || $0 == ".." }
+    }
+
+    private static func isDirectory(_ url: URL) -> Bool {
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
+    }
+
     /// 확인용으로만 이 Mac 에서 같은 번들 ID 의 앱 위치를 찾는다(열지 않는다). 사용자가 직접 확인·선택해야 한다.
     static func suggestedAppURL(for offer: SiteCustomizationAppOffer) -> URL? {
         guard !offer.bundleIdentifier.isEmpty else { return nil }
@@ -915,6 +1081,23 @@ final class SiteCustomizationSync: ObservableObject {
             }
             out.atoms[key] = LocalAtom(payload: payload, digest: Self.digest(payload), editedAt: nil)
         }
+        for folder in preferences.addressSearch.folderShortcuts {
+            let atomID = atomForLocal[folder.id] ?? folder.id
+            guard Self.isValidToken(atomID) else { continue }
+            let key = "f|\(atomID)"
+            // 안전하지 않은 경로나 규칙에 맞지 않는 별명은 보내지도 바꾸지도 않는다(홈 밖 절대경로는 허용).
+            guard let relative = Self.syncFolderPath(folder.folderPath) else {
+                out.frozen.insert(key)
+                continue
+            }
+            let payload = SiteCustomizationPayload(folder: SyncedFolderShortcut(id: atomID, alias: folder.alias,
+                                                                                aliases: folder.aliases, path: relative))
+            guard Self.isValid(payload, key: key) else {
+                out.frozen.insert(key)
+                continue
+            }
+            out.atoms[key] = LocalAtom(payload: payload, digest: Self.digest(payload), editedAt: nil)
+        }
         return out
     }
 
@@ -958,14 +1141,19 @@ final class SiteCustomizationSync: ObservableObject {
     }
 
     static func key(for payload: SiteCustomizationPayload) -> String? {
+        if let folder = payload.folder, payload.host == nil, payload.entry == nil, payload.page == nil,
+           payload.selector == nil, payload.app == nil {
+            return "f|\(folder.id)"
+        }
         if let entry = payload.entry, let host = payload.host,
-           payload.page == nil, payload.selector == nil, payload.app == nil {
+           payload.page == nil, payload.selector == nil, payload.app == nil, payload.folder == nil {
             return "s|\(host)|\(shortHash(entry.selector))"
         }
-        if let page = payload.page, let selector = payload.selector, payload.entry == nil, payload.app == nil {
+        if let page = payload.page, let selector = payload.selector, payload.entry == nil, payload.app == nil, payload.folder == nil {
             return "p|\(page)|\(shortHash(selector))"
         }
-        if let app = payload.app, payload.host == nil, payload.entry == nil, payload.page == nil, payload.selector == nil {
+        if let app = payload.app, payload.host == nil, payload.entry == nil, payload.page == nil, payload.selector == nil,
+           payload.folder == nil {
             return "a|\(app.id)"
         }
         return nil
@@ -974,6 +1162,7 @@ final class SiteCustomizationSync: ObservableObject {
     static func isValid(_ payload: SiteCustomizationPayload, key: String) -> Bool {
         guard Self.key(for: payload) == key else { return false }
         if let app = payload.app { return isValidApp(app) }
+        if let folder = payload.folder { return isValidFolder(folder) }
         if let entry = payload.entry, let host = payload.host {
             return BrowserPreferences.isValidAdHideHost(host) && BrowserPreferences.isValidAdHideSiteEntry(entry)
         }
@@ -990,6 +1179,16 @@ final class SiteCustomizationSync: ObservableObject {
             && AddressSearchStore.aliasProblem(app.alias) == nil
             && isValidBundleIdentifier(app.bundleIdentifier)
             && app.displayName == sanitizedDisplayName(app.displayName)
+    }
+
+    static func isValidFolder(_ folder: SyncedFolderShortcut) -> Bool {
+        guard isValidToken(folder.id), isValidRelativePath(folder.path) || isValidAbsolutePath(folder.path),
+              folder.alias == folder.alias.trimmingCharacters(in: .whitespacesAndNewlines),
+              AddressSearchStore.aliasProblem(folder.alias) == nil,
+              folder.aliases.count <= AddressSearchStore.maxAliasesPerService else { return false }
+        return folder.aliases.allSatisfy {
+            $0 == $0.trimmingCharacters(in: .whitespacesAndNewlines) && AddressSearchStore.aliasProblem($0) == nil
+        }
     }
 
     static func isValidBundleIdentifier(_ value: String) -> Bool {
@@ -1031,6 +1230,12 @@ final class SiteCustomizationSync: ObservableObject {
         return String(parts[1])
     }
 
+    static func parseFolderKey(_ key: String) -> String? {
+        let parts = key.split(separator: "|", omittingEmptySubsequences: false)
+        guard parts.count == 2, parts[0] == "f", isValidToken(String(parts[1])) else { return nil }
+        return String(parts[1])
+    }
+
     /// 공유 기록 하나를 검사한다. 맞지 않으면 무시만 한다(지우거나 덮어쓰지 않는다).
     static func validatedRecord(_ record: SiteCustomizationRecord) -> SiteCustomizationRecord? {
         guard record.v == 1, record.clock > 0, record.clock < maxClock, isValidToken(record.device),
@@ -1040,6 +1245,7 @@ final class SiteCustomizationSync: ObservableObject {
             return record
         }
         let shaped = parseSiteKey(record.key) != nil || parsePageKey(record.key) != nil || parseAppKey(record.key) != nil
+            || parseFolderKey(record.key) != nil
         return shaped ? record : nil
     }
 

@@ -702,21 +702,21 @@ final class AddressSearchStore: ObservableObject {
         return .success((trimmedAlias, aliases))
     }
 
-    func addFolderShortcut(alias: String, aliasesText: String = "", folderURL: URL) -> String? {
+    func addFolderShortcut(alias: String, aliasesText: String = "", folderURL: URL, allowMissing: Bool = false) -> String? {
         let parsed: (alias: String, aliases: [String])
         switch validateFolderAliases(alias: alias, aliasesText: aliasesText, excludingID: nil) {
         case .failure(let e): return e.message
         case .success(let value): parsed = value
         }
         var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: folderURL.path, isDirectory: &isDir), isDir.boolValue else {
+        guard allowMissing || (FileManager.default.fileExists(atPath: folderURL.path, isDirectory: &isDir) && isDir.boolValue) else {
             return "유효한 폴더가 아닙니다."
         }
         let shortcut = FolderShortcut(alias: parsed.alias, aliases: parsed.aliases, folderPath: folderURL.path)
         return commit(services: services, folderShortcuts: folderShortcuts + [shortcut])
     }
 
-    func updateFolderShortcut(id: String, alias: String, aliasesText: String = "", folderURL: URL) -> String? {
+    func updateFolderShortcut(id: String, alias: String, aliasesText: String = "", folderURL: URL, allowMissing: Bool = false) -> String? {
         guard let index = folderShortcuts.firstIndex(where: { $0.id == id }) else {
             return "폴더 바로가기를 찾을 수 없습니다."
         }
@@ -726,7 +726,7 @@ final class AddressSearchStore: ObservableObject {
         case .success(let value): parsed = value
         }
         var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: folderURL.path, isDirectory: &isDir), isDir.boolValue else {
+        guard allowMissing || (FileManager.default.fileExists(atPath: folderURL.path, isDirectory: &isDir) && isDir.boolValue) else {
             return "유효한 폴더가 아닙니다."
         }
         var next = folderShortcuts

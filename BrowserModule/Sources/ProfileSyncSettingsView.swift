@@ -258,7 +258,7 @@ private struct SiteCustomizationSyncSection: View {
                 }
             }
 
-            Text("맞추는 것: 광고 가림 편집기로 만든 페이지별·사이트별 규칙, 주소창 앱 별명(별명·앱 이름·번들 ID). 페이지 주소 원문, 앱 경로, 입력 단계가 있는 앱 단축은 보내지 않습니다.")
+            Text("맞추는 것: 광고 가림 편집기로 만든 페이지별·사이트별 규칙, 주소창 앱 별명(별명·앱 이름·번들 ID, 같은 앱이 설치된 Mac 에는 자동 추가), 폴더 바로가기(홈 폴더 기준 경로). 페이지 주소 원문, 앱 경로, 입력 단계가 있는 앱 단축은 보내지 않습니다.")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
