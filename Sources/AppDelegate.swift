@@ -172,7 +172,7 @@ private struct MenuBarNetworkRateView: View {
 
             Text(rate.unit)
                 .font(.system(size: 7.5, weight: .regular, design: .monospaced))
-                .foregroundColor(.secondary)
+                .foregroundColor(rate.unit == "MB/s" ? Color.white : .secondary)
                 .lineLimit(1)
                 .frame(width: 20, alignment: .leading)
         }

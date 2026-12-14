@@ -219,7 +219,7 @@ public struct NetworkRateIndicator: View {
 
             Text(rate.unit)
                 .font(.system(size: 9, weight: .medium, design: .monospaced))
-                .foregroundColor(palette.text2Color)
+                .foregroundColor(rate.unit == "MB/s" ? Color.white : palette.text2Color)
                 .lineLimit(1)
                 .frame(width: 23, alignment: .leading)
         }
