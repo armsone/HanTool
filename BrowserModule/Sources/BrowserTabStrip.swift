@@ -199,8 +199,27 @@ private struct BrowserTabItem: View {
         let audioState = audioController.audioState(for: tab.webView)
 
         Button {
-            // 라운지가 떠 있으면 선택된 탭을 눌러도 그 페이지로 돌아간다(selectTab 이 라운지만 걷는다).
-            if !isSelected || appModel.isTabOverviewPresented || appModel.isLoungePresented {
+            #if HTT_HOST
+            let isInHostedTool = HTDHostExport.shared.hostedToolID != nil
+            #else
+            let isInHostedTool = false
+            #endif
+            let isOutsideBrowser = UnifiedNavigationModel.shared.destination != .browser || isInHostedTool
+            if isOutsideBrowser {
+                // navigateTo(.browser)가 clearTool을 정확히 한 번 호출한다.
+                UnifiedNavigationModel.shared.navigateTo(
+                    destination: .browser,
+                    appModel: appModel,
+                    selectTool: { _ in },
+                    clearTool: {
+                        #if HTT_HOST
+                        HTDHostExport.shared.clearHostedTool()
+                        #endif
+                    }
+                )
+            }
+            // 다른 메뉴·라운지·탭 전체보기에서 눌렀거나 비선택 탭이면 해당 웹 페이지로 전환한다.
+            if isOutsideBrowser || !isSelected || appModel.isTabOverviewPresented || appModel.isLoungePresented {
                 appModel.selectTab(tab.tabID)
             }
         } label: {

@@ -16,6 +16,7 @@ public enum AISettingsScope: Hashable, Sendable {
 
 struct AISettingsView: View {
     var scope: AISettingsScope = .browser
+    var isEmbedded: Bool = false
 
     @State private var accounts = AIBIAccounts.shared
     @State private var webConsents = WebTranslatorConsentStore.shared
@@ -37,18 +38,24 @@ struct AISettingsView: View {
     @ObservedObject private var doubleTapShortcut = BrowserDoubleTapShortcut.shared
 
     var body: some View {
-        Form {
-            switch scope {
-            case .browser:
-                browserSections
-            case .translation:
-                translationSections
-            case .macManagement:
-                macManagementSections
+        Group {
+            if scope == .browser && isEmbedded {
+                embeddedBrowserBody
+            } else {
+                Form {
+                    switch scope {
+                    case .browser:
+                        browserSections
+                    case .translation:
+                        translationSections
+                    case .macManagement:
+                        macManagementSections
+                    }
+                }
+                .formStyle(.grouped)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .formStyle(.grouped)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .aibiHiddenSurface()
         .confirmationDialog("외부 AI·웹 번역 로그인을 모두 지울까요?", isPresented: $confirmClear) {
             Button("모두 지우기", role: .destructive) {
@@ -93,6 +100,44 @@ struct AISettingsView: View {
     }
 
     // MARK: - .browser Sections
+
+    private var embeddedBrowserBody: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            GroupBox("네트워크 속도") {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("네트워크 속도 표시 위치")
+                        Spacer()
+                        Picker("", selection: $networkRateDisplay.location) {
+                            Text("한툴 상단").tag(NetworkRateDisplayLocation.appTop)
+                            Text("macOS 메뉴 막대").tag(NetworkRateDisplayLocation.menuBar)
+                        }
+                        .pickerStyle(.menu)
+                        .frame(width: 170)
+                    }
+                    Text("실시간 네트워크 속도를 한툴 상단 또는 macOS 메뉴 막대에 표시합니다.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(8)
+            }
+
+            GroupBox("한브라·비서 호출 단축키") {
+                VStack(alignment: .leading, spacing: 8) {
+                    DoubleTapShortcutRows()
+                    Text("기존 단축키(⇧⌃⌥⌘B)는 그대로 쓸 수 있습니다. 한브라와 비서에 각각 Shift 두 번 또는 Command 두 번을 정해 두면, 키를 두 번 누를 때마다 바로 열립니다. 둘 다 같은 키로 정하면 누를 때마다 한브라 주소창과 비서 패널이 번갈아 열리고, 비서 키를 한 번 더 누르면 열린 비서 패널이 닫힙니다.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(8)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
 
     @ViewBuilder
     private var browserSections: some View {

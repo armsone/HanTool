@@ -2026,6 +2026,7 @@ struct AddressSearchSettingsView: View {
                     example("카카오톡", "등록된 카카오톡 앱 바로 실행")
                     example("그 밖의 검색어", "추천 검색 목록에서 고르기")
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(8)
             }
 
@@ -2047,10 +2048,11 @@ struct AddressSearchSettingsView: View {
                         .buttonStyle(.bordered)
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(8)
             }
         }
-        .frame(maxWidth: Self.contentMaxWidth, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .sheet(item: $editing) { target in
             AddressServiceEditorSheet(store: store, serviceID: target.serviceID) { editing = nil }
                 .byungkiThemed(palette)

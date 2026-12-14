@@ -298,6 +298,7 @@ enum UsageBrandColors {
     static let geminiMainAccount = geminiGradient[0]
     static let geminiSecondAccount = geminiGradient[1]
     static let geminiThirdAccount = geminiGradient[2]
+    static let exaone = NSColor(ccmbHex: 0x8B5CF6)
 }
 
 private extension NSColor {

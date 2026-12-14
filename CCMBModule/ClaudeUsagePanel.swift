@@ -2104,6 +2104,7 @@ final class SplitUsagePanelView: NSView {
     private let codexColumnView = UsageColumnView()
     private let claudeColumnView = UsageColumnView()
     private let geminiColumnView = UsageColumnView()
+    private let exaoneCardView = CompactExaoneCardView()
 
     override var isFlipped: Bool { true }
 
@@ -2117,6 +2118,7 @@ final class SplitUsagePanelView: NSView {
         addSubview(codexColumnView)
         addSubview(claudeColumnView)
         addSubview(geminiColumnView)
+        addSubview(exaoneCardView)
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
     }
@@ -2133,7 +2135,7 @@ final class SplitUsagePanelView: NSView {
         }
     }
 
-    func apply(_ model: UsagePanelModel) {
+    func apply(_ model: UsagePanelModel, exaone: EXAONEQuotaSnapshot? = nil) {
         let theme = UsagePanelThemeStore.current
         appliedTheme = theme
         let columnViews = [codexColumnView, claudeColumnView, geminiColumnView]
@@ -2164,6 +2166,10 @@ final class SplitUsagePanelView: NSView {
             columnView.frame = NSRect(x: card.minX + cardInset, y: card.minY + cardInset - 1, width: columnWidth, height: contentHeight)
             y = card.maxY + cardGap
         }
+        exaoneCardView.apply(snapshot: exaone)
+        let exaoneHeight: CGFloat = exaoneCardView.hasNotice ? 164 : 148
+        exaoneCardView.frame = NSRect(x: UsagePanelLayout.sidePadding, y: y, width: cardWidth, height: exaoneHeight)
+        y += exaoneHeight + cardGap
         needsDisplay = true
 
         var newFrame = frame
@@ -2174,8 +2180,9 @@ final class SplitUsagePanelView: NSView {
         let codexSummary = model.codex.quota?.accessibilityValue ?? model.codex.title
         let claudeSummary = model.claude.quota?.accessibilityValue ?? model.claude.title
         let geminiSummary = model.gemini.quota?.accessibilityValue ?? model.gemini.title
-        setAccessibilityLabel("Codex, Claude 및 Gemini 사용량 패널")
-        setAccessibilityValue("\(codexSummary), \(claudeSummary), \(geminiSummary)")
+        let exaoneSummary = exaoneCardView.accessibilityLabel() ?? "EXAONE"
+        setAccessibilityLabel("Codex, Claude, Gemini 및 EXAONE 사용량 패널")
+        setAccessibilityValue("\(codexSummary), \(claudeSummary), \(geminiSummary), \(exaoneSummary)")
     }
 }
 
@@ -4395,6 +4402,9 @@ enum ClaudeOAuthUsageClient {
 @MainActor
 final class InlineUsagePanelState: ObservableObject {
     @Published var model: UsagePanelModel?
+    @Published var isNASMode: Bool = false
+    @Published var exaone: EXAONEQuotaSnapshot?
+    @Published var exaoneSamples: [UsageConsumptionSample] = []
 }
 
 public struct HTTCCMBInlineDashboard: View {
@@ -4413,32 +4423,46 @@ public struct HTTCCMBInlineDashboard: View {
     }
 }
 
+private enum InlineDashboardCard {
+    case service(UsagePanelColumn)
+    case exaone(EXAONEQuotaSnapshot?, samples: [UsageConsumptionSample])
+}
+
 struct InlineUsagePanelView: View {
     @ObservedObject var state: InlineUsagePanelState
     let availableWidth: CGFloat
 
-    private var columnCount: Int {
-        if availableWidth >= 1300 { return 3 }
-        if availableWidth >= 980 { return 2 }
-        return 1
+    private func columnCount(for itemCount: Int) -> Int {
+        let maxColumns: Int
+        if availableWidth >= 1500 {
+            maxColumns = 4
+        } else if availableWidth >= 1300 {
+            maxColumns = 3
+        } else if availableWidth >= 980 {
+            maxColumns = 2
+        } else {
+            maxColumns = 1
+        }
+        return min(maxColumns, max(1, itemCount))
     }
 
     var body: some View {
         let gap: CGFloat = 12
-        let cardWidth = max(240, (availableWidth - gap * CGFloat(max(0, columnCount - 1))) / CGFloat(columnCount))
         Group {
             if let model = state.model {
-                let columns = visibleColumns(from: model)
-                let rows = chunked(columns, size: columnCount)
+                let cards = cardItems(from: model)
+                let columns = columnCount(for: cards.count)
+                let cardWidth = max(240, (availableWidth - gap * CGFloat(max(0, columns - 1))) / CGFloat(columns))
+                let rows = chunked(cards, size: columns)
                 VStack(alignment: .leading, spacing: gap) {
-                    ForEach(Array(rows.enumerated()), id: \.offset) { _, rowColumns in
+                    ForEach(Array(rows.enumerated()), id: \.offset) { _, rowCards in
                         HStack(alignment: .top, spacing: gap) {
-                            ForEach(Array(rowColumns.enumerated()), id: \.offset) { _, column in
-                                InlineServiceCard(column: column)
+                            ForEach(Array(rowCards.enumerated()), id: \.offset) { _, card in
+                                cardView(card)
                                     .frame(width: cardWidth, alignment: .topLeading)
                             }
-                            if rowColumns.count < columnCount {
-                                ForEach(0..<(columnCount - rowColumns.count), id: \.self) { _ in
+                            if rowCards.count < columns {
+                                ForEach(0..<(columns - rowCards.count), id: \.self) { _ in
                                     Spacer(minLength: 0)
                                         .frame(width: cardWidth)
                                 }
@@ -4463,8 +4487,23 @@ struct InlineUsagePanelView: View {
         }
     }
 
-    private func visibleColumns(from model: UsagePanelModel) -> [UsagePanelColumn] {
-        [model.codex, model.claude, model.gemini]
+    private func cardItems(from model: UsagePanelModel) -> [InlineDashboardCard] {
+        [
+            .service(model.codex),
+            .service(model.claude),
+            .service(model.gemini),
+            .exaone(state.exaone, samples: state.exaoneSamples)
+        ]
+    }
+
+    @ViewBuilder
+    private func cardView(_ card: InlineDashboardCard) -> some View {
+        switch card {
+        case .service(let column):
+            InlineServiceCard(column: column)
+        case .exaone(let snapshot, let samples):
+            InlineExaoneCard(snapshot: snapshot, samples: samples)
+        }
     }
 }
 
@@ -4499,6 +4538,83 @@ private struct InlineServiceCard: View {
         let value = column.allRows.first(where: { row in keys.contains(where: { row.label.contains($0) }) })?.value
         guard let value, !value.isEmpty else { return nil }
         return value
+    }
+
+    private func trendForGroup(at index: Int, title: String) -> InlineGeminiAccountTrend? {
+        guard isNasGemini, column.quotaGroups.isEmpty else { return nil }
+        switch index {
+        case 0 where title == "본계정":
+            return Self.loadGeminiTrend(
+                serviceID: .gemini,
+                accentColor: Color(nsColor: UsageBrandColors.geminiMainAccount)
+            )
+        case 1 where title == "제2계정":
+            return Self.loadGeminiTrend(
+                serviceID: .gemini2,
+                accentColor: Color(nsColor: UsageBrandColors.geminiSecondAccount)
+            )
+        default:
+            return nil
+        }
+    }
+
+    private static func loadGeminiTrend(
+        serviceID: NASServiceID,
+        accentColor: Color
+    ) -> InlineGeminiAccountTrend {
+        let defaultGap: TimeInterval = 900
+        guard let historyData = CCMBPreferences.shared.defaults.data(forKey: CCMBPreferences.nasHistoryV2DefaultsKey),
+              let history = NASHistoryV2Core.parse(historyData) else {
+            return InlineGeminiAccountTrend(
+                samples: [],
+                segmentKeys: nil,
+                gapSeconds: defaultGap,
+                accentColor: accentColor,
+                emptyMessage: "기록 없음 · NAS 24시간 소비 기록이 아직 없습니다"
+            )
+        }
+        guard let serviceData = CCMBPreferences.shared.defaults.data(forKey: CCMBPreferences.nasServiceCacheDefaultsKey),
+              let nasState = NASFourServiceState.decodeCache(serviceData),
+              let entry = nasState.slot(serviceID).lastGood else {
+            return InlineGeminiAccountTrend(
+                samples: [],
+                segmentKeys: nil,
+                gapSeconds: defaultGap,
+                accentColor: accentColor,
+                emptyMessage: "기록 없음 · 해당 계정 수집 정보가 없습니다"
+            )
+        }
+        let raw = history.series[serviceID.rawValue]
+        if let expected = entry.historyIdentity, raw?.identityGeneration != expected {
+            return InlineGeminiAccountTrend(
+                samples: [],
+                segmentKeys: nil,
+                gapSeconds: defaultGap,
+                accentColor: accentColor,
+                emptyMessage: "기록 없음 · 계정 기록 일치 확인 중입니다"
+            )
+        }
+        if entry.historyIdentity == nil,
+           let actualRef = entry.actualAccountRef,
+           actualRef != serviceID.accountRef {
+            return InlineGeminiAccountTrend(
+                samples: [],
+                segmentKeys: nil,
+                gapSeconds: defaultGap,
+                accentColor: accentColor,
+                emptyMessage: "기록 없음 · 계정 기록 일치 확인 중입니다"
+            )
+        }
+        let samples = NASHistoryChartCore.samples(raw, unit: .percent)
+        let segmentKeys = NASHistoryChartCore.segmentKeys(raw, unit: .percent)
+        let gapSeconds = history.window?.gapSeconds ?? defaultGap
+        return InlineGeminiAccountTrend(
+            samples: samples,
+            segmentKeys: segmentKeys,
+            gapSeconds: gapSeconds,
+            accentColor: accentColor,
+            emptyMessage: "기록 없음 · 아직 24시간 소비 기록이 없습니다"
+        )
     }
 
     private var nasGeminiGroups: [UsagePanelQuotaGroup] {
@@ -4627,6 +4743,7 @@ private struct InlineServiceCard: View {
                 Text(column.title)
                     .font(.system(size: 14, weight: .bold))
                     .foregroundColor(.primary)
+                    .fixedSize(horizontal: true, vertical: false)
                 Text("남은 한도")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.httMuted)
@@ -4634,11 +4751,13 @@ private struct InlineServiceCard: View {
                     .padding(.vertical, 2)
                     .background(.httSurface2)
                     .clipShape(RoundedRectangle(cornerRadius: 4))
+                    .fixedSize(horizontal: true, vertical: false)
                 Spacer(minLength: 8)
                 if let refreshLine = column.refreshLine, !refreshLine.isEmpty {
                     Text(refreshLine)
                         .font(.system(size: 11))
                         .foregroundStyle(.httMuted)
+                        .multilineTextAlignment(.trailing)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -4663,8 +4782,11 @@ private struct InlineServiceCard: View {
             let displayGroups = !column.quotaGroups.isEmpty ? column.quotaGroups : (isNasGemini ? nasGeminiGroups : [])
             if !displayGroups.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
-                    ForEach(Array(displayGroups.enumerated()), id: \.offset) { _, group in
-                        InlineQuotaGroupView(group: group)
+                    ForEach(Array(displayGroups.enumerated()), id: \.offset) { idx, group in
+                        InlineQuotaGroupView(
+                            group: group,
+                            trend: trendForGroup(at: idx, title: group.title)
+                        )
                     }
                 }
             } else if !allQuotas.isEmpty {
@@ -4763,8 +4885,17 @@ private struct InlineServiceCard: View {
     }
 }
 
+private struct InlineGeminiAccountTrend {
+    let samples: [UsageConsumptionSample]
+    let segmentKeys: [Int]?
+    let gapSeconds: TimeInterval
+    let accentColor: Color
+    let emptyMessage: String
+}
+
 private struct InlineQuotaGroupView: View {
     let group: UsagePanelQuotaGroup
+    var trend: InlineGeminiAccountTrend? = nil
 
     private func displayCaption(for quota: UsagePanelQuota) -> String {
         guard group.title == "제3계정" else { return quota.caption }
@@ -4841,10 +4972,189 @@ private struct InlineQuotaGroupView: View {
                     .foregroundColor(Color(nsColor: group.statusColor))
                     .fixedSize(horizontal: false, vertical: true)
             }
+
+            if let trend {
+                InlineGeminiTrendChart(trend: trend)
+            }
         }
         .padding(10)
         .background(.httSurface)
         .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+private struct InlineGeminiTrendChart: View {
+    let trend: InlineGeminiAccountTrend
+
+    private static let windowDuration: TimeInterval = 24 * 60 * 60
+
+    private static func niceMaximum(for peak: Double) -> Double {
+        guard peak > 0 else { return 1 }
+        var magnitude = pow(10, floor(log10(peak)))
+        while true {
+            for mantissa in [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0] where mantissa * magnitude >= peak * 0.999 {
+                return max(mantissa * magnitude, 0.1)
+            }
+            magnitude *= 10
+        }
+    }
+
+    private static func formatPercent(_ value: Double) -> String {
+        if value <= 0 { return "0%" }
+        if value.rounded() == value {
+            return "\(Int(value))%"
+        }
+        var formatted = String(format: "%.1f", value)
+        if formatted.hasSuffix(".0") {
+            formatted.removeLast(2)
+        }
+        return "\(formatted)%"
+    }
+
+    var body: some View {
+        let now = Date()
+        let windowStart = now.addingTimeInterval(-Self.windowDuration)
+        let paired: [(sample: UsageConsumptionSample, segment: Int?)] = trend.samples.enumerated().compactMap { index, sample in
+            guard sample.at >= windowStart && sample.at <= now.addingTimeInterval(300) else { return nil }
+            let segment = (trend.segmentKeys != nil && index < trend.segmentKeys!.count) ? trend.segmentKeys![index] : nil
+            return (sample: sample, segment: segment)
+        }
+        let earliest = paired.map { $0.sample.at }.min() ?? windowStart
+        let buckets = UsageTrendBucketing.buckets(
+            paired,
+            gap: trend.gapSeconds,
+            now: now,
+            windowStart: windowStart,
+            earliest: earliest
+        )
+        let peak = buckets.map { max(0, $0.amount) }.max() ?? 0
+        let yMax = peak > 0 ? Self.niceMaximum(for: peak) : 1.0
+        let runs = UsageTrendBucketing.runs(buckets, gap: trend.gapSeconds)
+
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text("24시간 소비")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(.primary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 4)
+                Text(buckets.isEmpty
+                    ? "기록 없음"
+                    : "최대 \(Self.formatPercent(peak)) · \(buckets.count)구간")
+                    .font(.system(size: 10, weight: .medium).monospacedDigit())
+                    .foregroundStyle(.httMuted)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+            }
+
+            if buckets.isEmpty {
+                Text(trend.emptyMessage)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.httMuted)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, minHeight: 46, alignment: .center)
+            } else {
+                GeometryReader { proxy in
+                    let width = max(1, proxy.size.width)
+                    let height = max(1, proxy.size.height)
+
+                    ZStack {
+                        Path { path in
+                            for step in [0.0, 0.5, 1.0] {
+                                let lineY = height * CGFloat(step)
+                                path.move(to: CGPoint(x: 0, y: lineY))
+                                path.addLine(to: CGPoint(x: width, y: lineY))
+                            }
+                        }
+                        .stroke(Color.primary.opacity(0.08), lineWidth: 0.5)
+
+                        ForEach(Array(runs.enumerated()), id: \.offset) { _, run in
+                            let pts: [(point: CGPoint, isEdge: Bool, isPositive: Bool)] = run.map { bucket in
+                                let fractionX = min(max(now.timeIntervalSince(bucket.midpoint) / Self.windowDuration, 0), 1)
+                                let fractionY = min(max(bucket.amount, 0) / yMax, 1)
+                                return (
+                                    point: CGPoint(
+                                        x: CGFloat(fractionX) * width,
+                                        y: height - CGFloat(fractionY) * height
+                                    ),
+                                    isEdge: bucket.isEdge,
+                                    isPositive: bucket.amount > 0
+                                )
+                            }
+                            let completePts = pts.filter { !$0.isEdge }.map(\.point)
+
+                            if completePts.count >= 2, let head = completePts.first, let tail = completePts.last {
+                                Path { path in
+                                    path.move(to: head)
+                                    for pt in completePts.dropFirst() {
+                                        path.addLine(to: pt)
+                                    }
+                                    path.addLine(to: CGPoint(x: tail.x, y: height))
+                                    path.addLine(to: CGPoint(x: head.x, y: height))
+                                    path.closeSubpath()
+                                }
+                                .fill(
+                                    LinearGradient(
+                                        colors: [trend.accentColor.opacity(0.18), trend.accentColor.opacity(0.015)],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                )
+                            }
+
+                            if pts.count >= 2 {
+                                ForEach(0..<(pts.count - 1), id: \.self) { index in
+                                    let newer = pts[index]
+                                    let older = pts[index + 1]
+                                    Path { path in
+                                        path.move(to: newer.point)
+                                        path.addLine(to: older.point)
+                                    }
+                                    .stroke(
+                                        trend.accentColor,
+                                        style: (newer.isEdge || older.isEdge)
+                                            ? StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round, dash: [3, 2.5])
+                                            : StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round)
+                                    )
+                                }
+                            }
+
+                            ForEach(Array(pts.enumerated()), id: \.offset) { _, pt in
+                                if pt.isEdge && pt.isPositive {
+                                    Circle()
+                                        .stroke(trend.accentColor, lineWidth: 1.4)
+                                        .frame(width: 4.5, height: 4.5)
+                                        .position(x: pt.point.x, y: pt.point.y)
+                                } else if pt.isPositive || pts.count == 1 {
+                                    Circle()
+                                        .fill(trend.accentColor)
+                                        .frame(width: 4.5, height: 4.5)
+                                        .position(x: pt.point.x, y: pt.point.y)
+                                }
+                            }
+                        }
+                    }
+                }
+                .frame(height: 48)
+
+                HStack(spacing: 4) {
+                    Text("지금")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.httMuted)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text("24시간 전")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.httMuted)
+                        .lineLimit(1)
+                }
+            }
+        }
+        .padding(8)
+        .background(.httCard)
+        .clipShape(RoundedRectangle(cornerRadius: 6))
     }
 }
 
@@ -4945,5 +5255,298 @@ private struct InlineMetricRowView: View {
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(row.accessibilityLabel)
+    }
+}
+
+private struct InlineExaoneCard: View {
+    let snapshot: EXAONEQuotaSnapshot?
+    let samples: [UsageConsumptionSample]
+
+    private let accentColor = Color(nsColor: UsageBrandColors.exaone)
+
+    private static let relativeFormatter: RelativeDateTimeFormatter = {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.locale = Locale(identifier: "ko_KR")
+        formatter.unitsStyle = .full
+        return formatter
+    }()
+
+    private static func formattedDecimal(_ value: Int) -> String {
+        let formatter = NumberFormatter()
+        formatter.locale = Locale(identifier: "en_US")
+        formatter.numberStyle = .decimal
+        formatter.usesGroupingSeparator = true
+        return formatter.string(from: NSNumber(value: value)) ?? "\(value)"
+    }
+
+    private static func resetDateTimeTitle(_ date: Date, now: Date) -> String {
+        let calendar = Calendar.autoupdatingCurrent
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "ko_KR")
+        formatter.timeZone = .autoupdatingCurrent
+        let dayDiff = calendar.dateComponents([.day], from: calendar.startOfDay(for: now), to: calendar.startOfDay(for: date)).day ?? 0
+        if dayDiff == 0 {
+            formatter.dateFormat = "HH:mm"
+        } else if dayDiff == 1 {
+            formatter.dateFormat = "'내일' HH:mm"
+        } else if dayDiff == 2 {
+            formatter.dateFormat = "'모레' HH:mm"
+        } else {
+            formatter.dateFormat = "MM/dd(E) HH:mm"
+        }
+        return formatter.string(from: date)
+    }
+
+    var body: some View {
+        let now = Date()
+        let isExpired = snapshot?.isExpired(at: now) ?? false
+        let remainingFraction: Double = {
+            guard let snapshot, snapshot.total > 0 else { return 0 }
+            return min(max(Double(snapshot.left) / Double(snapshot.total), 0), 1)
+        }()
+        let percentText: String = {
+            guard let percentInt = snapshot?.remainingPercentInt() else { return "미수집" }
+            return "\(percentInt)%"
+        }()
+        let timestampText: String = {
+            guard let snapshot else { return "미수집" }
+            return "업데이트 \(Self.relativeFormatter.localizedString(for: snapshot.observedAt, relativeTo: now))"
+        }()
+
+        VStack(alignment: .leading, spacing: 10) {
+            // Card Header (Gemini card style with purple point)
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Circle()
+                    .fill(accentColor)
+                    .frame(width: 8, height: 8)
+                Text("EXAONE")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundColor(.primary)
+                    .fixedSize(horizontal: true, vertical: false)
+                Text("남은 한도")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.httMuted)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(.httSurface2)
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                    .fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 8)
+                Text(timestampText)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.httMuted)
+                    .multilineTextAlignment(.trailing)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if isExpired {
+                HStack(spacing: 6) {
+                    Text("만료")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(Color(nsColor: CCMBColors.warn))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color(nsColor: CCMBColors.warn).opacity(0.14))
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                        .fixedSize(horizontal: true, vertical: false)
+                    Text("유효 기한이 지나 갱신이 필요합니다")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(Color(nsColor: CCMBColors.warn))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.httSurface)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+            }
+
+            // Daily quota gauge block (Gemini gauge style)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text("일일 남음")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.httMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    if let snapshot {
+                        Text("\(Self.formattedDecimal(snapshot.left)) / \(Self.formattedDecimal(snapshot.total))건")
+                            .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(.httMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Text("미수집")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.httMuted)
+                    }
+                }
+
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(percentText)
+                        .font(.system(size: 22, weight: .bold).monospacedDigit())
+                        .foregroundColor(snapshot == nil ? .secondary : (isExpired ? Color(nsColor: CCMBColors.warn) : accentColor))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+
+                if snapshot != nil {
+                    GeometryReader { proxy in
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(Color.primary.opacity(0.1))
+                            Capsule()
+                                .fill(isExpired ? Color(nsColor: CCMBColors.warn) : accentColor)
+                                .frame(width: max(0, proxy.size.width * remainingFraction))
+                        }
+                    }
+                    .frame(height: 5)
+                }
+
+                if let snapshot {
+                    let resetText = snapshot.validUntil.map {
+                        "초기화 \(Self.resetDateTimeTitle($0, now: now))\(isExpired ? " (만료)" : "")"
+                    } ?? "초기화 정보 없음"
+                    Text(resetText)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.httMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("수집된 EXAONE 한도 정보가 없습니다")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.httMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(10)
+            .background(.httSurface)
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+
+            // 24-hour request usage dashed line chart
+            InlineExaoneTrendChart(samples: samples, accentColor: accentColor)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .background(.httCard)
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+}
+
+private struct InlineExaoneTrendChart: View {
+    let samples: [UsageConsumptionSample]
+    let accentColor: Color
+
+    private static let windowDuration: TimeInterval = 24 * 60 * 60
+
+    private static func formattedDecimal(_ value: Int) -> String {
+        let formatter = NumberFormatter()
+        formatter.locale = Locale(identifier: "en_US")
+        formatter.numberStyle = .decimal
+        formatter.usesGroupingSeparator = true
+        return formatter.string(from: NSNumber(value: value)) ?? "\(value)"
+    }
+
+    var body: some View {
+        let now = Date()
+        let windowStart = now.addingTimeInterval(-Self.windowDuration)
+        let recentSamples = samples
+            .filter { $0.at >= windowStart && $0.at <= now.addingTimeInterval(300) }
+            .sorted { $0.at < $1.at }
+        let peak = recentSamples.map { max(0, $0.amount) }.max() ?? 0
+        let yMax = max(1, peak)
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text("24시간 요청 사용량")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(.primary)
+                    .fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 4)
+                Text(recentSamples.isEmpty
+                    ? "기록 부족"
+                    : "최대 \(Self.formattedDecimal(Int(ceil(peak))))건 · 관측 \(recentSamples.count)건")
+                    .font(.system(size: 10, weight: .medium).monospacedDigit())
+                    .foregroundStyle(.httMuted)
+                    .multilineTextAlignment(.trailing)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if recentSamples.isEmpty {
+                Text("기록 부족 · 아직 24시간 요청 관측 기록이 없습니다")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.httMuted)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, minHeight: 56, alignment: .center)
+            } else {
+                GeometryReader { proxy in
+                    let width = max(1, proxy.size.width)
+                    let height = max(1, proxy.size.height)
+                    let points: [CGPoint] = recentSamples.map { sample in
+                        let fractionX = min(max(now.timeIntervalSince(sample.at) / Self.windowDuration, 0), 1)
+                        let fractionY = min(max(sample.amount, 0) / yMax, 1)
+                        return CGPoint(
+                            x: CGFloat(fractionX) * width,
+                            y: height - CGFloat(fractionY) * height
+                        )
+                    }
+
+                    ZStack {
+                        // Horizontal reference lines (top, mid, bottom)
+                        Path { path in
+                            for step in [0.0, 0.5, 1.0] {
+                                let lineY = height * CGFloat(step)
+                                path.move(to: CGPoint(x: 0, y: lineY))
+                                path.addLine(to: CGPoint(x: width, y: lineY))
+                            }
+                        }
+                        .stroke(Color.primary.opacity(0.08), lineWidth: 0.5)
+
+                        if points.count >= 2 {
+                            Path { path in
+                                path.move(to: points[0])
+                                for point in points.dropFirst() {
+                                    path.addLine(to: point)
+                                }
+                            }
+                            .stroke(
+                                accentColor,
+                                style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round, dash: [4, 3])
+                            )
+                        }
+
+                        ForEach(Array(points.enumerated()), id: \.offset) { _, point in
+                            Circle()
+                                .fill(accentColor)
+                                .frame(width: 4.5, height: 4.5)
+                                .position(x: point.x, y: point.y)
+                        }
+                    }
+                }
+                .frame(height: 54)
+
+                HStack {
+                    Text("지금")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.httMuted)
+                    Spacer(minLength: 4)
+                    if recentSamples.count < 2 {
+                        Text("관측 부족 · 2건 이상 시 점선 연결")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.httMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 4)
+                    }
+                    Text("24시간 전")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.httMuted)
+                }
+            }
+        }
+        .padding(10)
+        .background(.httSurface)
+        .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 }

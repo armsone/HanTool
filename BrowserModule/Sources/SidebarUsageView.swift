@@ -1,20 +1,32 @@
 import SwiftUI
 
-/// 기존 사용량 수집기(CCMB)가 발행한 남은 사용량(%) 4칸. 값이 없으면 nil(표시는 "—").
-/// 순서: Codex 주간, Claude 세션, Gemini 1, Gemini 2.
+/// 기존 사용량 수집기(CCMB)가 발행한 남은 사용량(%) 4칸과 로컬 EXAONE 잔여율 1칸. 값이 없으면 nil(표시는 "—").
+/// 순서: Codex 주간, Claude 세션, Gemini 1, Gemini 2, EXAONE.
 @MainActor
 public final class SidebarUsageStore: ObservableObject {
     public static let shared = SidebarUsageStore()
     @Published public private(set) var remaining: [Double?] = [nil, nil, nil, nil]
     @Published private(set) var exaoneRemaining: Double?
+    private var hasRuntimeExaone = false
 
     public func update(_ values: [Double?]) {
-        guard values.count == 4 else { return }
-        if values != remaining { remaining = values }
+        guard values.count >= 4 else { return }
+        let base = Array(values.prefix(4))
+        if base != remaining { remaining = base }
+        if values.count >= 5 {
+            let runtimeExaone = values[4]
+            hasRuntimeExaone = true
+            if exaoneRemaining != runtimeExaone { exaoneRemaining = runtimeExaone }
+            return
+        }
+        hasRuntimeExaone = false
         refreshExaoneQuota()
     }
 
     func refreshExaoneQuota() {
+        if hasRuntimeExaone {
+            return
+        }
         let now = Date().timeIntervalSince1970
         let updated = Self.readExaoneQuota(now: now)
         if updated != exaoneRemaining { exaoneRemaining = updated }
@@ -104,7 +116,7 @@ struct SidebarUsageSection: View {
                     Image(systemName: isExpanded ? "chevron.down" : "chevron.up")
                         .font(.system(size: 9, weight: .regular))
                         .foregroundColor(palette.mutedColor)
-                        .frame(width: isCompact ? SidebarMetrics.menuIconColumnCenter * 2 : 55)
+                        .frame(width: isCompact ? SidebarMetrics.compactRailWidth : 55)
                     if !isCompact {
                         Text("남은 사용량")
                             .font(.system(size: 12, weight: .regular))
@@ -123,28 +135,33 @@ struct SidebarUsageSection: View {
                 VStack(spacing: 0) {
                     ForEach(0..<sidebarUsageRows.count, id: \.self) { index in
                         let isLocal = index >= store.remaining.count
-                        let value = isLocal
+                        let rawValue = isLocal
                             ? store.exaoneRemaining
                             : store.remaining[index]
+                        let value = rawValue.flatMap { $0.isFinite ? $0 : nil }
                         let percentText = sidebarUsagePercentText(value, isLocal: isLocal)
                         let row = sidebarUsageRows[index]
+                        let valueDescription = value == nil ? "정보 없음" : percentText
                         Button {
                             onOpenURL(row.url)
                         } label: {
                             if isCompact {
-                                HStack(spacing: 4) {
+                                HStack(spacing: 2) {
+                                    // 양쪽 Spacer로 라벨과 퍼센트를 46pt 레일 안에서 한 덩어리로 중앙 정렬한다.
+                                    Spacer(minLength: 0)
                                     Text(row.short)
                                         .lineLimit(1)
                                         .fixedSize(horizontal: true, vertical: false)
-                                        .frame(width: 16, alignment: .leading)
-                                    // 퍼센트 열은 왼쪽 고정 시작점(라벨과의 간격 일정), 100%까지 잘리지 않는 폭
+                                        .frame(width: 13, alignment: .leading)
+                                    // 퍼센트는 오른쪽 정렬하고, 100%도 25pt 열 안에 들어오게 한다.
                                     Text(percentText)
                                         .lineLimit(1)
                                         .fixedSize(horizontal: true, vertical: false)
                                         .monospacedDigit()
-                                        .frame(width: 30, alignment: .leading)
+                                        .frame(width: 25, alignment: .trailing)
+                                    Spacer(minLength: 0)
                                 }
-                                .frame(width: SidebarMetrics.menuIconColumnCenter * 2, height: 17)
+                                .frame(width: SidebarMetrics.compactRailWidth, height: 17)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .font(.system(size: 9, weight: .regular))
                                 .foregroundColor(palette.textColor)
@@ -169,8 +186,9 @@ struct SidebarUsageSection: View {
                             }
                         }
                         .buttonStyle(.plain)
+                        .help("\(row.full) 남은 사용량: \(valueDescription)")
                         .accessibilityLabel("\(row.full) 남은 사용량")
-                        .accessibilityValue(value == nil ? "정보 없음" : percentText)
+                        .accessibilityValue(valueDescription)
                     }
                 }
                 .padding(.horizontal, isCompact ? 0 : 10)

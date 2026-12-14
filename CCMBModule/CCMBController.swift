@@ -1519,6 +1519,17 @@ final class AppDelegate: NSObject, NSMenuDelegate {
     /// arrived, for the panel header.
     private var lastNASSnapshotReceivedAt: Date?
     private let nasTaskStatusStore = NASTaskStatusStore()
+    private var nasRequestToken = 0
+    private var isNASRefreshInFlight = false
+    private var nasRefreshStartedAt: Date?
+    private var nasConsecutiveFailures = 0
+    private var nasFirstFailureAt: Date?
+    private var nasRetryTimer: DispatchSourceTimer?
+    private var nasRetryAt: Date?
+    private var nasAuthFailureLabel: String?
+    private var lastNASDisplayedConnectionState: NASConnectionDisplayState = .normal
+    private var lastExaoneDisplayedExpired = false
+    private var localExaoneSnapshot: EXAONEQuotaSnapshot?
     /// Last successfully parsed NAS consumption-history v2 envelope. A
     /// transport error, a helper `{ok:false}` result or an unknown schema
     /// never clears this — it only stops updating it — and local history is
@@ -1650,9 +1661,19 @@ final class AppDelegate: NSObject, NSMenuDelegate {
         diagnosticLog.log("data_source_at_launch", ["source": .string(dataCollectionSourcePreference.rawValue)])
         startCountdownTimer()
         restartAutoRefreshTimer()
-        refreshCodexUsage()
-        refreshClaudeUsage()
-        refreshGeminiUsage()
+        if isNASMode {
+            refreshLocalExaoneSnapshot()
+            if hasPanelContent {
+                refreshStatusTitle()
+                updateSplitPanel()
+            }
+            refreshAllFromNAS(force: false)
+        } else {
+            refreshLocalExaoneSnapshot()
+            refreshCodexUsage()
+            refreshClaudeUsage()
+            refreshGeminiUsage()
+        }
         refreshGrokUsage()
         themeObserver = NotificationCenter.default.addObserver(
             forName: HTTThemeCenter.didChangeNotification, object: nil, queue: nil
@@ -1684,10 +1705,14 @@ final class AppDelegate: NSObject, NSMenuDelegate {
         if let themeObserver { NotificationCenter.default.removeObserver(themeObserver) }
         themeObserver = nil
         for observer in inlineStatusViews {
-            observer.value?.apply(nil)
+            observer.value?.apply(nil, exaone: nil)
         }
         inlineStatusViews.removeAll()
         dataSourceGeneration += 1
+        nasRequestToken += 1
+        isNASRefreshInFlight = false
+        nasRefreshStartedAt = nil
+        cancelNASRetryTimer()
         diagnosticLog.log("app_terminate")
         countdownTimer?.cancel()
         countdownTimer = nil
@@ -1716,6 +1741,9 @@ final class AppDelegate: NSObject, NSMenuDelegate {
         }
         for observer in inlineStates {
             observer.value?.model = nil
+            observer.value?.exaone = nil
+            observer.value?.exaoneSamples = []
+            observer.value?.isNASMode = false
         }
         inlineStates.removeAll()
         diagnosticLog.flush()
@@ -1754,8 +1782,16 @@ final class AppDelegate: NSObject, NSMenuDelegate {
         if isNASMode {
             NASFourServiceClient.cancelInFlight()
             NASHistoryClient.cancelInFlight()
+            nasTaskStatusStore.cancelInFlight()
             nasTaskStatusStore.resetThrottle()
             dataSourceGeneration += 1
+            nasRequestToken += 1
+            isNASRefreshInFlight = false
+            nasRefreshStartedAt = nil
+            cancelNASRetryTimer()
+            nasConsecutiveFailures = 0
+            nasFirstFailureAt = nil
+            nasAuthFailureLabel = nil
             nasState = NASFourServiceState()
             lastNASSnapshotReceivedAt = nil
             lastNASHistory = nil
@@ -1763,11 +1799,12 @@ final class AppDelegate: NSObject, NSMenuDelegate {
             CCMBPreferences.shared.clearNASCaches()
 
             if NASConfig.isValidTarget(newTarget) {
+                refreshLocalExaoneSnapshot()
                 if !isOffline {
                     refreshAllFromNAS(force: true)
                 }
             } else {
-                nasState.applyFailure(label: "놀이터 주소 미설정")
+                nasAuthFailureLabel = "놀이터 주소 미설정"
                 lastNASHistoryFetchFailureLabel = "놀이터 주소 미설정"
             }
             restartAutoRefreshTimer()
@@ -1797,6 +1834,7 @@ final class AppDelegate: NSObject, NSMenuDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         diagnosticLog.log("app_terminate")
         countdownTimer?.cancel()
+        cancelNASRetryTimer()
         resetVerificationWorkItems.values.flatMap { $0 }.forEach { $0.cancel() }
         networkMonitor.cancel()
         stopAutoRefreshLoop()
@@ -1811,6 +1849,9 @@ final class AppDelegate: NSObject, NSMenuDelegate {
         }
         for observer in inlineStates {
             observer.value?.model = nil
+            observer.value?.exaone = nil
+            observer.value?.exaoneSamples = []
+            observer.value?.isNASMode = false
         }
         inlineStates.removeAll()
         diagnosticLog.flush()
@@ -1859,6 +1900,15 @@ final class AppDelegate: NSObject, NSMenuDelegate {
         // Invalidating the token also silences wake watchdogs scheduled
         // before this sleep, so they cannot restart the app-server mid-sleep.
         wakeRecoveryToken += 1
+        cancelNASRetryTimer()
+        if isNASMode {
+            nasRequestToken += 1
+            isNASRefreshInFlight = false
+            nasRefreshStartedAt = nil
+            NASFourServiceClient.cancelInFlight()
+            NASHistoryClient.cancelInFlight()
+            nasTaskStatusStore.cancelInFlight()
+        }
         appLog("sleep gate closed: \(reason)")
         diagnosticLog.log("sleep_gate_closed", ["reason": .string(reason)])
         stopAutoRefreshLoop()
@@ -1908,19 +1958,27 @@ final class AppDelegate: NSObject, NSMenuDelegate {
 
         setDetailTitle("잠자기 복귀: 복구 중...", for: usageItem)
         setDetailTitle("잠자기 복귀: 복구 중...", for: updatedItem)
+        statusItem.button?.toolTip = Self.baseStatusToolTip
         statusItem.button?.setAccessibilityValue("사용량 복구 중")
 
         stopAutoRefreshLoop()
         countdownTimer?.cancel()
         guard DataSourceGate.allowsLocalCollection(dataCollectionSourcePreference) else {
-            // NAS mode: no local app-server to recover; one stored-snapshot
-            // read replaces the app-server watchdog chain.
+            // NAS mode: no local app-server to recover; cancel any stale
+            // pre-sleep request and run one immediate refresh.
+            cancelNASRetryTimer()
+            NASFourServiceClient.cancelInFlight()
+            NASHistoryClient.cancelInFlight()
+            nasTaskStatusStore.cancelInFlight()
+            isNASRefreshInFlight = false
+            nasRefreshStartedAt = nil
             startCountdownTimer()
             restartAutoRefreshTimer()
             resetCountdown()
             refreshAllFromNAS(force: true)
             return
         }
+        refreshLocalExaoneSnapshot()
         client.recoverFromSleep()
         startCountdownTimer()
         restartAutoRefreshTimer()
@@ -2000,6 +2058,17 @@ final class AppDelegate: NSObject, NSMenuDelegate {
         autoRefreshTimer?.cancel()
         autoRefreshTimer = nil
         updateNextAutoRefreshAt()
+        let exaoneExpired = resolvedExaoneSnapshot()?.isExpired() ?? false
+        if isNASMode {
+            let connectionState = currentNASConnectionDisplayState()
+            if connectionState != lastNASDisplayedConnectionState || exaoneExpired != lastExaoneDisplayedExpired {
+                refreshStatusTitle()
+                updateSplitPanel()
+            }
+        } else if exaoneExpired != lastExaoneDisplayedExpired {
+            refreshStatusTitle()
+            updateSplitPanel()
+        }
         guard nextAutoRefreshAt != .distantFuture else {
             appLog("auto refresh timer off")
             diagnosticLog.log("auto_refresh_timer_stop", ["reason": .string("disabled")])
@@ -2073,11 +2142,14 @@ final class AppDelegate: NSObject, NSMenuDelegate {
         statusItem.button?.setAccessibilityValue("사용량 업데이트 중")
         updateCountdown()
         if isNASMode {
-            if refreshCodex || refreshClaude || refreshGemini {
+            if (refreshCodex || refreshClaude || refreshGemini),
+               nasRetryTimer == nil,
+               !isNASRefreshInFlight {
                 refreshAllFromNAS(force: false, scheduled: true)
             }
             if refreshGrok { refreshGrokUsage() }
         } else {
+            refreshLocalExaoneSnapshot()
             if refreshCodex { refreshCodexUsage() }
             if refreshClaude { refreshClaudeUsage() }
             if refreshGemini {
@@ -2126,6 +2198,12 @@ final class AppDelegate: NSObject, NSMenuDelegate {
            let snapshot = lastClaudeSnapshot,
            let unavailable = Self.claudeUnavailableState(from: snapshot, now: now) {
             nextClaudeRefreshAt = unavailable.until.addingTimeInterval(1)
+        }
+        if isNASMode, let retryAt = nasRetryAt {
+            let deferred = retryAt.addingTimeInterval(Self.nasRefreshInterval)
+            nextCodexRefreshAt = deferred
+            nextClaudeRefreshAt = deferred
+            nextGeminiRefreshAt = deferred
         }
         updateNextAutoRefreshAt()
     }
@@ -2242,6 +2320,17 @@ final class AppDelegate: NSObject, NSMenuDelegate {
             gemini: geminiRemaining,
             grok: grokRemaining
         )
+        let exaoneExpired = resolvedExaoneSnapshot()?.isExpired() ?? false
+        if isNASMode {
+            let connectionState = currentNASConnectionDisplayState()
+            if connectionState != lastNASDisplayedConnectionState || exaoneExpired != lastExaoneDisplayedExpired {
+                refreshStatusTitle()
+                updateSplitPanel()
+            }
+        } else if exaoneExpired != lastExaoneDisplayedExpired {
+            refreshStatusTitle()
+            updateSplitPanel()
+        }
         guard nextAutoRefreshAt != .distantFuture else {
             setDetailTitle("새로 고침", for: refreshItem)
             return
@@ -2308,10 +2397,10 @@ final class AppDelegate: NSObject, NSMenuDelegate {
         statusItem.autosaveName = nil
         statusItem.isVisible = isMenuBarVisible
         statusItem.button?.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
-        statusItem.button?.toolTip = "Codex, Claude, Gemini 본계정·부계정 남은 사용량과 크레딧"
+        statusItem.button?.toolTip = Self.baseStatusToolTip
         statusItem.button?.image = nil
         statusItem.button?.imagePosition = .noImage
-        statusItem.button?.setAccessibilityLabel("Codex, Claude, Gemini 사용량")
+        statusItem.button?.setAccessibilityLabel("Codex, Claude, Gemini, EXAONE 사용량")
         setStatusTitle("…")
         statusItem.button?.setAccessibilityValue("사용량 확인 중")
 
@@ -2585,6 +2674,7 @@ final class AppDelegate: NSObject, NSMenuDelegate {
                 guard DataSourceGate.allowsLocalCollection(self.dataCollectionSourcePreference) else { return }
                 self.lastErrorMessage = message
                 self.setStatusTitle("!")
+                self.statusItem.button?.toolTip = Self.baseStatusToolTip
                 self.statusItem.button?.setAccessibilityValue("사용량 가져오기 실패")
                 self.setDetailTitle("사용량을 가져오지 못했습니다", for: self.usageItem)
                 self.usageItem.toolTip = message
@@ -2605,6 +2695,7 @@ final class AppDelegate: NSObject, NSMenuDelegate {
 
                 self.appLog(message)
                 self.setStatusTitle("!")
+                self.statusItem.button?.toolTip = Self.baseStatusToolTip
                 self.setDetailTitle(message, for: self.updatedItem)
                 // Restarting the app-server mid-sleep would refetch during a
                 // dark wake; the wake recovery restart covers it instead.
@@ -2634,9 +2725,20 @@ final class AppDelegate: NSObject, NSMenuDelegate {
                     self.setDetailTitle("연결 복구, 다시 가져오는 중...", for: self.updatedItem)
                     self.statusItem.button?.setAccessibilityValue("연결 복구 중")
                     if DataSourceGate.allowsLocalCollection(self.dataCollectionSourcePreference) {
+                        self.refreshLocalExaoneSnapshot()
                         self.client.recoverFromSleep()
                     } else {
-                        self.refreshAllFromNAS(force: true)
+                        let recentlyStarted = self.isNASRefreshInFlight
+                            && self.nasRefreshStartedAt.map { Date().timeIntervalSince($0) < 1.5 } == true
+                        if !recentlyStarted {
+                            self.cancelNASRetryTimer()
+                            NASFourServiceClient.cancelInFlight()
+                            NASHistoryClient.cancelInFlight()
+                            self.nasTaskStatusStore.cancelInFlight()
+                            self.isNASRefreshInFlight = false
+                            self.nasRefreshStartedAt = nil
+                            self.refreshAllFromNAS(force: true)
+                        }
                     }
                     self.restartAutoRefreshTimer()
                 }
@@ -2647,6 +2749,7 @@ final class AppDelegate: NSObject, NSMenuDelegate {
 
     private func showOfflineStatus() {
         setStatusTitle("OFF")
+        statusItem.button?.toolTip = Self.baseStatusToolTip
         statusItem.button?.setAccessibilityValue("오프라인")
         setDetailTitle("오프라인", for: usageItem)
         setDetailTitle("인터넷 연결 대기 중...", for: updatedItem)
@@ -2990,25 +3093,61 @@ final class AppDelegate: NSObject, NSMenuDelegate {
     /// 조회로 자동 전환되지 않으며, 마지막 값/오래됨 표시만 남긴다. NAS 값은
     /// 로컬 기록·공유 파일·iCloud 업로드로 흘러가지 않는다.
     func refreshAllFromNAS(force: Bool, scheduled: Bool = false) {
-        guard isNASMode else { return }
+        guard isNASMode, !isStopped, !isSleepGateClosed else { return }
         guard NASConfig.isValidTarget(CCMBPreferences.shared.serverTarget) else {
-            nasState.applyFailure(label: "놀이터 주소 미설정")
+            cancelNASRetryTimer()
+            isNASRefreshInFlight = false
+            nasRefreshStartedAt = nil
+            nasAuthFailureLabel = "놀이터 주소 미설정"
             lastNASHistoryFetchFailureLabel = "놀이터 주소 미설정"
             refreshStatusTitle()
             updateSplitPanel()
             return
         }
+        guard !isOffline else {
+            showOfflineStatus()
+            return
+        }
+        if isNASRefreshInFlight {
+            let elapsedSinceStart = nasRefreshStartedAt.map { Date().timeIntervalSince($0) } ?? 0
+            if !force || elapsedSinceStart < 1.5 {
+                return
+            }
+            NASFourServiceClient.cancelInFlight()
+            NASHistoryClient.cancelInFlight()
+            nasTaskStatusStore.cancelInFlight()
+        }
+
+        cancelNASRetryTimer()
+        nasRequestToken += 1
+        let requestedToken = nasRequestToken
         let requestedGeneration = dataSourceGeneration
+        isNASRefreshInFlight = true
+        nasRefreshStartedAt = Date()
+        refreshLocalExaoneSnapshot()
+
         let minimumInterval: TimeInterval = (force || scheduled) ? 0 : Self.nasRefreshInterval
         NASFourServiceClient.fetchIfDue(minimumInterval: minimumInterval) { [weak self] outcome in
             guard let self else { return }
-            guard self.acceptsResult(from: .nas, generation: requestedGeneration, kind: "nas_snapshot") else { return }
+            guard self.acceptsResult(from: .nas, generation: requestedGeneration, kind: "nas_snapshot"),
+                  requestedToken == self.nasRequestToken else {
+                self.diagnosticLog.log("nas_snapshot_stale_result_dropped")
+                return
+            }
             switch outcome {
             case .success(let snapshot):
+                self.isNASRefreshInFlight = false
+                self.nasRefreshStartedAt = nil
+                self.cancelNASRetryTimer()
+                self.nasConsecutiveFailures = 0
+                self.nasFirstFailureAt = nil
+                self.nasAuthFailureLabel = nil
                 self.nasState.apply(snapshot)
                 self.lastNASSnapshotReceivedAt = Date()
                 self.persistNASServiceCache()
                 self.updateNASSmartRefreshPolicies()
+                self.resetCountdown()
+                _ = ExaoneHistory.samples(recording: self.resolvedExaoneSnapshot())
                 self.diagnosticLog.log("nas_snapshot_applied", [
                     "okServices": .int(snapshot.entries.filter(\.ok).count)
                 ])
@@ -3033,32 +3172,168 @@ final class AppDelegate: NSObject, NSMenuDelegate {
                     }
                 }
             case .skippedInFlight, .skippedThrottled:
+                self.isNASRefreshInFlight = false
+                self.nasRefreshStartedAt = nil
                 return
             case .failure(let error):
-                self.nasState.applyFailure(label: error.label)
-                self.appLog("NAS fetch failed: \(error.label)")
-                self.diagnosticLog.log("nas_snapshot_failed", ["reason": .string(error.label)])
+                self.isNASRefreshInFlight = false
+                self.nasRefreshStartedAt = nil
+                if case .cancelled = error {
+                    return
+                }
+                self.handleNASFetchFailure(error)
             case .unreadableResponse:
-                self.nasState.applyFailure(label: "NAS 응답 형식 확인 불가")
-                self.diagnosticLog.log("nas_snapshot_failed", ["reason": .string("unreadable")])
+                self.isNASRefreshInFlight = false
+                self.nasRefreshStartedAt = nil
+                self.handleNASFetchFailure(.unreadableResponse)
             }
             self.refreshStatusTitle()
             self.updateSplitPanel()
         }
-        refreshNASHistory(force: force)
-        refreshNASTaskStatus(force: force)
+        refreshNASHistory(force: force, requestedToken: requestedToken)
+        refreshNASTaskStatus(force: force, requestedToken: requestedToken)
+    }
+
+    private func handleNASFetchFailure(_ error: NASFetchError) {
+        if error.isAuthOrConfigError {
+            cancelNASRetryTimer()
+            nasConsecutiveFailures = 0
+            nasFirstFailureAt = nil
+            nasAuthFailureLabel = error.label
+            if !hasPanelContent {
+                setDetailTitle(error.label, for: usageItem)
+                setDetailTitle("확인 필요 \(Self.timeFormatter.string(from: Date()))", for: updatedItem)
+            }
+            appLog("NAS auth/config error: \(error.label)")
+            diagnosticLog.log("nas_snapshot_auth_error", ["reason": .string(error.label)])
+            return
+        }
+
+        nasAuthFailureLabel = nil
+        let now = Date()
+        if nasFirstFailureAt == nil {
+            nasFirstFailureAt = now
+        }
+        nasConsecutiveFailures += 1
+        let elapsed = max(0, now.timeIntervalSince(nasFirstFailureAt ?? now))
+        let delay = CCMBRetryPolicy.delay(afterFailures: nasConsecutiveFailures, elapsed: elapsed)
+        scheduleNASRetry(after: delay)
+
+        if !hasPanelContent, let message = CCMBRetryPolicy.message(elapsed: elapsed), elapsed >= 180 {
+            setDetailTitle(message, for: usageItem)
+            setDetailTitle(message, for: updatedItem)
+        }
+        appLog("NAS transient failure #\(nasConsecutiveFailures) (\(Int(elapsed))s): \(error.label), retry in \(Int(delay))s")
+        diagnosticLog.log("nas_snapshot_failed", [
+            "reason": .string(error.label),
+            "failures": .int(nasConsecutiveFailures),
+            "elapsedSeconds": .int(Int(elapsed)),
+            "retryDelaySeconds": .int(Int(delay))
+        ])
+    }
+
+    private func scheduleNASRetry(after delay: TimeInterval) {
+        cancelNASRetryTimer()
+        guard isNASMode, !isStopped, !isSleepGateClosed else { return }
+        let clampedDelay = max(1, delay)
+        let retryAt = Date().addingTimeInterval(clampedDelay)
+        nasRetryAt = retryAt
+
+        let deferredDeadline = retryAt.addingTimeInterval(Self.nasRefreshInterval)
+        nextCodexRefreshAt = deferredDeadline
+        nextClaudeRefreshAt = deferredDeadline
+        nextGeminiRefreshAt = deferredDeadline
+        updateNextAutoRefreshAt()
+        scheduleNextAutoRefresh()
+
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + clampedDelay, leeway: .milliseconds(200))
+        timer.setEventHandler { [weak self] in
+            self?.performNASRetryRefresh()
+        }
+        nasRetryTimer = timer
+        timer.resume()
+        diagnosticLog.log("nas_retry_scheduled", [
+            "failures": .int(nasConsecutiveFailures),
+            "delaySeconds": .int(Int(clampedDelay.rounded()))
+        ])
+    }
+
+    private func cancelNASRetryTimer() {
+        nasRetryTimer?.cancel()
+        nasRetryTimer = nil
+        nasRetryAt = nil
+    }
+
+    private func performNASRetryRefresh() {
+        cancelNASRetryTimer()
+        guard isNASMode, !isStopped, !isSleepGateClosed, !isOffline else { return }
+        guard !isNASRefreshInFlight else { return }
+        refreshAllFromNAS(force: true)
+    }
+
+    private func currentNASConnectionDisplayState(now: Date = Date()) -> NASConnectionDisplayState {
+        guard isNASMode else { return .normal }
+        if let authLabel = nasAuthFailureLabel {
+            return .authError(message: authLabel)
+        }
+        guard nasConsecutiveFailures > 0, let firstFailureAt = nasFirstFailureAt else {
+            return .normal
+        }
+        let elapsed = max(0, now.timeIntervalSince(firstFailureAt))
+        if elapsed < 180 {
+            return .normal
+        }
+        let policyMessage = CCMBRetryPolicy.message(elapsed: elapsed)
+        if elapsed >= 600 {
+            return .commonWarning(message: policyMessage ?? "놀이터 연결이 10분 이상 지연되고 있습니다. 자동 복구를 시도 중입니다.")
+        }
+        return .grayRetry(message: policyMessage ?? "놀이터 연결 재시도 중…")
+    }
+
+    private func refreshLocalExaoneSnapshot() {
+        let requestedGeneration = dataSourceGeneration
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let parsed = EXAONEQuotaCore.readLocalQuotaFile()
+            DispatchQueue.main.async {
+                guard let self,
+                      !self.isStopped,
+                      self.dataSourceGeneration == requestedGeneration
+                else { return }
+                if self.localExaoneSnapshot != parsed {
+                    self.localExaoneSnapshot = parsed
+                    self.refreshStatusTitle()
+                    self.updateSplitPanel()
+                }
+            }
+        }
+    }
+
+    private func resolvedExaoneSnapshot(now: Date = Date()) -> EXAONEQuotaSnapshot? {
+        if isNASMode {
+            return EXAONEQuotaCore.pickLatestValid(
+                nas: nasState.nasExaone,
+                local: localExaoneSnapshot,
+                now: now
+            )
+        }
+        return localExaoneSnapshot
     }
 
     /// Aggregate task counts for the header pill, on the same trigger and
     /// throttle as the NAS snapshot. Results from a previous data source are
     /// dropped by the generation guard.
-    private func refreshNASTaskStatus(force: Bool) {
+    private func refreshNASTaskStatus(force: Bool, requestedToken: Int) {
         guard isNASMode else { return }
         guard NASConfig.isValidTarget(CCMBPreferences.shared.serverTarget) else { return }
         let requestedGeneration = dataSourceGeneration
         let minimumInterval: TimeInterval = force ? 0 : Self.nasRefreshInterval
         nasTaskStatusStore.fetchIfDue(minimumInterval: minimumInterval) { [weak self] in
-            guard let self, self.isNASMode, self.dataSourceGeneration == requestedGeneration else { return }
+            guard let self,
+                  self.isNASMode,
+                  self.dataSourceGeneration == requestedGeneration,
+                  requestedToken == self.nasRequestToken
+            else { return }
             self.updatePanelHeaders()
         }
     }
@@ -3134,14 +3409,15 @@ final class AppDelegate: NSObject, NSMenuDelegate {
     /// `{ok:false}` result, an unknown schema or a transport error only sets
     /// a label — `lastNASHistory` keeps the last good read and the local
     /// trackers are never drawn in its place.
-    private func refreshNASHistory(force: Bool) {
+    private func refreshNASHistory(force: Bool, requestedToken: Int) {
         guard isNASMode else { return }
         guard NASConfig.isValidTarget(CCMBPreferences.shared.serverTarget) else { return }
         let requestedGeneration = dataSourceGeneration
         let minimumInterval: TimeInterval = force ? 0 : Self.nasRefreshInterval
         NASHistoryClient.fetchIfDue(minimumInterval: minimumInterval) { [weak self] outcome in
             guard let self else { return }
-            guard self.acceptsResult(from: .nas, generation: requestedGeneration, kind: "nas_history") else { return }
+            guard self.acceptsResult(from: .nas, generation: requestedGeneration, kind: "nas_history"),
+                  requestedToken == self.nasRequestToken else { return }
             switch outcome {
             case .success(let result):
                 let (history, failureLabel) = NASHistoryV2Cache.apply(result, previous: self.lastNASHistory)
@@ -3157,6 +3433,12 @@ final class AppDelegate: NSObject, NSMenuDelegate {
             case .skippedInFlight, .skippedThrottled:
                 return
             case .failure(let error):
+                if case .cancelled = error { return }
+                if !error.isAuthOrConfigError,
+                   let firstFailureAt = self.nasFirstFailureAt,
+                   Date().timeIntervalSince(firstFailureAt) < 180 {
+                    return
+                }
                 self.lastNASHistoryFetchFailureLabel = error.label
                 self.diagnosticLog.log("nas_history_failed", ["reason": .string(error.label)])
             }
@@ -3658,46 +3940,84 @@ final class AppDelegate: NSObject, NSMenuDelegate {
     }
 
     private func refreshStatusTitle() {
+        let exaone = resolvedExaoneSnapshot()
         switch dataCollectionSourcePreference {
         case .localMac:
-            guard let snapshot = lastSnapshot else { return }
+            guard let snapshot = lastSnapshot else {
+                if lastErrorMessage == nil {
+                    setStatusTitle("…")
+                    statusItem.button?.toolTip = Self.baseStatusToolTip
+                    statusItem.button?.setAccessibilityValue("사용량 확인 중")
+                    HTTCCMBRuntime.onUsageUpdate?([
+                        nil,
+                        ClaudeUsageCore.remainingPercent(from: lastClaudeSnapshot?.fiveHourUsedPercent),
+                        Self.geminiRemainingValue(cli: lastGeminiSnapshot),
+                        nil,
+                        Self.exaoneRemainingValue(from: exaone).map(Double.init)
+                    ])
+                }
+                return
+            }
             HTTCCMBRuntime.onUsageUpdate?([
                 snapshot.usedPercent.map(UsageCore.remainingPercent),
                 ClaudeUsageCore.remainingPercent(from: lastClaudeSnapshot?.fiveHourUsedPercent),
-                Self.geminiRemainingValue(cli: lastGeminiSnapshot), nil
+                Self.geminiRemainingValue(cli: lastGeminiSnapshot),
+                nil,
+                Self.exaoneRemainingValue(from: exaone).map(Double.init)
             ])
-            setStatusTitle(Self.statusTitleParts(from: snapshot, claude: lastClaudeSnapshot, gemini: lastGeminiSnapshot, gemini2: nil))
-            statusItem.button?.setAccessibilityValue(
-                Self.accessibilityStatus(from: snapshot, claude: lastClaudeSnapshot, gemini: lastGeminiSnapshot, gemini2: nil)
+            setStatusTitle(Self.statusTitleParts(
+                from: snapshot,
+                claude: lastClaudeSnapshot,
+                gemini: lastGeminiSnapshot,
+                gemini2: nil,
+                exaone: exaone
+            ))
+            let summary = Self.accessibilityStatus(
+                from: snapshot,
+                claude: lastClaudeSnapshot,
+                gemini: lastGeminiSnapshot,
+                gemini2: nil,
+                exaone: exaone
             )
+            statusItem.button?.setAccessibilityValue(summary)
+            statusItem.button?.toolTip = "\(Self.baseStatusToolTip)\n\(summary)"
         case .nas:
+            if let authLabel = nasAuthFailureLabel, !hasPanelContent {
+                setStatusTitle("!")
+                statusItem.button?.setAccessibilityValue(authLabel)
+                statusItem.button?.toolTip = "\(Self.baseStatusToolTip)\n\(authLabel)"
+                return
+            }
             // Menu-bar figures in NAS mode come only from NAS values (Gemini
             // = selected account), never from a leftover local reading.
             HTTCCMBRuntime.onUsageUpdate?([
                 nasState.codexSnapshot?.usedPercent.map(UsageCore.remainingPercent),
                 ClaudeUsageCore.remainingPercent(from: nasState.claudeSnapshot?.fiveHourUsedPercent),
                 Self.geminiRemainingValue(cli: nasState.geminiSnapshot),
-                Self.geminiRemainingValue(cli: nasState.gemini2Snapshot)
+                Self.geminiRemainingValue(cli: nasState.gemini2Snapshot),
+                Self.exaoneRemainingValue(from: exaone).map(Double.init)
             ])
             let parts = Self.statusTitleParts(
                 from: nasState.codexSnapshot,
                 claude: nasState.claudeSnapshot,
                 gemini: nasState.geminiSnapshot,
-                gemini2: nasState.gemini2Snapshot
+                gemini2: nasState.gemini2Snapshot,
+                exaone: exaone
             )
             if parts.isEmpty {
                 setStatusTitle("NAS")
             } else {
                 setStatusTitle(parts)
             }
-            statusItem.button?.setAccessibilityValue(
-                "놀이터 기준 " + Self.accessibilityStatus(
-                    from: nasState.codexSnapshot,
-                    claude: nasState.claudeSnapshot,
-                    gemini: nasState.geminiSnapshot,
-                    gemini2: nasState.gemini2Snapshot
-                )
+            let summary = "놀이터 기준 " + Self.accessibilityStatus(
+                from: nasState.codexSnapshot,
+                claude: nasState.claudeSnapshot,
+                gemini: nasState.geminiSnapshot,
+                gemini2: nasState.gemini2Snapshot,
+                exaone: exaone
             )
+            statusItem.button?.setAccessibilityValue(summary)
+            statusItem.button?.toolTip = "\(Self.baseStatusToolTip)\n\(summary)"
         }
     }
 
@@ -3708,7 +4028,8 @@ final class AppDelegate: NSObject, NSMenuDelegate {
                 (lastNASSnapshotReceivedAt != nil ||
                  nasState.codexSnapshot != nil ||
                  nasState.claudeSnapshot != nil ||
-                 nasState.geminiSnapshot != nil)
+                 nasState.geminiSnapshot != nil ||
+                 resolvedExaoneSnapshot() != nil)
         } else {
             return lastSnapshot != nil
         }
@@ -3747,6 +4068,16 @@ final class AppDelegate: NSObject, NSMenuDelegate {
     }
 
     private func updateSplitPanel() {
+        let connectionState = currentNASConnectionDisplayState()
+        let exaone = resolvedExaoneSnapshot()
+        let exaoneSamples = ExaoneHistory.samples(recording: exaone)
+        lastNASDisplayedConnectionState = connectionState
+        lastExaoneDisplayedExpired = exaone?.isExpired() ?? false
+        CCMBNASDashboardOverlayStore.current = CCMBNASDashboardOverlayStore.State(
+            isNASMode: isNASMode,
+            exaone: exaone,
+            connectionState: connectionState
+        )
         updateHistoryChart()
         updatePanelHeaders()
         usagePageLinksView.applyGrokAuthState(
@@ -3760,17 +4091,20 @@ final class AppDelegate: NSObject, NSMenuDelegate {
         let panelModel = makePanelModel()
         inlineStates.removeAll { $0.value == nil }
         for observer in inlineStates {
+            observer.value?.isNASMode = isNASMode
+            observer.value?.exaone = exaone
+            observer.value?.exaoneSamples = exaoneSamples
             observer.value?.model = panelModel
         }
         inlineStatusViews.removeAll { $0.value == nil }
         for observer in inlineStatusViews {
-            observer.value?.apply(panelModel)
+            observer.value?.apply(panelModel, exaone: exaone)
         }
         guard let model = panelModel else {
             splitPanelItem.isHidden = true
             return
         }
-        splitPanelView.apply(model)
+        splitPanelView.apply(model, exaone: exaone)
         updatePinnedUsageWindow(with: model)
         updateStatusDropdown(with: model)
 
@@ -4896,9 +5230,14 @@ final class AppDelegate: NSObject, NSMenuDelegate {
         setDetailTitle("Codex 사용량 새로고침 중...", for: usageItem)
         setDetailTitle("수동 가져오기 중...", for: updatedItem)
         statusItem.button?.setAccessibilityValue("사용량 새로 고침 중")
-        refreshCodexUsage(force: true)
-        refreshClaudeUsage(force: true)
-        refreshGeminiUsage(force: true)
+        if isNASMode {
+            refreshAllFromNAS(force: true)
+        } else {
+            refreshLocalExaoneSnapshot()
+            refreshCodexUsage(force: true)
+            refreshClaudeUsage(force: true)
+            refreshGeminiUsage(force: true)
+        }
         refreshGrokUsage()
     }
 
@@ -5038,6 +5377,10 @@ final class AppDelegate: NSObject, NSMenuDelegate {
         }
         dataCollectionSourcePreference = source
         dataSourceGeneration += 1
+        nasRequestToken += 1
+        isNASRefreshInFlight = false
+        nasRefreshStartedAt = nil
+        cancelNASRetryTimer()
         CCMBPreferences.shared.defaults.set(source.rawValue, forKey: Self.dataCollectionSourceDefaultsKey)
         callbacks.onDataSourceChanged?(source.rawValue)
         updateDataCollectionSourceMenu()
@@ -5049,6 +5392,10 @@ final class AppDelegate: NSObject, NSMenuDelegate {
             grokAuthRecoveryInProgress = false
             client.stop()
             lastRateLimitUpdatedAt = nil
+            nasConsecutiveFailures = 0
+            nasFirstFailureAt = nil
+            nasAuthFailureLabel = nil
+            refreshLocalExaoneSnapshot()
             if !isOffline { refreshAllFromNAS(force: true) }
         case .localMac:
             grokLoginInProgress = false
@@ -5056,12 +5403,16 @@ final class AppDelegate: NSObject, NSMenuDelegate {
             NASFourServiceClient.cancelInFlight()
             NASHistoryClient.cancelInFlight()
             nasTaskStatusStore.cancelInFlight()
+            nasConsecutiveFailures = 0
+            nasFirstFailureAt = nil
+            nasAuthFailureLabel = nil
             if !isOffline {
                 client.start()
                 refreshClaudeUsage(force: true)
                 refreshGeminiUsage(force: true)
                 refreshGrokUsage(force: true)
             }
+            refreshLocalExaoneSnapshot()
         }
         restartAutoRefreshTimer()
         refreshStatusTitle()
@@ -5378,12 +5729,14 @@ final class AppDelegate: NSObject, NSMenuDelegate {
     private func setStatusTitle(_ title: String) {
         guard let button = statusItem.button else { return }
         let font = button.font ?? NSFont.menuBarFont(ofSize: 0)
-        button.attributedTitle = NSAttributedString(
+        let attributed = NSAttributedString(
             string: title,
             attributes: statusTitleAttributes(font: font, color: statusAdaptiveTextColor())
         )
-        let titleWidth = (title as NSString).size(withAttributes: [.font: font]).width
-        statusItem.length = ceil(titleWidth + 8)
+        button.attributedTitle = attributed
+        let titleWidth = attributed.size().width
+        let fittingWidth = button.fittingSize.width
+        statusItem.length = ceil(max(titleWidth + 12, fittingWidth))
     }
 
     private func setStatusTitle(_ parts: [(text: String, color: NSColor)]) {
@@ -5409,7 +5762,8 @@ final class AppDelegate: NSObject, NSMenuDelegate {
             appendStatusPart(part.text, providerColor: part.color, font: font, to: title)
         }
         button.attributedTitle = title
-        statusItem.length = ceil(title.size().width + 4)
+        let fittingWidth = button.fittingSize.width
+        statusItem.length = ceil(max(title.size().width + 12, fittingWidth))
     }
 
     /// The percent sign is dropped from the menu bar readout and the number
@@ -5457,12 +5811,7 @@ final class AppDelegate: NSObject, NSMenuDelegate {
         ]
     }
 
-    private static let percentFormatter: NumberFormatter = {
-        let formatter = NumberFormatter()
-        formatter.numberStyle = .percent
-        formatter.maximumFractionDigits = 0
-        return formatter
-    }()
+    private static let baseStatusToolTip = "Codex, Claude, Gemini 본계정·부계정, EXAONE 남은 사용량과 크레딧"
 
     private static func creditDetailTitle(from balance: Double) -> String {
         UsageCore.creditDetailTitle(from: balance)
@@ -5472,7 +5821,8 @@ final class AppDelegate: NSObject, NSMenuDelegate {
         from snapshot: RateLimitSnapshot?,
         claude: ClaudeUsageSnapshot?,
         gemini: GeminiUsageSnapshot?,
-        gemini2: GeminiUsageSnapshot?
+        gemini2: GeminiUsageSnapshot?,
+        exaone: EXAONEQuotaSnapshot?
     ) -> [(text: String, color: NSColor)] {
         var parts: [(text: String, color: NSColor)] = []
 
@@ -5493,6 +5843,11 @@ final class AppDelegate: NSObject, NSMenuDelegate {
             parts.append((geminiRemainingValue(cli: gemini2).map(percentTitle(from:)) ?? "—", UsageBrandColors.geminiSecondAccount))
         }
 
+        if !parts.isEmpty || exaone != nil {
+            let exaoneText = exaoneRemainingValue(from: exaone).map { "\($0)%" } ?? "—"
+            parts.append((exaoneText, UsageBrandColors.exaone))
+        }
+
         return parts
     }
 
@@ -5504,7 +5859,8 @@ final class AppDelegate: NSObject, NSMenuDelegate {
         from snapshot: RateLimitSnapshot?,
         claude: ClaudeUsageSnapshot?,
         gemini: GeminiUsageSnapshot?,
-        gemini2: GeminiUsageSnapshot?
+        gemini2: GeminiUsageSnapshot?,
+        exaone: EXAONEQuotaSnapshot?
     ) -> String {
         var parts: [String] = []
         if let usedPercent = snapshot?.usedPercent {
@@ -5520,6 +5876,15 @@ final class AppDelegate: NSObject, NSMenuDelegate {
                 parts.append("남은 Gemini \(label) 세션 사용량 \(value)")
             }
         }
+        if !parts.isEmpty || exaone != nil {
+            if let exaoneValue = exaoneRemainingValue(from: exaone) {
+                parts.append("남은 EXAONE 일일 사용량 \(exaoneValue)%")
+            } else if let exaone, exaone.isExpired() {
+                parts.append("남은 EXAONE 일일 사용량 만료됨")
+            } else {
+                parts.append("남은 EXAONE 일일 사용량 미수집")
+            }
+        }
         return parts.isEmpty ? "사용량 정보 없음" : parts.joined(separator: ", ")
     }
 
@@ -5529,8 +5894,16 @@ final class AppDelegate: NSObject, NSMenuDelegate {
         GeminiUsageCore.remainingPercent(from: cli?.fiveHourRemainingFraction)
     }
 
+    private static func exaoneRemainingValue(
+        from snapshot: EXAONEQuotaSnapshot?,
+        now: Date = Date()
+    ) -> Int? {
+        guard let snapshot, !snapshot.isExpired(at: now) else { return nil }
+        return snapshot.remainingPercentInt()
+    }
+
     private static func percentTitle(from percent: Double) -> String {
-        percentFormatter.string(from: NSNumber(value: percent / 100)) ?? "\(Int(percent.rounded()))%"
+        "\(UsageCore.flooredRemainingPercentInt(fromRemaining: percent))%"
     }
 
     private static func durationTitle(seconds: Int) -> String {
@@ -5683,6 +6056,10 @@ final class AppDelegate: NSObject, NSMenuDelegate {
         if !inlineStates.contains(where: { $0.value === state }) {
             inlineStates.append(WeakInlineState(value: state))
         }
+        let exaone = resolvedExaoneSnapshot()
+        state.isNASMode = isNASMode
+        state.exaone = exaone
+        state.exaoneSamples = ExaoneHistory.samples(recording: exaone)
         state.model = makePanelModel()
     }
 
@@ -5691,7 +6068,7 @@ final class AppDelegate: NSObject, NSMenuDelegate {
         let container = CCMBInlineStatusContainerView()
         inlineStatusViews.append(WeakInlineStatusView(value: container))
         let model = makePanelModel()
-        container.apply(model)
+        container.apply(model, exaone: resolvedExaoneSnapshot())
         return container
     }
 }
@@ -5752,11 +6129,11 @@ final class CCMBInlineStatusContainerView: NSView, CCMBThemeRefreshing {
         return NSSize(width: UsagePanelLayout.viewWidth, height: 80)
     }
 
-    func apply(_ model: UsagePanelModel?) {
+    func apply(_ model: UsagePanelModel?, exaone: EXAONEQuotaSnapshot? = nil) {
         if let model {
             unavailableLabel.isHidden = true
             splitPanelView.isHidden = false
-            splitPanelView.apply(model)
+            splitPanelView.apply(model, exaone: exaone)
             frame.size = splitPanelView.frame.size
         } else {
             splitPanelView.isHidden = true
@@ -5799,7 +6176,7 @@ public enum HTTCCMBRuntime {
 
     private static var sharedController: AppDelegate?
 
-    /// 남은 사용량 4칸(Codex 주간, Claude 세션, Gemini 1~2). 값이 없으면 nil.
+    /// 남은 사용량 5칸(Codex 주간, Claude 세션, Gemini 1~2, EXAONE 일일). 값이 없으면 nil.
     public static var onUsageUpdate: (([Double?]) -> Void)?
 
     public static var isRunning: Bool {
@@ -5809,6 +6186,9 @@ public enum HTTCCMBRuntime {
     static func attachInlineState(_ state: InlineUsagePanelState) {
         guard let controller = sharedController, !controller.isStopped else {
             state.model = nil
+            state.exaone = nil
+            state.exaoneSamples = []
+            state.isNASMode = false
             return
         }
         controller.attachInlineState(state)
@@ -5837,7 +6217,7 @@ public enum HTTCCMBRuntime {
     public static func stop() {
         sharedController?.stop()
         sharedController = nil
-        onUsageUpdate?([nil, nil, nil, nil])
+        onUsageUpdate?([nil, nil, nil, nil, nil])
     }
 
     public static func showDashboard() {

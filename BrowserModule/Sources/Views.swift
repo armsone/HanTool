@@ -257,7 +257,7 @@ public struct MainView: View {
     @Environment(\.bkPalette) private var palette
     @State private var actualRootWidth: CGFloat = 1120
     @State private var sidebarEdgeX: CGFloat = 0
-    @State private var collapsedRailWidth: CGFloat = 60
+    @State private var collapsedRailWidth: CGFloat = SidebarMetrics.compactRailWidth
     @State private var expandedSidebarWidth: CGFloat = 220
     #if !HTT_HOST
     @State private var controlBarWidth: CGFloat = 0
@@ -359,7 +359,7 @@ public struct MainView: View {
                         )
                 } else {
                     Color.clear
-                        .frame(minWidth: 55, idealWidth: 60, maxWidth: 68, maxHeight: .infinity)
+                        .frame(minWidth: SidebarMetrics.compactRailWidth, idealWidth: SidebarMetrics.compactRailWidth, maxWidth: SidebarMetrics.compactRailWidth, maxHeight: .infinity)
                         .background(
                             GeometryReader { geo in
                                 Color.clear
@@ -385,12 +385,12 @@ public struct MainView: View {
 
             HierarchicalSidebarView(appModel: appModel, navModel: navModel, onRequestDownloadInput: {
                 appModel.requestDownloadInputFocus()
-            }, isCompact: !isSidebarExpanded && !isPreviewing, isHoverPreviewing: isPreviewing, contentWidth: displaySidebarWidth, onToggleSidebar: {
+            }, isCompact: !isSidebarExpanded && !isPreviewing, isHoverPreviewing: isPreviewing, contentWidth: (!isSidebarExpanded && !isPreviewing) ? SidebarMetrics.compactRailWidth : displaySidebarWidth, onToggleSidebar: {
                 columnVisibility = (columnVisibility == .detailOnly) ? .all : .detailOnly
             })
             .frame(width: isWindowFullScreen
                    ? (isPreviewing ? displaySidebarWidth : 0)
-                   : ((isSidebarExpanded || isPreviewing) ? displaySidebarWidth : (collapsedRailWidth > 0 ? collapsedRailWidth : 60)), alignment: .leading)
+                   : ((isSidebarExpanded || isPreviewing) ? displaySidebarWidth : SidebarMetrics.compactRailWidth), alignment: .leading)
             .frame(maxHeight: .infinity, alignment: .topLeading)
             .clipped()
             .overlay(alignment: .trailing) {
@@ -467,7 +467,7 @@ public struct MainView: View {
         .background(
             HTTNativeTitlebarToolbarInstaller(
                 appModel: appModel,
-                showsBrowserTabs: navModel.destination == .browser && hostedToolID == nil,
+                showsBrowserTabs: showsBrowserTabs,
                 sidebarEdgeX: sidebarEdgeX,
                 isNarrowToolbar: isNarrowToolbar,
                 appearance: appearance,
@@ -953,6 +953,10 @@ public struct MainView: View {
         }
     }
 
+    private var showsBrowserTabs: Bool {
+        (navModel.destination == .browser && hostedToolID == nil) || !appModel.pageTabs.isEmpty
+    }
+
     private var isNarrowToolbar: Bool {
         actualRootWidth <= 1200
     }
@@ -963,7 +967,7 @@ public struct MainView: View {
 
     @ViewBuilder
     private var browserTabRow: some View {
-        if navModel.destination == .browser && hostedToolID == nil {
+        if showsBrowserTabs {
             BrowserTabStrip(
                 appModel: appModel,
                 sidebarEdgeX: sidebarEdgeX,
@@ -1175,7 +1179,7 @@ fileprivate struct BrowserControlBarContent: View {
                     .frame(width: 26, height: 26)
             }
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 2)
         .padding(.leading, 2)
         .padding(.trailing, 4)
         .modifier(BrowserControlBarBackground())
@@ -1490,8 +1494,8 @@ fileprivate struct HTTNativeTitlebarToolbarInstaller: NSViewRepresentable {
             if window.titleVisibility != .hidden {
                 window.titleVisibility = .hidden
             }
-            if window.toolbarStyle != .unified {
-                window.toolbarStyle = .unified
+            if window.toolbarStyle != .unifiedCompact {
+                window.toolbarStyle = .unifiedCompact
             }
             if window.toolbar !== toolbar {
                 window.toolbar = toolbar
@@ -1703,7 +1707,7 @@ struct CompactSidebarRail: View {
 
             Divider()
                 .frame(width: 28)
-                .padding(.vertical, 4)
+                .padding(.vertical, 2)
 
             VStack(spacing: 6) {
                 ForEach(Self.bottomDestinations) { dest in
@@ -3046,7 +3050,10 @@ struct HistoryListView: View {
                                 HistoryCardView(job: job, appModel: appModel)
                             }
                         }
-                        .padding(16)
+                        .frame(maxWidth: 760, alignment: .leading)
+                        .padding(.horizontal, 24)
+                        .padding(.vertical, 20)
+                        .frame(maxWidth: .infinity, alignment: .center)
                     }
                 }
             }
@@ -3231,41 +3238,30 @@ struct SettingsView: View {
                                 Text("주소창 검색 엔진, 길찾기 설정, 앱 바로가기 및 사이트 바로가기를 관리합니다.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
                                 AddressSearchSettingsView(store: appModel.preferences.addressSearch)
                             }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(8)
                         }
 
-                        // Section: 브라우저 설정 (Directly reachable & clearly labeled)
-                        GroupBox("브라우저 설정") {
-                            VStack(alignment: .leading, spacing: 16) {
-                                // Connection assist
-                                ConnectionSettingsSection(appModel: appModel, connection: appModel.connection)
+                        // Connection assist
+                        ConnectionSettingsSection(appModel: appModel, connection: appModel.connection)
 
-                                Divider()
+                        // Login session
+                        LoginSettingsSection(appModel: appModel, session: appModel.session)
 
-                                // Login session
-                                LoginSettingsSection(appModel: appModel, session: appModel.session)
+                        // Cache cleanup
+                        CacheSettingsSection(appModel: appModel)
 
-                                Divider()
+                        // Popups & Redirection
+                        PopupSitePermissionsSection()
 
-                                // Cache cleanup
-                                CacheSettingsSection(appModel: appModel)
-
-                                Divider()
-
-                                // Popups & Redirection
-                                PopupSitePermissionsSection()
-
-                                #if HTT_HOST
-                                if let hostedSettings = HTDHostExport.shared.hostedFeatureSettings?("browser") {
-                                    Divider()
-                                    hostedSettings
-                                }
-                                #endif
-                            }
-                            .padding(8)
+                        #if HTT_HOST
+                        if let hostedSettings = HTDHostExport.shared.hostedFeatureSettings?("browser") {
+                            hostedSettings
                         }
+                        #endif
                     }
 
                 case .downloads:
@@ -3380,7 +3376,10 @@ struct SettingsView: View {
                     EmptyView()
                 }
             }
-            .padding(20)
+            .frame(maxWidth: 760, alignment: .leading)
+            .padding(.horizontal, 24)
+            .padding(.vertical, 20)
+            .frame(maxWidth: .infinity, alignment: .center)
         }
         .urlDropTarget(appModel: appModel)
     }
@@ -3429,6 +3428,7 @@ struct CacheSettingsSection: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(8)
         }
         .onAppear { appModel.refreshCacheUsage() }
@@ -3489,6 +3489,7 @@ struct ConnectionSettingsSection: View {
                                     Text("\(f.host)\(f.count > 1 ? " ×\(f.count)" : ""): \(f.reason)")
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
                                 }
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -3513,6 +3514,7 @@ struct ConnectionSettingsSection: View {
                         BlockedHostsList(connection: connection)
                         Text("허용은 이번 실행 동안만 유지됩니다. 앱을 다시 열면 처음 상태로 돌아갑니다.")
                             .font(.caption2).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     if !connection.allowedDomains.isEmpty {
                         DisclosureGroup("이번 세션에 허용된 사이트 \(connection.allowedDomains.count)개") {
@@ -3526,6 +3528,7 @@ struct ConnectionSettingsSection: View {
                     }
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(8)
         }
     }
@@ -3554,6 +3557,7 @@ struct LoginSettingsSection: View {
                     Text("이번에 로그인 창에서 연 사이트: \(session.visitedSites.joined(separator: ", "))")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Text("로그인은 앱 안 '브라우저'에서 직접 합니다. 사파리·크롬 등 브라우저의 쿠키나 키체인은 읽지 않으며, 로그인은 이 앱 전용 저장소에 남아 앱을 종료해도 유지되며 '로그인 정보 지우기'로만 지워집니다. 작업에는 그 작업 주소의 사이트 로그인 정보만 전달됩니다.")
                     .font(.caption)
@@ -3564,6 +3568,7 @@ struct LoginSettingsSection: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(8)
         }
     }
@@ -3620,7 +3625,7 @@ struct PopupSitePermissionsSection: View {
                     Text("허용된 사이트가 없습니다. 기본적으로 모든 자동 팝업 창이 차단됩니다.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .padding(.vertical, 4)
+                        .padding(.vertical, 2)
                 } else {
                     VStack(alignment: .leading, spacing: 6) {
                         ForEach(permissions.allowedHosts, id: \.self) { host in
@@ -3643,6 +3648,7 @@ struct PopupSitePermissionsSection: View {
                     }
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(8)
         }
     }
@@ -3688,7 +3694,7 @@ struct StateBadgeView: View {
             .font(.caption2.bold())
             .foregroundColor(color)
             .padding(.horizontal, 8)
-            .padding(.vertical, 4)
+            .padding(.vertical, 2)
             .background(Capsule().fill(color.opacity(0.12)))
     }
 }

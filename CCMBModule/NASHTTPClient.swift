@@ -216,8 +216,24 @@ public final class NASHTTPClient: @unchecked Sendable {
         }
     }
 
-    /// 기본 HTTP 요청 전송
+    /// 기본 HTTP 요청 전송 (단일 시도: 재시도는 상위 재시도 정책에서 일원화하여 중복 즉시 재시도 방지)
     private func performRequest(
+        endpoint: String,
+        queryItems: [URLQueryItem]? = nil,
+        targetString: String? = nil
+    ) async throws -> (Data, HTTPURLResponse) {
+        guard !Task.isCancelled else {
+            throw NASFetchError.cancelled
+        }
+        return try await performSingleRequest(
+            endpoint: endpoint,
+            queryItems: queryItems,
+            targetString: targetString
+        )
+    }
+
+    /// 단일 HTTP 요청 전송 (호출마다 새 ephemeral URLSession 생성 및 종료)
+    private func performSingleRequest(
         endpoint: String,
         queryItems: [URLQueryItem]? = nil,
         targetString: String? = nil
@@ -343,7 +359,7 @@ public final class NASHTTPClient: @unchecked Sendable {
         return data
     }
 
-    /// 히스토리 파일 조회: v3 우선 시도, 실패 시 v2 폴백. 마스터 전용 403은 permission label로 처리.
+    /// 히스토리 파일 조회: v3 우선 시도, 미지원/404에 한해 v2 폴백. 마스터 전용 403은 permission label로 처리.
     func fetchHistory() async throws -> NASHistoryReadResult {
         do {
             let (data, _) = try await performRequest(
@@ -357,10 +373,12 @@ public final class NASHTTPClient: @unchecked Sendable {
             switch error {
             case .permissionDenied:
                 return .helperError(NASServiceError(code: "permission_denied", message: "히스토리 조회 권한 없음 (마스터 전용)"))
-            case .loginRequired, .cancelled:
+            case .loginRequired, .cancelled, .connectionFailed, .timeout, .invalidURL, .unconfigured, .outputTooLarge, .incompleteOutput:
+                throw error
+            case .httpError(let code) where code == 408 || code == 429 || code >= 500:
                 throw error
             default:
-                break // 404/미지원 등일 때 v2 폴백 진행
+                break // 404/미지원 등일 때만 v2 폴백 진행
             }
         } catch {
             // 폴백 진행

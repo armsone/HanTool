@@ -34,7 +34,7 @@ extension AppModel {
 /// hands the pane the new active model; its video list is the "이 페이지의 영상" tab.
 struct BrowserView: View {
     static let footerHeight: CGFloat = 28
-    static let headerHeight: CGFloat = 44 // Aligned with one-row Hana assistant header at 400pt width.
+    static let headerHeight: CGFloat = 36 // Compact one-row header height.
     @ObservedObject var appModel: AppModel
     @Environment(\.bkPalette) private var palette
     /// False while the host keeps this screen mounted behind another destination (settings, downloads, a tool).
@@ -165,6 +165,7 @@ struct BrowserPane: View {
     @State private var extensionNoticeDismissTask: Task<Void, Never>? = nil
     @State private var lastSeenProblemRaw: String? = nil
     @State private var lastScheduledNoticeToken: Int = 0
+    @State private var showingStatusNoticePopover = false
     @FocusState private var addressFocused: Bool
     @State private var fieldFocused = false
     @State private var pickerHovering = false
@@ -299,46 +300,6 @@ struct BrowserPane: View {
         VStack(spacing: 0) {
             toolbar
                 .zIndex(1)   // the address search picker hangs below the toolbar over the page
-            if sessionModeMismatch {
-                banner("연결 방식이 바뀌었습니다. 지금 세션은 이전 연결 방식으로 만들어졌습니다. '세션 지우기' 후 다시 열어 주세요.",
-                       ink: palette.warnInkColor, fill: palette.warnSoftColor)
-            }
-            if let text = model.modeNotice { banner(text, ink: palette.warnInkColor, fill: palette.warnSoftColor) }
-            if model.directRetryOffer != nil {
-                HStack {
-                    Button("일반 연결로 한 번 다시 열기") { model.retryOnceDirect() }
-                        .font(.caption)
-                    Spacer()
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(palette.warnSoftColor)
-            }
-            if let text = model.notice { banner(text, ink: palette.textColor, fill: palette.accentSoftColor) }
-            if let text = model.adWallNotice { banner(text, ink: palette.warnInkColor, fill: palette.warnSoftColor) }
-            if let err = model.lastError { banner(err, ink: palette.dangerColor, fill: palette.dangerSoftColor) }
-            if let text = activeExtensionProblem { banner(text, ink: palette.dangerColor, fill: palette.dangerSoftColor) }
-            if let text = activeExtensionNotice { banner(text, ink: palette.textColor, fill: palette.accentSoftColor) }
-            if let prefErr = preferences.errorMessage, prefErr != model.lastError {
-                banner(prefErr, ink: palette.dangerColor, fill: palette.dangerSoftColor)
-            }
-            if let captureStatus = screenshotManager.captureStatus {
-                HStack(spacing: 8) {
-                    if !screenshotManager.isPreviewing { ProgressView().controlSize(.small) }
-                    Text(captureStatus)
-                        .font(.caption)
-                        .foregroundColor(palette.textColor)
-                    Spacer()
-                    Button("취소") {
-                        screenshotManager.cancelCapture()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .background(palette.accentSoftColor)
-            }
             if connection.enabled && (model.recoveryInProgress || model.recoveryProblem != nil || hasUnallowableRefusals) { recoveryPanel }
 
             Divider()
@@ -2198,9 +2159,13 @@ struct BrowserPane: View {
                 }
             }
             .help(pageStatusHelp)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
-            Spacer(minLength: 8)
+            if !bottomStatusNotices.isEmpty {
+                bottomStatusNoticeArea
+            } else {
+                Spacer(minLength: 8)
+            }
 
             HStack(spacing: 5) {
                 Image(systemName: session.isAlive ? "shield.lefthalf.filled" : "shield")
@@ -2215,6 +2180,7 @@ struct BrowserPane: View {
             .help(sessionHint)
             .accessibilityLabel("세션 상태: \(sessionStatusText)")
             .fixedSize(horizontal: false, vertical: true)
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .trailing)
         }
         .padding(.horizontal, 10)
         .frame(height: BrowserView.footerHeight)
@@ -2251,6 +2217,252 @@ struct BrowserPane: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(8)
             .background(fill)
+    }
+
+    private enum BottomStatusNoticeKind: Int, Comparable {
+        case error = 0
+        case warning = 1
+        case info = 2
+
+        static func < (lhs: BottomStatusNoticeKind, rhs: BottomStatusNoticeKind) -> Bool {
+            lhs.rawValue < rhs.rawValue
+        }
+    }
+
+    private enum BottomStatusNoticeAction {
+        case retryDirect
+        case cancelCapture
+    }
+
+    private struct BottomStatusNoticeItem: Identifiable {
+        let id: String
+        let kind: BottomStatusNoticeKind
+        let text: String
+        let isCapturing: Bool
+        let action: BottomStatusNoticeAction?
+
+        var iconName: String {
+            switch kind {
+            case .error: return "exclamationmark.triangle.fill"
+            case .warning: return "exclamationmark.circle.fill"
+            case .info: return isCapturing ? "camera.viewfinder" : "info.circle.fill"
+            }
+        }
+    }
+
+    private var bottomStatusNotices: [BottomStatusNoticeItem] {
+        var items: [BottomStatusNoticeItem] = []
+
+        if let err = model.lastError, !err.isEmpty {
+            items.append(BottomStatusNoticeItem(id: "lastError", kind: .error, text: err, isCapturing: false, action: nil))
+        }
+        if let text = activeExtensionProblem, !text.isEmpty {
+            items.append(BottomStatusNoticeItem(id: "extProblem", kind: .error, text: text, isCapturing: false, action: nil))
+        }
+        if let prefErr = preferences.errorMessage, !prefErr.isEmpty, prefErr != model.lastError {
+            items.append(BottomStatusNoticeItem(id: "prefErr", kind: .error, text: prefErr, isCapturing: false, action: nil))
+        }
+
+        if sessionModeMismatch {
+            items.append(BottomStatusNoticeItem(
+                id: "sessionModeMismatch",
+                kind: .warning,
+                text: "연결 방식이 바뀌었습니다. 지금 세션은 이전 연결 방식으로 만들어졌습니다. '세션 지우기' 후 다시 열어 주세요.",
+                isCapturing: false,
+                action: nil
+            ))
+        }
+        if let text = model.modeNotice, !text.isEmpty {
+            items.append(BottomStatusNoticeItem(id: "modeNotice", kind: .warning, text: text, isCapturing: false, action: nil))
+        }
+        if let text = model.adWallNotice, !text.isEmpty {
+            items.append(BottomStatusNoticeItem(id: "adWallNotice", kind: .warning, text: text, isCapturing: false, action: nil))
+        }
+        if model.directRetryOffer != nil {
+            items.append(BottomStatusNoticeItem(
+                id: "directRetryOffer",
+                kind: .warning,
+                text: "일반 연결로 한 번 다시 열 수 있습니다.",
+                isCapturing: false,
+                action: .retryDirect
+            ))
+        }
+
+        if let captureStatus = screenshotManager.captureStatus, !captureStatus.isEmpty {
+            items.append(BottomStatusNoticeItem(
+                id: "captureStatus",
+                kind: .info,
+                text: captureStatus,
+                isCapturing: !screenshotManager.isPreviewing,
+                action: .cancelCapture
+            ))
+        }
+        if let text = model.notice, !text.isEmpty {
+            items.append(BottomStatusNoticeItem(id: "notice", kind: .info, text: text, isCapturing: false, action: nil))
+        }
+        if let text = activeExtensionNotice, !text.isEmpty {
+            items.append(BottomStatusNoticeItem(id: "extNotice", kind: .info, text: text, isCapturing: false, action: nil))
+        }
+
+        return items.sorted { $0.kind < $1.kind }
+    }
+
+    private func noticeInkColor(_ kind: BottomStatusNoticeKind) -> Color {
+        switch kind {
+        case .error: return palette.dangerColor
+        case .warning: return palette.warnInkColor
+        case .info: return palette.textColor
+        }
+    }
+
+    private func noticeFillColor(_ kind: BottomStatusNoticeKind) -> Color {
+        switch kind {
+        case .error: return palette.dangerSoftColor
+        case .warning: return palette.warnSoftColor
+        case .info: return palette.accentSoftColor
+        }
+    }
+
+    @ViewBuilder
+    private var bottomStatusNoticeArea: some View {
+        let items = bottomStatusNotices
+        if let top = items.first {
+            HStack(spacing: 4) {
+                ViewThatFits(in: .horizontal) {
+                    Button {
+                        showingStatusNoticePopover.toggle()
+                    } label: {
+                        HStack(spacing: 4) {
+                            if top.isCapturing {
+                                ProgressView()
+                                    .controlSize(.mini)
+                            } else {
+                                Image(systemName: top.iconName)
+                                    .font(.caption2)
+                            }
+                            Text(top.text)
+                                .font(.caption2)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            if items.count > 1 {
+                                Text("+\(items.count - 1)")
+                                    .font(.caption2.bold())
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 1)
+                                    .background(Capsule().fill(noticeInkColor(top.kind).opacity(0.15)))
+                            }
+                        }
+                        .foregroundColor(noticeInkColor(top.kind))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(noticeFillColor(top.kind)))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        showingStatusNoticePopover.toggle()
+                    } label: {
+                        HStack(spacing: 3) {
+                            if top.isCapturing {
+                                ProgressView()
+                                    .controlSize(.mini)
+                            } else {
+                                Image(systemName: top.iconName)
+                                    .font(.caption2)
+                            }
+                            Text("\(items.count)")
+                                .font(.caption2.bold())
+                        }
+                        .foregroundColor(noticeInkColor(top.kind))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(noticeFillColor(top.kind)))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .help(items.map(\.text).joined(separator: "\n"))
+                .accessibilityLabel("알림 \(items.count)건: \(top.text)")
+
+                if screenshotManager.captureStatus != nil {
+                    Button("취소") {
+                        screenshotManager.cancelCapture()
+                    }
+                    .font(.caption2)
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .accessibilityLabel("캡처 취소")
+                } else if top.action == .retryDirect {
+                    Button("다시 열기") {
+                        model.retryOnceDirect()
+                    }
+                    .font(.caption2)
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .accessibilityLabel("일반 연결로 한 번 다시 열기")
+                }
+            }
+            .popover(isPresented: $showingStatusNoticePopover, arrowEdge: .top) {
+                bottomStatusNoticePopover(items: items)
+            }
+        }
+    }
+
+    private func bottomStatusNoticePopover(items: [BottomStatusNoticeItem]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("알림 (\(items.count))")
+                    .font(.caption.bold())
+                    .foregroundColor(palette.textColor)
+                Spacer()
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(items) { item in
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(alignment: .top, spacing: 6) {
+                                if item.isCapturing {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                } else {
+                                    Image(systemName: item.iconName)
+                                        .font(.caption)
+                                        .foregroundColor(noticeInkColor(item.kind))
+                                }
+                                Text(item.text)
+                                    .font(.caption)
+                                    .foregroundColor(noticeInkColor(item.kind))
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            if item.action == .retryDirect {
+                                Button("일반 연결로 한 번 다시 열기") {
+                                    model.retryOnceDirect()
+                                    showingStatusNoticePopover = false
+                                }
+                                .font(.caption)
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .accessibilityLabel("일반 연결로 한 번 다시 열기")
+                            } else if item.action == .cancelCapture {
+                                Button("취소") {
+                                    screenshotManager.cancelCapture()
+                                }
+                                .font(.caption)
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .accessibilityLabel("캡처 취소")
+                            }
+                        }
+                        .padding(8)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(noticeFillColor(item.kind)))
+                    }
+                }
+            }
+            .frame(maxHeight: 260)
+        }
+        .padding(10)
+        .frame(width: 340)
+        .background(palette.cardColor)
     }
 
     private func syncExtensionProblemBanner(_ raw: String?) {

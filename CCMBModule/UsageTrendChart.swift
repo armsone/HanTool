@@ -238,6 +238,15 @@ final class UsageTrendPlotView: NSView {
     var marksOnlyPositive: Bool = false {
         didSet { needsDisplay = true }
     }
+    var emptyStateMessage: String = "아직 기록된 소모량이 없습니다" {
+        didSet { needsDisplay = true }
+    }
+    var pastEmptyStateMessage: String? = "기록 없음" {
+        didSet { needsDisplay = true }
+    }
+    var centersPastEmptyStateMessage: Bool = true {
+        didSet { needsDisplay = true }
+    }
 
     private var currentPlotHeight: CGFloat {
         customPlotHeight ?? Self.plotHeight
@@ -377,7 +386,9 @@ final class UsageTrendPlotView: NSView {
     }
 
     private func tickTitle(_ value: Double) -> String {
-        let isPercent = strip?.unitSuffix == "%"
+        let trimmedUnit = strip?.unitSuffix.trimmingCharacters(in: .whitespaces) ?? ""
+        let isPercent = trimmedUnit == "%"
+        let isCount = trimmedUnit == "회"
         let text: String
         if value == 0 {
             text = "0"
@@ -395,7 +406,9 @@ final class UsageTrendPlotView: NSView {
             }
             text = formatted
         }
-        return isPercent ? "\(text)%" : text
+        if isPercent { return "\(text)%" }
+        if isCount { return "\(text)회" }
+        return text
     }
 
     // MARK: - Drawing
@@ -417,7 +430,7 @@ final class UsageTrendPlotView: NSView {
 
         guard let earliest = data.earliest else {
             drawHatch(in: rect, context: context)
-            drawCentered("아직 기록된 소모량이 없습니다", in: rect, attributes: noteAttributes)
+            drawCentered(emptyStateMessage, in: rect, attributes: noteAttributes)
             return
         }
 
@@ -426,19 +439,20 @@ final class UsageTrendPlotView: NSView {
         if rect.maxX - earliestX > 6 {
             let blank = NSRect(x: earliestX, y: rect.minY, width: rect.maxX - earliestX, height: rect.height)
             drawHatch(in: blank, context: context)
-            let lines = ["기록 없음"]
-            let widest = lines.map { ($0 as NSString).size(withAttributes: noteAttributes).width }.max() ?? 0
-            let lineHeight = (lines[0] as NSString).size(withAttributes: noteAttributes).height
-            if widest + 8 <= blank.width {
-                for (index, line) in lines.enumerated() {
-                    let size = (line as NSString).size(withAttributes: noteAttributes)
-                    (line as NSString).draw(
-                        at: NSPoint(x: blank.midX - size.width / 2, y: blank.midY - lineHeight + CGFloat(index) * lineHeight),
+            if let pastLabel = pastEmptyStateMessage, !pastLabel.isEmpty {
+                let size = (pastLabel as NSString).size(withAttributes: noteAttributes)
+                if size.width + 8 <= blank.width {
+                    let xOrigin = centersPastEmptyStateMessage
+                        ? blank.midX - size.width / 2
+                        : blank.maxX - size.width - 6
+                    let yOrigin = centersPastEmptyStateMessage
+                        ? blank.midY - size.height
+                        : max(blank.minY + 2, blank.midY - size.height - 2)
+                    (pastLabel as NSString).draw(
+                        at: NSPoint(x: xOrigin, y: yOrigin),
                         withAttributes: noteAttributes
                     )
                 }
-            } else if (lines[0] as NSString).size(withAttributes: noteAttributes).width + 8 <= blank.width {
-                drawCentered(lines[0], in: blank, attributes: noteAttributes)
             }
         }
 

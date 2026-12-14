@@ -163,9 +163,10 @@ struct MouseGestureSettingsView: View {
                 }
                 footer
             }
-            .padding(20)
             .frame(maxWidth: 760, alignment: .leading)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 24)
+            .padding(.vertical, 20)
+            .frame(maxWidth: .infinity, alignment: .center)
         }
         .foregroundColor(palette.textColor)
         .background(palette.bgColor)
@@ -409,9 +410,10 @@ struct KeyboardShortcutListView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-            .padding(20)
             .frame(maxWidth: 760, alignment: .leading)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 24)
+            .padding(.vertical, 20)
+            .frame(maxWidth: .infinity, alignment: .center)
         }
         .foregroundColor(palette.textColor)
         .background(palette.bgColor)

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 struct RateLimitSnapshot {
@@ -451,6 +452,28 @@ enum UsageCore {
         min(max(100 - usedPercent, 0), 100)
     }
 
+    /// Floors a 0...100 remaining percentage so 99.86% (e.g. 86280/86400) reads
+    /// as 99% and 100% appears only when genuinely full. Guards against tiny
+    /// binary64 representation deficits like `0.29 * 100 = 28.999999999999996`.
+    static func flooredRemainingPercentInt(fromRemaining remaining: Double) -> Int {
+        guard remaining.isFinite else { return 0 }
+        let clamped = min(max(remaining, 0), 100)
+        if clamped >= 100 { return 100 }
+        let nearest = clamped.rounded()
+        let floored = abs(clamped - nearest) < 1e-9 ? Int(nearest) : Int(floor(clamped))
+        return max(0, min(99, floored))
+    }
+
+    static func flooredRemainingPercentInt(left: Int, total: Int) -> Int? {
+        guard total > 0 else { return nil }
+        if left <= 0 { return 0 }
+        if left >= total { return 100 }
+        if left <= Int.max / 100 {
+            return max(0, min(99, (left * 100) / total))
+        }
+        return max(0, min(99, Int(floor((Double(left) / Double(total)) * 100.0))))
+    }
+
     static func creditTitle(from balance: Double?) -> String? {
         guard let balance, balance > 0 else { return nil }
 
@@ -475,7 +498,7 @@ enum UsageCore {
         if let usedPercent {
             let remaining = remainingPercent(from: usedPercent)
             if remaining > 0 {
-                return "\(Int(remaining.rounded()))%"
+                return "\(flooredRemainingPercentInt(fromRemaining: remaining))%"
             }
             if let credit = creditTitle(from: creditBalance) {
                 return credit
@@ -1930,6 +1953,159 @@ struct NASHostStatus: Equatable {
     }
 }
 
+enum EXAONEQuotaSource: String, Equatable, Sendable {
+    case nas
+    case localFile
+}
+
+struct EXAONEQuotaSnapshot: Equatable, Sendable {
+    let left: Int
+    let total: Int
+    let observedAt: Date
+    let validUntil: Date?
+    let source: EXAONEQuotaSource
+    /// Server-provided 24h request history (newest first, real per-interval
+    /// request counts). Empty when the server sent none.
+    var serverHistory: [UsageConsumptionSample] = []
+
+    func isExpired(at now: Date = Date()) -> Bool {
+        guard let validUntil else { return false }
+        return now >= validUntil
+    }
+
+    func remainingPercentInt() -> Int? {
+        UsageCore.flooredRemainingPercentInt(left: left, total: total)
+    }
+
+    func remainingFraction() -> Double? {
+        guard total > 0 else { return nil }
+        return min(max(Double(left) / Double(total), 0), 1)
+    }
+
+    func jsonObject() -> [String: Any] {
+        var object: [String: Any] = [
+            "left": left,
+            "total": total,
+            "observedAt": observedAt.timeIntervalSince1970,
+        ]
+        if !serverHistory.isEmpty {
+            object["history"] = serverHistory.map {
+                ["at": $0.at.timeIntervalSince1970, "amount": $0.amount] as [String: Any]
+            }
+        }
+        if let validUntil {
+            object["validUntil"] = validUntil.timeIntervalSince1970
+        } else {
+            object["validUntil"] = NSNull()
+        }
+        return object
+    }
+}
+
+/// Optional EXAONE quota reader for both the NAS snapshot's top-level
+/// `exaone` object and the Mac fallback file `~/.config/exaone-agent/exaone-quota.json`.
+/// Only that single file is ever opened (no directory listing, no symlink
+/// following, and never any credential or key file).
+enum EXAONEQuotaCore {
+    static let maximumFileBytes = 64 * 1024
+
+    static var localQuotaFileURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config", isDirectory: true)
+            .appendingPathComponent("exaone-agent", isDirectory: true)
+            .appendingPathComponent("exaone-quota.json", isDirectory: false)
+    }
+
+    static func parse(_ value: Any?, source: EXAONEQuotaSource) -> EXAONEQuotaSnapshot? {
+        guard let object = value as? [String: Any],
+              let left = NASJSON.integer(object["left"]), left >= 0,
+              let total = NASJSON.integer(object["total"]), total >= 0,
+              let observedSeconds = NASJSON.positiveTimestamp(object["observedAt"])
+        else { return nil }
+
+        var validUntil: Date?
+        if !NASJSON.isAbsent(object["validUntil"]) {
+            guard let validSeconds = NASJSON.positiveTimestamp(object["validUntil"]) else { return nil }
+            validUntil = Date(timeIntervalSince1970: validSeconds)
+        }
+
+        return EXAONEQuotaSnapshot(
+            left: left,
+            total: total,
+            observedAt: Date(timeIntervalSince1970: observedSeconds),
+            validUntil: validUntil,
+            source: source,
+            serverHistory: parseHistory(object["history"])
+        )
+    }
+
+    static let maximumHistoryEntries = 288
+
+    /// Lenient per-entry parser: malformed entries are dropped without
+    /// affecting the quota snapshot. Entries sharing the same `at` are
+    /// de-duplicated (largest kept, never summed). Result is newest first.
+    static func parseHistory(_ value: Any?) -> [UsageConsumptionSample] {
+        guard let array = value as? [Any] else { return [] }
+        var byTime: [TimeInterval: Double] = [:]
+        for raw in array.prefix(maximumHistoryEntries) {
+            guard let dict = raw as? [String: Any],
+                  let at = NASJSON.positiveTimestamp(dict["at"]),
+                  let number = dict["amount"] as? NSNumber,
+                  CFGetTypeID(number) != CFBooleanGetTypeID()
+            else { continue }
+            let amount = number.doubleValue
+            guard amount.isFinite, amount > 0, amount <= 1_000_000 else { continue }
+            byTime[at] = max(byTime[at] ?? 0, amount)
+        }
+        return byTime.keys.sorted(by: >).map {
+            UsageConsumptionSample(at: Date(timeIntervalSince1970: $0), amount: byTime[$0]!)
+        }
+    }
+
+    static func parse(data: Data, source: EXAONEQuotaSource) -> EXAONEQuotaSnapshot? {
+        guard data.count <= maximumFileBytes,
+              let object = try? JSONSerialization.jsonObject(with: data)
+        else { return nil }
+        return parse(object, source: source)
+    }
+
+    static func readLocalQuotaFile(at url: URL = localQuotaFileURL) -> EXAONEQuotaSnapshot? {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+        var statInfo = stat()
+        guard Darwin.fstat(fd, &statInfo) == 0,
+              (statInfo.st_mode & S_IFMT) == S_IFREG,
+              statInfo.st_size > 0,
+              statInfo.st_size <= off_t(maximumFileBytes)
+        else { return nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        let data = handle.readData(ofLength: maximumFileBytes + 1)
+        guard data.count <= maximumFileBytes else { return nil }
+        return parse(data: data, source: .localFile)
+    }
+
+    /// Selects the freshest valid snapshot between NAS and local file.
+    /// An unexpired snapshot beats an expired one; ties break by newer
+    /// `observedAt`, then NAS over local file.
+    static func pickLatestValid(
+        nas: EXAONEQuotaSnapshot?,
+        local: EXAONEQuotaSnapshot?,
+        now: Date = Date()
+    ) -> EXAONEQuotaSnapshot? {
+        let candidates = [nas, local].compactMap { $0 }
+        guard !candidates.isEmpty else { return nil }
+        let unexpired = candidates.filter { !$0.isExpired(at: now) }
+        let pool = unexpired.isEmpty ? candidates : unexpired
+        return pool.max { lhs, rhs in
+            if lhs.observedAt != rhs.observedAt {
+                return lhs.observedAt < rhs.observedAt
+            }
+            return lhs.source == .localFile && rhs.source == .nas
+        }
+    }
+}
+
 struct NASSnapshotV2: Equatable {
     let generatedAt: Date?
     let collection: NASCollectionState?
@@ -1939,6 +2115,9 @@ struct NASSnapshotV2: Equatable {
     /// Report-level `refresh_policy`: NAS's own overall collection cadence,
     /// metadata only (see `NASRefreshPolicy`).
     var refreshPolicy: NASRefreshPolicy? = nil
+    /// Optional top-level `exaone` request-quota object; absent or invalid
+    /// never invalidates the four-service snapshot.
+    var exaone: EXAONEQuotaSnapshot? = nil
 
     func entry(_ id: NASServiceID) -> NASServiceEntry {
         entries.first { $0.id == id } ?? NASServiceEntry.schemaInvalid(id)
@@ -2013,7 +2192,11 @@ enum NASSnapshotV2Core {
         if !NASJSON.isAbsent(object["refresh_policy"]) {
             refreshPolicy = NASRefreshPolicy.parse(object["refresh_policy"])
         }
-        return NASSnapshotV2(generatedAt: generatedAt, collection: collection, entries: entries, hostStatus: hostStatus, refreshPolicy: refreshPolicy)
+        var exaone = EXAONEQuotaCore.parse(object["exaone"], source: .nas)
+        if exaone != nil, !NASJSON.isAbsent(object["exaone_history"]) {
+            exaone?.serverHistory = EXAONEQuotaCore.parseHistory(object["exaone_history"])
+        }
+        return NASSnapshotV2(generatedAt: generatedAt, collection: collection, entries: entries, hostStatus: hostStatus, refreshPolicy: refreshPolicy, exaone: exaone)
     }
 }
 
@@ -2190,6 +2373,8 @@ struct NASFourServiceState: Equatable {
     private(set) var hostStatus: NASHostStatus?
     /// True when `hostStatus` came from the cache or a later read failed.
     private(set) var hostStatusIsStale = true
+    /// Last EXAONE quota object carried inside the NAS snapshot itself.
+    private(set) var nasExaone: EXAONEQuotaSnapshot?
 
     func slot(_ id: NASServiceID) -> NASServiceSlot {
         slots[id] ?? NASServiceSlot()
@@ -2198,6 +2383,7 @@ struct NASFourServiceState: Equatable {
     mutating func apply(_ snapshot: NASSnapshotV2) {
         hostStatus = snapshot.hostStatus
         hostStatusIsStale = false
+        nasExaone = snapshot.exaone
         for id in NASServiceID.allCases {
             if id == .gemini3, !snapshot.entries.contains(where: { $0.id == .gemini3 }) {
                 // 선택 서비스: 구버전/미설정 NAS 응답에는 없다. 새로 지어내지 않고,
@@ -2287,6 +2473,7 @@ struct NASFourServiceState: Equatable {
         }
         var root: [String: Any] = ["version": Self.cacheVersion, "source": "nas", "services": services]
         if let hostStatus { root["host_status"] = hostStatus.jsonObject() }
+        if let nasExaone { root["exaone"] = nasExaone.jsonObject() }
         return try? JSONSerialization.data(withJSONObject: root)
     }
 
@@ -2314,6 +2501,7 @@ struct NASFourServiceState: Equatable {
                 autoSwitchEnabled: rawHostStatus["auto_switch_enabled"]
             )
         }
+        state.nasExaone = EXAONEQuotaCore.parse(root["exaone"], source: .nas)
         return state
     }
 }

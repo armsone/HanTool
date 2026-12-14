@@ -84,6 +84,15 @@ public enum NASFetchError: Error, Equatable {
         case .httpError(let code): return "놀이터 서버 오류 (HTTP \(code))"
         }
     }
+
+    var isAuthOrConfigError: Bool {
+        switch self {
+        case .unconfigured, .invalidURL, .loginRequired, .permissionDenied:
+            return true
+        default:
+            return false
+        }
+    }
 }
 
 /// What the child produced once it has really exited and both pipes were

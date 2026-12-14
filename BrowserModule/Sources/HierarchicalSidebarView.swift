@@ -118,7 +118,7 @@ struct HierarchicalSidebarView: View {
         .help
     ]
 
-    private var headerButtonSize: CGFloat { 24 }
+    private var headerButtonSize: CGFloat { isCompact ? SidebarMetrics.compactRailWidth / 2 : 24 }
 
     private var activeQueueCount: Int {
         appModel.jobs.filter { !$0.state.isTerminal || $0.state == .interrupted || $0.state == .selectionChanged }.count
@@ -197,9 +197,9 @@ struct HierarchicalSidebarView: View {
                     .help(sidebarToggleActionTitle)
                     Spacer(minLength: 0)
                 }
-                // 두 번째 버튼(사이드바 토글)의 중심을 메뉴 아이콘 열에 맞춘다.
-                .padding(.leading, SidebarMetrics.menuIconColumnCenter - headerButtonSize * 1.5)
-                .padding(.trailing, 8)
+                // 접힌 레일에서는 두 버튼(각 23pt)을 46pt 레일에 빈틈없이 둔다.
+                .padding(.leading, isCompact ? 0 : SidebarMetrics.menuIconColumnCenter - headerButtonSize * 1.5)
+                .padding(.trailing, isCompact ? 0 : 8)
                 .frame(height: BrowserView.headerHeight)
                 Rectangle()
                     .fill(palette.borderColor)
@@ -283,7 +283,7 @@ struct HierarchicalSidebarView: View {
                     #endif
                 }
                 .padding(.top, 10)
-                .padding(.horizontal, 8)
+                .padding(.horizontal, isCompact ? SidebarMetrics.compactListInset : SidebarMetrics.listInset)
             }
 
             SidebarUsageSection(isCompact: isCompact) { url in
@@ -303,7 +303,7 @@ struct HierarchicalSidebarView: View {
                 navModel.navigateTo(destination: .help, appModel: appModel,
                     selectTool: selectTool, clearTool: clearHostedTool)
             } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: isCompact ? 0 : 6) {
                     Image(systemName: MainNavDestination.help.iconName)
                         .frame(width: 14, height: 14, alignment: .center)
                     if !isCompact {
@@ -313,8 +313,8 @@ struct HierarchicalSidebarView: View {
                 }
                 .font(.caption)
                 .foregroundColor(palette.textColor)
-                .padding(.leading, isCompact ? SidebarMetrics.menuIconColumnCenter - 7 : 10)
-                .padding(.trailing, 10)
+                .padding(.leading, isCompact ? (SidebarMetrics.compactRailWidth - 14) / 2 : 10)
+                .padding(.trailing, isCompact ? 0 : 10)
                 .frame(maxWidth: .infinity)
                 .frame(height: BrowserView.footerHeight)
                 .contentShape(Rectangle())
@@ -470,28 +470,34 @@ struct HierarchicalSidebarView: View {
     private var loungeNode: some View {
         if appModel.lounge != nil {
             let isSelected = isLoungeShown
-            HStack(spacing: 4) {
-                Spacer()
-                    .frame(width: 16)
+            HStack(spacing: isCompact ? 3 : 4) {
+                if !isCompact {
+                    Spacer()
+                        .frame(width: 16)
+                }
                 Button {
                     navModel.navigateTo(destination: .browser, appModel: appModel,
                                         selectTool: selectTool, clearTool: clearHostedTool)
                     appModel.setLoungePresented(true)
                 } label: {
-                    HStack(spacing: 8) {
+                    HStack(spacing: isCompact ? 0 : 8) {
                         Image(systemName: "sofa")
                             .font(.system(size: 14))
                             .frame(width: 18, height: 18, alignment: .center)
                             .foregroundColor(isSelected ? palette.accentColor : palette.textColor)
-                        Text("라운지")
-                            .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
-                            .foregroundColor(isSelected ? palette.accentColor : palette.textColor)
-                            .lineLimit(1)
-                            .opacity(isCompact ? 0 : 1)
-                        Spacer()
+                        if !isCompact {
+                            Text("라운지")
+                                .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
+                                .foregroundColor(isSelected ? palette.accentColor : palette.textColor)
+                                .lineLimit(1)
+                        }
+                        if !isCompact {
+                            Spacer(minLength: 0)
+                        }
                     }
+                    .frame(maxWidth: isCompact ? .infinity : nil, alignment: .center)
                     .padding(.vertical, 5)
-                    .padding(.trailing, 8)
+                    .padding(.trailing, isCompact ? 0 : 8)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -499,7 +505,7 @@ struct HierarchicalSidebarView: View {
                 .accessibilityLabel("라운지")
                 .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
             }
-            .padding(.leading, 4)
+            .padding(.leading, isCompact ? 0 : 4)
             .background(
                 RoundedRectangle(cornerRadius: 7)
                     .fill(isSelected ? palette.accentSoftColor : Color.clear)
@@ -521,7 +527,7 @@ struct HierarchicalSidebarView: View {
         let parentProgress: SidebarProgressState = dest == .downloads && !isExpanded ? downloadsAggregateProgress : .idle
 
         VStack(spacing: 1) {
-            HStack(spacing: 4) {
+            HStack(spacing: isCompact ? 3 : 4) {
                 if hasChildren {
                     Button {
                         toggleExpanded(dest)
@@ -529,7 +535,7 @@ struct HierarchicalSidebarView: View {
                         Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
                             .font(.system(size: 9, weight: .bold))
                             .foregroundColor(palette.mutedColor)
-                            .frame(width: 16, height: 20)
+                            .frame(width: isCompact ? 12 : 16, height: 20)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -538,7 +544,7 @@ struct HierarchicalSidebarView: View {
                     .accessibilityAddTraits(.isButton)
                 } else {
                     Spacer()
-                        .frame(width: 16)
+                        .frame(width: isCompact ? 12 : 16)
                 }
 
                 Button {
@@ -556,22 +562,23 @@ struct HierarchicalSidebarView: View {
                 } label: {
                     let iconColor: Color = isDestSelected ? palette.accentColor : palette.textColor
 
-                    HStack(spacing: 8) {
+                    HStack(spacing: isCompact ? 0 : 8) {
                         Image(systemName: dest.iconName)
                             .font(.system(size: 14))
                             .frame(width: 18, height: 18, alignment: .center)
                             .foregroundColor(iconColor)
 
-                        Text(dest.rawValue)
-                            .font(.system(size: 13, weight: isDestSelected ? .semibold : .regular))
-                            .foregroundColor(isDestSelected ? palette.accentColor : palette.textColor)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .opacity(isCompact ? 0 : 1)
+                        if !isCompact {
+                            Text(dest.rawValue)
+                                .font(.system(size: 13, weight: isDestSelected ? .semibold : .regular))
+                                .foregroundColor(isDestSelected ? palette.accentColor : palette.textColor)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
 
-                        Spacer()
+                        Spacer(minLength: 0)
                     }
                     .padding(.vertical, 5)
-                    .padding(.trailing, 8)
+                    .padding(.trailing, isCompact ? 0 : 8)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -580,7 +587,7 @@ struct HierarchicalSidebarView: View {
                 .accessibilityValue(hasChildren ? (isExpanded ? "펼침" : "접힘") : parentProgress.accessibilityDescription)
                 .accessibilityAddTraits(isDestSelected ? [.isButton, .isSelected] : [.isButton])
 
-                if let gear = featureGearInfo(for: dest) {
+                if !isCompact, let gear = featureGearInfo(for: dest) {
                     Button {
                         gear.action()
                     } label: {
@@ -598,13 +605,9 @@ struct HierarchicalSidebarView: View {
                     .help(gear.help)
                     .accessibilityLabel(gear.axLabel)
                     .accessibilityAddTraits(gear.isSelected ? [.isButton, .isSelected] : [.isButton])
-                    // 좁은 레일에서는 잘리는 영역이므로 숨기고 클릭을 가로채지 않는다.
-                    .opacity(isCompact ? 0 : 1)
-                    .allowsHitTesting(!isCompact)
-                    .accessibilityHidden(isCompact)
                 }
             }
-            .padding(.leading, 4)
+            .padding(.leading, isCompact ? 3 : 4)
             .background(
                 RoundedRectangle(cornerRadius: 7)
                     .fill(isDestSelected ? palette.accentSoftColor : Color.clear)
@@ -687,20 +690,21 @@ struct HierarchicalSidebarView: View {
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            HStack(spacing: 6) {
+            HStack(spacing: isCompact ? 0 : 6) {
                 Image(systemName: icon)
                     .font(.system(size: 11))
                     .frame(width: 14, height: 14, alignment: .center)
                     .foregroundColor(isSelected ? palette.accentColor : palette.mutedColor)
-                Text(label)
-                    .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
-                    .foregroundColor(isSelected ? palette.accentColor : palette.textColor)
-                    .lineLimit(1)
-                    .opacity(isCompact ? 0 : 1)
-                Spacer()
+                if !isCompact {
+                    Text(label)
+                        .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                        .foregroundColor(isSelected ? palette.accentColor : palette.textColor)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
             }
-            .padding(.leading, SidebarMetrics.childLeadingInset)
-            .padding(.trailing, 8)
+            .padding(.leading, isCompact ? SidebarMetrics.compactChildLeadingInset : SidebarMetrics.childLeadingInset)
+            .padding(.trailing, isCompact ? 0 : 8)
             .padding(.vertical, SidebarMetrics.childRowPadding)
             .contentShape(Rectangle())
         }
@@ -723,19 +727,20 @@ struct HierarchicalSidebarView: View {
             Button {
                 selectDownloadsQueueFirst()
             } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: isCompact ? 0 : 6) {
                     Image(systemName: "arrow.down.circle")
                         .font(.system(size: 11))
                         .frame(width: 14, height: 14, alignment: .center)
                         .foregroundColor(queueIconColor)
-                    Text("진행 중")
-                        .font(.system(size: 12, weight: isQueueSelected ? .semibold : .regular))
-                        .foregroundColor(isQueueSelected ? palette.accentColor : palette.textColor)
-                        .opacity(isCompact ? 0 : 1)
-                    Spacer()
+                    if !isCompact {
+                        Text("진행 중")
+                            .font(.system(size: 12, weight: isQueueSelected ? .semibold : .regular))
+                            .foregroundColor(isQueueSelected ? palette.accentColor : palette.textColor)
+                    }
+                    Spacer(minLength: 0)
                 }
-                .padding(.leading, SidebarMetrics.childLeadingInset)
-                .padding(.trailing, 8)
+                .padding(.leading, isCompact ? SidebarMetrics.compactChildLeadingInset : SidebarMetrics.childLeadingInset)
+                .padding(.trailing, isCompact ? 0 : 8)
                 .padding(.vertical, SidebarMetrics.childRowPadding)
                 .contentShape(Rectangle())
             }
@@ -755,21 +760,22 @@ struct HierarchicalSidebarView: View {
             Button {
                 navModel.selectDownloadTab(.torrent, appModel: appModel, clearTool: clearHostedTool)
             } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: isCompact ? 0 : 6) {
                     Image(systemName: "dot.radiowaves.left.and.right")
                         .resizable()
                         .scaledToFit()
                         .frame(width: 11, height: 11, alignment: .center)
                         .frame(width: 14, height: 14, alignment: .center)
                         .foregroundColor(torrentIconColor)
-                    Text("토렌트")
-                        .font(.system(size: 12, weight: isTorrentSelected ? .semibold : .regular))
-                        .foregroundColor(isTorrentSelected ? palette.accentColor : palette.textColor)
-                        .opacity(isCompact ? 0 : 1)
-                    Spacer()
+                    if !isCompact {
+                        Text("토렌트")
+                            .font(.system(size: 12, weight: isTorrentSelected ? .semibold : .regular))
+                            .foregroundColor(isTorrentSelected ? palette.accentColor : palette.textColor)
+                    }
+                    Spacer(minLength: 0)
                 }
-                .padding(.leading, SidebarMetrics.childLeadingInset)
-                .padding(.trailing, 8)
+                .padding(.leading, isCompact ? SidebarMetrics.compactChildLeadingInset : SidebarMetrics.childLeadingInset)
+                .padding(.trailing, isCompact ? 0 : 8)
                 .padding(.vertical, SidebarMetrics.childRowPadding)
                 .contentShape(Rectangle())
             }
@@ -788,19 +794,20 @@ struct HierarchicalSidebarView: View {
             Button {
                 navModel.selectDownloadTab(.history, appModel: appModel, clearTool: clearHostedTool)
             } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: isCompact ? 0 : 6) {
                     Image(systemName: "clock")
                         .font(.system(size: 11))
                         .frame(width: 14, height: 14, alignment: .center)
                         .foregroundColor(isHistorySelected ? palette.accentColor : palette.mutedColor)
-                    Text("완료")
-                        .font(.system(size: 12, weight: isHistorySelected ? .semibold : .regular))
-                        .foregroundColor(isHistorySelected ? palette.accentColor : palette.textColor)
-                        .opacity(isCompact ? 0 : 1)
-                    Spacer()
+                    if !isCompact {
+                        Text("완료")
+                            .font(.system(size: 12, weight: isHistorySelected ? .semibold : .regular))
+                            .foregroundColor(isHistorySelected ? palette.accentColor : palette.textColor)
+                    }
+                    Spacer(minLength: 0)
                 }
-                .padding(.leading, SidebarMetrics.childLeadingInset)
-                .padding(.trailing, 8)
+                .padding(.leading, isCompact ? SidebarMetrics.compactChildLeadingInset : SidebarMetrics.childLeadingInset)
+                .padding(.trailing, isCompact ? 0 : 8)
                 .padding(.vertical, SidebarMetrics.childRowPadding)
                 .contentShape(Rectangle())
             }
@@ -845,20 +852,21 @@ struct HierarchicalSidebarView: View {
                             clearTool: clearHostedTool
                         )
                     } label: {
-                        HStack(spacing: 6) {
+                        HStack(spacing: isCompact ? 0 : 6) {
                             Image(systemName: "folder")
                                 .font(.system(size: 11))
                                 .frame(width: 14, height: 14, alignment: .center)
                                 .foregroundColor(projectIconColor)
-                            Text(proj.title)
-                                .font(.system(size: 12, weight: isProjectSelected ? .semibold : .regular))
-                                .foregroundColor(isProjectSelected ? palette.accentColor : palette.textColor)
-                                .lineLimit(1)
-                                .opacity(isCompact ? 0 : 1)
-                            Spacer()
+                            if !isCompact {
+                                Text(proj.title)
+                                    .font(.system(size: 12, weight: isProjectSelected ? .semibold : .regular))
+                                    .foregroundColor(isProjectSelected ? palette.accentColor : palette.textColor)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 0)
                         }
-                        .padding(.leading, SidebarMetrics.childLeadingInset)
-                        .padding(.trailing, 8)
+                        .padding(.leading, isCompact ? SidebarMetrics.compactChildLeadingInset : SidebarMetrics.childLeadingInset)
+                        .padding(.trailing, isCompact ? 0 : 8)
                         .padding(.vertical, SidebarMetrics.childRowPadding)
                         .contentShape(Rectangle())
                     }
@@ -1025,26 +1033,27 @@ struct HierarchicalSidebarView: View {
     @ViewBuilder
     private func hostDestinationRow(_ dest: MainNavDestination, title: String, icon: String) -> some View {
         let isSelected = isHostDestinationSelected(dest)
-        HStack(spacing: 4) {
+        HStack(spacing: isCompact ? 3 : 4) {
             Spacer()
-                .frame(width: 16)
+                .frame(width: isCompact ? 12 : 16)
             Button {
                 openHostDestination(dest)
             } label: {
-                HStack(spacing: 8) {
+                HStack(spacing: isCompact ? 0 : 8) {
                     Image(systemName: icon)
                         .font(.system(size: 14))
                         .frame(width: 18, height: 18, alignment: .center)
                         .foregroundColor(isSelected ? palette.accentColor : palette.textColor)
-                    Text(title)
-                        .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
-                        .foregroundColor(isSelected ? palette.accentColor : palette.textColor)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .opacity(isCompact ? 0 : 1)
-                    Spacer()
+                    if !isCompact {
+                        Text(title)
+                            .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
+                            .foregroundColor(isSelected ? palette.accentColor : palette.textColor)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 0)
                 }
                 .padding(.vertical, 5)
-                .padding(.trailing, 8)
+                .padding(.trailing, isCompact ? 0 : 8)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1052,7 +1061,7 @@ struct HierarchicalSidebarView: View {
             .accessibilityLabel(title)
             .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
         }
-        .padding(.leading, 4)
+        .padding(.leading, isCompact ? 3 : 4)
         .background(
             RoundedRectangle(cornerRadius: 7)
                 .fill(isSelected ? palette.accentSoftColor : Color.clear)
@@ -1138,8 +1147,12 @@ extension View {
 
 enum SidebarMetrics {
     static let listInset: CGFloat = 8
+    static let compactRailWidth: CGFloat = 46
+    static let compactListInset: CGFloat = 3
     /// 상위 메뉴 아이콘 중심 x: 목록 여백 + 행 여백 4 + 펼침 버튼 16 + 간격 4 + 아이콘 칸 18의 절반
     static let menuIconColumnCenter: CGFloat = listInset + 4 + 16 + 4 + 9
+    /// 접힌 레일(46pt)에서의 아이콘 중심 x: 목록 여백 3 + 행 여백 3 + 펼침 버튼 12 + 간격 3 + 아이콘 칸 18의 절반
+    static let compactIconColumnCenter: CGFloat = compactListInset + 3 + 12 + 3 + 9
     static let compactProgressWidth: CGFloat = 22
     /// 상위 메뉴 줄 사이 간격.
     static let rowSpacing: CGFloat = 3
@@ -1147,6 +1160,8 @@ enum SidebarMetrics {
     static let groupBottomPadding: CGFloat = 5
     /// 하위 메뉴 들여쓰기: 아이콘 중심이 상위 메뉴 아이콘 중심(menuIconColumnCenter)에 맞는다.
     static let childLeadingInset: CGFloat = 26
+    /// 접힌 레일에서의 하위 메뉴 들여쓰기: 아이콘 중심이 compactIconColumnCenter(30)에 맞는다.
+    static let compactChildLeadingInset: CGFloat = 20
     /// 하위 메뉴 줄 사이 간격과 줄의 위아래 여백. 클릭·터치 높이를 약 23pt로 확보한다.
     static let childSpacing: CGFloat = 1
     static let childRowPadding: CGFloat = 2
@@ -1235,7 +1250,7 @@ private struct SidebarRowProgressModifier: ViewModifier {
                 GeometryReader { geo in
                     let width = compact ? SidebarMetrics.compactProgressWidth : max(geo.size.width - (horizontalInset * 2), 0)
                     let leading = compact
-                        ? SidebarMetrics.menuIconColumnCenter - SidebarMetrics.listInset - width / 2
+                        ? SidebarMetrics.compactIconColumnCenter - SidebarMetrics.compactListInset - width / 2
                         : horizontalInset
                     if width > 0 {
                         ZStack(alignment: .leading) {

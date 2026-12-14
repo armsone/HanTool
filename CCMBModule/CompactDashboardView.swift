@@ -19,6 +19,7 @@ enum CCMBDashPalette {
     static let fable = UsageBrandColors.claudeFable
     static let geminiMain = UsageBrandColors.geminiMainAccount
     static let geminiSecond = UsageBrandColors.geminiSecondAccount
+    static let exaone = UsageBrandColors.exaone
     static let cardRadius: CGFloat = 8.0
 }
 /// Thin horizontal remaining fill bar (height 7pt, rounded capsule).
@@ -60,6 +61,7 @@ final class CompactServiceIconView: NSView {
         case codex
         case claude
         case gemini(color: NSColor)
+        case exaone
     }
 
     var kind: IconKind = .codex {
@@ -156,6 +158,22 @@ final class CompactServiceIconView: NSView {
             borderPath.lineWidth = strokeWidth
             color.setStroke()
             borderPath.stroke()
+
+        case .exaone:
+            CCMBDashPalette.exaone.setFill()
+            bgPath.fill()
+
+            let mark = "EX" as NSString
+            let font = NSFont.systemFont(ofSize: bounds.width * 0.39, weight: .heavy)
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: NSColor.white
+            ]
+            let size = mark.size(withAttributes: attrs)
+            mark.draw(
+                at: NSPoint(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2),
+                withAttributes: attrs
+            )
         }
     }
 
@@ -202,6 +220,8 @@ final class CompactQuotaMetricColumnView: NSView {
         return field
     }()
 
+    private var rawColor: NSColor = CCMBDashPalette.ink
+
     override var isFlipped: Bool { true }
 
     override init(frame frameRect: NSRect) {
@@ -229,14 +249,18 @@ final class CompactQuotaMetricColumnView: NSView {
     }
 
     func apply(label: String, value: String, color: NSColor, reset: String) {
+        rawColor = color
         labelField.stringValue = label
         valueField.stringValue = value
+        let fontSize: CGFloat = value.count >= 6 ? 18 : (value.count >= 5 ? 20 : 24)
+        valueField.font = .monospacedDigitSystemFont(ofSize: fontSize, weight: .bold)
         valueField.textColor = CCMBColors.series(color)
         resetField.stringValue = Self.formatResetDisplay(reset)
     }
 
     override func draw(_ dirtyRect: NSRect) {
         labelField.textColor = CCMBDashPalette.muted
+        valueField.textColor = CCMBColors.series(rawColor)
         resetField.textColor = CCMBDashPalette.muted
         super.draw(dirtyRect)
     }
@@ -281,6 +305,8 @@ class CompactAccountCardBaseView: NSView {
     let plotView = UsageTrendPlotView()
 
     var hasNotice: Bool { !noticeLabel.isHidden && !(noticeLabel.stringValue.isEmpty) }
+
+    private var rawColor: NSColor = CCMBDashPalette.ink
 
     override var isFlipped: Bool { true }
 
@@ -733,23 +759,300 @@ final class CompactGeminiCardView: CompactAccountCardBaseView {
     }
 }
 
-/// The entire narrow 440pt pale ice blue dashboard view containing 5 stacked white cards.
+enum NASConnectionDisplayState: Equatable {
+    case normal
+    case grayRetry(message: String)
+    case commonWarning(message: String)
+    case authError(message: String)
+}
+
+@MainActor
+enum CCMBNASDashboardOverlayStore {
+    struct State: Equatable {
+        var isNASMode: Bool = false
+        var exaone: EXAONEQuotaSnapshot? = nil
+        var connectionState: NASConnectionDisplayState = .normal
+    }
+
+    static var current = State()
+}
+
+/// Single common status banner for NAS mode (3m+ gray retry, 10m+ warning, or immediate auth/permission error).
+@MainActor
+final class CompactNASBannerView: NSView {
+    private var state: NASConnectionDisplayState = .normal
+    private let messageField: NSTextField = {
+        let field = NSTextField(wrappingLabelWithString: "")
+        field.font = .systemFont(ofSize: 11, weight: .medium)
+        field.textColor = CCMBDashPalette.muted
+        field.maximumNumberOfLines = 0
+        field.lineBreakMode = .byWordWrapping
+        field.usesSingleLineMode = false
+        return field
+    }()
+
+    private var rawColor: NSColor = CCMBDashPalette.ink
+
+    override var isFlipped: Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        isHidden = true
+        addSubview(messageField)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func apply(_ newState: NASConnectionDisplayState) {
+        state = newState
+        switch newState {
+        case .normal:
+            isHidden = true
+            messageField.stringValue = ""
+            setAccessibilityLabel("")
+        case .grayRetry(let message), .commonWarning(let message), .authError(let message):
+            isHidden = false
+            messageField.stringValue = message
+            messageField.textColor = currentTextColor()
+            setAccessibilityLabel(message)
+        }
+        needsLayout = true
+        needsDisplay = true
+    }
+
+    func requiredHeight(forWidth width: CGFloat) -> CGFloat {
+        guard !isHidden else { return 0 }
+        let textWidth = max(40, width - 24)
+        let measured = messageField.sizeThatFits(NSSize(width: textWidth, height: 240)).height
+        return max(28, ceil(measured) + 12)
+    }
+
+    private func currentTextColor() -> NSColor {
+        switch state {
+        case .normal, .grayRetry:
+            return CCMBDashPalette.muted
+        case .commonWarning:
+            return CCMBColors.warn
+        case .authError:
+            return CCMBColors.danger
+        }
+    }
+
+    private func currentBorderColor() -> NSColor {
+        switch state {
+        case .normal, .grayRetry:
+            return BKStyleTokens.cardRim
+        case .commonWarning:
+            return CCMBColors.warn.withAlphaComponent(0.55)
+        case .authError:
+            return CCMBColors.danger.withAlphaComponent(0.55)
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        messageField.textColor = currentTextColor()
+        super.draw(dirtyRect)
+        guard !isHidden, bounds.width > 0, bounds.height > 0 else { return }
+        let cardPath = NSBezierPath(roundedRect: bounds, xRadius: CCMBDashPalette.cardRadius, yRadius: CCMBDashPalette.cardRadius)
+        CCMBDashPalette.cardBackground.setFill()
+        cardPath.fill()
+        currentBorderColor().setStroke()
+        cardPath.lineWidth = 1
+        cardPath.stroke()
+    }
+
+    override func layout() {
+        super.layout()
+        let padX: CGFloat = 12
+        let padY: CGFloat = 6
+        messageField.frame = NSRect(
+            x: padX,
+            y: padY,
+            width: max(0, bounds.width - padX * 2),
+            height: max(0, bounds.height - padY * 2)
+        )
+    }
+}
+
+/// EXAONE Card: 148pt target height (matching Gemini card).
+/// Quota row: 일일 %, 남은 요청 count with fill bar, 24h plot.
+@MainActor
+final class CompactExaoneCardView: CompactAccountCardBaseView {
+    private let dailyColumn = CompactQuotaMetricColumnView()
+    private let remainingColumn = CompactQuotaMetricColumnView()
+    private let divider = NSView()
+    private let quotaBar = CompactQuotaFillBar()
+    private var currentIsExpired = false
+
+    private static let todayFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "ko_KR")
+        formatter.timeZone = .autoupdatingCurrent
+        formatter.dateFormat = "HH:mm"
+        return formatter
+    }()
+
+    private static let otherDayFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "ko_KR")
+        formatter.timeZone = .autoupdatingCurrent
+        formatter.dateFormat = "M/d HH:mm"
+        return formatter
+    }()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        iconView.kind = .exaone
+        titleLabel.stringValue = "EXAONE"
+        accountLabel.stringValue = "미수집"
+
+        divider.wantsLayer = true
+        divider.layer?.backgroundColor = CCMBDashPalette.divider.cgColor
+
+        quotaBar.tint = CCMBDashPalette.exaone
+        plotView.marksOnlyPositive = true
+        plotView.emptyStateMessage = "다음 기록부터 사용량이 표시됩니다"
+        plotView.pastEmptyStateMessage = "이전 기록 없음"
+        plotView.centersPastEmptyStateMessage = false
+        [dailyColumn, divider, remainingColumn, quotaBar].forEach(addSubview)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        divider.layer?.backgroundColor = CCMBDashPalette.divider.cgColor
+        if currentIsExpired {
+            noticeLabel.textColor = CCMBColors.warn
+        }
+        super.draw(dirtyRect)
+    }
+
+    private static func formatTimestamp(_ date: Date, relativeTo now: Date) -> String {
+        if Calendar.autoupdatingCurrent.isDate(date, inSameDayAs: now) {
+            return todayFormatter.string(from: date)
+        }
+        return otherDayFormatter.string(from: date)
+    }
+
+    func apply(snapshot: EXAONEQuotaSnapshot?, now: Date = Date()) {
+        let samples = ExaoneHistory.samples(recording: snapshot, now: now)
+        plotView.emptyStateMessage = snapshot == nil
+            ? "수집 후 사용량이 표시됩니다"
+            : "다음 기록부터 사용량이 표시됩니다"
+        plotView.strip = UsageHistoryStrip(
+            caption: "EXAONE",
+            series: [UsageHistorySeries(label: "EXAONE", samples: samples, color: CCMBDashPalette.exaone)],
+            slotCount: 48,
+            unitSuffix: "회",
+            accessibilityValue: "EXAONE 24시간 사용 기록"
+        )
+
+        guard let snapshot else {
+            currentIsExpired = false
+            accountLabel.stringValue = "미수집"
+            dailyColumn.apply(label: "일일", value: "—", color: CCMBDashPalette.muted, reset: "")
+            remainingColumn.apply(label: "남은 요청", value: "—", color: CCMBDashPalette.muted, reset: "")
+            quotaBar.remainingPercent = nil
+            quotaBar.tint = CCMBDashPalette.exaone
+            noticeLabel.isHidden = true
+            setAccessibilityLabel("EXAONE 요청 미수집")
+            needsLayout = true
+            needsDisplay = true
+            return
+        }
+
+        let expired = snapshot.isExpired(at: now)
+        currentIsExpired = expired
+        let obsText = Self.formatTimestamp(snapshot.observedAt, relativeTo: now)
+        accountLabel.stringValue = "\(obsText) 확인"
+
+        let percent: Double? = snapshot.total > 0
+            ? min(max(Double(snapshot.left) / Double(snapshot.total) * 100.0, 0), 100)
+            : nil
+        let percentText = snapshot.remainingPercentInt().map { "\($0)%" } ?? "—"
+        let leftText = CompactDashboardView.formatGroupedInteger(Double(snapshot.left))
+        let totalText = CompactDashboardView.formatGroupedInteger(Double(snapshot.total))
+        let valueColor = expired ? CCMBDashPalette.muted : CCMBDashPalette.exaone
+
+        dailyColumn.apply(label: "일일", value: percentText, color: valueColor, reset: "내일 00:00")
+        remainingColumn.apply(label: "남은 요청", value: leftText, color: valueColor, reset: "/ \(totalText)회")
+
+        quotaBar.remainingPercent = percent
+        quotaBar.tint = valueColor
+
+        if expired {
+            if let validUntil = snapshot.validUntil {
+                noticeLabel.stringValue = "만료됨 · \(Self.formatTimestamp(validUntil, relativeTo: now))"
+            } else {
+                noticeLabel.stringValue = "만료됨"
+            }
+            noticeLabel.textColor = CCMBColors.warn
+            noticeLabel.isHidden = false
+        } else {
+            noticeLabel.isHidden = true
+        }
+
+        let expiryAccessibility = expired ? ", 만료됨" : ""
+        setAccessibilityLabel("EXAONE 일일 남음 \(percentText), 남은 요청 \(leftText) / \(totalText)회, \(obsText) 확인\(expiryAccessibility)")
+        needsLayout = true
+        needsDisplay = true
+    }
+
+    override func layout() {
+        super.layout()
+        let w = bounds.width
+        let pad: CGFloat = 12
+        iconView.frame = NSRect(x: pad, y: 10, width: 36, height: 36)
+
+        let blockW: CGFloat = 236
+        let blockX = w - pad - blockW
+        let colW = (blockW - 2) / 3.0
+
+        let headerTextW = max(80, blockX - (pad + 44) - 8)
+        titleLabel.frame = NSRect(x: pad + 44, y: 8, width: headerTextW, height: 22)
+        accountLabel.frame = NSRect(x: pad + 44, y: 31, width: headerTextW, height: 16)
+
+        dailyColumn.frame = NSRect(x: blockX + colW + 1, y: 6, width: colW, height: 61)
+        divider.frame = NSRect(x: blockX + colW * 2 + 1, y: 10, width: 1, height: 50)
+        remainingColumn.frame = NSRect(x: blockX + colW * 2 + 2, y: 6, width: colW, height: 61)
+
+        let barW: CGFloat = 176
+        quotaBar.frame = NSRect(x: w - pad - barW, y: 69, width: barW, height: 7)
+
+        var plotY: CGFloat = 78
+        if !noticeLabel.isHidden {
+            noticeLabel.frame = NSRect(x: pad, y: plotY, width: w - pad * 2, height: 15)
+            plotY += 17
+        }
+        plotView.frame = NSRect(x: 6, y: plotY, width: w - 12, height: max(1, bounds.height - plotY - 4))
+    }
+}
+
+/// The entire narrow 440pt pale ice blue dashboard view containing stacked white cards.
 @MainActor
 final class CompactDashboardView: NSView {
     static let viewWidth: CGFloat = 440.0
     static let cardGap: CGFloat = 8.0
     static let sidePadding: CGFloat = 10.0
 
+    let nasBannerView = CompactNASBannerView()
     let codexCard = CompactCodexCardView()
     let claudeCard = CompactClaudeCardView()
     let geminiMainCard = CompactGeminiCardView(frame: .zero, accountTitle: "본계정", color: CCMBDashPalette.geminiMain)
     let geminiSecondCard = CompactGeminiCardView(frame: .zero, accountTitle: "부계정", color: CCMBDashPalette.geminiSecond)
+    let exaoneCard = CompactExaoneCardView()
+    var nasOverlayOverride: CCMBNASDashboardOverlayStore.State?
 
     override var isFlipped: Bool { true }
+    override var intrinsicContentSize: NSSize { frame.size }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: NSRect(x: 0, y: 0, width: Self.viewWidth, height: 840))
-        [codexCard, claudeCard, geminiMainCard, geminiSecondCard].forEach(addSubview)
+        [nasBannerView, codexCard, claudeCard, geminiMainCard, geminiSecondCard, exaoneCard].forEach(addSubview)
     }
 
     required init?(coder: NSCoder) {
@@ -795,6 +1098,15 @@ final class CompactDashboardView: NSView {
         claudeHistory: UsageHistoryStrip?,
         geminiHistory: UsageHistoryStrip?
     ) {
+        let overlay = nasOverlayOverride ?? CCMBNASDashboardOverlayStore.current
+        if overlay.isNASMode {
+            nasBannerView.apply(overlay.connectionState)
+        } else {
+            nasBannerView.apply(.normal)
+        }
+        exaoneCard.isHidden = false
+        exaoneCard.apply(snapshot: overlay.exaone)
+
         // 1. Codex Card
         codexCard.apply(column: model.codex, historyStrip: codexHistory)
 
@@ -871,6 +1183,12 @@ final class CompactDashboardView: NSView {
         let cardW = Self.viewWidth - Self.sidePadding * 2
         var y: CGFloat = 8
 
+        if !nasBannerView.isHidden {
+            let bannerH = nasBannerView.requiredHeight(forWidth: cardW)
+            nasBannerView.frame = NSRect(x: Self.sidePadding, y: y, width: cardW, height: bannerH)
+            y += bannerH + Self.cardGap
+        }
+
         let codexH: CGFloat = codexCard.hasNotice ? 170 : 154
         codexCard.frame = NSRect(x: Self.sidePadding, y: y, width: cardW, height: codexH)
         y += codexH + Self.cardGap
@@ -885,9 +1203,19 @@ final class CompactDashboardView: NSView {
 
         let geminiSecondH: CGFloat = geminiSecondCard.hasNotice ? 164 : 148
         geminiSecondCard.frame = NSRect(x: Self.sidePadding, y: y, width: cardW, height: geminiSecondH)
-        y += geminiSecondH + 8
+        y += geminiSecondH
+
+        if !exaoneCard.isHidden {
+            y += Self.cardGap
+            let exaoneH: CGFloat = exaoneCard.hasNotice ? 164 : 148
+            exaoneCard.frame = NSRect(x: Self.sidePadding, y: y, width: cardW, height: exaoneH)
+            y += exaoneH
+        }
+
+        y += 8
 
         frame = NSRect(x: 0, y: 0, width: Self.viewWidth, height: y)
+        invalidateIntrinsicContentSize()
         needsDisplay = true
     }
 }
