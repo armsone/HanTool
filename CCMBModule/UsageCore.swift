@@ -2002,19 +2002,9 @@ struct EXAONEQuotaSnapshot: Equatable, Sendable {
     }
 }
 
-/// Optional EXAONE quota reader for both the NAS snapshot's top-level
-/// `exaone` object and the Mac fallback file `~/.config/exaone-agent/exaone-quota.json`.
-/// Only that single file is ever opened (no directory listing, no symlink
-/// following, and never any credential or key file).
+/// Optional EXAONE quota reader for the NAS snapshot's top-level `exaone` object.
 enum EXAONEQuotaCore {
     static let maximumFileBytes = 64 * 1024
-
-    static var localQuotaFileURL: URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".config", isDirectory: true)
-            .appendingPathComponent("exaone-agent", isDirectory: true)
-            .appendingPathComponent("exaone-quota.json", isDirectory: false)
-    }
 
     static func parse(_ value: Any?, source: EXAONEQuotaSource) -> EXAONEQuotaSnapshot? {
         guard let object = value as? [String: Any],
@@ -2067,42 +2057,6 @@ enum EXAONEQuotaCore {
               let object = try? JSONSerialization.jsonObject(with: data)
         else { return nil }
         return parse(object, source: source)
-    }
-
-    static func readLocalQuotaFile(at url: URL = localQuotaFileURL) -> EXAONEQuotaSnapshot? {
-        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW)
-        guard fd >= 0 else { return nil }
-        defer { Darwin.close(fd) }
-        var statInfo = stat()
-        guard Darwin.fstat(fd, &statInfo) == 0,
-              (statInfo.st_mode & S_IFMT) == S_IFREG,
-              statInfo.st_size > 0,
-              statInfo.st_size <= off_t(maximumFileBytes)
-        else { return nil }
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
-        let data = handle.readData(ofLength: maximumFileBytes + 1)
-        guard data.count <= maximumFileBytes else { return nil }
-        return parse(data: data, source: .localFile)
-    }
-
-    /// Selects the freshest valid snapshot between NAS and local file.
-    /// An unexpired snapshot beats an expired one; ties break by newer
-    /// `observedAt`, then NAS over local file.
-    static func pickLatestValid(
-        nas: EXAONEQuotaSnapshot?,
-        local: EXAONEQuotaSnapshot?,
-        now: Date = Date()
-    ) -> EXAONEQuotaSnapshot? {
-        let candidates = [nas, local].compactMap { $0 }
-        guard !candidates.isEmpty else { return nil }
-        let unexpired = candidates.filter { !$0.isExpired(at: now) }
-        let pool = unexpired.isEmpty ? candidates : unexpired
-        return pool.max { lhs, rhs in
-            if lhs.observedAt != rhs.observedAt {
-                return lhs.observedAt < rhs.observedAt
-            }
-            return lhs.source == .localFile && rhs.source == .nas
-        }
     }
 }
 

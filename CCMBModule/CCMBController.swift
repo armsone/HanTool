@@ -1529,7 +1529,6 @@ final class AppDelegate: NSObject, NSMenuDelegate {
     private var nasAuthFailureLabel: String?
     private var lastNASDisplayedConnectionState: NASConnectionDisplayState = .normal
     private var lastExaoneDisplayedExpired = false
-    private var localExaoneSnapshot: EXAONEQuotaSnapshot?
     /// Last successfully parsed NAS consumption-history v2 envelope. A
     /// transport error, a helper `{ok:false}` result or an unknown schema
     /// never clears this — it only stops updating it — and local history is
@@ -1662,14 +1661,12 @@ final class AppDelegate: NSObject, NSMenuDelegate {
         startCountdownTimer()
         restartAutoRefreshTimer()
         if isNASMode {
-            refreshLocalExaoneSnapshot()
             if hasPanelContent {
                 refreshStatusTitle()
                 updateSplitPanel()
             }
             refreshAllFromNAS(force: false)
         } else {
-            refreshLocalExaoneSnapshot()
             refreshCodexUsage()
             refreshClaudeUsage()
             refreshGeminiUsage()
@@ -1799,7 +1796,6 @@ final class AppDelegate: NSObject, NSMenuDelegate {
             CCMBPreferences.shared.clearNASCaches()
 
             if NASConfig.isValidTarget(newTarget) {
-                refreshLocalExaoneSnapshot()
                 if !isOffline {
                     refreshAllFromNAS(force: true)
                 }
@@ -1978,7 +1974,6 @@ final class AppDelegate: NSObject, NSMenuDelegate {
             refreshAllFromNAS(force: true)
             return
         }
-        refreshLocalExaoneSnapshot()
         client.recoverFromSleep()
         startCountdownTimer()
         restartAutoRefreshTimer()
@@ -2149,7 +2144,6 @@ final class AppDelegate: NSObject, NSMenuDelegate {
             }
             if refreshGrok { refreshGrokUsage() }
         } else {
-            refreshLocalExaoneSnapshot()
             if refreshCodex { refreshCodexUsage() }
             if refreshClaude { refreshClaudeUsage() }
             if refreshGemini {
@@ -2725,7 +2719,6 @@ final class AppDelegate: NSObject, NSMenuDelegate {
                     self.setDetailTitle("연결 복구, 다시 가져오는 중...", for: self.updatedItem)
                     self.statusItem.button?.setAccessibilityValue("연결 복구 중")
                     if DataSourceGate.allowsLocalCollection(self.dataCollectionSourcePreference) {
-                        self.refreshLocalExaoneSnapshot()
                         self.client.recoverFromSleep()
                     } else {
                         let recentlyStarted = self.isNASRefreshInFlight
@@ -3124,7 +3117,6 @@ final class AppDelegate: NSObject, NSMenuDelegate {
         let requestedGeneration = dataSourceGeneration
         isNASRefreshInFlight = true
         nasRefreshStartedAt = Date()
-        refreshLocalExaoneSnapshot()
 
         let minimumInterval: TimeInterval = (force || scheduled) ? 0 : Self.nasRefreshInterval
         NASFourServiceClient.fetchIfDue(minimumInterval: minimumInterval) { [weak self] outcome in
@@ -3291,33 +3283,8 @@ final class AppDelegate: NSObject, NSMenuDelegate {
         return .grayRetry(message: policyMessage ?? "놀이터 연결 재시도 중…")
     }
 
-    private func refreshLocalExaoneSnapshot() {
-        let requestedGeneration = dataSourceGeneration
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let parsed = EXAONEQuotaCore.readLocalQuotaFile()
-            DispatchQueue.main.async {
-                guard let self,
-                      !self.isStopped,
-                      self.dataSourceGeneration == requestedGeneration
-                else { return }
-                if self.localExaoneSnapshot != parsed {
-                    self.localExaoneSnapshot = parsed
-                    self.refreshStatusTitle()
-                    self.updateSplitPanel()
-                }
-            }
-        }
-    }
-
     private func resolvedExaoneSnapshot(now: Date = Date()) -> EXAONEQuotaSnapshot? {
-        if isNASMode {
-            return EXAONEQuotaCore.pickLatestValid(
-                nas: nasState.nasExaone,
-                local: localExaoneSnapshot,
-                now: now
-            )
-        }
-        return localExaoneSnapshot
+        isNASMode ? nasState.nasExaone : nil
     }
 
     /// Aggregate task counts for the header pill, on the same trigger and
@@ -5233,7 +5200,6 @@ final class AppDelegate: NSObject, NSMenuDelegate {
         if isNASMode {
             refreshAllFromNAS(force: true)
         } else {
-            refreshLocalExaoneSnapshot()
             refreshCodexUsage(force: true)
             refreshClaudeUsage(force: true)
             refreshGeminiUsage(force: true)
@@ -5395,7 +5361,6 @@ final class AppDelegate: NSObject, NSMenuDelegate {
             nasConsecutiveFailures = 0
             nasFirstFailureAt = nil
             nasAuthFailureLabel = nil
-            refreshLocalExaoneSnapshot()
             if !isOffline { refreshAllFromNAS(force: true) }
         case .localMac:
             grokLoginInProgress = false
@@ -5412,7 +5377,6 @@ final class AppDelegate: NSObject, NSMenuDelegate {
                 refreshGeminiUsage(force: true)
                 refreshGrokUsage(force: true)
             }
-            refreshLocalExaoneSnapshot()
         }
         restartAutoRefreshTimer()
         refreshStatusTitle()
