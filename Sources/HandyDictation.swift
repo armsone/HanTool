@@ -786,9 +786,7 @@ final class HandyDictationController: NSObject {
         if IsSecureEventInputEnabled() {
             flash("보안 입력 중에는 받아쓰기를 시작할 수 없습니다.", isError: true); return
         }
-        guard let t = DictationTarget.capture() else {
-            flash("입력할 수 있는 위치를 찾지 못했습니다. 글자를 입력할 칸을 선택해 주세요.", isError: true); return
-        }
+        let t = DictationTarget.capture()
         if t.isSecure {
             flash("비밀번호 칸에는 받아쓰기를 사용할 수 없습니다.", isError: true); return
         }
@@ -1000,6 +998,9 @@ final class HandyDictationController: NSObject {
 
     private func insert(_ text: String, into original: DictationTarget) {
         let copyHint = "메뉴의 '마지막 받아쓰기 복사'로 가져올 수 있습니다."
+        if original.isCopyOnly {
+            flash("자동 입력할 수 없는 위치입니다. \(copyHint)", isError: false); return
+        }
         guard Self.accessibilityReady() else {
             flash("손쉬운 사용 권한이 없어 입력하지 못했습니다. \(copyHint)", isError: true); return
         }
@@ -1007,7 +1008,8 @@ final class HandyDictationController: NSObject {
         if IsSecureEventInputEnabled() {
             flash("보안 입력 중이라 입력하지 않았습니다. \(copyHint)", isError: true); return
         }
-        guard let now = DictationTarget.capture(), now.matches(original), !now.isSecure else {
+        let now = DictationTarget.capture()
+        guard !now.isSecure, now.matches(original) else {
             flash("입력 위치가 바뀌어 입력하지 않았습니다. \(copyHint)", isError: true); return
         }
         // 사용자가 보조키를 누르고 있으면 끼어들지 않는다.
@@ -1076,73 +1078,167 @@ final class HandyDictationController: NSObject {
 @MainActor
 private struct DictationTarget {
     let pid: pid_t
-    let element: AXUIElement?        // 다른 앱
+    let element: AXUIElement?        // 다른 앱(AX 입력 요소)
     weak var responder: NSResponder? // 우리 앱
+    let window: AXUIElement?         // Sublime Text 등 AX 입력 요소가 없는 신뢰 편집기의 창
+    let windowTitle: String?
     let windowNumber: Int
     let isSecure: Bool
+
+    var isCopyOnly: Bool { element == nil && responder == nil && window == nil }
 
     private static let textRoles: Set<String> = [
         kAXTextFieldRole as String, kAXTextAreaRole as String, kAXComboBoxRole as String, "AXSearchField",
     ]
+    private static let nonEditableRoles: Set<String> = [
+        kAXStaticTextRole as String, "AXHeading", "AXLink", kAXImageRole as String,
+        kAXButtonRole as String, kAXRadioButtonRole as String, kAXCheckBoxRole as String,
+        kAXPopUpButtonRole as String, kAXMenuButtonRole as String, kAXSliderRole as String,
+        kAXIncrementorRole as String, kAXScrollBarRole as String, kAXMenuRole as String,
+        kAXMenuItemRole as String, kAXTabGroupRole as String, kAXToolbarRole as String,
+        kAXWindowRole as String, kAXSheetRole as String, "AXDialog", kAXDrawerRole as String,
+    ]
 
-    static func capture() -> DictationTarget? {
+    private static func copyOnly(pid: pid_t, isSecure: Bool = false) -> DictationTarget {
+        DictationTarget(pid: pid, element: nil, responder: nil, window: nil, windowTitle: nil, windowNumber: 0, isSecure: isSecure)
+    }
+
+    static func capture() -> DictationTarget {
         let ownPID = ProcessInfo.processInfo.processIdentifier
-        guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
+        guard let app = NSWorkspace.shared.frontmostApplication else { return copyOnly(pid: 0) }
         if app.processIdentifier == ownPID { return captureOwn() }
 
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(appElement, 0.5)
-        var focused: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
-              let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return nil }
-        let element = focused as! AXUIElement
-        AXUIElementSetMessagingTimeout(element, 0.5)
 
-        var elementPID: pid_t = 0
-        guard AXUIElementGetPid(element, &elementPID) == .success, elementPID == app.processIdentifier else { return nil }
-
-        var role: CFTypeRef?
-        var sub: CFTypeRef?
-        AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role)
-        AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &sub)
-        let secure = (sub as? String) == (kAXSecureTextFieldSubrole as String)
-
-        // 입력 가능한 요소인지: 역할이 텍스트 계열이거나, 선택 텍스트가 쓰기 가능하거나, 선택 범위 속성이 있다(값은 읽지 않음).
-        var isText = Self.textRoles.contains((role as? String) ?? "")
-        if !isText { isText = Self.selectedTextSettable(element) }
-        if !isText {
-            var names: CFArray?
-            if AXUIElementCopyAttributeNames(element, &names) == .success,
-               let list = names as? [String], list.contains(kAXSelectedTextRangeAttribute as String) { isText = true }
+        let candidates = focusedElements(for: app.processIdentifier, appElement: appElement)
+        for element in candidates where isSecureElement(element) {
+            return copyOnly(pid: app.processIdentifier, isSecure: true)
         }
-        guard isText else { return nil }
-        return DictationTarget(pid: app.processIdentifier, element: element, responder: nil, windowNumber: 0, isSecure: secure)
+        let editableCandidates = candidates.filter { element in
+            let role = stringAttribute(element, kAXRoleAttribute as CFString)
+            return isEditableElement(element, role: role)
+        }
+        if let first = editableCandidates.first {
+            guard editableCandidates.dropFirst().allSatisfy({ CFEqual($0, first) }) else {
+                return copyOnly(pid: app.processIdentifier)
+            }
+            return DictationTarget(pid: app.processIdentifier, element: first, responder: nil,
+                                   window: nil, windowTitle: nil, windowNumber: 0, isSecure: false)
+        }
+
+        if isTrustedWindowEditor(bundleIdentifier: app.bundleIdentifier),
+           let (win, title) = focusedStandardWindow(for: app.processIdentifier, appElement: appElement),
+           candidates.allSatisfy({ isAllowedWindowFallbackCandidate($0, window: win) }) {
+            return DictationTarget(pid: app.processIdentifier, element: nil, responder: nil,
+                                   window: win, windowTitle: title, windowNumber: 0, isSecure: false)
+        }
+        return copyOnly(pid: app.processIdentifier)
     }
 
-    private static func captureOwn() -> DictationTarget? {
+    private static func focusedElements(for pid: pid_t, appElement: AXUIElement) -> [AXUIElement] {
+        var result: [AXUIElement] = []
+        for root in [appElement, systemWideElement()] {
+            var focused: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(root, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
+                  let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { continue }
+            let element = focused as! AXUIElement
+            AXUIElementSetMessagingTimeout(element, 0.5)
+            var elementPID: pid_t = 0
+            if AXUIElementGetPid(element, &elementPID) == .success, elementPID == pid {
+                result.append(element)
+            }
+        }
+        return result
+    }
+
+    private static func systemWideElement() -> AXUIElement {
+        let sys = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(sys, 0.5)
+        return sys
+    }
+
+    private static func stringAttribute(_ element: AXUIElement, _ attr: CFString) -> String? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attr, &ref) == .success else { return nil }
+        return ref as? String
+    }
+
+    private static func isSecureElement(_ element: AXUIElement) -> Bool {
+        stringAttribute(element, kAXSubroleAttribute as CFString) == (kAXSecureTextFieldSubrole as String)
+    }
+
+    private static func focusedStandardWindow(for pid: pid_t, appElement: AXUIElement) -> (AXUIElement, String)? {
+        var winRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
+              let winRef, CFGetTypeID(winRef) == AXUIElementGetTypeID() else { return nil }
+        let win = winRef as! AXUIElement
+        AXUIElementSetMessagingTimeout(win, 0.5)
+        var winPID: pid_t = 0
+        guard AXUIElementGetPid(win, &winPID) == .success, winPID == pid else { return nil }
+        guard stringAttribute(win, kAXRoleAttribute as CFString) == (kAXWindowRole as String),
+              stringAttribute(win, kAXSubroleAttribute as CFString) == (kAXStandardWindowSubrole as String),
+              let title = stringAttribute(win, kAXTitleAttribute as CFString)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !title.isEmpty else { return nil }
+        return (win, title)
+    }
+
+    private static func isTrustedWindowEditor(bundleIdentifier: String?) -> Bool {
+        bundleIdentifier == "com.sublimetext.4"
+    }
+
+    private static func isAllowedWindowFallbackCandidate(_ element: AXUIElement, window: AXUIElement) -> Bool {
+        if CFEqual(element, window) { return true }
+        return stringAttribute(element, kAXRoleAttribute as CFString) == (kAXGroupRole as String)
+    }
+
+    private static func isEditableElement(_ element: AXUIElement, role: String?) -> Bool {
+        if let role, nonEditableRoles.contains(role) { return false }
+        if let role, textRoles.contains(role) { return true }
+        var editableRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, "AXEditable" as CFString, &editableRef) == .success,
+           let editable = editableRef as? Bool, editable {
+            return true
+        }
+        return selectedTextSettable(element) || attributeSettable(element, kAXSelectedTextRangeAttribute as CFString)
+    }
+
+    private static func captureOwn() -> DictationTarget {
+        let ownPID = ProcessInfo.processInfo.processIdentifier
         guard NSApp.isActive, let window = NSApp.keyWindow, let r = window.firstResponder, !(r is NSWindow),
-              r is NSTextInputClient else { return nil }
-        if let tv = r as? NSTextView, !tv.isEditable { return nil }
+              r is NSTextInputClient else { return copyOnly(pid: ownPID) }
+        if let tv = r as? NSTextView, !tv.isEditable { return copyOnly(pid: ownPID) }
         var secure = false
         if let tv = r as? NSTextView {
             if let field = tv.delegate as? NSTextField, field is NSSecureTextField || field.cell is NSSecureTextFieldCell { secure = true }
         }
-        return DictationTarget(pid: ProcessInfo.processInfo.processIdentifier, element: nil, responder: r,
-                               windowNumber: window.windowNumber, isSecure: secure)
+        if secure { return copyOnly(pid: ownPID, isSecure: true) }
+        return DictationTarget(pid: ownPID, element: nil, responder: r,
+                               window: nil, windowTitle: nil, windowNumber: window.windowNumber, isSecure: false)
     }
 
     func matches(_ other: DictationTarget) -> Bool {
-        guard pid == other.pid else { return false }
+        guard pid == other.pid, !isCopyOnly, !other.isCopyOnly, !isSecure, !other.isSecure else { return false }
         if let a = element, let b = other.element { return CFEqual(a, b) }
-        if element == nil, other.element == nil, let a = responder, let b = other.responder {
-            return a === b && windowNumber == other.windowNumber
+        if element == nil, other.element == nil {
+            if let a = responder, let b = other.responder {
+                return a === b && windowNumber == other.windowNumber
+            }
+            if let w1 = window, let w2 = other.window,
+               let t1 = windowTitle, let t2 = other.windowTitle, !t1.isEmpty {
+                return CFEqual(w1, w2) && t1 == t2
+            }
         }
         return false
     }
 
     private static func selectedTextSettable(_ element: AXUIElement) -> Bool {
+        attributeSettable(element, kAXSelectedTextAttribute as CFString)
+    }
+
+    private static func attributeSettable(_ element: AXUIElement, _ attr: CFString) -> Bool {
         var settable = DarwinBoolean(false)
-        guard AXUIElementIsAttributeSettable(element, kAXSelectedTextAttribute as CFString, &settable) == .success else { return false }
+        guard AXUIElementIsAttributeSettable(element, attr, &settable) == .success else { return false }
         return settable.boolValue
     }
 

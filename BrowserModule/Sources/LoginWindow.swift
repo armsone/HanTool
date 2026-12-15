@@ -62,6 +62,26 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
     private var awaitsHelperPolicyForFirstNavigation = false
     @Published var address = ""
     @Published var currentURL: URL?
+    /// Bumped whenever a site-specific location decision changes, so the toolbar's location menu redraws.
+    @Published private(set) var locationRevision = 0
+    /// A shared notification lets every tab's menu follow a decision made in another tab of the same origin.
+    nonisolated(unsafe) private var locationDecisionObserver: NSObjectProtocol?
+    /// Weak reference to the currently presented geolocation permission sheet (`NSAlert.window`), so navigation,
+    /// teardown, or a same-origin policy change can dismiss only that sheet via `endSheet(.alertSecondButtonReturn)`.
+    weak var pendingLocationPermissionSheet: NSWindow?
+    var pendingLocationSheetContext: (origin: SiteLocationOrigin, generation: Int, webView: ObjectIdentifier)?
+    var pendingLocationSheetWaiters: [(WKPermissionDecision) -> Void] = []
+    /// The document generation that last asked for location. A saved change reloads a safe GET page so the new decision
+    /// applies immediately; a page whose request cannot be replayed safely is closed instead of replaying a POST.
+    var locationRequestedGeneration: Int?
+    var geolocationPermissionsPolicyDeniedURL: URL?
+    lazy var geolocationCoordinator = BrowserGeolocationCoordinator(model: self)
+
+    deinit {
+        if let observer = locationDecisionObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
     private var authorizedPlannerReportURL: URL?
     private var authorizedExternalHTMLURL: URL?
     /// The committed main-frame URL of this tab's webView, reset at view install/teardown/home.
@@ -144,7 +164,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
     private(set) var logicalAttemptId = 0
     private var attemptRoundsUsed = 0
     private var attemptAllowedHosts = Set<String>()
-    private var currentMainFrameMethod = "GET"
+    private(set) var currentMainFrameMethod = "GET"
     private var isAutoReloading = false
     private var scheduledRecoveryTask: Task<Void, Never>?
     private var activeRecoveryTicket = 0
@@ -303,7 +323,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         return out
     }
 
-    private static func createSafeGETRequest(for url: URL) -> URLRequest? {
+    static func createSafeGETRequest(for url: URL) -> URLRequest? {
         guard let scheme = url.scheme?.lowercased(), scheme == "https",
               let host = url.host, !host.isEmpty,
               url.user == nil, url.password == nil else {
@@ -1046,6 +1066,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             ucc.addUserScript(YouTubeLink.dragScript)
             installLinkMenuCapture(into: ucc)
             AutoShorts.install(into: ucc, model: self)
+            BrowserGeolocationCoordinator.install(into: ucc, model: self, sessionToken: sessionToken)
             config.userContentController = ucc
             ownedUCC = ucc
             discoveryProblem = nil
@@ -1054,6 +1075,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             ucc.addUserScript(YouTubeLink.dragScript)
             installLinkMenuCapture(into: ucc)
             AutoShorts.install(into: ucc, model: self)
+            BrowserGeolocationCoordinator.install(into: ucc, model: self, sessionToken: sessionToken)
             config.userContentController = ucc
             discoveryProblem = "영상 찾기 기능을 불러오지 못했습니다. '현재 페이지 분석'은 그대로 쓸 수 있습니다."
         }
@@ -1261,7 +1283,40 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         }
     }
 
+    /// Follows decisions made in any tab of the same origin; updates the menu revision and reloads only tabs of
+    /// the changed origin that already requested location on a safe GET page.
+    private func observeLocationDecisionChanges() {
+        guard locationDecisionObserver == nil else { return }
+        locationDecisionObserver = NotificationCenter.default.addObserver(
+            forName: .siteLocationDecisionDidChange, object: nil, queue: .main
+        ) { [weak self] notification in
+            let changedStorageKey = notification.userInfo?["storageKey"] as? String
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.locationRevision += 1
+                guard let changedStorageKey,
+                      !self.isShowingHome,
+                      self.locationRequestedGeneration == self.generation,
+                      let origin = self.locationOrigin,
+                      origin.scheme == "https",
+                      origin.storageKey == changedStorageKey,
+                      let wv = self.webView,
+                      let liveURL = wv.url,
+                      SiteLocationPolicy.origin(for: liveURL) == origin else { return }
+                self.cancelPendingLocationPermissionSheet()
+                self.geolocationCoordinator.cancelAll(reasonCode: 3, message: "Location policy changed.")
+                guard self.currentMainFrameMethod == "GET",
+                      Self.createSafeGETRequest(for: liveURL) != nil else {
+                    self.stopLocationRequestAfterUnrefreshableChange()
+                    return
+                }
+                wv.reload()
+            }
+        }
+    }
+
     private func install(_ wv: WKWebView, mode: Int?, route: BrowsingRoute, primary: Bool) {
+        observeLocationDecisionChanges()
         popupCommittedURL = nil
         lastRecordedVisitURL = nil
         viewRoute = route
@@ -2011,6 +2066,9 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         lastMainFrameURL = nil
         webView?.stopLoading()
         isShowingHome = true
+        geolocationPermissionsPolicyDeniedURL = nil
+        cancelPendingLocationPermissionSheet()
+        geolocationCoordinator.cancelAll(reasonCode: 3, message: "Location request cancelled.")
         popupCommittedURL = nil
         lastRecordedVisitURL = nil
         address = ""
@@ -2108,6 +2166,12 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
     /// Closing the tab (or a global reset): stops only this tab's own loading, callbacks and observations and
     /// invalidates its session token. The shared cookie store and the other tabs are not touched.
     func teardown() {
+        cancelPendingLocationPermissionSheet()
+        geolocationCoordinator.cancelAll(reasonCode: 3, message: "Location request cancelled.")
+        if let observer = locationDecisionObserver {
+            NotificationCenter.default.removeObserver(observer)
+            locationDecisionObserver = nil
+        }
         resetAutoLoginAttemptState()
         googleFill.cancel()
         recoveryEnabled = false
@@ -2139,6 +2203,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         wanted = false
         hasStartedUp = false
         isShowingHome = true
+        geolocationPermissionsPolicyDeniedURL = nil
         pendingURL = nil
         restoresOnActivate = false
         pendingAsDownload = false
@@ -2167,8 +2232,28 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
 
     // MARK: Video candidates
 
+    func cancelPendingLocationPermissionSheet() {
+        let waiters = pendingLocationSheetWaiters
+        pendingLocationSheetWaiters.removeAll()
+        pendingLocationSheetContext = nil
+        if let sheet = pendingLocationPermissionSheet {
+            pendingLocationPermissionSheet = nil
+            if let parent = sheet.sheetParent {
+                parent.endSheet(sheet, returnCode: .alertSecondButtonReturn)
+            } else {
+                sheet.orderOut(nil)
+            }
+        }
+        for waiter in waiters {
+            waiter(.deny)
+        }
+    }
+
     private func newDocument() {
         generation += 1
+        locationRequestedGeneration = nil
+        cancelPendingLocationPermissionSheet()
+        geolocationCoordinator.cancelStale(currentSessionToken: sessionToken, currentGeneration: generation)
         bookmarkThumbnailTicket += 1
         candidates = []
         queuedJobs = [:]
@@ -3089,8 +3174,23 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         return .cancel
     }
 
+    private static func permissionsPolicyDeniesGeolocation(_ header: String) -> Bool {
+        header.split(separator: ",").contains {
+            $0.replacingOccurrences(of: " ", with: "").lowercased() == "geolocation=()"
+        }
+    }
+
     func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse) async -> WKNavigationResponsePolicy {
         guard webView === self.webView else { return .cancel }
+        if navigationResponse.isForMainFrame {
+            if let httpResponse = navigationResponse.response as? HTTPURLResponse,
+               let policyHeader = httpResponse.value(forHTTPHeaderField: "Permissions-Policy"),
+               Self.permissionsPolicyDeniesGeolocation(policyHeader) {
+                geolocationPermissionsPolicyDeniedURL = httpResponse.url ?? navigationResponse.response.url
+            } else {
+                geolocationPermissionsPolicyDeniedURL = nil
+            }
+        }
         if navigationResponse.isForMainFrame, let url = navigationResponse.response.url,
            let kind = MediaDiscovery.kind(forMIME: navigationResponse.response.mimeType),
            let valid = MediaDiscovery.validate(rawURL: url.absoluteString, reportedKind: kind.rawValue, source: "element") {
@@ -3140,6 +3240,8 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             webView.configuration.preferences.javaScriptCanOpenWindowsAutomatically = onOpenSAWPopup == nil
             guard !isShowingHome else { return }
             isShowingHome = false
+            cancelPendingLocationPermissionSheet()
+            geolocationCoordinator.cancelAll(reasonCode: 3, message: "Location request cancelled.")
             clearDirectRetryOffer()
             currentNavigation = navigation
             pageStartedAt = Date()

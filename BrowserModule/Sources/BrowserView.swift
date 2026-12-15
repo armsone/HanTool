@@ -2146,6 +2146,7 @@ struct BrowserPane: View {
                         .font(.caption.bold())
                         .lineLimit(1)
                         .truncationMode(.tail)
+                    SiteLocationMenu(model: model)
                     Text(model.pageTitle)
                         .font(.caption)
                         .foregroundStyle(.secondary)
