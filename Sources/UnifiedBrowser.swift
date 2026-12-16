@@ -76,6 +76,7 @@ public final class UnifiedBrowserManager {
         }
         HTDHostExport.shared.hostedFeatureSettings = { key in
             if key == "shortcuts" { return AnyView(HostShortcutsView()) }
+            if key == "trackpadGesture" { return AnyView(HostTrackpadGestureView()) }
             guard key == "browser" else { return nil }
             return AnyView(AISettingsView(scope: .browser, isEmbedded: true))
         }

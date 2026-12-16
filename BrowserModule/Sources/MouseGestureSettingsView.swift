@@ -5,6 +5,7 @@ struct GestureCenterView: View {
     enum Page: String, CaseIterable, Identifiable {
         case mouse = "마우스 제스쳐"
         case keyboard = "단축키"
+        case trackpad = "트랙패드"
         var id: String { rawValue }
     }
 
@@ -23,21 +24,19 @@ struct GestureCenterView: View {
     var body: some View {
         GeometryReader { proxy in
             let width = proxy.size.width
-            let wide = width >= Self.twoColumnMinWidth
+            let wide = width >= Self.twoColumnMinWidth && page != .trackpad
             let maxMouse = max(Self.mouseColumnMinWidth, width - 1 - Self.keyboardColumnMinWidth)
             let mouseWidth = wide ? min(maxMouse, max(Self.mouseColumnMinWidth, ((width - 1) * mouseRatio).rounded(.down))) : width
             let keyboardWidth = wide ? width - 1 - mouseWidth : width
             VStack(spacing: 0) {
-                if !wide {
-                    Picker("보기", selection: $page) {
-                        ForEach(Page.allCases) { Text($0.rawValue).tag($0) }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .frame(maxWidth: 320)
-                    .padding(.vertical, 10)
-                    Divider()
+                Picker("보기", selection: $page) {
+                    ForEach(Page.allCases) { Text($0.rawValue).tag($0) }
                 }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(maxWidth: 420)
+                .padding(.vertical, 10)
+                Divider()
                 // Both panels stay mounted so resizing keeps their filters and scroll positions.
                 ZStack(alignment: .topLeading) {
                     column(.mouse, width: mouseWidth, wide: wide) {
@@ -48,6 +47,9 @@ struct GestureCenterView: View {
                         KeyboardShortcutListView(appModel: appModel, addressSearch: appModel.preferences.addressSearch)
                     }
                     .frame(maxWidth: .infinity, alignment: .trailing)
+                    if page == .trackpad {
+                        trackpadPage
+                    }
                 }
                 .overlay(alignment: .leading) {
                     // A Divider in a ZStack would lie flat, so the column separator is drawn directly.
@@ -78,8 +80,21 @@ struct GestureCenterView: View {
         .background(palette.bgColor)
     }
 
+    @ViewBuilder
+    private var trackpadPage: some View {
+        #if HTT_HOST
+        if let hosted = HTDHostExport.shared.hostedFeatureSettings?("trackpadGesture") {
+            hosted
+        } else {
+            Text("트랙패드 제스쳐 설정을 불러오지 못했습니다.").font(.caption).foregroundStyle(.secondary).padding(20)
+        }
+        #else
+        Text("트랙패드 제스쳐는 한툴 앱에서만 설정할 수 있습니다.").font(.caption).foregroundStyle(.secondary).padding(20)
+        #endif
+    }
+
     private func column(_ kind: Page, width: CGFloat, wide: Bool, @ViewBuilder content: () -> some View) -> some View {
-        let shown = wide || page == kind
+        let shown = page != .trackpad && (wide || page == kind)
         return VStack(spacing: 0) {
             if wide {
                 Text(kind.rawValue)

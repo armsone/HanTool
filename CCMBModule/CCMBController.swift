@@ -1299,7 +1299,7 @@ final class AppDelegate: NSObject, NSMenuDelegate {
     private var nextCodexRefreshAt = Date()
     private var nextClaudeRefreshAt = Date()
     private var nextGeminiRefreshAt = Date()
-    private var didScheduleGeminiStaleRetry = false
+    private var geminiStaleRetryAttempt = 0
     private var nextGrokRefreshAt = Date()
     private var resetVerificationDates: [SmartProvider: Date] = [:]
     private var resetVerificationWorkItems: [SmartProvider: [DispatchWorkItem]] = [:]
@@ -1789,6 +1789,7 @@ final class AppDelegate: NSObject, NSMenuDelegate {
             nasConsecutiveFailures = 0
             nasFirstFailureAt = nil
             nasAuthFailureLabel = nil
+            geminiStaleRetryAttempt = 0
             nasState = NASFourServiceState()
             lastNASSnapshotReceivedAt = nil
             lastNASHistory = nil
@@ -3151,14 +3152,15 @@ final class AppDelegate: NSObject, NSMenuDelegate {
                     return true
                 }
                 if staleOrFailedGemini.isEmpty {
-                    self.didScheduleGeminiStaleRetry = false
-                } else if !self.didScheduleGeminiStaleRetry, !self.isStopped, !self.isSleepGateClosed {
+                    self.geminiStaleRetryAttempt = 0
+                } else if self.geminiStaleRetryAttempt < 2, !self.isStopped, !self.isSleepGateClosed {
                     let now = Date()
-                    let defaultRetryAt = now.addingTimeInterval(45)
+                    let backoffSeconds: TimeInterval = self.geminiStaleRetryAttempt == 0 ? 45 : 90
+                    let defaultRetryAt = now.addingTimeInterval(backoffSeconds)
                     let policyRetryAt = staleOrFailedGemini.compactMap { $0.refreshPolicy?.nextRefreshAt }.max()
                     let retryAt = max(defaultRetryAt, policyRetryAt ?? defaultRetryAt)
                     if retryAt < self.nextGeminiRefreshAt {
-                        self.didScheduleGeminiStaleRetry = true
+                        self.geminiStaleRetryAttempt += 1
                         self.nextGeminiRefreshAt = retryAt
                         self.scheduleNextAutoRefresh()
                     }
@@ -5361,6 +5363,7 @@ final class AppDelegate: NSObject, NSMenuDelegate {
             nasConsecutiveFailures = 0
             nasFirstFailureAt = nil
             nasAuthFailureLabel = nil
+            geminiStaleRetryAttempt = 0
             if !isOffline { refreshAllFromNAS(force: true) }
         case .localMac:
             grokLoginInProgress = false
@@ -5371,6 +5374,7 @@ final class AppDelegate: NSObject, NSMenuDelegate {
             nasConsecutiveFailures = 0
             nasFirstFailureAt = nil
             nasAuthFailureLabel = nil
+            geminiStaleRetryAttempt = 0
             if !isOffline {
                 client.start()
                 refreshClaudeUsage(force: true)

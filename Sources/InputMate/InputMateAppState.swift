@@ -97,6 +97,9 @@ final class InputMateAppState: ObservableObject {
         eventTap.shouldBlock = { [weak self] type in
             self?.shouldBlock(type) ?? false
         }
+        multitouchMonitor.onFourFingerSwipe = { [weak self] direction in
+            self?.performFourFingerSwipe(direction)
+        }
         multitouchMonitor.onActivationTouch = { [weak self] touchUptime in
             guard let self, self.isLocked else { return }
             // Stale guard: verify touch is not older than the latest actual keyDown
@@ -256,6 +259,10 @@ final class InputMateAppState: ObservableObject {
         }
 
         multitouchMonitor.setActivationRegion(preferences.activationRegion)
+        multitouchMonitor.setFourFingerSwipeEnabled(preferences.fourFingerSwipeActive)
+        if preferences.fourFingerSwipeActive {
+            try? multitouchMonitor.start()
+        }
         let anyKeyboardFeature = preferences.correctKoreanTypos
             || preferences.manualWordConversionEnabled
             || preferences.sentenceTranslationEnabled
@@ -304,7 +311,7 @@ final class InputMateAppState: ObservableObject {
                 multitouchMonitor.stop()
                 // 트랙패드가 없는 Mac에서도 키보드 기능은 정상 작동
             }
-        } else {
+        } else if !preferences.fourFingerSwipeActive {
             multitouchMonitor.stop()
         }
 
@@ -367,7 +374,60 @@ final class InputMateAppState: ObservableObject {
         setLocked(false)
         removeLocalKeyDownMonitor()
         eventTap.stop()
-        multitouchMonitor.stop()
+        if isStarted && settings.preferences.fourFingerSwipeActive {
+            multitouchMonitor.disarm()
+        } else {
+            multitouchMonitor.stop()
+        }
+    }
+
+    private func performFourFingerSwipe(_ direction: MultitouchMonitor.SwipeDirection) {
+        let prefs = settings.preferences
+        guard isStarted, prefs.fourFingerSwipeEnabled else { return }
+        let action: FourFingerSwipeAction
+        switch direction {
+        case .up: action = prefs.fourFingerSwipeUp
+        case .down: action = prefs.fourFingerSwipeDown
+        case .left: action = prefs.fourFingerSwipeLeft
+        case .right: action = prefs.fourFingerSwipeRight
+        }
+        switch action.kind {
+        case .none: return
+        case .back: postKey(33, flags: .maskCommand) // ⌘[
+        case .forward: postKey(30, flags: .maskCommand) // ⌘]
+        case .close: PointerWindowCloser.closeWindowUnderPointer() // 포인터 아래 창에만 ⌘W
+        case .missionControl:
+            // 시스템이 네 손가락 위 쓸기를 이미 Mission Control로 처리하면 두 번 토글되지 않도록 위쪽에서만 맡긴다.
+            if direction == .up, Self.systemHandlesFourFingerUpSwipe() { return }
+            NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Mission Control.app"))
+        case .custom:
+            guard action.isRunnable else { return }
+            var flags: CGEventFlags = []
+            if action.modifiers & FourFingerSwipeAction.commandBit != 0 { flags.insert(.maskCommand) }
+            if action.modifiers & FourFingerSwipeAction.optionBit != 0 { flags.insert(.maskAlternate) }
+            if action.modifiers & FourFingerSwipeAction.controlBit != 0 { flags.insert(.maskControl) }
+            if action.modifiers & FourFingerSwipeAction.shiftBit != 0 { flags.insert(.maskShift) }
+            postKey(CGKeyCode(action.keyCode), flags: flags)
+        }
+    }
+
+    /// 읽기 전용 확인: 내장/블루투스 트랙패드의 네 손가락 세로 쓸기가 Mission Control(2)이고 Dock 제스처가 꺼져 있지 않으면 true.
+    static func systemHandlesFourFingerUpSwipe() -> Bool {
+        let domains = ["com.apple.AppleMultitouchTrackpad", "com.apple.driver.AppleBluetoothMultitouch.trackpad"]
+        let enabled = domains.contains {
+            (UserDefaults.standard.persistentDomain(forName: $0)?["TrackpadFourFingerVertSwipeGesture"] as? Int) == 2
+        }
+        let dockOff = (UserDefaults.standard.persistentDomain(forName: "com.apple.dock")?["showMissionControlGestureEnabled"] as? Bool) == false
+        return enabled && !dockOff
+    }
+
+    private func postKey(_ keyCode: CGKeyCode, flags: CGEventFlags) {
+        guard AXIsProcessTrusted() else { return }
+        for down in [true, false] {
+            let event = CGEvent(keyboardEventSource: CGEventSource(stateID: .combinedSessionState), virtualKey: keyCode, keyDown: down)
+            event?.flags = flags
+            event?.post(tap: .cgSessionEventTap)
+        }
     }
 
     private func recoverFromHealthIssue(_ issue: ProcessHealthIssue, snapshot: ProcessHealthSnapshot) {
@@ -548,5 +608,120 @@ final class InputMateAppState: ObservableObject {
 
     private func markDeferredKeyEvent(_ event: CGEvent) {
         event.setIntegerValueField(.eventSourceUserData, value: deferredKeyEventSentinel)
+    }
+}
+
+
+/// 네 손가락 '닫기 ⌘W': 제스처 인식 시점 포인터 아래 실제 창을 AX hit test로 찾아 그 앱(PID)에만 ⌘W를 한 번 보낸다.
+/// 애매하면 어떤 창에도 보내지 않고 취소한다. AX 작업은 전용 직렬 큐에서만 수행해 입력 콜백/메인을 막지 않는다.
+enum PointerWindowCloser {
+    private static let queue = DispatchQueue(label: "hantool.pointer-window-closer", qos: .userInitiated)
+    private static let lock = NSLock()
+    private static var inFlight = false
+    private static let timeout: Float = 0.4
+    private static let blockedBundles: Set<String> = [
+        "com.apple.dock", "com.apple.systemuiserver", "com.apple.controlcenter", "com.apple.notificationcenterui",
+        "com.apple.loginwindow", "com.apple.WindowManager", "com.apple.Spotlight", "com.apple.universalcontrol"
+    ]
+    private static let blockedRoles: Set<String> = [
+        "AXMenuBar", "AXMenuBarItem", "AXMenu", "AXMenuItem", "AXPopover", "AXSheet", "AXDrawer", "AXDockItem", "AXApplication"
+    ]
+
+    @MainActor
+    static func closeWindowUnderPointer() {
+        guard AXIsProcessTrusted() else { return }
+        // Cocoa(좌하단 원점) → Quartz 전역(좌상단 원점, 주 디스플레이 기준). 보조 모니터의 음수/큰 좌표도 같은 변환으로 맞는다.
+        guard let primary = NSScreen.screens.first else { return }
+        let m = NSEvent.mouseLocation
+        let point = CGPoint(x: m.x, y: primary.frame.maxY - m.y)
+
+        lock.lock()
+        if inFlight { lock.unlock(); return } // 중복 제스처 무시
+        inFlight = true
+        lock.unlock()
+
+        queue.async {
+            defer { lock.lock(); inFlight = false; lock.unlock() }
+            run(at: point)
+        }
+    }
+
+    private static func attr(_ e: AXUIElement, _ name: String) -> CFTypeRef? {
+        var v: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(e, name as CFString, &v) == .success else { return nil }
+        return v
+    }
+    private static func str(_ e: AXUIElement, _ name: String) -> String? { attr(e, name) as? String }
+    private static func elem(_ e: AXUIElement, _ name: String) -> AXUIElement? {
+        guard let v = attr(e, name), CFGetTypeID(v) == AXUIElementGetTypeID() else { return nil }
+        return (v as! AXUIElement)
+    }
+
+    /// 포인터 아래 창과 PID. 닫을 수 없는 대상(메뉴·Dock·바탕화면·모달·시트 등)이면 nil.
+    private static func resolveWindow(at point: CGPoint) -> (window: AXUIElement, pid: pid_t)? {
+        let systemWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(systemWide, timeout)
+        var hit: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(systemWide, Float(point.x), Float(point.y), &hit) == .success, let hit else { return nil }
+        AXUIElementSetMessagingTimeout(hit, timeout)
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(hit, &pid) == .success, pid > 0 else { return nil }
+        if let bid = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier, blockedBundles.contains(bid) { return nil }
+        let role = str(hit, kAXRoleAttribute as String) ?? ""
+        if blockedRoles.contains(role) { return nil }
+        let window: AXUIElement
+        if role == kAXWindowRole as String { window = hit }
+        else if let w = elem(hit, kAXWindowAttribute as String) { window = w }
+        else { return nil }
+        AXUIElementSetMessagingTimeout(window, timeout)
+        guard str(window, kAXRoleAttribute as String) == kAXWindowRole as String,
+              str(window, kAXSubroleAttribute as String) == kAXStandardWindowSubrole as String,
+              (attr(window, kAXModalAttribute as String) as? Bool) != true,
+              (attr(window, kAXMinimizedAttribute as String) as? Bool) != true,
+              let close = elem(window, kAXCloseButtonAttribute as String),
+              (attr(close, kAXEnabledAttribute as String) as? Bool) != false else { return nil }
+        // 붙은 시트가 있으면 ⌘W가 시트로 갈 수 있으므로 취소.
+        if let kids = attr(window, kAXChildrenAttribute as String) as? [AXUIElement],
+           kids.contains(where: { str($0, kAXRoleAttribute as String) == "AXSheet" }) { return nil }
+        return (window, pid)
+    }
+
+    private static func focusedMatches(window: AXUIElement, pid: pid_t) -> Bool {
+        let systemWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(systemWide, timeout)
+        guard let app = elem(systemWide, kAXFocusedApplicationAttribute as String) else { return false }
+        var focusedPid: pid_t = 0
+        guard AXUIElementGetPid(app, &focusedPid) == .success, focusedPid == pid else { return false }
+        AXUIElementSetMessagingTimeout(app, timeout)
+        guard let fw = elem(app, kAXFocusedWindowAttribute as String) else { return false }
+        return CFEqual(fw, window)
+    }
+
+    private static func run(at point: CGPoint) {
+        guard let target = resolveWindow(at: point) else { return }
+        let (window, pid) = target
+        let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl, timeout)
+        // 활성화 및 해당 창 올리기(기존 손쉬운 사용 권한만 사용).
+        _ = AXUIElementSetAttributeValue(appEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+        _ = AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
+        _ = AXUIElementSetAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, window)
+
+        // 최대 약 1초 동안 포커스 일치를 기다린다(큐에서 대기하므로 메인/입력 콜백은 막지 않는다).
+        var ok = false
+        for _ in 0..<20 {
+            if focusedMatches(window: window, pid: pid) { ok = true; break }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        guard ok else { return }
+        // 최종 확인: 포인터 아래 창이 여전히 같은 창이고 그 창이 포커스 상태여야 한다. 아니면 취소(재전송 없음).
+        guard let again = resolveWindow(at: point), again.pid == pid, CFEqual(again.window, window),
+              focusedMatches(window: window, pid: pid) else { return }
+        for down in [true, false] {
+            let event = CGEvent(keyboardEventSource: CGEventSource(stateID: .privateState), virtualKey: 13, keyDown: down)
+            event?.flags = .maskCommand
+            event?.postToPid(pid)
+        }
     }
 }

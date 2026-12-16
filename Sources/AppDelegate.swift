@@ -207,7 +207,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var hostCommandCancellables = Set<AnyCancellable>()
     private var trackpadLockCancellable: AnyCancellable?
     private var isStatusMenuOpen = false
-    private var explicitAppTerminationRequested = false
     private var relaunchAfterQuitRequested = false
 
     private var duplicateLaunchTarget: NSRunningApplication?
@@ -231,7 +230,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func finishDuplicateLaunch() {
         duplicateLaunchExit?.cancel()
         relaunchAfterQuitRequested = false
-        explicitAppTerminationRequested = true
         NSApp.terminate(nil)
     }
 
@@ -409,18 +407,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Sparkle은 앱이 종료되는 순간(applicationWillTerminate 이후) 설치를 시작하므로, 그 전인 이 단계에서만 막을 수 있다.
     /// 진행 중인 작업은 자동으로 종료하지 않으며, 작업이 끝나면 정상 종료·설치된다.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        let explicit = explicitAppTerminationRequested
-        explicitAppTerminationRequested = false
         if isSystemTerminationRequest() {
             relaunchAfterQuitRequested = false
             return HanCaptureStudio.shared.applicationShouldTerminate()
         }
-        guard explicit else {
-            relaunchAfterQuitRequested = false
-            // 업데이트 '설치 후 재실행' 요청으로 닫히는 창은 사용자가 닫은 것이 아니므로 탭을 보관한다.
-            if updater.consumeRelaunchRequest() { UnifiedBrowserManager.shared.holdBrowserSession() }
-            closeBrowserWindows()
-            return .terminateCancel
+        if updater.consumeRelaunchRequest() {
+            UnifiedBrowserManager.shared.holdBrowserSession()
         }
         guard updater.hasPendingInstall, EmbeddedBrowser.isEmbeddedRunning() else {
             let reply = HanCaptureStudio.shared.applicationShouldTerminate()
@@ -1719,8 +1711,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func closeFrontWindow() {
         if let key = NSApp.keyWindow {
             if key !== overlay.panel, MailWindowCoordinator.shared.isWorkbenchWindow(key) {
-                if UnifiedBrowserManager.shared.closeLoungeIfShown(in: key) { return }
-                HTDHostExport.shared.showBrowser()
+                if UnifiedBrowserManager.shared.closeLoungeIfShown(in: key) {
+                    return
+                }
+                if HTDHostExport.shared.hostedToolID != nil {
+                    HTDHostExport.shared.showBrowser()
+                    return
+                }
+                HTDHostExport.shared.handleCloseBrowserShortcut()
                 return
             }
             if key !== overlay.panel, key.styleMask.contains(.closable) {
@@ -1731,7 +1729,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         overlay.hide()
     }
 
-    /// Cmd+Q is a browser-window command, even when no browser window is open.
     @objc private func handleAppQuit(_ sender: Any?) {
         closeBrowserWindows()
     }
@@ -1745,17 +1742,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         UnifiedBrowserManager.shared.terminateBrowserExecution()
     }
 
-    /// Only the explicit status-menu action requests a full application quit.
     @objc private func terminateHanTool(_ sender: Any?) {
         relaunchAfterQuitRequested = false
-        explicitAppTerminationRequested = true
         NSApp.terminate(sender)
     }
 
     /// Normal approved quit followed by launching the current installed bundle once.
     @objc private func restartHanTool(_ sender: Any?) {
         relaunchAfterQuitRequested = true
-        explicitAppTerminationRequested = true
         NSApp.terminate(sender)
     }
 
@@ -1878,11 +1872,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         appMenu.addItem(unhideAllItem)
         appMenu.addItem(.separator())
 
-        // 종료와 창닫기 구분: Cmd+Q는 브라우저 창 닫기, 완전히 종료는 명시적으로 제공
-        let closeBrowser = NSMenuItem(title: "브라우저 창 닫기", action: #selector(handleAppQuit(_:)), keyEquivalent: "q")
+        // 창닫기와 앱 종료 구분: Cmd+Q는 한툴 종료, 브라우저 창 닫기는 단축키 없이 메뉴로 제공
+        let closeBrowser = NSMenuItem(title: "브라우저 창 닫기", action: #selector(handleAppQuit(_:)), keyEquivalent: "")
         closeBrowser.target = self
         appMenu.addItem(closeBrowser)
-        let terminateItem = NSMenuItem(title: "한툴 종료", action: #selector(terminateHanTool(_:)), keyEquivalent: "")
+        let terminateItem = NSMenuItem(title: "한툴 종료", action: #selector(terminateHanTool(_:)), keyEquivalent: "q")
         terminateItem.target = self
         appMenu.addItem(terminateItem)
         appMenuItem.submenu = appMenu

@@ -86,11 +86,17 @@ public final class HTDHostExport: ObservableObject {
         return controller
     }
 
+    /// 브라우저 단축키(⌘W) 닫기 요청을 전달합니다.
+    public func handleCloseBrowserShortcut() {
+        appModel.handleCloseBrowserShortcut()
+    }
+
     /// 브라우저 뷰로 전환하고 선택적으로 주소들을 엽니다.
     private var assistantFocusGeneration = 0
 
     public func showBrowser(urls: [URL] = []) {
         assistantFocusGeneration += 1
+        appModel.resetEmptyBrowserWindowClose()
         // First, so that addresses of this request open on top of the restored tabs.
         appModel.restoreBrowserSessionIfNeeded()
         if self.hostedToolID != nil {
@@ -193,11 +199,12 @@ public final class HTDHostExport: ObservableObject {
         return true
     }
 
-    /// 메뉴의 닫기: 앞의 브라우저 창에 라운지가 보일 때만 라운지를 닫습니다. 아니면 아무것도 하지 않고 false.
+    /// 메뉴의 닫기: 앞의 브라우저 창에 라운지나 빈 즐겨찾기 홈이 보일 때만 처리합니다. 아니면 아무것도 하지 않고 false.
     public func closeLoungeIfShown(in key: NSWindow) -> Bool {
         guard let window = cachedController?.view.window, window === key, window.attachedSheet == nil,
               hostedToolID == nil, appModel.selectedTab == .browser,
-              UnifiedNavigationModel.shared.destination == .browser, appModel.isLoungePresented else {
+              UnifiedNavigationModel.shared.destination == .browser,
+              appModel.isLoungePresented || appModel.isFavoritesHomeVisible else {
             return false
         }
         assistantFocusGeneration += 1

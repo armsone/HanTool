@@ -113,6 +113,7 @@ public final class AppModel: ObservableObject {
                 browserWindow?.makeFirstResponder(nil)
             }
             if selectedTab != .browser {
+                resetEmptyBrowserWindowClose()
                 cancelPendingPopupBurstFocus()
                 if isTabOverviewPresented {
                     isTabOverviewPresented = false
@@ -576,6 +577,7 @@ public final class AppModel: ObservableObject {
             attachLounge(store)
             store.start(cookieStore: HanaPanelHost.shared.webView.configuration.websiteDataStore.httpCookieStore)
         }
+        observeHomeLoungeScreens()
     }
 
     private(set) var profileSync: HanaProfileSync?
@@ -605,6 +607,7 @@ public final class AppModel: ObservableObject {
     }
 
     func selectFavoritesHome() {
+        resetEmptyBrowserWindowClose()
         guard supportsFavoritesHome else { openExplicitBlankTab(); return }
         selectedTab = .browser
         isTabOverviewPresented = false
@@ -627,6 +630,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
     }
 
     func openExplicitBlankTab() {
+        resetEmptyBrowserWindowClose()
         if supportsFavoritesHome, let blank = pageTabs.first(where: { $0.isShowingHome && $0.currentURL == nil }) {
             selectTab(blank.tabID)
             requestAddressFocus(for: blank, isNewTab: true, isExplicit: true)
@@ -642,6 +646,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
 
     /// A valid navigation promotes the draft itself to a page, preserving its address and navigation request.
     func beginFavoritesNavigation(_ tab: LoginBrowserModel) -> Bool {
+        resetEmptyBrowserWindowClose()
         guard favoritesHome === tab else {
             if supportsFavoritesHome && !isLoungePresented && pageTabs.count == 1 && pageTabs.first === tab && tab.isShowingHome && tab.currentURL == nil {
                 returnToFavoritesHome = true
@@ -841,6 +846,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
     }
 
     func setLoungePresented(_ presented: Bool, why: LoungeCloseReason) {
+        resetEmptyBrowserWindowClose()
         guard let lounge else {
             // Explicit navigation during the initial connection check wins even without a store.
             if !presented { cancelAwaitsFirstBrowserScreen() }
@@ -872,6 +878,17 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
 
     func closeLounge(why: LoungeCloseReason) {
         guard lounge != nil, isLoungePresented else { return }
+        if why == .user && !isHandlingUserClose {
+            if closeWindowAfterHomeLoungeShuffleIfNeeded() { return }
+            isHandlingUserClose = true
+            defer { isHandlingUserClose = false }
+            if pageTabs.isEmpty {
+                openExplicitBlankTab()
+            } else {
+                setLoungePresented(false, why: why)
+            }
+            return
+        }
         if pageTabs.isEmpty { openExplicitBlankTab() } else { setLoungePresented(false, why: why) }
     }
 
@@ -2450,6 +2467,87 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
 
     /// The browser's main window (registered by the window's key monitor). Only this window gets tab-close semantics.
     nonisolated(unsafe) weak var browserWindow: NSWindow?
+    private var isHandlingUserClose = false
+
+    /// 홈↔라운지 실제 화면 전환 추적(닫기 횟수·시간이 아니라 화면 기준). 다른 화면/모아보기/탭 선택은 초기화한다.
+    private var homeLoungeTracker = HomeLoungeShuffleTracker()
+    private var homeLoungeObservation: AnyCancellable?
+
+    private var currentHomeLoungeScreen: HomeLoungeShuffleTracker.Screen? {
+        guard selectedTab == .browser, !isTabOverviewPresented else { return nil }
+        if isLoungePresented { return .lounge }
+        if isFavoritesHomeVisible { return .home }
+        // 라운지에서 닫기로 나온 빈 새 탭도 사용자에게는 홈 화면이다(실제 페이지·입력 중인 주소가 있으면 홈이 아니다).
+        if lounge != nil, !isBackingOnly, isEmptyBlankTab(browser) { return .home }
+        return nil
+    }
+
+    private func observeHomeLoungeScreens() {
+        let triggers: [AnyPublisher<Void, Never>] = [
+            $isLoungePresented.map { _ in () }.eraseToAnyPublisher(),
+            $favoritesHome.map { _ in () }.eraseToAnyPublisher(),
+            $isTabOverviewPresented.map { _ in () }.eraseToAnyPublisher(),
+            $selectedTab.map { _ in () }.eraseToAnyPublisher(),
+            $selectedTabID.map { _ in () }.eraseToAnyPublisher(),
+            $tabs.map { _ in () }.eraseToAnyPublisher(),
+            // 선택된 탭이 빈 홈에서 실제 페이지로(또는 그 반대로) 바뀌는 것도 화면 전환이다.
+            Publishers.CombineLatest($tabs, $selectedTabID)
+                .map { tabs, id -> AnyPublisher<Void, Never> in
+                    guard let tab = tabs.first(where: { $0.tabID == id }) else { return Empty().eraseToAnyPublisher() }
+                    return Publishers.MergeMany([
+                        tab.$isShowingHome.map { _ in () }.eraseToAnyPublisher(),
+                        tab.$currentURL.map { _ in () }.eraseToAnyPublisher(),
+                        tab.$address.map { _ in () }.eraseToAnyPublisher(),
+                        tab.$isLoading.map { _ in () }.eraseToAnyPublisher()
+                    ]).eraseToAnyPublisher()
+                }
+                .switchToLatest()
+                .eraseToAnyPublisher()
+        ]
+        // 값이 바뀐 뒤(다음 런루프)의 실제 화면만 본다.
+        homeLoungeObservation = Publishers.MergeMany(triggers)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in
+                guard let self else { return }
+                self.homeLoungeTracker.observe(self.currentHomeLoungeScreen)
+            }
+    }
+
+    /// 화면이 홈↔라운지로 실제 3번 이상 연속 바뀐 뒤 닫기가 오면 그 창을 닫는다(뒤에 웹 탭이 있어도 탭 데이터는 건드리지 않고 창만 닫는다).
+    /// 실제 웹페이지가 보이는 중이면 화면이 nil 이라 해당 없음(기존 닫기).
+    /// 닫기 경로(⌘W·메뉴·제스처·라운지 닫기 버튼)가 모두 이 판정을 거친다.
+    private func closeWindowAfterHomeLoungeShuffleIfNeeded() -> Bool {
+        homeLoungeTracker.observe(currentHomeLoungeScreen)
+        guard homeLoungeTracker.isArmed, currentHomeLoungeScreen != nil, browserWindow != nil else { return false }
+        homeLoungeTracker.reset()
+        closeBrowserWindow()
+        return true
+    }
+
+    /// 예전의 "빈 창에서 닫기 두 번" 연타 판정은 없앴다(닫기 횟수가 아니라 실제 화면 전환으로만 창을 닫는다).
+    /// 호출부 호환을 위해 남긴 빈 함수.
+    func resetEmptyBrowserWindowClose() {}
+
+    private func isEmptyBlankTab(_ tab: LoginBrowserModel) -> Bool {
+        tab.isShowingHome && tab.currentURL == nil && tab.address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !tab.isLoading
+    }
+
+    func closeTabFromUser(_ id: UUID) {
+        if isHandlingUserClose {
+            closeTab(id)
+            return
+        }
+        if closeWindowAfterHomeLoungeShuffleIfNeeded() { return }
+        isHandlingUserClose = true
+        defer { isHandlingUserClose = false }
+        closeTab(id)
+    }
+
+    private func closeBrowserWindow() {
+        guard let target = browserWindow else { return }
+        homeLoungeTracker.reset()
+        target.performClose(nil)
+    }
 
     /// Close command (⌘W / File > Close) declared in the app's menu model, so it does not depend on rebinding a
     /// SwiftUI-owned menu item. The browser window closes tabs; any other window (open/save panel, alert) keeps the
@@ -2544,6 +2642,10 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         }
         switch selectedTab {
         case .browser:
+            guard !isHandlingUserClose else { return }
+            if closeWindowAfterHomeLoungeShuffleIfNeeded() { return }
+            isHandlingUserClose = true
+            defer { isHandlingUserClose = false }
             // 라운지가 보이면 ⌘W 는 뒤의 탭이 아니라 라운지를 닫는다.
             if isFavoritesHomeVisible {
                 leaveFavoritesHome()
@@ -2551,7 +2653,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                 return
             }
             if isLoungePresented {
-                closeLounge()
+                closeLounge(why: .user)
                 return
             }
             closeTab(selectedTabID)
@@ -5217,4 +5319,23 @@ final class FileDownloadCoordinator: NSObject, WKDownloadDelegate {
         let base = (raw as NSString).lastPathComponent.replacingOccurrences(of: ":", with: "_")
         return base.isEmpty || base == "." || base == ".." ? "download" : String(base.prefix(200))
     }
+}
+
+
+/// 같은 창에서 홈↔라운지를 실제로 오간 횟수. 같은 화면 재선택은 세지 않고, 다른 화면(nil)을 거치면 처음부터 다시 센다.
+struct HomeLoungeShuffleTracker {
+    enum Screen { case home, lounge }
+    static let requiredAlternations = 3
+    private(set) var last: Screen?
+    private(set) var alternations = 0
+
+    var isArmed: Bool { alternations >= Self.requiredAlternations }
+
+    mutating func observe(_ screen: Screen?) {
+        guard let screen else { reset(); return }
+        guard let previous = last else { last = screen; alternations = 0; return }
+        if previous != screen { alternations += 1; last = screen }
+    }
+
+    mutating func reset() { last = nil; alternations = 0 }
 }

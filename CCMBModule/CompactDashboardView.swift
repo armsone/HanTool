@@ -210,7 +210,7 @@ final class CompactQuotaMetricColumnView: NSView {
         return field
     }()
     private let resetField: NSTextField = {
-        let field = NSTextField(labelWithString: "")
+        let field = NSTextField(wrappingLabelWithString: "")
         field.font = .monospacedDigitSystemFont(ofSize: 9, weight: .regular)
         field.textColor = CCMBDashPalette.muted
         field.alignment = .center
@@ -219,6 +219,7 @@ final class CompactQuotaMetricColumnView: NSView {
         field.usesSingleLineMode = false
         return field
     }()
+    private let bar = CompactQuotaFillBar()
 
     private var rawColor: NSColor = CCMBDashPalette.ink
 
@@ -226,8 +227,10 @@ final class CompactQuotaMetricColumnView: NSView {
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
+        bar.isHidden = true
         addSubview(labelField)
         addSubview(valueField)
+        addSubview(bar)
         addSubview(resetField)
     }
 
@@ -248,14 +251,26 @@ final class CompactQuotaMetricColumnView: NSView {
         return trimmed
     }
 
-    func apply(label: String, value: String, color: NSColor, reset: String) {
+    func apply(
+        label: String,
+        value: String,
+        color: NSColor,
+        reset: String,
+        barPercent: Double? = nil,
+        showsBar: Bool = false
+    ) {
         rawColor = color
         labelField.stringValue = label
         valueField.stringValue = value
-        let fontSize: CGFloat = value.count >= 6 ? 18 : (value.count >= 5 ? 20 : 24)
+        let fontSize: CGFloat = value.count >= 6 ? 16 : (value.count >= 5 ? 18 : 20)
         valueField.font = .monospacedDigitSystemFont(ofSize: fontSize, weight: .bold)
         valueField.textColor = CCMBColors.series(color)
+        bar.isHidden = !showsBar
+        bar.remainingPercent = barPercent
+        bar.tint = color
         resetField.stringValue = Self.formatResetDisplay(reset)
+        needsLayout = true
+        layoutSubtreeIfNeeded()
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -265,12 +280,13 @@ final class CompactQuotaMetricColumnView: NSView {
         super.draw(dirtyRect)
     }
 
-    override func resizeSubviews(withOldSize oldSize: NSSize) {
-        super.resizeSubviews(withOldSize: oldSize)
+    override func layout() {
+        super.layout()
         let w = bounds.width
         labelField.frame = NSRect(x: 0, y: 0, width: w, height: 13)
-        valueField.frame = NSRect(x: 0, y: 13, width: w, height: 25)
-        resetField.frame = NSRect(x: 0, y: 38, width: w, height: 23)
+        valueField.frame = NSRect(x: 0, y: 13, width: w, height: 22)
+        bar.frame = NSRect(x: 6, y: 36, width: max(0, w - 12), height: 4)
+        resetField.frame = NSRect(x: 0, y: bar.isHidden ? 36 : 43, width: w, height: 26)
     }
 }
 
@@ -312,7 +328,7 @@ class CompactAccountCardBaseView: NSView {
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        plotView.customPlotHeight = 52
+        plotView.customPlotHeight = 38
         plotView.showsAxisLabels = false
         addSubview(iconView)
         addSubview(titleLabel)
@@ -456,14 +472,17 @@ final class CompactCodexCardView: CompactAccountCardBaseView {
         let weeklyQuota = column.secondaryQuota ?? (column.quota?.caption == "남은 크레딧" ? nil : column.quota)
         let remainingText = weeklyQuota?.percentText ?? "—"
         let resetText = column.allRows.first(where: { $0.label.contains("주간 초기화") })?.value ?? ""
-        quotaColumn.apply(label: "주간", value: remainingText, color: CCMBDashPalette.codex, reset: resetText)
-
-        if let num = Double(remainingText.replacingOccurrences(of: "%", with: "").trimmingCharacters(in: .whitespaces)) {
-            quotaBar.remainingPercent = num
-        } else {
-            quotaBar.remainingPercent = nil
-        }
-        quotaBar.isHidden = (weeklyQuota?.fraction ?? 1) <= 0
+        let parsedPercent = Double(remainingText.replacingOccurrences(of: "%", with: "").trimmingCharacters(in: .whitespaces))
+        let showsBar = !((weeklyQuota?.fraction ?? 1) <= 0)
+        quotaColumn.apply(
+            label: "주간",
+            value: remainingText,
+            color: CCMBDashPalette.codex,
+            reset: resetText,
+            barPercent: parsedPercent,
+            showsBar: showsBar
+        )
+        quotaBar.isHidden = true
 
         // Credit token balance
         if let creditRow = column.allRows.first(where: { $0.label.contains("남은 크레딧") }) {
@@ -518,35 +537,34 @@ final class CompactCodexCardView: CompactAccountCardBaseView {
         super.layout()
         let w = bounds.width
         let pad: CGFloat = 12
-        iconView.frame = NSRect(x: pad, y: 10, width: 36, height: 36)
+        iconView.frame = NSRect(x: pad, y: 8, width: 32, height: 32)
 
         let blockW: CGFloat = 236
         let blockX = w - pad - blockW
         let colW = (blockW - 2) / 3.0
-        let quotaW: CGFloat = 176
 
-        let headerTextW = max(80, blockX - (pad + 44) - 8)
-        titleLabel.frame = NSRect(x: pad + 44, y: 8, width: headerTextW, height: 22)
-        accountLabel.frame = NSRect(x: pad + 44, y: 31, width: headerTextW, height: 16)
+        let headerTextW = max(80, blockX - (pad + 40) - 8)
+        titleLabel.frame = NSRect(x: pad + 40, y: 7, width: headerTextW, height: 20)
+        accountLabel.frame = NSRect(x: pad + 40, y: 27, width: headerTextW, height: 15)
 
-        voucherLabel.frame = NSRect(x: blockX, y: 6, width: colW, height: 15)
-        expiryValue.frame = NSRect(x: blockX, y: 23, width: colW, height: 32)
-        statDivider1.frame = NSRect(x: blockX + colW, y: 10, width: 1, height: 50)
+        voucherLabel.frame = NSRect(x: blockX, y: 5, width: colW, height: 15)
+        expiryValue.frame = NSRect(x: blockX, y: 22, width: colW, height: 32)
+        statDivider1.frame = NSRect(x: blockX + colW, y: 8, width: 1, height: 48)
 
-        quotaColumn.frame = NSRect(x: blockX + colW + 1, y: 6, width: colW, height: 61)
-        statDivider2.frame = NSRect(x: blockX + colW * 2 + 1, y: 10, width: 1, height: 50)
+        quotaColumn.frame = NSRect(x: blockX + colW + 1, y: 5, width: colW, height: 70)
+        statDivider2.frame = NSRect(x: blockX + colW * 2 + 1, y: 8, width: 1, height: 48)
 
-        tokenLabel.frame = NSRect(x: blockX + colW * 2 + 2, y: 6, width: colW, height: 15)
-        tokenValue.frame = NSRect(x: blockX + colW * 2 + 2, y: 23, width: colW, height: 28)
+        tokenLabel.frame = NSRect(x: blockX + colW * 2 + 2, y: 5, width: colW, height: 15)
+        tokenValue.frame = NSRect(x: blockX + colW * 2 + 2, y: 22, width: colW, height: 26)
 
-        quotaBar.frame = NSRect(x: w - pad - quotaW, y: 69, width: quotaW, height: 7)
+        quotaBar.frame = .zero
 
-        var plotY: CGFloat = 78
+        var plotY: CGFloat = 76
         if !noticeLabel.isHidden {
-            noticeLabel.frame = NSRect(x: pad, y: plotY, width: w - pad * 2, height: 15)
-            plotY += 17
+            noticeLabel.frame = NSRect(x: pad, y: 76, width: w - pad * 2, height: 14)
+            plotY = 90
         }
-        plotView.frame = NSRect(x: 6, y: plotY, width: w - 12, height: max(1, bounds.height - plotY - 4))
+        plotView.frame = NSRect(x: 6, y: plotY, width: w - 12, height: max(1, bounds.height - plotY - 3))
     }
 }
 
@@ -591,25 +609,46 @@ final class CompactClaudeCardView: CompactAccountCardBaseView {
         let email = column.accountLines.first ?? ""
         accountLabel.stringValue = CompactDashboardView.formatAccountDisplay(email, defaultName: "본계정")
 
+        let parsePercent: (String) -> Double? = { text in
+            Double(text.replacingOccurrences(of: "%", with: "").trimmingCharacters(in: .whitespaces))
+        }
+
         let sessionPercent = column.quota?.percentText ?? "—"
         let sessionReset = column.allRows.first(where: { $0.label.contains("세션 초기화") })?.value ?? ""
-        sessionColumn.apply(label: "세션", value: sessionPercent, color: CCMBDashPalette.claude, reset: sessionReset)
+        sessionColumn.apply(
+            label: "세션",
+            value: sessionPercent,
+            color: CCMBDashPalette.claude,
+            reset: sessionReset,
+            barPercent: parsePercent(sessionPercent) ?? column.quota.map { $0.fraction * 100 },
+            showsBar: true
+        )
 
         let weekQuota = column.tertiaryQuota ?? column.secondaryQuota
         let weekPercent = weekQuota?.percentText ?? "—"
         let weekReset = column.allRows.first(where: { $0.label.contains("주간 초기화") })?.value ?? ""
-        weekColumn.apply(label: "주간", value: weekPercent, color: CCMBDashPalette.claude, reset: weekReset)
+        weekColumn.apply(
+            label: "주간",
+            value: weekPercent,
+            color: CCMBDashPalette.claude,
+            reset: weekReset,
+            barPercent: parsePercent(weekPercent) ?? weekQuota.map { $0.fraction * 100 },
+            showsBar: true
+        )
 
         let fableQuota = column.tertiaryQuota != nil ? column.secondaryQuota : nil
         let fablePercent = fableQuota?.percentText ?? "—"
         let fableReset = column.allRows.first(where: { $0.label.contains("Fable 초기화") })?.value ?? ""
-        fableColumn.apply(label: "페이블", value: fablePercent, color: CCMBDashPalette.fable, reset: fableReset)
+        fableColumn.apply(
+            label: "페이블",
+            value: fablePercent,
+            color: CCMBDashPalette.fable,
+            reset: fableReset,
+            barPercent: parsePercent(fablePercent) ?? fableQuota.map { $0.fraction * 100 },
+            showsBar: true
+        )
 
-        if let num = Double(sessionPercent.replacingOccurrences(of: "%", with: "").trimmingCharacters(in: .whitespaces)) {
-            quotaBar.remainingPercent = num
-        } else {
-            quotaBar.remainingPercent = (column.quota?.fraction ?? 0) * 100
-        }
+        quotaBar.isHidden = true
 
         if !column.statusLines.isEmpty {
             noticeLabel.stringValue = column.statusLines.joined(separator: " · ")
@@ -628,33 +667,32 @@ final class CompactClaudeCardView: CompactAccountCardBaseView {
         super.layout()
         let w = bounds.width
         let pad: CGFloat = 12
-        iconView.frame = NSRect(x: pad, y: 10, width: 36, height: 36)
+        iconView.frame = NSRect(x: pad, y: 8, width: 32, height: 32)
 
         let blockW: CGFloat = 236
         let blockX = w - pad - blockW
         let colW = (blockW - 2) / 3.0
 
-        let headerTextW = max(80, blockX - (pad + 44) - 8)
-        titleLabel.frame = NSRect(x: pad + 44, y: 8, width: headerTextW, height: 22)
-        accountLabel.frame = NSRect(x: pad + 44, y: 31, width: headerTextW, height: 16)
+        let headerTextW = max(80, blockX - (pad + 40) - 8)
+        titleLabel.frame = NSRect(x: pad + 40, y: 7, width: headerTextW, height: 20)
+        accountLabel.frame = NSRect(x: pad + 40, y: 27, width: headerTextW, height: 15)
 
-        fableColumn.frame = NSRect(x: blockX, y: 6, width: colW, height: 61)
-        divider1.frame = NSRect(x: blockX + colW, y: 10, width: 1, height: 50)
+        fableColumn.frame = NSRect(x: blockX, y: 5, width: colW, height: 70)
+        divider1.frame = NSRect(x: blockX + colW, y: 8, width: 1, height: 48)
 
-        sessionColumn.frame = NSRect(x: blockX + colW + 1, y: 6, width: colW, height: 61)
-        divider2.frame = NSRect(x: blockX + colW * 2 + 1, y: 10, width: 1, height: 50)
+        sessionColumn.frame = NSRect(x: blockX + colW + 1, y: 5, width: colW, height: 70)
+        divider2.frame = NSRect(x: blockX + colW * 2 + 1, y: 8, width: 1, height: 48)
 
-        weekColumn.frame = NSRect(x: blockX + colW * 2 + 2, y: 6, width: colW, height: 61)
+        weekColumn.frame = NSRect(x: blockX + colW * 2 + 2, y: 5, width: colW, height: 70)
 
-        let barW: CGFloat = 176
-        quotaBar.frame = NSRect(x: w - pad - barW, y: 69, width: barW, height: 7)
+        quotaBar.frame = .zero
 
-        var plotY: CGFloat = 78
+        var plotY: CGFloat = 76
         if !noticeLabel.isHidden {
-            noticeLabel.frame = NSRect(x: pad, y: plotY, width: w - pad * 2, height: 15)
-            plotY += 17
+            noticeLabel.frame = NSRect(x: pad, y: 76, width: w - pad * 2, height: 14)
+            plotY = 90
         }
-        plotView.frame = NSRect(x: 6, y: plotY, width: w - 12, height: max(1, bounds.height - plotY - 4))
+        plotView.frame = NSRect(x: 6, y: plotY, width: w - 12, height: max(1, bounds.height - plotY - 3))
     }
 }
 
@@ -679,7 +717,12 @@ final class CompactGeminiCardView: CompactAccountCardBaseView {
         divider.layer?.backgroundColor = CCMBDashPalette.divider.cgColor
 
         quotaBar.tint = color
-        plotView.marksOnlyPositive = true
+        // A measured 0% is a real sample, not an absent one: keep zero
+        // buckets visible instead of suppressing their markers.
+        plotView.marksOnlyPositive = false
+        // The stretch before the first sample is not "uncollected"; leave it
+        // as ordinary empty grid.
+        plotView.pastEmptyStateMessage = nil
         [sessionColumn, divider, weekColumn, quotaBar].forEach(addSubview)
     }
 
@@ -707,14 +750,27 @@ final class CompactGeminiCardView: CompactAccountCardBaseView {
             accountLabel.stringValue = CompactDashboardView.formatAccountDisplay(email, defaultName: accountLabel.stringValue)
         }
 
-        sessionColumn.apply(label: "세션", value: sessionPercent, color: accountColor, reset: sessionReset)
-        weekColumn.apply(label: "주간", value: weekPercent, color: accountColor, reset: weekReset)
-
-        if let num = Double(sessionPercent.replacingOccurrences(of: "%", with: "").trimmingCharacters(in: .whitespaces)) {
-            quotaBar.remainingPercent = num
-        } else {
-            quotaBar.remainingPercent = nil
+        let parsePercent: (String) -> Double? = { text in
+            Double(text.replacingOccurrences(of: "%", with: "").trimmingCharacters(in: .whitespaces))
         }
+
+        sessionColumn.apply(
+            label: "세션",
+            value: sessionPercent,
+            color: accountColor,
+            reset: sessionReset,
+            barPercent: parsePercent(sessionPercent),
+            showsBar: true
+        )
+        weekColumn.apply(
+            label: "주간",
+            value: weekPercent,
+            color: accountColor,
+            reset: weekReset,
+            barPercent: parsePercent(weekPercent),
+            showsBar: true
+        )
+        quotaBar.isHidden = true
 
         if let statusText, !statusText.isEmpty {
             noticeLabel.stringValue = statusText
@@ -733,29 +789,28 @@ final class CompactGeminiCardView: CompactAccountCardBaseView {
         super.layout()
         let w = bounds.width
         let pad: CGFloat = 12
-        iconView.frame = NSRect(x: pad, y: 10, width: 36, height: 36)
+        iconView.frame = NSRect(x: pad, y: 8, width: 32, height: 32)
 
         let blockW: CGFloat = 236
         let blockX = w - pad - blockW
         let colW = (blockW - 2) / 3.0
 
-        let headerTextW = max(80, blockX - (pad + 44) - 8)
-        titleLabel.frame = NSRect(x: pad + 44, y: 8, width: headerTextW, height: 22)
-        accountLabel.frame = NSRect(x: pad + 44, y: 31, width: headerTextW, height: 16)
+        let headerTextW = max(80, blockX - (pad + 40) - 8)
+        titleLabel.frame = NSRect(x: pad + 40, y: 7, width: headerTextW, height: 20)
+        accountLabel.frame = NSRect(x: pad + 40, y: 27, width: headerTextW, height: 15)
 
-        sessionColumn.frame = NSRect(x: blockX + colW + 1, y: 6, width: colW, height: 61)
-        divider.frame = NSRect(x: blockX + colW * 2 + 1, y: 10, width: 1, height: 50)
-        weekColumn.frame = NSRect(x: blockX + colW * 2 + 2, y: 6, width: colW, height: 61)
+        sessionColumn.frame = NSRect(x: blockX + colW + 1, y: 5, width: colW, height: 70)
+        divider.frame = NSRect(x: blockX + colW * 2 + 1, y: 8, width: 1, height: 48)
+        weekColumn.frame = NSRect(x: blockX + colW * 2 + 2, y: 5, width: colW, height: 70)
 
-        let barW: CGFloat = 176
-        quotaBar.frame = NSRect(x: w - pad - barW, y: 69, width: barW, height: 7)
+        quotaBar.frame = .zero
 
-        var plotY: CGFloat = 78
+        var plotY: CGFloat = 76
         if !noticeLabel.isHidden {
-            noticeLabel.frame = NSRect(x: pad, y: plotY, width: w - pad * 2, height: 15)
-            plotY += 17
+            noticeLabel.frame = NSRect(x: pad, y: 76, width: w - pad * 2, height: 14)
+            plotY = 90
         }
-        plotView.frame = NSRect(x: 6, y: plotY, width: w - 12, height: max(1, bounds.height - plotY - 4))
+        plotView.frame = NSRect(x: 6, y: plotY, width: w - 12, height: max(1, bounds.height - plotY - 3))
     }
 }
 
@@ -914,7 +969,9 @@ final class CompactExaoneCardView: CompactAccountCardBaseView {
         quotaBar.tint = CCMBDashPalette.exaone
         plotView.marksOnlyPositive = true
         plotView.emptyStateMessage = "다음 기록부터 사용량이 표시됩니다"
-        plotView.pastEmptyStateMessage = "이전 기록 없음"
+        // A missing first sample is not evidence that the gap was uncollected;
+        // keep the pre-sample area as ordinary empty grid.
+        plotView.pastEmptyStateMessage = nil
         plotView.centersPastEmptyStateMessage = false
         [dailyColumn, divider, remainingColumn, quotaBar].forEach(addSubview)
     }
@@ -941,7 +998,7 @@ final class CompactExaoneCardView: CompactAccountCardBaseView {
     func apply(snapshot: EXAONEQuotaSnapshot?, now: Date = Date()) {
         let samples = ExaoneHistory.samples(recording: snapshot, now: now)
         plotView.emptyStateMessage = snapshot == nil
-            ? "수집 후 사용량이 표시됩니다"
+            ? "EXAONE 실제 조회 정보가 없습니다"
             : "다음 기록부터 사용량이 표시됩니다"
         plotView.strip = UsageHistoryStrip(
             caption: "EXAONE",
@@ -954,10 +1011,9 @@ final class CompactExaoneCardView: CompactAccountCardBaseView {
         guard let snapshot else {
             currentIsExpired = false
             accountLabel.stringValue = "미수집"
-            dailyColumn.apply(label: "일일", value: "—", color: CCMBDashPalette.muted, reset: "")
-            remainingColumn.apply(label: "남은 요청", value: "—", color: CCMBDashPalette.muted, reset: "")
-            quotaBar.remainingPercent = nil
-            quotaBar.tint = CCMBDashPalette.exaone
+            dailyColumn.apply(label: "일일", value: "—", color: CCMBDashPalette.muted, reset: "", barPercent: nil, showsBar: true)
+            remainingColumn.apply(label: "남은 요청", value: "—", color: CCMBDashPalette.muted, reset: "", showsBar: false)
+            quotaBar.isHidden = true
             noticeLabel.isHidden = true
             setAccessibilityLabel("EXAONE 요청 미수집")
             needsLayout = true
@@ -970,19 +1026,31 @@ final class CompactExaoneCardView: CompactAccountCardBaseView {
         let obsText = Self.formatTimestamp(snapshot.observedAt, relativeTo: now)
         accountLabel.stringValue = "\(obsText) 확인"
 
-        let percent: Double? = snapshot.total > 0
+        let percent: Double? = (!expired && snapshot.total > 0)
             ? min(max(Double(snapshot.left) / Double(snapshot.total) * 100.0, 0), 100)
             : nil
-        let percentText = snapshot.remainingPercentInt().map { "\($0)%" } ?? "—"
-        let leftText = CompactDashboardView.formatGroupedInteger(Double(snapshot.left))
+        let percentText = expired ? "—" : (snapshot.remainingPercentInt().map { "\($0)%" } ?? "—")
+        let leftText = expired ? "—" : CompactDashboardView.formatGroupedInteger(Double(snapshot.left))
         let totalText = CompactDashboardView.formatGroupedInteger(Double(snapshot.total))
         let valueColor = expired ? CCMBDashPalette.muted : CCMBDashPalette.exaone
 
-        dailyColumn.apply(label: "일일", value: percentText, color: valueColor, reset: "내일 00:00")
-        remainingColumn.apply(label: "남은 요청", value: leftText, color: valueColor, reset: "/ \(totalText)회")
+        dailyColumn.apply(
+            label: "일일",
+            value: percentText,
+            color: valueColor,
+            reset: expired ? "" : "내일 00:00",
+            barPercent: percent,
+            showsBar: true
+        )
+        remainingColumn.apply(
+            label: "남은 요청",
+            value: leftText,
+            color: valueColor,
+            reset: expired ? "" : "/ \(totalText)회",
+            showsBar: false
+        )
 
-        quotaBar.remainingPercent = percent
-        quotaBar.tint = valueColor
+        quotaBar.isHidden = true
 
         if expired {
             if let validUntil = snapshot.validUntil {
@@ -996,8 +1064,11 @@ final class CompactExaoneCardView: CompactAccountCardBaseView {
             noticeLabel.isHidden = true
         }
 
-        let expiryAccessibility = expired ? ", 만료됨" : ""
-        setAccessibilityLabel("EXAONE 일일 남음 \(percentText), 남은 요청 \(leftText) / \(totalText)회, \(obsText) 확인\(expiryAccessibility)")
+        if expired {
+            setAccessibilityLabel("EXAONE 일일 남음 —, 남은 요청 —, \(obsText) 확인, 만료됨")
+        } else {
+            setAccessibilityLabel("EXAONE 일일 남음 \(percentText), 남은 요청 \(leftText) / \(totalText)회, \(obsText) 확인")
+        }
         needsLayout = true
         needsDisplay = true
     }
@@ -1006,29 +1077,28 @@ final class CompactExaoneCardView: CompactAccountCardBaseView {
         super.layout()
         let w = bounds.width
         let pad: CGFloat = 12
-        iconView.frame = NSRect(x: pad, y: 10, width: 36, height: 36)
+        iconView.frame = NSRect(x: pad, y: 8, width: 32, height: 32)
 
         let blockW: CGFloat = 236
         let blockX = w - pad - blockW
         let colW = (blockW - 2) / 3.0
 
-        let headerTextW = max(80, blockX - (pad + 44) - 8)
-        titleLabel.frame = NSRect(x: pad + 44, y: 8, width: headerTextW, height: 22)
-        accountLabel.frame = NSRect(x: pad + 44, y: 31, width: headerTextW, height: 16)
+        let headerTextW = max(80, blockX - (pad + 40) - 8)
+        titleLabel.frame = NSRect(x: pad + 40, y: 7, width: headerTextW, height: 20)
+        accountLabel.frame = NSRect(x: pad + 40, y: 27, width: headerTextW, height: 15)
 
-        dailyColumn.frame = NSRect(x: blockX + colW + 1, y: 6, width: colW, height: 61)
-        divider.frame = NSRect(x: blockX + colW * 2 + 1, y: 10, width: 1, height: 50)
-        remainingColumn.frame = NSRect(x: blockX + colW * 2 + 2, y: 6, width: colW, height: 61)
+        dailyColumn.frame = NSRect(x: blockX + colW + 1, y: 5, width: colW, height: 70)
+        divider.frame = NSRect(x: blockX + colW * 2 + 1, y: 8, width: 1, height: 48)
+        remainingColumn.frame = NSRect(x: blockX + colW * 2 + 2, y: 5, width: colW, height: 70)
 
-        let barW: CGFloat = 176
-        quotaBar.frame = NSRect(x: w - pad - barW, y: 69, width: barW, height: 7)
+        quotaBar.frame = .zero
 
-        var plotY: CGFloat = 78
+        var plotY: CGFloat = 76
         if !noticeLabel.isHidden {
-            noticeLabel.frame = NSRect(x: pad, y: plotY, width: w - pad * 2, height: 15)
-            plotY += 17
+            noticeLabel.frame = NSRect(x: pad, y: 76, width: w - pad * 2, height: 14)
+            plotY = 90
         }
-        plotView.frame = NSRect(x: 6, y: plotY, width: w - 12, height: max(1, bounds.height - plotY - 4))
+        plotView.frame = NSRect(x: 6, y: plotY, width: w - 12, height: max(1, bounds.height - plotY - 3))
     }
 }
 
@@ -1036,7 +1106,7 @@ final class CompactExaoneCardView: CompactAccountCardBaseView {
 @MainActor
 final class CompactDashboardView: NSView {
     static let viewWidth: CGFloat = 440.0
-    static let cardGap: CGFloat = 8.0
+    static let cardGap: CGFloat = 6.0
     static let sidePadding: CGFloat = 10.0
 
     let nasBannerView = CompactNASBannerView()
@@ -1181,7 +1251,7 @@ final class CompactDashboardView: NSView {
 
     private func layoutCards() {
         let cardW = Self.viewWidth - Self.sidePadding * 2
-        var y: CGFloat = 8
+        var y: CGFloat = 6
 
         if !nasBannerView.isHidden {
             let bannerH = nasBannerView.requiredHeight(forWidth: cardW)
@@ -1189,30 +1259,30 @@ final class CompactDashboardView: NSView {
             y += bannerH + Self.cardGap
         }
 
-        let codexH: CGFloat = codexCard.hasNotice ? 170 : 154
+        let codexH: CGFloat = codexCard.hasNotice ? 144 : 130
         codexCard.frame = NSRect(x: Self.sidePadding, y: y, width: cardW, height: codexH)
         y += codexH + Self.cardGap
 
-        let claudeH: CGFloat = claudeCard.hasNotice ? 170 : 154
+        let claudeH: CGFloat = claudeCard.hasNotice ? 144 : 130
         claudeCard.frame = NSRect(x: Self.sidePadding, y: y, width: cardW, height: claudeH)
         y += claudeH + Self.cardGap
 
-        let geminiMainH: CGFloat = geminiMainCard.hasNotice ? 164 : 148
+        let geminiMainH: CGFloat = geminiMainCard.hasNotice ? 144 : 130
         geminiMainCard.frame = NSRect(x: Self.sidePadding, y: y, width: cardW, height: geminiMainH)
         y += geminiMainH + Self.cardGap
 
-        let geminiSecondH: CGFloat = geminiSecondCard.hasNotice ? 164 : 148
+        let geminiSecondH: CGFloat = geminiSecondCard.hasNotice ? 144 : 130
         geminiSecondCard.frame = NSRect(x: Self.sidePadding, y: y, width: cardW, height: geminiSecondH)
         y += geminiSecondH
 
         if !exaoneCard.isHidden {
             y += Self.cardGap
-            let exaoneH: CGFloat = exaoneCard.hasNotice ? 164 : 148
+            let exaoneH: CGFloat = exaoneCard.hasNotice ? 144 : 130
             exaoneCard.frame = NSRect(x: Self.sidePadding, y: y, width: cardW, height: exaoneH)
             y += exaoneH
         }
 
-        y += 8
+        y += 6
 
         frame = NSRect(x: 0, y: 0, width: Self.viewWidth, height: y)
         invalidateIntrinsicContentSize()

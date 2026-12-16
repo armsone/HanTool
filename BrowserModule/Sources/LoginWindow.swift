@@ -3974,16 +3974,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
               ["http", "https"].contains(committed.scheme?.lowercased() ?? "") else { return nil }
         let origin = navigationAction.sourceFrame.securityOrigin
         let source = origin.host.lowercased()
-        let sourceScheme = origin.`protocol`.lowercased()
         let isNaverPay = host == "orders.pay.naver.com" && committed.scheme == "https"
-        let sameOrigin = source == host && sourceScheme == committed.scheme?.lowercased()
-            && (origin.port == 0 ? (sourceScheme == "https" ? 443 : 80) : origin.port)
-                == (committed.port ?? (sourceScheme == "https" ? 443 : 80))
-        let paymentFrame = isNaverPay && sourceScheme == "https" && [0, 443].contains(origin.port)
-            && (source == "pay.naver.com" || source.hasSuffix(".pay.naver.com"))
-        let trustedFrame = sameOrigin || paymentFrame
-        // The user's explicit permission for the committed top-level site also covers its embedded frames.
-        // Frame trust only limits who may be offered the persistent grant below.
         let allowed = PopupSitePermissions.shared.isAllowed(url: committed)
         if !allowed {
             guard !showingPopupPrompt else { return nil }
@@ -3995,9 +3986,10 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             let requester = source.isEmpty ? "삽입된 화면" : source
             prompt.informativeText = "현재 사이트: " + host + "\n요청한 화면: " + requester
                 + "\n열릴 주소: " + (url.host ?? "빈 창 (다음 단계에서 이동)")
+                + "\n‘이 사이트 항상 허용’은 현재 사이트(" + host + ")의 삽입 화면을 포함한 모든 팝업에 적용됩니다."
             prompt.addButton(withTitle: "이번만 허용")
             prompt.addButton(withTitle: "차단").keyEquivalent = "\u{1b}"
-            if trustedFrame { prompt.addButton(withTitle: "이 사이트 항상 허용") }
+            prompt.addButton(withTitle: "이 사이트 항상 허용")
             let alertWindow = prompt.window
             var dismissedOutside = false
             let dismissOutside = {
@@ -4044,7 +4036,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             guard !dismissedOutside else { return nil }
             guard webView === self.webView, app.browser === self, app.selectedTab == .browser,
                   generation == document, popupCommittedURL == committed else { return nil }
-            if decision == .alertThirdButtonReturn && trustedFrame {
+            if decision == .alertThirdButtonReturn {
                 PopupSitePermissions.shared.add(input: host)
             } else if decision != .alertFirstButtonReturn { return nil }
         }

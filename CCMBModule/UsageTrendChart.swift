@@ -55,7 +55,7 @@ struct UsageTrendBucket {
     let firstAt: Date
     let lastAt: Date
     let segment: Int?
-    /// The half hour that is still running (left edge).
+    /// The half hour that is still running (right edge).
     let isInProgress: Bool
     /// Cut short at the older edge by the window or by the first recording.
     var isClipped: Bool
@@ -156,14 +156,14 @@ enum UsageTrendBucketing {
 }
 
 /// Trailing 24-hour line chart with a restrained gradient under each line.
-/// Newest is on the LEFT, 24 hours ago on the RIGHT. Each series plots the
+/// 24 hours ago is on the LEFT, now on the RIGHT. Each series plots the
 /// measured consumption of every 30-minute stretch (the sum of its real
 /// per-refresh amounts), so the line reads as a trend. Nothing is
 /// interpolated across a gap, summed across series or baseline segments, or
 /// padded: an empty stretch is left open, the stretch older than the first
-/// recorded sample is hatched and labelled instead of being drawn as zeros,
+/// recorded sample may be hatched and labelled instead of being drawn as zeros,
 /// and the vertical scale is the actual consumption (never a normalised
-/// 0–100%). The left-most half hour is still running and is drawn as such.
+/// 0–100%). The right-most half hour is still running and is drawn as such.
 @MainActor
 final class UsageTrendPlotView: NSView {
     static let windowDuration: TimeInterval = 24 * 60 * 60
@@ -233,8 +233,8 @@ final class UsageTrendPlotView: NSView {
     var showsAxisLabels: Bool = true {
         didSet { needsDisplay = true }
     }
-    /// No marker on an exact-zero half hour, and a dot or ring on every
-    /// positive one so that tiny amounts stay distinct from the baseline.
+    /// Marks an isolated half hour only when it measured something; zero
+    /// buckets stay unmarked. Edge rings and hovered points are always shown.
     var marksOnlyPositive: Bool = false {
         didSet { needsDisplay = true }
     }
@@ -303,10 +303,10 @@ final class UsageTrendPlotView: NSView {
         effectivePlot()
     }
 
-    /// Newest at the left edge, 24 hours ago at the right edge.
+    /// Newest at the right edge, 24 hours ago at the left edge.
     private func x(for date: Date, now: Date, in rect: NSRect) -> CGFloat {
-        let fraction = min(max(now.timeIntervalSince(date) / Self.windowDuration, 0), 1)
-        return rect.minX + CGFloat(fraction) * rect.width
+        let elapsed = min(max(now.timeIntervalSince(date) / Self.windowDuration, 0), 1)
+        return rect.maxX - CGFloat(elapsed) * rect.width
     }
 
     private func x(for date: Date, now: Date) -> CGFloat {
@@ -372,19 +372,6 @@ final class UsageTrendPlotView: NSView {
         x(for: bucket.midpoint, now: now, in: plot)
     }
 
-    /// A round axis maximum at or above the peak, so the three grid lines
-    /// (0, half, max) carry tidy values.
-    static func niceMaximum(for peak: Double) -> Double {
-        guard peak > 0 else { return 1 }
-        var magnitude = pow(10, floor(log10(peak)))
-        while true {
-            for mantissa in [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0] where mantissa * magnitude >= peak * 0.999 {
-                return max(mantissa * magnitude, 0.1)
-            }
-            magnitude *= 10
-        }
-    }
-
     private func tickTitle(_ value: Double) -> String {
         let trimmedUnit = strip?.unitSuffix.trimmingCharacters(in: .whitespaces) ?? ""
         let isPercent = trimmedUnit == "%"
@@ -429,30 +416,33 @@ final class UsageTrendPlotView: NSView {
         drawTimeAxis(in: rect, now: now, attributes: axisAttributes)
 
         guard let earliest = data.earliest else {
-            drawHatch(in: rect, context: context)
+            if let label = pastEmptyStateMessage, !label.isEmpty {
+                drawHatch(in: rect, context: context)
+            }
             drawCentered(emptyStateMessage, in: rect, attributes: noteAttributes)
             return
         }
 
-        // Older than the first recorded sample: hatched and labelled, never zero.
+        // Older than the first recorded sample: only marked when the chart opts
+        // in with a pre-sample label. Otherwise the stretch stays ordinary
+        // empty grid rather than being presented as uncollected. With time
+        // running left to right, that stretch sits left of the first sample.
         let earliestX = x(for: earliest, now: now, in: rect)
-        if rect.maxX - earliestX > 6 {
-            let blank = NSRect(x: earliestX, y: rect.minY, width: rect.maxX - earliestX, height: rect.height)
+        if let pastLabel = pastEmptyStateMessage, !pastLabel.isEmpty, earliestX - rect.minX > 6 {
+            let blank = NSRect(x: rect.minX, y: rect.minY, width: earliestX - rect.minX, height: rect.height)
             drawHatch(in: blank, context: context)
-            if let pastLabel = pastEmptyStateMessage, !pastLabel.isEmpty {
-                let size = (pastLabel as NSString).size(withAttributes: noteAttributes)
-                if size.width + 8 <= blank.width {
-                    let xOrigin = centersPastEmptyStateMessage
-                        ? blank.midX - size.width / 2
-                        : blank.maxX - size.width - 6
-                    let yOrigin = centersPastEmptyStateMessage
-                        ? blank.midY - size.height
-                        : max(blank.minY + 2, blank.midY - size.height - 2)
-                    (pastLabel as NSString).draw(
-                        at: NSPoint(x: xOrigin, y: yOrigin),
-                        withAttributes: noteAttributes
-                    )
-                }
+            let size = (pastLabel as NSString).size(withAttributes: noteAttributes)
+            if size.width + 8 <= blank.width {
+                let xOrigin = centersPastEmptyStateMessage
+                    ? blank.midX - size.width / 2
+                    : blank.maxX - size.width - 6
+                let yOrigin = centersPastEmptyStateMessage
+                    ? blank.midY - size.height / 2
+                    : max(blank.minY + 2, blank.midY - size.height / 2)
+                (pastLabel as NSString).draw(
+                    at: NSPoint(x: xOrigin, y: yOrigin),
+                    withAttributes: noteAttributes
+                )
             }
         }
 
@@ -497,7 +487,7 @@ final class UsageTrendPlotView: NSView {
     private func drawRun(_ points: [TrendPoint], color: NSColor, baseline: CGFloat, top: CGFloat, context: CGContext) {
         guard let first = points.first else { return }
         // 같은 계열색을 쓰는 Claude 주간과 Fable은 선 굵기로도 구분한다.
-        let lineWidth: CGFloat = color == UsageBrandColors.claudeFable ? 0.9 : 1.6
+        let lineWidth: CGFloat = color == UsageBrandColors.claudeFable ? 0.8 : 1.2
         let color = CCMBColors.series(color)
         if points.count == 1 {
             drawMarker(first, color: color)
@@ -540,8 +530,18 @@ final class UsageTrendPlotView: NSView {
             }
             link.stroke()
         }
-        for point in points where point.isEdge || marksOnlyPositive {
-            drawMarker(point, color: color)
+        // Only incomplete half hours need a marker inside a run; every other
+        // point is already carried by its connecting segment. Isolated runs
+        // (handled above) and the selected hovered bucket are the only other
+        // places a dot belongs.
+        if marksOnlyPositive {
+            if let head = points.first, head.isEdge, head.isPositive {
+                drawMarker(head, color: color)
+            }
+        } else {
+            for point in points where point.isEdge {
+                drawMarker(point, color: color)
+            }
         }
     }
 
@@ -553,11 +553,11 @@ final class UsageTrendPlotView: NSView {
         if point.isEdge {
             let ring = NSBezierPath(ovalIn: dot)
             color.setStroke()
-            ring.lineWidth = marksOnlyPositive ? 1.6 : 1.2
+            ring.lineWidth = 1.2
             ring.stroke()
         } else {
             color.setFill()
-            let inset: CGFloat = marksOnlyPositive ? 0.25 : 0.5
+            let inset: CGFloat = marksOnlyPositive ? 1.0 : 0.5
             NSBezierPath(ovalIn: dot.insetBy(dx: inset, dy: inset)).fill()
         }
     }
@@ -579,15 +579,15 @@ final class UsageTrendPlotView: NSView {
             let labelX = max(2, rect.minX - 4 - size.width)
             label.draw(at: NSPoint(x: labelX, y: labelY), withAttributes: tickAttributes)
         }
-        // Faint vertical guides at every 6 hours.
+        // Faint vertical guides at every 6 hours, measured back from the right.
         for hours in [6.0, 12.0, 18.0] {
-            let guideX = rect.minX + CGFloat(hours / 24) * rect.width
+            let guideX = rect.maxX - CGFloat(hours / 24) * rect.width
             gridColor.withAlphaComponent(0.5).setFill()
             NSBezierPath(rect: NSRect(x: guideX - 0.25, y: rect.minY, width: 0.5, height: rect.height)).fill()
         }
     }
 
-    /// 현재/지금 (left) … 24시간 전 (right), at the real window positions.
+    /// 24시간 전 (left) … 지금 (right), at the real window positions.
     private func drawTimeAxis(in rect: NSRect, now: Date, attributes: [NSAttributedString.Key: Any]) {
         let fontSize: CGFloat = showsAxisLabels ? 10 : 9
         let font = NSFont.systemFont(ofSize: fontSize, weight: .medium)
@@ -595,9 +595,9 @@ final class UsageTrendPlotView: NSView {
         fontAttributes[.font] = font
 
         if !showsAxisLabels {
-            // iPhone style compact labels: "지금" at left, "24시간 전" at right
-            let leftText = "지금" as NSString
-            let rightText = "24시간 전" as NSString
+            // iPhone style compact labels: "24시간 전" at left, "지금" at right.
+            let leftText = "24시간 전" as NSString
+            let rightText = "지금" as NSString
             let rightSize = rightText.size(withAttributes: fontAttributes)
             let leftSize = leftText.size(withAttributes: fontAttributes)
             let textH = max(leftSize.height, rightSize.height)
@@ -608,16 +608,16 @@ final class UsageTrendPlotView: NSView {
             return
         }
 
-        let stops: [(hours: Double, text: String)] = [
-            (0, "지금"), (6, "6h"), (12, "12h"), (18, "18h"), (24, "24시간 전")
+        let stops: [(hoursAgo: Double, text: String)] = [
+            (24, "24시간 전"), (18, "18h"), (12, "12h"), (6, "6h"), (0, "지금")
         ]
         for stop in stops {
-            let tickX = rect.minX + CGFloat(stop.hours / 24) * rect.width
+            let tickX = rect.maxX - CGFloat(stop.hoursAgo / 24) * rect.width
             let text = stop.text as NSString
             let size = text.size(withAttributes: fontAttributes)
             var originX = tickX - size.width / 2
-            if stop.hours == 0 { originX = rect.minX }
-            if stop.hours == 24 { originX = rect.maxX - size.width }
+            if stop.hoursAgo == 24 { originX = rect.minX }
+            if stop.hoursAgo == 0 { originX = rect.maxX - size.width }
             originX = min(max(originX, 0), bounds.width - size.width - 1)
             let labelY = min(rect.maxY + 2, bounds.height - ceil(size.height) - 1)
             text.draw(at: NSPoint(x: originX, y: labelY), withAttributes: fontAttributes)

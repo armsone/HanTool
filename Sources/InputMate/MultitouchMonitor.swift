@@ -79,7 +79,16 @@ final class MultitouchMonitor {
         }
     }
 
+    enum SwipeDirection { case left, right, up, down }
+
     var onActivationTouch: ((Double) -> Void)?
+    var onFourFingerSwipe: ((SwipeDirection) -> Void)?
+
+    private var swipeEnabled = false
+    private var swipeStart: [Int32: MTPoint] = [:]
+    private var swipeInvalid = false
+    private var swipeFired = false
+    private var swipeWasFour = false
 
     private let lock = NSLock()
     private var activationRegion = ActivationRegion.default
@@ -156,6 +165,7 @@ final class MultitouchMonitor {
             lastContactTime = 0
             ignoredFingerIDs.removeAll()
             activeFingerIDs.removeAll()
+            resetSwipe()
         }
         unregisterCallback?(device, multitouchContactCallback)
         _ = stopDevice?(device)
@@ -170,6 +180,68 @@ final class MultitouchMonitor {
 
     func setActivationRegion(_ region: ActivationRegion) {
         lock.withLock { activationRegion = region }
+    }
+
+    func setFourFingerSwipeEnabled(_ enabled: Bool) {
+        lock.withLock {
+            swipeEnabled = enabled
+            resetSwipe()
+        }
+    }
+
+    private func resetSwipe() {
+        swipeStart.removeAll()
+        swipeInvalid = false
+        swipeFired = false
+        swipeWasFour = false
+    }
+
+    /// 정확히 4개 손가락이 같은 방향으로 충분히 이동하고 모아/벌리는 움직임이 아닐 때만 한 번 반환한다.
+    private func evaluateSwipe(_ touches: [MTTouch]) -> SwipeDirection? {
+        guard swipeEnabled else { return nil }
+        if touches.isEmpty { resetSwipe(); return nil }
+        if touches.count > 4 { swipeInvalid = true }
+        // 손가락별 기준점: 처음 보인 위치를 유지하고, 사라진 손가락 것만 제거한다(일시적 3개 프레임이 전체 기준을 지우지 않게).
+        let ids = Set(touches.map(\.fingerID))
+        for id in swipeStart.keys where !ids.contains(id) { swipeStart[id] = nil }
+        for t in touches where swipeStart[t.fingerID] == nil { swipeStart[t.fingerID] = t.normalizedVector.position }
+        guard touches.count == 4 else { swipeWasFour = false; return nil }
+        if !swipeWasFour {
+            // 4개가 막 갖춰진 프레임: 착지 중 이미 크게 이동한 기준점(스크롤 등)만 현재 위치로 다시 잡는다.
+            swipeWasFour = true
+            for t in touches {
+                let p = t.normalizedVector.position, s0 = swipeStart[t.fingerID]!
+                if hypotf(p.x - s0.x, p.y - s0.y) > 0.03 { swipeStart[t.fingerID] = p }
+            }
+            return nil
+        }
+        guard !swipeInvalid, !swipeFired else { return nil }
+
+        var dxs: [Float] = [], dys: [Float] = []
+        for t in touches {
+            guard let s0 = swipeStart[t.fingerID] else { return nil }
+            dxs.append(t.normalizedVector.position.x - s0.x)
+            dys.append(t.normalizedVector.position.y - s0.y)
+        }
+        func spread(_ pts: [MTPoint]) -> Float {
+            let cx = pts.map(\.x).reduce(0, +) / 4, cy = pts.map(\.y).reduce(0, +) / 4
+            return pts.map { hypotf($0.x - cx, $0.y - cy) }.reduce(0, +) / 4
+        }
+        let startSpread = spread(touches.map { swipeStart[$0.fingerID]! })
+        let nowSpread = spread(touches.map { $0.normalizedVector.position })
+        guard abs(nowSpread - startSpread) < 0.06 else { return nil }
+
+        let mx = dxs.reduce(0, +) / 4, my = dys.reduce(0, +) / 4
+        let horizontal = abs(mx) > abs(my)
+        let values = horizontal ? dxs : dys
+        let main = horizontal ? mx : my
+        let cross = horizontal ? my : mx
+        guard abs(main) >= 0.12, abs(cross) < abs(main) * 0.5 else { return nil }
+        // 네 손가락 모두 같은 방향이고 각자 충분히 움직여야 한다.
+        guard values.allSatisfy({ $0 * main > 0 && abs($0) >= 0.05 }) else { return nil }
+        swipeFired = true
+        if horizontal { return main > 0 ? .right : .left }
+        return main > 0 ? .up : .down
     }
 
     func arm(earliestActivationUptime: Double = 0) {
@@ -190,6 +262,7 @@ final class MultitouchMonitor {
 
     fileprivate func handleFrame(_ touches: [MTTouch]) {
         var shouldActivate = false
+        var swipe: SwipeDirection?
         let now = ProcessInfo.processInfo.systemUptime
 
         lock.withLock {
@@ -220,6 +293,13 @@ final class MultitouchMonitor {
                 }
             }
             activeFingerIDs = currentIDs
+            swipe = evaluateSwipe(currentTouches)
+        }
+
+        if let swipe {
+            DispatchQueue.main.async { [weak self] in
+                self?.onFourFingerSwipe?(swipe)
+            }
         }
 
         if shouldActivate {

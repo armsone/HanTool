@@ -246,7 +246,7 @@ private struct BrowserTabItem: View {
 
                 if canClose {
                     Button {
-                        appModel.closeTab(tab.tabID)
+                        appModel.closeTabFromUser(tab.tabID)
                     } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 8, weight: .bold))
@@ -308,7 +308,7 @@ private struct BrowserTabItem: View {
 
             if canClose {
                 Button("탭 닫기") {
-                    appModel.closeTab(tab.tabID)
+                    appModel.closeTabFromUser(tab.tabID)
                 }
             }
         }

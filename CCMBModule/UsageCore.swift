@@ -2334,10 +2334,16 @@ struct NASFourServiceState: Equatable {
         slots[id] ?? NASServiceSlot()
     }
 
-    mutating func apply(_ snapshot: NASSnapshotV2) {
+    mutating func apply(_ snapshot: NASSnapshotV2, now: Date = Date()) {
         hostStatus = snapshot.hostStatus
         hostStatusIsStale = false
-        nasExaone = snapshot.exaone
+        if let exaone = snapshot.exaone {
+            if let existing = nasExaone, exaone.observedAt < existing.observedAt {
+                // Keep last validated EXAONE on older response.
+            } else {
+                nasExaone = exaone
+            }
+        }
         for id in NASServiceID.allCases {
             if id == .gemini3, !snapshot.entries.contains(where: { $0.id == .gemini3 }) {
                 // 선택 서비스: 구버전/미설정 NAS 응답에는 없다. 새로 지어내지 않고,
@@ -2350,13 +2356,44 @@ struct NASFourServiceState: Equatable {
             let entry = snapshot.entry(id)
             var slot = self.slot(id)
             slot.retryAt = entry.ok ? nil : entry.refreshPolicy?.nextRefreshAt
-            let previousAccount = slot.lastGood?.actualAccountRef ?? id.accountRef
-            let incomingAccount = entry.actualAccountRef ?? id.accountRef
-            if previousAccount != incomingAccount { slot.lastGood = nil }
+            if let previous = slot.lastGood {
+                let previousAccount = previous.actualAccountRef ?? id.accountRef
+                let incomingAccount = entry.actualAccountRef ?? id.accountRef
+                let historyChanged = previous.historyIdentity != nil
+                    && entry.historyIdentity != nil
+                    && previous.historyIdentity != entry.historyIdentity
+                if previousAccount != incomingAccount || historyChanged {
+                    slot.lastGood = nil
+                }
+            }
             if NASItemMappingCore.isUsable(entry) {
-                slot.lastGood = entry
-                slot.isStale = entry.stale
-                slot.issue = nil
+                if let previous = slot.lastGood,
+                   let previousFetchedAt = previous.fetchedAt,
+                   let incomingFetchedAt = entry.fetchedAt,
+                   incomingFetchedAt < previousFetchedAt {
+                    slot.isStale = true
+                    slot.issue = nil
+                } else if id == .gemini || id == .gemini2 || id == .gemini3,
+                          let previous = slot.lastGood,
+                          let incomingSnapshot = NASItemMappingCore.geminiSnapshot(from: entry),
+                          (incomingSnapshot.fiveHourRemainingFraction == nil || incomingSnapshot.weeklyRemainingFraction == nil),
+                          let previousSnapshot = NASItemMappingCore.geminiSnapshot(from: previous),
+                          previousSnapshot.fiveHourRemainingFraction != nil,
+                          previousSnapshot.weeklyRemainingFraction != nil,
+                          let prevFiveHourReset = previousSnapshot.fiveHourResetsAt,
+                          let prevWeeklyReset = previousSnapshot.weeklyResetsAt,
+                          prevFiveHourReset > now,
+                          prevWeeklyReset > now,
+                          let prevActual = previous.actualAccountRef,
+                          prevActual == entry.actualAccountRef,
+                          !(previous.historyIdentity != nil && entry.historyIdentity != nil && previous.historyIdentity != entry.historyIdentity) {
+                    slot.isStale = true
+                    slot.issue = nil
+                } else {
+                    slot.lastGood = entry
+                    slot.isStale = entry.stale
+                    slot.issue = nil
+                }
             } else {
                 slot.isStale = true
                 slot.issue = entry.error?.label ?? "NAS 값 형식 확인 필요"

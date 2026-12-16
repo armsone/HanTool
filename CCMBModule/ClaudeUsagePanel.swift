@@ -2359,7 +2359,7 @@ final class TaskStatusPillView: NSView {
         func segment(_ name: String, _ value: Int, _ color: NSColor, last: Bool = false) {
             plain("\(name) ", ink)
             result.append(NSAttributedString(string: "\(value)", attributes: [.font: digits, .foregroundColor: color]))
-            if !last { plain("  ", ink) }
+            if !last { plain(" ", ink) }
         }
         var tip = ""
         switch newDisplay {
@@ -2395,7 +2395,8 @@ final class TaskStatusPillView: NSView {
     /// Natural width of the current text including pill padding.
     var preferredWidth: CGFloat {
         guard !isHidden else { return 0 }
-        return ceil(label.attributedStringValue.size().width) + 16
+        let textWidth = max(label.intrinsicContentSize.width, label.attributedStringValue.size().width)
+        return ceil(textWidth) + 16
     }
 
     override func layout() {
@@ -2550,23 +2551,23 @@ final class UsagePanelHeaderView: NSView {
 
     private func layoutContent() {
         let sidePadding = UsagePanelLayout.sidePadding
-        let settingsWidth: CGFloat = 36
-        let themeWidth: CGFloat = 94
-        let refreshWidth: CGFloat = 32
-        let titleWidth: CGFloat = 42
+        let settingsWidth: CGFloat = 32
+        let themeWidth: CGFloat = 84
+        let refreshWidth: CGFloat = 28
+        let titleWidth: CGFloat = 48
         let buttonHeight: CGFloat = 22
         let buttonY = (Self.viewHeight - buttonHeight) / 2
         wellView.frame = NSRect(x: sidePadding, y: (Self.viewHeight - 18) / 2, width: 18, height: 18)
-        titleLabel.frame = NSRect(x: sidePadding + 24, y: (Self.viewHeight - 16) / 2, width: titleWidth, height: 16)
+        titleLabel.frame = NSRect(x: sidePadding + 22, y: (Self.viewHeight - 16) / 2, width: titleWidth, height: 16)
         let settingsX = bounds.width - sidePadding - settingsWidth
         settingsButton.frame = NSRect(x: settingsX, y: buttonY, width: settingsWidth, height: buttonHeight)
-        let themeX = settingsX - 6 - themeWidth
+        let themeX = settingsX - 4 - themeWidth
         themeButton.frame = NSRect(x: themeX, y: buttonY, width: themeWidth, height: buttonHeight)
-        let refreshX = themeX - 6 - refreshWidth
+        let refreshX = themeX - 4 - refreshWidth
         refreshButton.frame = NSRect(x: refreshX, y: buttonY, width: refreshWidth, height: buttonHeight)
-        let pillX = sidePadding + 24 + titleWidth + 2
+        let pillX = sidePadding + 22 + titleWidth + 4
         let pillHeight: CGFloat = 18
-        let pillWidth = min(taskStatusPill.preferredWidth, max(0, refreshX - 8 - pillX))
+        let pillWidth = min(taskStatusPill.preferredWidth, max(0, refreshX - 6 - pillX))
         taskStatusPill.frame = NSRect(x: pillX, y: (Self.viewHeight - pillHeight) / 2, width: pillWidth, height: pillHeight)
         // The "updated" caption is intentionally empty (see setLastUpdatedText);
         // it takes no width so it can never overlap the pill or the buttons.
@@ -4988,25 +4989,14 @@ private struct InlineGeminiTrendChart: View {
 
     private static let windowDuration: TimeInterval = 24 * 60 * 60
 
-    private static func niceMaximum(for peak: Double) -> Double {
-        guard peak > 0 else { return 1 }
-        var magnitude = pow(10, floor(log10(peak)))
-        while true {
-            for mantissa in [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0] where mantissa * magnitude >= peak * 0.999 {
-                return max(mantissa * magnitude, 0.1)
-            }
-            magnitude *= 10
-        }
-    }
-
     private static func formatPercent(_ value: Double) -> String {
         if value <= 0 { return "0%" }
-        if value.rounded() == value {
-            return "\(Int(value))%"
+        var formatted = String(format: "%.2f", value)
+        while formatted.hasSuffix("0") {
+            formatted.removeLast()
         }
-        var formatted = String(format: "%.1f", value)
-        if formatted.hasSuffix(".0") {
-            formatted.removeLast(2)
+        if formatted.hasSuffix(".") {
+            formatted.removeLast()
         }
         return "\(formatted)%"
     }
@@ -5027,8 +5017,8 @@ private struct InlineGeminiTrendChart: View {
             windowStart: windowStart,
             earliest: earliest
         )
-        let peak = buckets.map { max(0, $0.amount) }.max() ?? 0
-        let yMax = peak > 0 ? Self.niceMaximum(for: peak) : 1.0
+        let peak = buckets.map(\.amount).filter { $0.isFinite && $0 > 0 }.max() ?? 0
+        let yMax = peak > 0 ? peak : 1.0
         let runs = UsageTrendBucketing.runs(buckets, gap: trend.gapSeconds)
 
         VStack(alignment: .leading, spacing: 5) {
