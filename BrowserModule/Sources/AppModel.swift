@@ -1199,12 +1199,18 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
 
     // MARK: - Browser session (normal quit → next launch)
 
+    private var lastSavedBrowserSession: BrowserSession?
+
     /// Called at a normal app quit, before any tab is torn down. Closing the browser window or ⌘Q already reset the
     /// tabs to one start page, so nothing the user closed is written.
     func saveBrowserSession() {
         guard !browserSessionPending else { return }
         let selected = tabs.firstIndex { $0.tabID == selectedTabID } ?? 0
-        browserSessionStore.save(BrowserSessionStore.session(tabs.map(\.sessionEntry), selected: selected))
+        let snapshot = BrowserSessionStore.session(tabs.map(\.sessionEntry), selected: selected)
+        guard snapshot != lastSavedBrowserSession else { return }
+        if browserSessionStore.save(snapshot) {
+            lastSavedBrowserSession = snapshot
+        }
     }
 
     /// The windows are about to close without the user closing them (update relaunch request): keep what is open now
@@ -1219,8 +1225,9 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
     func restoreBrowserSessionIfNeeded() {
         guard browserSessionPending else { return }
         browserSessionPending = false
-        guard let saved = browserSessionStore.consume(maxTabs: Self.maxSessionTabs), !saved.tabs.isEmpty,
-              tabs.count == 1, tabs[0].isShowingHome, tabs[0].address.isEmpty else { return }
+        guard tabs.count == 1, tabs[0].isShowingHome, tabs[0].address.isEmpty else { return }
+        lastSavedBrowserSession = nil
+        guard let saved = browserSessionStore.consume(maxTabs: Self.maxSessionTabs), !saved.tabs.isEmpty else { return }
         let entries = saved.tabs
         let active = max(0, min(saved.activeIndex, entries.count - 1))
         let restored = entries.map { entry -> LoginBrowserModel in

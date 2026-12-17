@@ -9,6 +9,9 @@ struct DoubleTapShortcutRows: View {
     var body: some View {
         row("한브라 호출", selection: $shortcut.browserModifier)
         row("비서 호출", selection: $shortcut.assistantModifier)
+        if let appDelegate = NSApp.delegate as? AppDelegate {
+            AppearanceShortcutPickerRow(appDelegate: appDelegate)
+        }
 
         if (shortcut.browserModifier != .off || shortcut.assistantModifier != .off) && !shortcut.isAccessibilityTrusted {
             VStack(alignment: .leading, spacing: 6) {
@@ -45,6 +48,64 @@ struct DoubleTapShortcutRows: View {
     }
 }
 
+private struct AppearanceShortcutPickerRow: View {
+    @ObservedObject var appDelegate: AppDelegate
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("macOS 라이트/다크 모드 전환")
+                Spacer()
+                Picker(
+                    "macOS 라이트/다크 모드 전환",
+                    selection: Binding(
+                        get: { appDelegate.appearanceIncludeShift },
+                        set: { appDelegate.setAppearanceIncludeShift($0) }
+                    )
+                ) {
+                    Text("⇧⌃⌥⌘D").tag(true)
+                    Text("⌃⌥⌘D").tag(false)
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(width: 170)
+            }
+
+            if let error = appDelegate.appearanceShortcutError, !error.isEmpty {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .foregroundStyle(.httWarn)
+                    Text(error)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+}
+
+private struct GlobalShortcutsSectionContent: View {
+    @ObservedObject var appDelegate: AppDelegate
+    let isAccessibilityTrusted: Bool
+    let trackpadProtectionEnabled: Bool
+    let line: (String, String) -> AnyView
+    let onOff: (Bool) -> String
+    let openClipboard: () -> Void
+    let openTrackpad: () -> Void
+
+    var body: some View {
+        ForEach(appDelegate.globalShortcuts, id: \.keys) { item in
+            line(item.keys, "\(item.title)\n상태: \(item.status)")
+        }
+        line("⇧ 누른 채 ⌘⌘", "클립보드 팝업 열기" + (isAccessibilityTrusted ? "" : "\n손쉬운 사용 권한이 없어 다른 앱에서는 동작이 제한될 수 있습니다."))
+        line("⌃⌥⌘ Esc", "트랙패드 잠금 긴급 해제 (입력 도우미)\n트랙패드 잠금 보호: \(onOff(trackpadProtectionEnabled))")
+        HStack {
+            Button("클립보드 화면 열기", action: openClipboard)
+            Button("트랙패드 설정…", action: openTrackpad)
+        }
+    }
+}
+
 /// '제스쳐 › 단축키'의 한툴 공통 부분. 여기서는 단축키를 새로 등록하지 않고, 이미 있는 값과 설정만 보여 준다.
 struct HostShortcutsView: View {
     @ObservedObject private var clipboard = ClipboardHistoryShortcut.shared
@@ -52,25 +113,40 @@ struct HostShortcutsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            box("한브라·비서 호출 (바꿀 수 있음)") {
+            box("호출·단축키 (바꿀 수 있음)") {
                 DoubleTapShortcutRows()
             }
 
-            box("전역 단축키 · 다른 앱에서도 동작 (바꿀 수 없음)") {
-                ForEach((NSApp.delegate as? AppDelegate)?.globalShortcuts ?? [], id: \.keys) { item in
-                    line(item.keys, "\(item.title)\n상태: \(item.status)")
-                }
-                line("⇧ 누른 채 ⌘⌘", "클립보드 팝업 열기" + (clipboard.isAccessibilityTrusted ? "" : "\n손쉬운 사용 권한이 없어 다른 앱에서는 동작이 제한될 수 있습니다."))
-                line("⌃⌥⌘ Esc", "트랙패드 잠금 긴급 해제 (입력 도우미)\n트랙패드 잠금 보호: \(onOff(input.preferences.trackpadProtectionEnabled))")
-                HStack {
-                    Button("클립보드 화면 열기") {
-                        UnifiedNavigationModel.shared.selectDestination(
-                            .clipboardHistory,
-                            appModel: HTDHostExport.shared.appModel,
-                            selectTool: HTDHostExport.shared.selectToolFromSidebar,
-                            clearTool: HTDHostExport.shared.clearHostedTool)
+            box("전역 단축키 · 다른 앱에서도 동작") {
+                if let appDelegate = NSApp.delegate as? AppDelegate {
+                    GlobalShortcutsSectionContent(
+                        appDelegate: appDelegate,
+                        isAccessibilityTrusted: clipboard.isAccessibilityTrusted,
+                        trackpadProtectionEnabled: input.preferences.trackpadProtectionEnabled,
+                        line: { keys, what in AnyView(line(keys, what)) },
+                        onOff: onOff,
+                        openClipboard: {
+                            UnifiedNavigationModel.shared.selectDestination(
+                                .clipboardHistory,
+                                appModel: HTDHostExport.shared.appModel,
+                                selectTool: HTDHostExport.shared.selectToolFromSidebar,
+                                clearTool: HTDHostExport.shared.clearHostedTool)
+                        },
+                        openTrackpad: { openInput("input.trackpad") }
+                    )
+                } else {
+                    line("⇧ 누른 채 ⌘⌘", "클립보드 팝업 열기" + (clipboard.isAccessibilityTrusted ? "" : "\n손쉬운 사용 권한이 없어 다른 앱에서는 동작이 제한될 수 있습니다."))
+                    line("⌃⌥⌘ Esc", "트랙패드 잠금 긴급 해제 (입력 도우미)\n트랙패드 잠금 보호: \(onOff(input.preferences.trackpadProtectionEnabled))")
+                    HStack {
+                        Button("클립보드 화면 열기") {
+                            UnifiedNavigationModel.shared.selectDestination(
+                                .clipboardHistory,
+                                appModel: HTDHostExport.shared.appModel,
+                                selectTool: HTDHostExport.shared.selectToolFromSidebar,
+                                clearTool: HTDHostExport.shared.clearHostedTool)
+                        }
+                        Button("트랙패드 설정…") { openInput("input.trackpad") }
                     }
-                    Button("트랙패드 설정…") { openInput("input.trackpad") }
                 }
             }
 
@@ -191,10 +267,10 @@ struct HostTrackpadGestureView: View {
                 GroupBox("네 손가락 스와이프") {
                     VStack(alignment: .leading, spacing: 8) {
                         Toggle("네 손가락 스와이프 사용", isOn: $settings.preferences.fourFingerSwipeEnabled)
-                        Text("기본: 위 Mission Control · 아래 ⌘W 닫기 · 왼쪽 ⌘[ 뒤로 · 오른쪽 ⌘] 앞으로. 아래에서 방향마다 동작을 바꿀 수 있습니다. ‘닫기 ⌘W’는 마우스 포인터가 놓인 창을 기준으로 하며(비활성 앱·다른 창 포함), 브라우저는 그 창의 선택된 탭만 닫습니다. 대상이 불분명하면 아무것도 닫지 않습니다.")
+                        Text("기본: 위 Mission Control · 아래 ⌘W 닫기(고정) · 왼쪽 ⌘[ 뒤로 · 오른쪽 ⌘] 앞으로. 아래 방향은 항상 ⌘W로 고정되며 나머지 방향은 동작을 바꿀 수 있습니다.")
                             .font(.caption)
                         directionRow("위", \.fourFingerSwipeUp)
-                        directionRow("아래", \.fourFingerSwipeDown)
+                        fixedDirectionRow("아래", "닫기 ⌘W (고정)")
                         directionRow("왼쪽", \.fourFingerSwipeLeft)
                         directionRow("오른쪽", \.fourFingerSwipeRight)
                         ForEach(notices, id: \.self) { text in
@@ -224,6 +300,16 @@ struct HostTrackpadGestureView: View {
             result.append("지금 macOS가 네 손가락 위 쓸기를 Mission Control로 처리하고 있어, 위 방향에 다른 동작을 지정해도 시스템 Mission Control이 함께 열립니다. 시스템 설정에서 해당 제스처를 꺼 주세요.")
         }
         return result
+    }
+
+    private func fixedDirectionRow(_ title: String, _ label: String) -> some View {
+        HStack {
+            Text(title).frame(width: 60, alignment: .leading)
+            Text(label)
+                .foregroundStyle(.secondary)
+                .frame(width: 190, alignment: .leading)
+            Spacer()
+        }
     }
 
     private func directionRow(_ title: String, _ path: WritableKeyPath<GuardPreferences, FourFingerSwipeAction>) -> some View {

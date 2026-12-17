@@ -305,7 +305,8 @@ extension LoginBrowserModel {
             if response == .alertFirstButtonReturn,
                self.webView === capturedWebView,
                self.generation == generation,
-               capturedWebView.url == pageURL,
+               let liveURL = capturedWebView.url,
+               SiteLocationPolicy.origin(for: liveURL) == origin,
                self.isCurrentActiveBrowser,
                SiteLocationPolicy.decision(for: origin) != .deny {
                 // Re-check the saved policy after the sheet: a menu decision made while the sheet was open (for example a

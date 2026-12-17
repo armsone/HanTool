@@ -384,10 +384,14 @@ final class InputMateAppState: ObservableObject {
     private func performFourFingerSwipe(_ direction: MultitouchMonitor.SwipeDirection) {
         let prefs = settings.preferences
         guard isStarted, prefs.fourFingerSwipeEnabled else { return }
+        if direction == .down {
+            postKey(13, flags: .maskCommand) // 아래 스와이프는 저장값과 무관하게 항상 ⌘W 한 번 전송
+            return
+        }
         let action: FourFingerSwipeAction
         switch direction {
         case .up: action = prefs.fourFingerSwipeUp
-        case .down: action = prefs.fourFingerSwipeDown
+        case .down: return
         case .left: action = prefs.fourFingerSwipeLeft
         case .right: action = prefs.fourFingerSwipeRight
         }
@@ -635,6 +639,17 @@ enum PointerWindowCloser {
         let m = NSEvent.mouseLocation
         let point = CGPoint(x: m.x, y: primary.frame.maxY - m.y)
 
+        // 포인터 맨 위 창이 한툴 자기 창이면 AX(자기 프로세스 호출)를 쓰지 않고 메인 스레드 AppKit으로 ⌘W와 같은 경로를 탄다.
+        let topNumber = NSWindow.windowNumber(at: m, belowWindowWithWindowNumber: 0)
+        if topNumber > 0 {
+            if let own = NSApp.window(withWindowNumber: topNumber) {
+                closeOwnWindow(own)
+                return
+            }
+        }
+        // 맨 위 창을 판별 못 한 경우에도 포인터가 한툴 보이는 창 위면 AX 자기호출을 피한다.
+        if topNumber <= 0, NSApp.windows.contains(where: { $0.isVisible && $0.frame.contains(m) }) { return }
+
         lock.lock()
         if inFlight { lock.unlock(); return } // 중복 제스처 무시
         inFlight = true
@@ -644,6 +659,46 @@ enum PointerWindowCloser {
             defer { lock.lock(); inFlight = false; lock.unlock() }
             run(at: point)
         }
+    }
+
+    /// 자사 창이 지금도 닫을 수 있는 정상 대상인지(시트·패널·최소화 등 제외).
+    @MainActor
+    fileprivate static func ownWindowClosable(_ window: NSWindow) -> Bool {
+        window.isVisible && !window.isMiniaturized && window.attachedSheet == nil && window.sheetParent == nil
+            && !(window is NSPanel)
+            && (window.styleMask.contains(.closable) || MailWindowCoordinator.shared.isWorkbenchWindow(window))
+    }
+
+    /// 포인터 맨 위 창이 여전히 같은 자사 창인지.
+    @MainActor
+    fileprivate static func pointerStillOver(_ window: NSWindow) -> Bool {
+        let n = NSWindow.windowNumber(at: NSEvent.mouseLocation, belowWindowWithWindowNumber: 0)
+        return n > 0 && NSApp.window(withWindowNumber: n) === window
+    }
+
+    @MainActor
+    private static func releaseInFlight() { lock.lock(); inFlight = false; lock.unlock() }
+
+    @MainActor
+    private static func closeOwnWindow(_ window: NSWindow) {
+        guard ownWindowClosable(window), let delegate = NSApp.delegate as? AppDelegate else { return }
+        lock.lock()
+        if inFlight { lock.unlock(); return } // 중복 제스처 무시
+        inFlight = true
+        lock.unlock()
+        // 이미 활성화되어 key인 자사창은 포커스 전환을 기다리지 않고 즉시 한 번만 닫는다.
+        // 첫 hit test(closeWindowUnderPointer)에서 이미 포인터 아래 창임을 확인했으므로 두 번째 WindowServer 조회를 피한다.
+        if NSApp.isActive, NSApp.keyWindow === window {
+            delegate.closeKeyWindowLikeShortcut()
+            releaseInFlight()
+            return
+        }
+        // 비활성 자사창은 타이머 폴링 대신 실제 key/활성화 전환 알림에서 한 번만 처리한다.
+        // inFlight는 전환이 성공하거나 포기 조건에 도달할 때까지 유지되어 중복 닫기를 막는다.
+        let waiter = OwnWindowCloseWaiter(window: window, delegate: delegate) {
+            releaseInFlight()
+        }
+        waiter.start()
     }
 
     private static func attr(_ e: AXUIElement, _ name: String) -> CFTypeRef? {
@@ -666,6 +721,8 @@ enum PointerWindowCloser {
         AXUIElementSetMessagingTimeout(hit, timeout)
         var pid: pid_t = 0
         guard AXUIElementGetPid(hit, &pid) == .success, pid > 0 else { return nil }
+        // 한툴 자기 프로세스는 어떤 경우에도 AX로 다루지 않는다(AppKit 내부 충돌 방지).
+        if pid == ProcessInfo.processInfo.processIdentifier { return nil }
         if let bid = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier, blockedBundles.contains(bid) { return nil }
         let role = str(hit, kAXRoleAttribute as String) ?? ""
         if blockedRoles.contains(role) { return nil }
@@ -723,5 +780,91 @@ enum PointerWindowCloser {
             event?.flags = .maskCommand
             event?.postToPid(pid)
         }
+    }
+}
+
+/// 비활성 자사창의 실제 key/활성화 전환을 기다린다. 타이머 폴링 대신 알림을 사용하고,
+/// 완료 또는 포기 시 딱 한 번 completion을 호출해 inFlight가 잔류하지 않게 한다.
+@MainActor
+private final class OwnWindowCloseWaiter {
+    private weak var window: NSWindow?
+    private let delegate: AppDelegate
+    private let completion: () -> Void
+    private var keyObserver: NSObjectProtocol?
+    private var activationObserver: NSObjectProtocol?
+    private var isFinished = false
+
+    init(window: NSWindow, delegate: AppDelegate, completion: @escaping () -> Void) {
+        self.window = window
+        self.delegate = delegate
+        self.completion = completion
+    }
+
+    func start() {
+        guard !isFinished else { return }
+        guard let window,
+              PointerWindowCloser.ownWindowClosable(window),
+              PointerWindowCloser.pointerStillOver(window) else {
+            abandon()
+            return
+        }
+
+        keyObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeKeyNotification,
+            object: window,
+            queue: .main
+        ) { [self] _ in
+            MainActor.assumeIsolated { self.finishIfReady() }
+        }
+        activationObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [self] _ in
+            MainActor.assumeIsolated { self.finishIfReady() }
+        }
+        // 전환이 끝나지 않는 비정상 경우의 정리용 타이머다. 정상 전환은 아래 알림에서 즉시 처리한다.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [self] in
+            MainActor.assumeIsolated { self.abandon() }
+        }
+
+        if !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
+        window.makeKeyAndOrderFront(nil)
+        finishIfReady()
+    }
+
+    private func finishIfReady() {
+        guard !isFinished, let window,
+              NSApp.isActive,
+              NSApp.keyWindow === window else { return }
+        isFinished = true
+        removeObservers()
+        // 알림 동기 재진입 중 창을 닫고 start()의 makeKeyAndOrderFront가 다시 열지 않도록 다음 main 큐 턴에서 재검증 후 닫는다.
+        DispatchQueue.main.async { [self, weak window] in
+            guard let window,
+                  NSApp.isActive,
+                  NSApp.keyWindow === window,
+                  PointerWindowCloser.ownWindowClosable(window),
+                  PointerWindowCloser.pointerStillOver(window) else {
+                completion()
+                return
+            }
+            delegate.closeKeyWindowLikeShortcut()
+            completion()
+        }
+    }
+
+    private func abandon() {
+        guard !isFinished else { return }
+        isFinished = true
+        removeObservers()
+        completion()
+    }
+
+    private func removeObservers() {
+        if let keyObserver { NotificationCenter.default.removeObserver(keyObserver) }
+        if let activationObserver { NotificationCenter.default.removeObserver(activationObserver) }
+        keyObserver = nil
+        activationObserver = nil
     }
 }

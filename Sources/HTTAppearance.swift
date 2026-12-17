@@ -15,7 +15,7 @@ public enum HTTTheme: String, CaseIterable, Identifiable {
 
     public var displayName: String {
         switch self {
-        case .auto: return "자동 (시간)"
+        case .auto: return "자동 (기기 외관)"
         case .light: return "라이트"
         case .night: return "나이트"
         }

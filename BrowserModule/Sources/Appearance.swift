@@ -5,7 +5,7 @@ import HTTThemeCore
 
 // MARK: - 병기스타일 테마 (byungki-style-theme)
 
-/// The persisted choice. `auto` follows local time (06:00~18:00 -> `light`, else `night`).
+/// The persisted choice. `auto` follows the macOS system appearance (`darkAqua` -> `night`, else `light`).
 enum ThemeChoice: String, CaseIterable {
     case auto, light, night
 
@@ -17,7 +17,7 @@ enum ThemeChoice: String, CaseIterable {
         }
     }
 
-    var menuTitle: String { self == .auto ? "자동 (시간)" : label }
+    var menuTitle: String { self == .auto ? "자동 (기기 외관)" : label }
 
     var next: ThemeChoice {
         switch self {
@@ -29,9 +29,7 @@ enum ThemeChoice: String, CaseIterable {
 
     func resolved(systemIsDark: Bool = false) -> Palette {
         switch self {
-        case .auto:
-            let hour = Calendar.current.component(.hour, from: Date())
-            return (hour >= 6 && hour < 18) ? .light : .night
+        case .auto: return systemIsDark ? .night : .light
         case .light: return .light
         case .night: return .night
         }
@@ -120,7 +118,7 @@ final class AppearanceStore: ObservableObject {
 
     @Published private(set) var choice: ThemeChoice = .auto
     @Published private(set) var sharedPaletteID: HTTPaletteID = .light
-    /// System appearance for external third-party WKWebView only; never drives app theme.
+    /// System appearance for external third-party WKWebView; in isolated runs it also resolves `auto`.
     @Published private(set) var systemIsDark: Bool = false
     private let center: HTTThemeCenter?
     private var centerObservation: AnyCancellable?
@@ -128,7 +126,9 @@ final class AppearanceStore: ObservableObject {
     private var systemAppearanceObserver: AnyCancellable?
 
     var palette: Palette {
-        center == nil ? choice.resolved() : Palette(sharedPaletteID.tokens)
+        guard let center else { return choice.resolved(systemIsDark: systemIsDark) }
+        // 공용 원본의 현재 값을 직접 읽는다. `auto`에서는 시스템 외관이 바뀌는 즉시 이 값이 바뀐다.
+        return Palette(center.paletteID.tokens)
     }
 
     /// 로그인한 계정 상태 안내(메뉴 표시용). 격리 실행에서는 없다.
@@ -149,7 +149,8 @@ final class AppearanceStore: ObservableObject {
         if sharedPaletteID != center.paletteID { sharedPaletteID = center.paletteID }
     }
 
-    /// Refreshes time-based auto palette on foreground/clock changes and tracks system appearance for external webviews.
+    /// Refreshes the system-appearance-based auto palette on foreground/system changes and tracks
+    /// system appearance for external third-party WKWebView.
     func startObservingSystem() {
         center?.refreshAutoPalette()
         refreshSystemIsDark()
@@ -158,7 +159,10 @@ final class AppearanceStore: ObservableObject {
                 .publisher(for: Notification.Name("AppleInterfaceThemeChangedNotification"))
                 .receive(on: RunLoop.main)
                 .sink { [weak self] _ in
-                    MainActor.assumeIsolated { self?.refreshSystemIsDark() }
+                    MainActor.assumeIsolated {
+                        self?.refreshSystemIsDark()
+                        self?.center?.refreshAutoPalette()
+                    }
                 }
         }
         guard center == nil, standaloneObserver == nil else { return }
@@ -178,8 +182,10 @@ final class AppearanceStore: ObservableObject {
     }
 
     private static func currentSystemIsDark() -> Bool {
-        let appearance = NSApp?.effectiveAppearance ?? NSAppearance.currentDrawing()
-        return appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        // 앱이 직접 칠한 창 외관을 입력으로 쓰면 테마가 스스로를 따라가는 되먹임이 되므로,
+        // 앱 레벨의 유효 외관만 읽는다.
+        guard let app = NSApp else { return false }
+        return app.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
     }
 
     /// 사용자가 직접 고른 경우에만 호출한다(로그인 상태면 계정에 저장한다).

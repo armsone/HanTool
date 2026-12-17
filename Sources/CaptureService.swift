@@ -42,7 +42,10 @@ enum CaptureService {
     /// 상태라면 다이얼로그 없이 현재 상태를 즉시 반환한다. 호출자가 명시적 사용자
     /// 동작(시작 버튼 등) 시점에만 호출해 반복 프롬프트를 피해야 한다.
     static func requestScreenRecordingPermission() -> Bool {
-        CGRequestScreenCaptureAccess()
+        if hasScreenRecordingPermission() {
+            return true
+        }
+        return CGRequestScreenCaptureAccess()
     }
 
     /// AppKit 전역 좌표(원점 좌하단) 사각형을 캡처해 CGImage로 반환

@@ -995,9 +995,10 @@ public final class HanstreePlaygroundStore: NSObject, ObservableObject, WKHTTPCo
         }
     }
 
-    /// Asks the server again, but only while connected and not more often than `minimumSpacing`.
+    /// Asks the server again, but only while connected (or recovering a persisted prior sign-in) and not more often than `minimumSpacing`.
     public func requestReverification(minimumSpacing: TimeInterval = 30) {
-        guard isConnected, !isChecking,
+        guard isConnected || UserDefaults.standard.bool(forKey: Self.persistedConnectedKey),
+              !isChecking,
               Date().timeIntervalSince(lastProbeFinishedAt) >= minimumSpacing else { return }
         Task { @MainActor [weak self] in
             await self?.refreshEligibility()
@@ -1251,21 +1252,26 @@ public final class HanstreePlaygroundStore: NSObject, ObservableObject, WKHTTPCo
             }
         }
 
+        var sawTransientFailure = false
         let hanaWebView = HanaPanelHost.shared.webView
         if Self.isCanonicalOrigin(hanaWebView.url) {
             let hanaOutcome = await probeViaHanaWebView(hanaWebView)
             guard gen == self.probeGeneration else { return }
-            if case .authenticated(let role, let key) = hanaOutcome {
+            switch hanaOutcome {
+            case .authenticated(let role, let key):
                 let currentStore = hanaWebView.configuration.websiteDataStore
                 if activeStore !== currentStore {
                     activeStore = currentStore
                 }
                 markConnected(role: role, accountKey: key)
                 return
+            case .unauthenticated:
+                break
+            case .transientFailure:
+                sawTransientFailure = true
             }
         }
 
-        var sawTransientFailure = false
         for store in candidateStores() {
             guard gen == self.probeGeneration else { return }
             let hasCookie = await hasCanonicalCookie(in: store)

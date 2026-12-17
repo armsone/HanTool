@@ -128,9 +128,7 @@ public enum SAWExaCredentialStore {
         ]
 
         let attributesToUpdate: [CFString: Any] = [
-            kSecValueData: keyData,
-            kSecAttrAccessible: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-            kSecAttrSynchronizable: kCFBooleanFalse as Any
+            kSecValueData: keyData
         ]
 
         let updateStatus = SecItemUpdate(baseQuery as CFDictionary, attributesToUpdate as CFDictionary)

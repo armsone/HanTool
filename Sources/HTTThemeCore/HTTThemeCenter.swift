@@ -2,7 +2,7 @@ import AppKit
 import Combine
 import OSLog
 
-/// 사용자가 고를 수 있는 값. `auto`는 현지 시각(06:00~18:00 라이트, 그 외 나이트)을 따른다.
+/// 사용자가 고를 수 있는 값. `auto`는 macOS의 시스템 외관(라이트/다크)을 그대로 따른다.
 public enum HTTThemeSelection: String, CaseIterable, Sendable {
     case auto, light, night
 
@@ -94,8 +94,9 @@ public final class HTTThemeCenter: ObservableObject {
     private var ccmbLegacy: HTTPaletteID?
     private var account: Account?
     private var autoPaletteID: HTTPaletteID = .light
-    private var boundaryTimer: Timer?
-    private var timeObservers: [NSObjectProtocol] = []
+    /// 기기(시스템) 외관을 묻는 공급원. 테마가 스스로 칠한 창 외관이 아니라 앱의 유효 외관을 읽는다.
+    private let systemIsDarkProvider: () -> Bool
+    private var appearanceObservers: [NSObjectProtocol] = []
 
     private weak var transport: HTTAccountThemeTransport?
     /// 첫 갱신 요청 때 연결 통로를 만든다(아직 준비할 수 없으면 nil).
@@ -116,12 +117,13 @@ public final class HTTThemeCenter: ObservableObject {
     public init(defaults: UserDefaults = .standard, systemIsDark: (() -> Bool)? = nil, drivesSnapshot: Bool = false) {
         self.defaults = defaults
         self.drivesSnapshot = drivesSnapshot
+        let provider = systemIsDark ?? { Self.currentSystemIsDark() }
+        self.systemIsDarkProvider = provider
         let stored = defaults.string(forKey: Self.selectionKey)
         localChoice = HTTThemeSelection.fromStored(stored)
         if stored != localChoice.rawValue { defaults.set(localChoice.rawValue, forKey: Self.selectionKey) }
-        self.autoPaletteID = Self.computeAutoPalette(at: Date())
-        observeTimeAndForeground()
-        scheduleBoundaryTimer()
+        self.autoPaletteID = Self.computeAutoPalette(isDark: provider())
+        observeAppearance()
         updateSnapshots()
     }
 
@@ -136,7 +138,14 @@ public final class HTTThemeCenter: ObservableObject {
         return localChoice
     }
 
-    public var paletteID: HTTPaletteID { resolve(selection) }
+    public var paletteID: HTTPaletteID {
+        if selection == .auto {
+            // 캐시된 값만 믿지 않고 매번 실제 기기 외관을 확인한다. 알림을 놓쳐도
+            // 수동에서 자동으로 돌아오는 순간에는 항상 현재 값으로 돌아온다.
+            return Self.computeAutoPalette(isDark: systemIsDarkProvider())
+        }
+        return resolve(selection)
+    }
 
     /// 서버 현황(CCMB)의 팔레트. 로그인 계정을 확인하기 전(오프라인·로그아웃)이고 업데이트 뒤 직접 고른 적이 없으면
     /// CCMB의 예전 선택을 그대로 둔다. 그 밖에는 앱 전체와 같다.
@@ -168,6 +177,9 @@ public final class HTTThemeCenter: ObservableObject {
 
     /// 사용자가 테마를 직접 고른 경우에만 호출한다.
     public func select(_ choice: HTTThemeSelection) {
+        if choice == .auto {
+            autoPaletteID = Self.computeAutoPalette(isDark: systemIsDarkProvider())
+        }
         localChoice = choice
         defaults.set(choice.rawValue, forKey: Self.selectionKey)
         defaults.set(true, forKey: Self.unifiedKey)
@@ -312,54 +324,44 @@ public final class HTTThemeCenter: ObservableObject {
         HTTThemeSnapshot.ccmb = ccmbPaletteID.tokens
     }
 
-    // MARK: - 시간 기반 자동 테마
+    // MARK: - 기기 외관 기반 자동 테마
 
-    private static func computeAutoPalette(at date: Date) -> HTTPaletteID {
-        let hour = Calendar.current.component(.hour, from: date)
-        return (hour >= 6 && hour < 18) ? .light : .night
+    private static func computeAutoPalette(isDark: Bool) -> HTTPaletteID {
+        isDark ? .night : .light
     }
 
-    private static func nextBoundaryDate(after date: Date) -> Date? {
-        let cal = Calendar.current
-        let hour = cal.component(.hour, from: date)
-        if hour < 6 {
-            return cal.date(bySettingHour: 6, minute: 0, second: 0, of: date)
-        } else if hour < 18 {
-            return cal.date(bySettingHour: 18, minute: 0, second: 0, of: date)
-        } else {
-            guard let tomorrow = cal.date(byAdding: .day, value: 1, to: date) else { return nil }
-            return cal.date(bySettingHour: 6, minute: 0, second: 0, of: tomorrow)
-        }
+    private static func currentSystemIsDark() -> Bool {
+        // 창이나 뷰의 appearance를 읽으면 테마가 스스로 지정한 값이 다시 입력이 되는
+        // 되먹임이 된다. 앱의 유효 외관(설정값이 없으면 시스템 값)만 읽는다.
+        guard let app = NSApp else { return false }
+        return app.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
     }
 
-    private func observeTimeAndForeground() {
+    private func observeAppearance() {
         let nc = NotificationCenter.default
-        let names: [Notification.Name] = [
-            NSApplication.didBecomeActiveNotification,
-            .NSSystemTimeZoneDidChange,
-            .NSSystemClockDidChange
-        ]
-        for name in names {
-            let token = nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor [weak self] in self?.refreshAutoPalette() }
-            }
-            timeObservers.append(token)
-        }
-    }
-
-    private func scheduleBoundaryTimer() {
-        boundaryTimer?.invalidate()
-        boundaryTimer = nil
-        guard let nextDate = Self.nextBoundaryDate(after: Date()) else { return }
-        let interval = max(1, nextDate.timeIntervalSinceNow + 0.2)
-        boundaryTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in
+        let activationToken = nc.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
             Task { @MainActor [weak self] in self?.refreshAutoPalette() }
         }
+        appearanceObservers.append(activationToken)
+
+        // 시스템 외관이 바뀐 직후의 통지. 앱이 비활성 상태였다가 돌아올 때는 이 알림을
+        // 놓칠 수 있으므로 didBecomeActive 쪽에서도 한 번 더 확인한다.
+        let themeToken = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("AppleInterfaceThemeChangedNotification"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.refreshAutoPalette() }
+        }
+        appearanceObservers.append(themeToken)
     }
 
     public func refreshAutoPalette() {
-        let next = Self.computeAutoPalette(at: Date())
-        scheduleBoundaryTimer()
+        let next = Self.computeAutoPalette(isDark: systemIsDarkProvider())
         guard next != autoPaletteID else { return }
         autoPaletteID = next
         if selection == .auto {

@@ -592,6 +592,8 @@ final class LoungeReaderHost: NSObject, ObservableObject {
                 + 'stroke-linecap="round" stroke-linejoin="round">' + shape + '</svg>') + '")';
             const style = document.createElement('style');
             style.textContent = 'body.hana-ios-app .reader-toolbar-bar .reader-toolbar-row{padding-right:0 !important}'
+                + '.app-compact-toolbar .reader-toolbar-row{display:none !important}'
+                + '.app-compact-toolbar .reader-subtoolbar-row{padding-top:0 !important;margin-top:0 !important;border-top:0 !important}'
                 + '.app-compact-toolbar .reader-bulk-group .reader-bulk-btn:first-of-type::before{content:none}'
                 + '#digestSummaryParagraph.is-collapsed{display:block !important;-webkit-line-clamp:none !important;'
                 + 'max-height:none !important;overflow:visible !important}'
@@ -623,6 +625,24 @@ final class LoungeReaderHost: NSObject, ObservableObject {
                 + '#readerContainer{box-sizing:border-box;padding:\(paneTopInset)px 0 32px !important}'
                 // 목록 행의 원본 좌우 들여쓰기를 없애 기사 카드 가장자리를 모아보기 폭 안에서 맞춘다.
                 + '#readerList>*{box-sizing:border-box!important;width:100%!important;margin-left:0!important;margin-right:0!important}'
+                // 정렬 바와 목록을 하나의 공통 카드로 묶어 외곽/배경/모서리를 한 번만 그리고, 얇은 구분선 아래 첫 글을 둔다.
+                + '#hanbraReaderCard{background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden}'
+                + '#hanbraReaderCard .reader-toolbar-bar{background:transparent !important;border:0 !important;'
+                + 'border-bottom:1px solid var(--line) !important;border-radius:0 !important;margin:0 !important;'
+                + 'padding:8px 14px !important;box-shadow:none !important}'
+                + '#hanbraReaderCard .reader-subtoolbar-row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}'
+                + '#hanbraReaderCard .reader-toolbar-bar button,#hanbraReaderCard .reader-toolbar-bar .btn{'
+                + 'border:0 !important;background:transparent !important;box-shadow:none !important;border-radius:6px;'
+                + 'padding:4px 8px;color:var(--muted,var(--ink));font-weight:500}'
+                + '#hanbraReaderCard .reader-toolbar-bar button:hover{color:var(--ink);'
+                + 'background:color-mix(in srgb,var(--ink) 6%,transparent) !important}'
+                + '#hanbraReaderCard .reader-toolbar-bar button:focus-visible{outline:2px solid var(--ink);outline-offset:1px}'
+                + '#hanbraReaderCard .reader-toolbar-bar button:is(.is-active,.active,[aria-pressed="true"],[aria-selected="true"]){'
+                + 'color:var(--ink) !important;font-weight:700 !important;background:color-mix(in srgb,var(--ink) 10%,transparent) !important}'
+                + '#hanbraReaderCard .reader-bulk-group{display:inline-flex;align-items:center;gap:2px;white-space:nowrap;flex-wrap:nowrap}'
+                + '#hanbraReaderCard .reader-bulk-group .reader-bulk-btn{padding:3px 6px;font-size:12px}'
+                + '#hanbraReaderCard #readerList.reader-list{background:transparent !important;border:0 !important;'
+                + 'border-radius:0 !important;margin-top:0 !important;box-shadow:none !important}'
                 // 원본 목록의 높이 제한·내부 스크롤을 풀어 목록 전체 높이가 라운지 페이지에 포함되게 한다.
                 + '#readerContainer,#readerMainView,#readerList{height:auto !important;min-height:0 !important;'
                 + 'max-height:none !important;flex:0 0 auto !important;overflow:visible !important}'
@@ -657,11 +677,41 @@ final class LoungeReaderHost: NSObject, ObservableObject {
             // 늦게 도착하거나 다시 받은 스타일에도 같게 적용한다.
             document.addEventListener('load', desktop, true);
 
-            // 브리핑 칸을 분류·정렬·열기 줄 위로 옮긴다(화면과 키보드 순서가 같다).
+            // 정렬 바와 목록을 하나의 공통 카드(#hanbraReaderCard)로 묶고, 브리핑과 라운지 배너는
+            // 별도의 공통 카드(#hanbraLoungeCard)로 묶는다(재실행 안전).
             const mainView = document.getElementById('readerMainView');
             const digestPanel = document.getElementById('readerDigestPanel');
             const toolbar = mainView ? mainView.querySelector('.reader-toolbar-bar') : null;
-            if (digestPanel && toolbar) mainView.insertBefore(digestPanel, toolbar);
+            const list = document.getElementById('readerList');
+            let card = document.getElementById('hanbraReaderCard');
+            if (mainView && toolbar && list && !card) {
+                card = document.createElement('div');
+                card.id = 'hanbraReaderCard';
+                mainView.insertBefore(card, toolbar);
+                card.appendChild(toolbar);
+                card.appendChild(list);
+            }
+            if (mainView && digestPanel) {
+                let lounge = document.getElementById('hanbraLoungeCard');
+                if (!lounge) {
+                    lounge = document.createElement('div');
+                    lounge.id = 'hanbraLoungeCard';
+                }
+                const anchor = card && card.parentNode === mainView ? card : (toolbar && toolbar.parentNode === mainView ? toolbar : null);
+                const loungeInMain = lounge.parentNode === mainView;
+                const loungeAfterAnchor = loungeInMain && anchor !== null && !lounge.contains(anchor) &&
+                    (anchor.compareDocumentPosition(lounge) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+                if (anchor && (!loungeInMain || loungeAfterAnchor)) {
+                    mainView.insertBefore(lounge, anchor);
+                } else if (!anchor && !loungeInMain) {
+                    const reference = digestPanel.parentNode === mainView ? digestPanel : null;
+                    mainView.insertBefore(lounge, reference);
+                }
+                // 브리핑은 항상 배너보다 위인 카드의 첫 자식으로 유지한다.
+                if (digestPanel.parentNode !== lounge || lounge.firstElementChild !== digestPanel) {
+                    lounge.insertBefore(digestPanel, lounge.firstElementChild);
+                }
+            }
 
             // 아이콘만 보이므로 이름과 툴팁을 채운다. 복사 단추는 `reader.js` 가 나중에 만들고
             // 이름(완료·실패 포함)도 직접 바꾸므로, 그 이름은 덮어쓰지 않고 툴팁만 맞춘다.
@@ -783,13 +833,18 @@ final class LoungeReaderHost: NSObject, ObservableObject {
                 + '")';
             const style = document.createElement('style');
             style.id = 'hanbraLoungePromoStyle';
-            style.textContent = '#hanbraLoungePromoBanner{display:flex;align-items:center;gap:14px;box-sizing:border-box;'
+            style.textContent = '#hanbraLoungeCard{box-sizing:border-box;width:100%;margin:0;padding:0;'
+                + 'border:1px solid var(--line);border-radius:10px;background:var(--card);overflow:hidden}'
+                + '#hanbraLoungeCard #readerDigestPanel{margin:0;border:0;border-radius:0}'
+                + '#hanbraLoungePromoBanner{display:flex;align-items:center;gap:14px;box-sizing:border-box;'
                 + 'width:100%;height:94px;margin:4px 0;padding:8px;overflow:hidden;'
                 + 'border:1px solid var(--line);border-radius:10px;'
                 + 'background:var(--card);color:var(--ink);'
                 + 'text-decoration:none;cursor:pointer;transition:border-color .15s ease,background-color .15s ease}'
+                + '#hanbraLoungeCard #hanbraLoungePromoBanner{margin:0;border:0;border-top:1px solid var(--line);border-radius:0}'
                 + '#hanbraLoungePromoBanner:hover{border-color:var(--line-2,var(--line))}'
                 + '#hanbraLoungePromoBanner:focus-visible{outline:2px solid var(--ink);outline-offset:2px}'
+                + '#hanbraLoungeCard #hanbraLoungePromoBanner:focus-visible{outline-offset:-3px}'
                 + '#hanbraLoungePromoPhoto{flex:0 0 auto;height:76px;width:auto;max-width:100%;aspect-ratio:750/660;'
                 + 'border-radius:6px;overflow:hidden}'
                 + '#hanbraLoungePromoPhotoMain{display:block;width:100%;height:100%;object-fit:contain;object-position:center}'
@@ -892,11 +947,35 @@ final class LoungeReaderHost: NSObject, ObservableObject {
             cta.appendChild(ctaText);
             banner.appendChild(cta);
 
-            if (toolbar) {
-                mainView.insertBefore(banner, toolbar);
+            const anchor = document.getElementById('hanbraReaderCard') || toolbar;
+            let lounge = digestPanel ? document.getElementById('hanbraLoungeCard') : null;
+            if (digestPanel && !lounge) {
+                lounge = document.createElement('div');
+                lounge.id = 'hanbraLoungeCard';
+            }
+            if (digestPanel && lounge) {
+                if (mainView && lounge.parentNode !== mainView) {
+                    const card = document.getElementById('hanbraReaderCard');
+                    if (card && card.parentNode === mainView) {
+                        mainView.insertBefore(lounge, card);
+                    } else if (digestPanel.parentNode === mainView) {
+                        mainView.insertBefore(lounge, digestPanel);
+                    } else {
+                        mainView.appendChild(lounge);
+                    }
+                }
+                // 브리핑은 카드의 첫 자식으로 두고, 배너는 그 아래에만 둔다.
+                if (digestPanel.parentNode !== lounge || lounge.firstElementChild !== digestPanel) {
+                    lounge.insertBefore(digestPanel, lounge.firstElementChild);
+                }
+                if (banner.parentNode !== lounge) {
+                    lounge.insertBefore(banner, digestPanel.nextElementSibling);
+                }
+            } else if (anchor && anchor.parentNode === mainView) {
+                mainView.insertBefore(banner, anchor);
             } else if (digestPanel && digestPanel.parentNode === mainView) {
                 digestPanel.after(banner);
-            } else {
+            } else if (mainView) {
                 mainView.insertBefore(banner, mainView.firstChild);
             }
             const packagePhoto = '\(packagePhoto)';

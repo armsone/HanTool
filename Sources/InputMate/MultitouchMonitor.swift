@@ -86,7 +86,11 @@ final class MultitouchMonitor {
 
     private var swipeEnabled = false
     private var swipeStart: [Int32: MTPoint] = [:]
+    private var downFourStart: [MTPoint]?
+    private var downLastPoints: [MTPoint]?
+    private var fiveTouchStartTime: Double?
     private var swipeInvalid = false
+    private var downInvalid = false
     private var swipeFired = false
     private var swipeWasFour = false
 
@@ -191,7 +195,11 @@ final class MultitouchMonitor {
 
     private func resetSwipe() {
         swipeStart.removeAll()
+        downFourStart = nil
+        downLastPoints = nil
+        fiveTouchStartTime = nil
         swipeInvalid = false
+        downInvalid = false
         swipeFired = false
         swipeWasFour = false
     }
@@ -200,12 +208,75 @@ final class MultitouchMonitor {
     private func evaluateSwipe(_ touches: [MTTouch]) -> SwipeDirection? {
         guard swipeEnabled else { return nil }
         if touches.isEmpty { resetSwipe(); return nil }
-        if touches.count > 4 { swipeInvalid = true }
+        if touches.count >= 6 {
+            swipeInvalid = true
+            downInvalid = true
+            fiveTouchStartTime = nil
+        } else if touches.count == 5 {
+            swipeInvalid = true
+            let t = touches[0].timestamp
+            if let start = fiveTouchStartTime {
+                if (t - start) > 0.060 { downInvalid = true }
+            } else {
+                fiveTouchStartTime = t
+            }
+        } else {
+            if let start = fiveTouchStartTime {
+                if (touches[0].timestamp - start) > 0.060 { downInvalid = true }
+                fiveTouchStartTime = nil
+            }
+        }
         // 손가락별 기준점: 처음 보인 위치를 유지하고, 사라진 손가락 것만 제거한다(일시적 3개 프레임이 전체 기준을 지우지 않게).
         let ids = Set(touches.map(\.fingerID))
         for id in swipeStart.keys where !ids.contains(id) { swipeStart[id] = nil }
         for t in touches where swipeStart[t.fingerID] == nil { swipeStart[t.fingerID] = t.normalizedVector.position }
-        guard touches.count == 4 else { swipeWasFour = false; return nil }
+        guard touches.count == 4 else {
+            swipeWasFour = false
+            downFourStart = nil
+            downLastPoints = nil
+            return nil
+        }
+        guard !swipeFired else { return nil }
+
+        func spread(_ pts: [MTPoint]) -> Float {
+            let cx = pts.map(\.x).reduce(0, +) / 4, cy = pts.map(\.y).reduce(0, +) / 4
+            return pts.map { hypotf($0.x - cx, $0.y - cy) }.reduce(0, +) / 4
+        }
+
+        // 아래 방향: ID 변경 및 잠깐의 5점 구간을 견디기 위해 x순 정렬된 4점 기준 좌표를 별도 유지한다.
+        if !downInvalid {
+            let sortedNow = touches.sorted { $0.normalizedVector.position.x < $1.normalizedVector.position.x }.map(\.normalizedVector.position)
+            let jumped: Bool = {
+                guard let prev = downLastPoints else { return false }
+                let cxNow = sortedNow.map(\.x).reduce(0, +) / 4
+                let cyNow = sortedNow.map(\.y).reduce(0, +) / 4
+                let cxPrev = prev.map(\.x).reduce(0, +) / 4
+                let cyPrev = prev.map(\.y).reduce(0, +) / 4
+                if hypotf(cxNow - cxPrev, cyNow - cyPrev) > 0.06 { return true }
+                return zip(sortedNow, prev).contains { hypotf($0.x - $1.x, $0.y - $1.y) > 0.08 }
+            }()
+            downLastPoints = sortedNow
+
+            if downFourStart == nil || jumped {
+                downFourStart = sortedNow
+            } else if let downStart = downFourStart {
+                let downDxs = zip(sortedNow, downStart).map { $0.x - $1.x }
+                let downDys = zip(sortedNow, downStart).map { $0.y - $1.y }
+                let downMx = downDxs.reduce(0, +) / 4
+                let downMy = downDys.reduce(0, +) / 4
+                if downMy < 0, abs(downMy) >= 0.06, abs(downMx) < abs(downMy) * 0.5,
+                   abs(spread(sortedNow) - spread(downStart)) < 0.06 {
+                    let downCount = downDys.filter { $0 <= -0.035 }.count
+                    if downCount >= 3, downDys.allSatisfy({ $0 <= 0.015 }) {
+                        swipeFired = true
+                        return .down
+                    }
+                }
+            }
+        }
+
+        guard !swipeInvalid else { return nil }
+
         if !swipeWasFour {
             // 4개가 막 갖춰진 프레임: 착지 중 이미 크게 이동한 기준점(스크롤 등)만 현재 위치로 다시 잡는다.
             swipeWasFour = true
@@ -215,17 +286,12 @@ final class MultitouchMonitor {
             }
             return nil
         }
-        guard !swipeInvalid, !swipeFired else { return nil }
 
         var dxs: [Float] = [], dys: [Float] = []
         for t in touches {
             guard let s0 = swipeStart[t.fingerID] else { return nil }
             dxs.append(t.normalizedVector.position.x - s0.x)
             dys.append(t.normalizedVector.position.y - s0.y)
-        }
-        func spread(_ pts: [MTPoint]) -> Float {
-            let cx = pts.map(\.x).reduce(0, +) / 4, cy = pts.map(\.y).reduce(0, +) / 4
-            return pts.map { hypotf($0.x - cx, $0.y - cy) }.reduce(0, +) / 4
         }
         let startSpread = spread(touches.map { swipeStart[$0.fingerID]! })
         let nowSpread = spread(touches.map { $0.normalizedVector.position })
@@ -236,6 +302,9 @@ final class MultitouchMonitor {
         let values = horizontal ? dxs : dys
         let main = horizontal ? mx : my
         let cross = horizontal ? my : mx
+        if !horizontal, main < 0 {
+            return nil
+        }
         guard abs(main) >= 0.12, abs(cross) < abs(main) * 0.5 else { return nil }
         // 네 손가락 모두 같은 방향이고 각자 충분히 움직여야 한다.
         guard values.allSatisfy({ $0 * main > 0 && abs($0) >= 0.05 }) else { return nil }

@@ -862,9 +862,9 @@ final class KoreanTypoCorrector {
         guard isManualTargetCurrent(element, pid: pid, sourceID: sourceID, caret: expectedCaret, text: expectedText, requestID: requestID)
         else { return }
 
-        var accepted: String?
+        var accepted = ManualTextConversion.exactLineTranslation(for: request)
         #if canImport(Translation)
-        if #available(macOS 26.0, *) {
+        if accepted == nil, #available(macOS 26.0, *) {
             let (source, target) = request.direction == .koreanToEnglish ? ("ko", "en") : ("en", "ko")
             if await TranslationEngine.isInstalled(source: source, target: target),
                let translated = try? await TranslationEngine.translate(text: request.text, source: source, target: target) {

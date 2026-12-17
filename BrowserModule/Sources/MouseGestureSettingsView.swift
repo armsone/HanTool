@@ -9,71 +9,28 @@ struct GestureCenterView: View {
         var id: String { rawValue }
     }
 
-    /// Narrowest content widths at which neither panel's fixed columns get cut off.
-    static let mouseColumnMinWidth: CGFloat = 480
-    static let keyboardColumnMinWidth: CGFloat = 380
-    static let twoColumnMinWidth = mouseColumnMinWidth + 1 + keyboardColumnMinWidth
-
     let appModel: AppModel
-    /// The page shown when there is room for only one; kept while both are shown.
     @State var page: Page = .mouse
-    @State private var mouseRatio: CGFloat = 0.55
-    @State private var dragStartMouseWidth: CGFloat?
     @Environment(\.bkPalette) private var palette
 
     var body: some View {
-        GeometryReader { proxy in
-            let width = proxy.size.width
-            let wide = width >= Self.twoColumnMinWidth && page != .trackpad
-            let maxMouse = max(Self.mouseColumnMinWidth, width - 1 - Self.keyboardColumnMinWidth)
-            let mouseWidth = wide ? min(maxMouse, max(Self.mouseColumnMinWidth, ((width - 1) * mouseRatio).rounded(.down))) : width
-            let keyboardWidth = wide ? width - 1 - mouseWidth : width
-            VStack(spacing: 0) {
-                Picker("보기", selection: $page) {
-                    ForEach(Page.allCases) { Text($0.rawValue).tag($0) }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(maxWidth: 420)
-                .padding(.vertical, 10)
-                Divider()
-                // Both panels stay mounted so resizing keeps their filters and scroll positions.
-                ZStack(alignment: .topLeading) {
-                    column(.mouse, width: mouseWidth, wide: wide) {
-                        MouseGestureSettingsView(preferences: appModel.preferences)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    column(.keyboard, width: keyboardWidth, wide: wide) {
-                        KeyboardShortcutListView(appModel: appModel, addressSearch: appModel.preferences.addressSearch)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-                    if page == .trackpad {
-                        trackpadPage
-                    }
-                }
-                .overlay(alignment: .leading) {
-                    // A Divider in a ZStack would lie flat, so the column separator is drawn directly.
-                    if wide {
-                        Color.clear
-                            .frame(width: 9)
-                            .overlay(Color(nsColor: .separatorColor).frame(width: 1))
-                            .contentShape(Rectangle())
-                            .onHover { hovering in
-                                if hovering { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
-                            }
-                            .gesture(
-                                DragGesture(minimumDistance: 1, coordinateSpace: .global)
-                                    .onChanged { value in
-                                        let base = dragStartMouseWidth ?? mouseWidth
-                                        if dragStartMouseWidth == nil { dragStartMouseWidth = mouseWidth }
-                                        let clamped = min(maxMouse, max(Self.mouseColumnMinWidth, base + value.translation.width))
-                                        if width > 1 { mouseRatio = clamped / (width - 1) }
-                                    }
-                                    .onEnded { _ in dragStartMouseWidth = nil }
-                            )
-                            .offset(x: mouseWidth - 4)
-                    }
-                }
+        VStack(spacing: 0) {
+            Picker("보기", selection: $page) {
+                ForEach(Page.allCases) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(maxWidth: 420)
+            .padding(.vertical, 10)
+            Divider()
+            switch page {
+            case .mouse:
+                MouseGestureSettingsView(preferences: appModel.preferences)
+            case .keyboard:
+                KeyboardShortcutListView(appModel: appModel, addressSearch: appModel.preferences.addressSearch)
+            case .trackpad:
+                trackpadPage
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
         }
         .foregroundColor(palette.textColor)
@@ -91,27 +48,6 @@ struct GestureCenterView: View {
         #else
         Text("트랙패드 제스쳐는 한툴 앱에서만 설정할 수 있습니다.").font(.caption).foregroundStyle(.secondary).padding(20)
         #endif
-    }
-
-    private func column(_ kind: Page, width: CGFloat, wide: Bool, @ViewBuilder content: () -> some View) -> some View {
-        let shown = page != .trackpad && (wide || page == kind)
-        return VStack(spacing: 0) {
-            if wide {
-                Text(kind.rawValue)
-                    .font(.headline)
-                    .accessibilityAddTraits(.isHeader)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 10)
-                Divider()
-            }
-            content()
-        }
-        .frame(width: width)
-        .opacity(shown ? 1 : 0)
-        .allowsHitTesting(shown)
-        .disabled(!shown)
-        .accessibilityHidden(!shown)
     }
 }
 

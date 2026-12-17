@@ -262,6 +262,8 @@ public final class BrowserPreferences: ObservableObject {
     @Published public var errorMessage: String?
     /// 계정 동기화용: 파일 없이 시작했거나 온전히 읽지 못했는지.
     private(set) var syncHealth: ProfileLocalHealth = .ok
+    /// 파일이 존재하지만 크기 초과·읽기 실패·디코드 실패로 전혀 읽지 못한 경우 덮어쓰기를 막는다.
+    private var unreadableStoreOnLoad = false
 
     public static let maxAdHidePages = 200
     public static let maxAdHideSites = 200
@@ -325,12 +327,23 @@ public final class BrowserPreferences: ObservableObject {
     // MARK: - Persistence
 
     private func load() {
-        guard FileManager.default.fileExists(atPath: storeURL.path) else { syncHealth = .fresh; return }
+        var st = stat()
+        if lstat(storeURL.path, &st) != 0 {
+            if errno == ENOENT {
+                syncHealth = .fresh
+            } else {
+                NSLog("[HttpsDown] failed to stat browser-preferences (errno=%ld)", errno)
+                syncHealth = .damaged
+                unreadableStoreOnLoad = true
+            }
+            return
+        }
         do {
             let attr = try FileManager.default.attributesOfItem(atPath: storeURL.path)
-            if let size = attr[.size] as? Int64, size > Int64(Self.maxFileSizeBytes) {
+            if let size = (attr[.size] as? NSNumber)?.int64Value, size > Int64(Self.maxFileSizeBytes) {
                 NSLog("[HttpsDown] browser-preferences.json exceeds max size bound")
                 syncHealth = .damaged
+                unreadableStoreOnLoad = true
                 return
             }
             let data = try Data(contentsOf: storeURL)
@@ -407,6 +420,7 @@ public final class BrowserPreferences: ObservableObject {
         } catch {
             NSLog("[HttpsDown] failed to load browser-preferences: \(error.localizedDescription)")
             syncHealth = .damaged
+            unreadableStoreOnLoad = true
         }
     }
 
@@ -462,6 +476,10 @@ public final class BrowserPreferences: ObservableObject {
     }
 
     private func persist() -> Bool {
+        guard !unreadableStoreOnLoad else {
+            self.errorMessage = "기존 설정 파일을 읽지 못해 원본 보호를 위해 저장하지 않았습니다."
+            return false
+        }
         do {
             let dataObj = BrowserPreferencesData(
                 startPageMode: startPageMode,
@@ -497,8 +515,11 @@ public final class BrowserPreferences: ObservableObject {
 
     @discardableResult
     public func setMouseGesturesEnabled(_ enabled: Bool) -> Bool {
+        let previous = self.mouseGesturesEnabled
         self.mouseGesturesEnabled = enabled
-        return persist()
+        if persist() { return true }
+        self.mouseGesturesEnabled = previous
+        return false
     }
 
     /// Sets what one shape does. Without an action the shape is stored as off; the untouched state removes the entry.
@@ -538,14 +559,20 @@ public final class BrowserPreferences: ObservableObject {
 
     @discardableResult
     public func setAutoRetryTLS(_ enabled: Bool) -> Bool {
+        let previous = self.autoRetryTLS
         self.autoRetryTLS = enabled
-        return persist()
+        if persist() { return true }
+        self.autoRetryTLS = previous
+        return false
     }
 
     @discardableResult
     public func setAdBlockingEnabled(_ enabled: Bool) -> Bool {
+        let previous = self.adBlockingEnabled
         self.adBlockingEnabled = enabled
-        return persist()
+        if persist() { return true }
+        self.adBlockingEnabled = previous
+        return false
     }
 
     // MARK: - Page element hiding (광고 editor)
@@ -1408,12 +1435,16 @@ public final class BrowserPreferences: ObservableObject {
             newMode = .customURL
             newURL = valid
         }
+        let previous = (startPageMode, customHomeURL, newTabStartPageMode, newTabCustomHomeURL)
         switch target {
         case .newWindow: (startPageMode, customHomeURL) = (newMode, newURL)
         case .newTab: (newTabStartPageMode, newTabCustomHomeURL) = (newMode, newURL)
         }
         let ok = persist()
-        return (ok, ok ? nil : "설정을 저장하지 못했습니다.")
+        if !ok {
+            (startPageMode, customHomeURL, newTabStartPageMode, newTabCustomHomeURL) = previous
+        }
+        return (ok, ok ? nil : (errorMessage ?? "설정을 저장하지 못했습니다."))
     }
 
     // MARK: - Markdown Import/Export

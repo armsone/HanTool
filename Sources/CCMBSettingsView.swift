@@ -51,7 +51,7 @@ public struct CCMBSettingsView: View {
                 Spacer()
             }
 
-            if integration.isNASAvailable {
+            Group {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("데이터 소스")
                         .font(.caption.weight(.medium))
@@ -72,9 +72,11 @@ public struct CCMBSettingsView: View {
                         .font(.caption2)
                         .foregroundStyle(palette.muted)
                 }
-            } else {
+            }
+
+            if integration.dataSource == CCMBIntegration.sourceNAS && !integration.isNASAvailable {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("이 Mac에서 사용 중인 AI 도구의 상태를 직접 확인합니다. 놀이터 서버 연동은 앱 설정의 ‘놀이터’에서 로그인하면 사용할 수 있습니다.")
+                    Text("놀이터 연결 대기 중입니다. 앱 설정의 ‘놀이터’에서 로그인하면 수집을 시작하며, 이 Mac에서는 자동으로 수집하지 않습니다.")
                         .font(.caption2)
                         .foregroundStyle(palette.muted)
                     Button("놀이터 설정 열기") {
@@ -86,7 +88,7 @@ public struct CCMBSettingsView: View {
             }
 
             // 별도 NAS 지정은 놀이터 로그인과 무관하게 쓸 수 있다.
-            if integration.dataSource == CCMBIntegration.sourceNAS || !integration.isNASAvailable {
+            if integration.dataSource == CCMBIntegration.sourceNAS {
                 Divider()
 
                 if playgroundStore.isConnected && !integration.hasCustomTarget {
@@ -352,7 +354,7 @@ public struct CCMBInlineOptionsView: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            if integration.isNASAvailable {
+            Group {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("데이터 소스")
                         .font(.caption.weight(.medium))
@@ -367,9 +369,11 @@ public struct CCMBInlineOptionsView: View {
                     }
                     .pickerStyle(.segmented)
                 }
-            } else {
+            }
+
+            if integration.dataSource == CCMBIntegration.sourceNAS && !integration.isNASAvailable {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("이 Mac에서 사용 중인 AI 도구의 상태를 직접 확인합니다. 놀이터 서버 연동은 앱 설정의 ‘놀이터’에서 로그인하면 사용할 수 있습니다.")
+                    Text("놀이터 연결 대기 중입니다. 앱 설정의 ‘놀이터’에서 로그인하면 수집을 시작하며, 이 Mac에서는 자동으로 수집하지 않습니다.")
                         .font(.caption2)
                         .foregroundStyle(palette.muted)
                     Button("놀이터 설정 열기") {
@@ -381,7 +385,7 @@ public struct CCMBInlineOptionsView: View {
             }
 
             // 별도 NAS 지정은 놀이터 로그인과 무관하게 쓸 수 있다.
-            if integration.dataSource == CCMBIntegration.sourceNAS || !integration.isNASAvailable {
+            if integration.dataSource == CCMBIntegration.sourceNAS {
                 Divider()
 
                 if playgroundStore.isConnected && !integration.hasCustomTarget {

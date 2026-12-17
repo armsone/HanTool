@@ -3,6 +3,8 @@ import HTTThemeCore
 import Carbon.HIToolbox
 import Combine
 import HTTHTDCore
+import IOKit
+import IOKit.ps
 import ServiceManagement
 import SwiftUI
 
@@ -180,8 +182,90 @@ private struct MenuBarNetworkRateView: View {
     }
 }
 
+private enum BatteryChargingInfo {
+    static func currentMenuLines() -> [String]? {
+        guard let blob = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let list = IOPSCopyPowerSourcesList(blob)?.takeRetainedValue() as? [CFTypeRef] else {
+            return nil
+        }
+
+        var internalBattery: [String: Any]?
+        for source in list {
+            guard let desc = IOPSGetPowerSourceDescription(blob, source)?.takeUnretainedValue() as? [String: Any],
+                  (desc[kIOPSTypeKey] as? String) == kIOPSInternalBatteryType else {
+                continue
+            }
+            internalBattery = desc
+            break
+        }
+
+        guard let battery = internalBattery,
+              (battery[kIOPSIsChargingKey] as? Bool) == true else {
+            return nil
+        }
+
+        let percentageText: String
+        if let current = battery[kIOPSCurrentCapacityKey] as? Int,
+           let maxCap = battery[kIOPSMaxCapacityKey] as? Int,
+           maxCap > 0 {
+            let pct = min(100, max(0, Int((Double(current) / Double(maxCap) * 100.0).rounded())))
+            percentageText = "\(pct)%"
+        } else {
+            percentageText = "잔량 미상"
+        }
+
+        let timeText: String
+        if let minutes = battery[kIOPSTimeToFullChargeKey] as? Int, minutes > 0 {
+            let hours = minutes / 60
+            let mins = minutes % 60
+            if hours > 0 && mins > 0 {
+                timeText = "완충까지 \(hours)시간 \(mins)분"
+            } else if hours > 0 {
+                timeText = "완충까지 \(hours)시간"
+            } else {
+                timeText = "완충까지 \(mins)분"
+            }
+        } else {
+            timeText = "완충까지 계산 중"
+        }
+
+        var powerParts: [String] = []
+        if let adapter = IOPSCopyExternalPowerAdapterDetails()?.takeRetainedValue() as? [String: Any],
+           let adapterWatts = adapter[kIOPSPowerAdapterWattsKey] as? Int,
+           adapterWatts > 0 {
+            powerParts.append("어댑터 \(adapterWatts)W")
+        }
+        if let batteryWatts = readBatteryChargingWatts() {
+            powerParts.append(String(format: "배터리 충전 %.1fW", batteryWatts))
+        }
+        let powerText = powerParts.isEmpty ? "공급 전력 미상" : powerParts.joined(separator: " · ")
+
+        return [
+            "배터리 충전 중 · \(percentageText) · \(timeText)",
+            "공급 전력: \(powerText)"
+        ]
+    }
+
+    private static func readBatteryChargingWatts() -> Double? {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
+        guard service != IO_OBJECT_NULL else { return nil }
+        defer { IOObjectRelease(service) }
+
+        guard let voltageNumber = IORegistryEntryCreateCFProperty(service, "Voltage" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? NSNumber,
+              let amperageNumber = (IORegistryEntryCreateCFProperty(service, "InstantAmperage" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? NSNumber)
+                ?? (IORegistryEntryCreateCFProperty(service, "Amperage" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? NSNumber) else {
+            return nil
+        }
+
+        let voltageMV = voltageNumber.doubleValue
+        let amperageMA = Double(amperageNumber.int64Value)
+        guard voltageMV > 0, amperageMA > 0 else { return nil }
+        return (voltageMV / 1000.0) * (amperageMA / 1000.0)
+    }
+}
+
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, ObservableObject {
     private var overlay: OverlayPanelController!
     private let viewModel = AppViewModel()
     private let loginItem = LoginItemManager()
@@ -189,12 +273,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var hotKey: GlobalHotKey?
     private var mailHotKey: GlobalHotKey?
     private var browserHotKey: GlobalHotKey?
+    private var appearanceHotKey: GlobalHotKey?
+    private static let appearanceIncludeShiftDefaultsKey = "appearanceHotKeyIncludeShift"
+    @Published private(set) var appearanceIncludeShift: Bool = (UserDefaults.standard.object(forKey: "appearanceHotKeyIncludeShift") as? Bool) ?? true
+    @Published private(set) var appearanceShortcutError: String?
+
+    var appearanceDisplayString: String {
+        appearanceIncludeShift ? "⇧⌃⌥⌘D" : "⌃⌥⌘D"
+    }
 
     /// '제스쳐 › 단축키'에 보여 주는 전역 단축키의 지금 등록 상태.
     var globalShortcuts: [(keys: String, title: String, status: String)] {
         [(GlobalHotKey.displayString, "투명 캡처 영역 번역", hotKey?.statusDescription ?? "등록 전"),
          (GlobalHotKey.mailDisplayString, "메일 번역", mailHotKey?.statusDescription ?? "등록 전"),
-         (GlobalHotKey.browserDisplayString, "한툴 브라우저 열기", browserHotKey?.statusDescription ?? "등록 전")]
+         (GlobalHotKey.browserDisplayString, "한툴 브라우저 열기", browserHotKey?.statusDescription ?? "등록 전"),
+         (appearanceDisplayString, "macOS 라이트/다크 모드 전환", appearanceHotKey?.statusDescription ?? "등록 전")]
         + HanCaptureShortcuts.shared.diagnosticItems
     }
     private var statusItem: NSStatusItem?
@@ -365,6 +458,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             viewModel.status = .error(browserHotKey.statusDescription)
         }
 
+        // macOS 전체 라이트↔다크 모드 전환 전역 단축키(⇧⌃⌥⌘D 또는 ⌃⌥⌘D). 시스템 현재 상태 기준으로 매 누름마다 전환한다.
+        let includeShift = appearanceIncludeShift
+        let appearanceHotKey = GlobalHotKey(keyCode: UInt32(kVK_ANSI_D),
+                                            id: GlobalHotKey.appearanceHotKeyID,
+                                            modifiers: appearanceModifiers(includeShift: includeShift),
+                                            display: appearanceDisplayString) { [weak self] in
+            self?.toggleSystemAppearance()
+        }
+        appearanceHotKey.register()
+        self.appearanceHotKey = appearanceHotKey
+        if !appearanceHotKey.isRegistered, case .idle = viewModel.status {
+            viewModel.status = .error(appearanceHotKey.statusDescription)
+        }
+
         // 화면 캡처·녹화 전역 단축키(⇧⌘3 / ⇧⌘4 / ⇧⌘5) 등록 (Carbon 우선, 충돌 시 제한된 이벤트 탭)
         HanCaptureShortcuts.shared.start()
 
@@ -522,6 +629,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hotKey?.unregister()
         mailHotKey?.unregister()
         browserHotKey?.unregister()
+        appearanceHotKey?.unregister()
         HanCaptureShortcuts.shared.stop()
         overlay.stopMonitoring()
         overlay.hide()
@@ -855,6 +963,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let sections = buildHostCommandSections()
         HTDHostExport.shared.applyHostCommandSections(sections)
         populateMenu(menu, with: sections)
+
+        if menu === mainStatusMenu, let chargingLines = BatteryChargingInfo.currentMenuLines() {
+            menu.addItem(.separator())
+            for line in chargingLines {
+                menu.addItem(info(line))
+            }
+        }
     }
 
     private func setupHostCommandBridge() {
@@ -1709,6 +1824,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// ⌘W: HTT 메인 창(하나뿐인 일반 창)이 앞에 있으면 그 창을 닫고(메인 창을 닫으면 메일 내용도 지운다), 아니면 화면 번역 캡처를 끝낸다.
     @objc private func closeFrontWindow() {
+        closeKeyWindowLikeShortcut()
+    }
+
+    /// 네 손가락 닫기 등 내부 호출용: ⌘W와 동일한 정상 닫기 경로(메인 스레드 AppKit만 사용).
+    func closeKeyWindowLikeShortcut() {
         if let key = NSApp.keyWindow {
             if key !== overlay.panel, MailWindowCoordinator.shared.isWorkbenchWindow(key) {
                 if UnifiedBrowserManager.shared.closeLoungeIfShown(in: key) {
@@ -1997,6 +2117,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.helpMenu = helpMenu
     }
 
+    private func appearanceModifiers(includeShift: Bool) -> UInt32 {
+        includeShift
+            ? UInt32(cmdKey | controlKey | optionKey | shiftKey)
+            : UInt32(cmdKey | controlKey | optionKey)
+    }
+
+    func setAppearanceIncludeShift(_ includeShift: Bool) {
+        guard includeShift != appearanceIncludeShift else {
+            appearanceShortcutError = nil
+            return
+        }
+
+        let previousHotKey = appearanceHotKey
+        let previousIncludeShift = appearanceIncludeShift
+        previousHotKey?.unregister()
+
+        let newDisplay = includeShift ? "⇧⌃⌥⌘D" : "⌃⌥⌘D"
+        let newHotKey = GlobalHotKey(keyCode: UInt32(kVK_ANSI_D),
+                                     id: GlobalHotKey.appearanceHotKeyID,
+                                     modifiers: appearanceModifiers(includeShift: includeShift),
+                                     display: newDisplay) { [weak self] in
+            self?.toggleSystemAppearance()
+        }
+        newHotKey.register()
+
+        if newHotKey.isRegistered {
+            appearanceHotKey = newHotKey
+            appearanceIncludeShift = includeShift
+            UserDefaults.standard.set(includeShift, forKey: Self.appearanceIncludeShiftDefaultsKey)
+            appearanceShortcutError = nil
+            writeDiagnostics()
+        } else {
+            let failureMessage = newHotKey.statusDescription
+            previousHotKey?.register()
+            appearanceHotKey = previousHotKey
+            appearanceIncludeShift = previousIncludeShift
+            appearanceShortcutError = failureMessage
+            writeDiagnostics()
+        }
+    }
+
+    /// macOS 전체 라이트↔다크 모드를 시스템 현재 상태 기준으로 전환한다.
+    /// System Events AppleScript는 메인 스레드를 막지 않도록 백그라운드에서 실행하며, 실패 시 오류를 숨기지 않고 보고한다.
+    private func toggleSystemAppearance() {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let source = #"tell application "System Events" to tell appearance preferences to set dark mode to not dark mode"#
+            var errorInfo: NSDictionary?
+            let script = NSAppleScript(source: source)
+            let result = script?.executeAndReturnError(&errorInfo)
+            if result == nil || errorInfo != nil {
+                let message = (errorInfo?[NSAppleScript.errorMessage] as? String)
+                    ?? (errorInfo?[NSAppleScript.errorBriefMessage] as? String)
+                    ?? "macOS 라이트/다크 모드 전환에 실패했습니다."
+                NSLog("HanTool appearance toggle failed: %@", message)
+                DispatchQueue.main.async {
+                    self?.viewModel.status = .error("화면 모드 전환 실패: \(message)")
+                }
+            }
+        }
+    }
+
     // MARK: - 진단 로그 (비밀 정보 없음)
 
     /// 설치 경로, 버전, 로그인 항목/단축키/업데이터/번역 방식 이름만 기록한다. 화면·메일 내용과 텍스트는 기록하지 않는다.
@@ -2014,6 +2195,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             "hotKey=\(hotKey?.statusDescription ?? "none")",
             "mailHotKey=\(mailHotKey?.statusDescription ?? "none")",
             "browserHotKey=\(browserHotKey?.statusDescription ?? "none")",
+            "appearanceHotKey=\(appearanceHotKey?.statusDescription ?? "none")",
             "captureShortcuts=\(HanCaptureShortcuts.shared.statuses.map { $0.statusDescription }.joined(separator: "; "))",
             "mailToolbarButton=\(MailToolbarButton.shared.isEnabled)",
             "translationBackend=\(TranslationBackendStore.shared.backend.rawValue)",

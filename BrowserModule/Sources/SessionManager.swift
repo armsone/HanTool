@@ -231,17 +231,23 @@ public final class SessionManager: ObservableObject {
 
         guard !isClearing, !optOutHosts.contains(host), observerGeneration == restoreGen else { return }
 
-        guard let snapshot = loadKeychainSnapshot(forHost: host) else {
+        let snapshot: SnapshotData
+        switch loadKeychainSnapshotResult(forHost: host) {
+        case .found(let loaded):
+            snapshot = loaded
+        case .notFoundOrStale:
             if !isKeychainAccessBlocked && !optOutHosts.contains(host) && observerGeneration == restoreGen {
                 restoredHosts.insert(host)
             }
+            return
+        case .accessError:
             return
         }
 
         // Check if snapshot is expired (Keep snapshot max 7 days)
         if Date().timeIntervalSince(snapshot.createdAt) > Self.snapshotValidityDuration {
             deleteKeychainSnapshot(forHost: host)
-            if !optOutHosts.contains(host) && observerGeneration == restoreGen {
+            if !isKeychainAccessBlocked && !optOutHosts.contains(host) && observerGeneration == restoreGen {
                 restoredHosts.insert(host)
             }
             return
@@ -447,13 +453,16 @@ public final class SessionManager: ObservableObject {
         }
 
         // A valid backup with the same contents needs no write (and keeps its age).
-        if let existing = loadKeychainSnapshot(forHost: host) {
+        switch loadKeychainSnapshotResult(forHost: host) {
+        case .found(let existing):
             let stored = existing.cookies.sorted { ($0.name, $0.domain, $0.path) < ($1.name, $1.domain, $1.path) }
             if stored == records {
                 hostsWithoutSnapshot.remove(host)
                 return
             }
-        } else if isKeychainAccessBlocked {
+        case .notFoundOrStale:
+            break
+        case .accessError:
             return
         }
 
@@ -492,19 +501,15 @@ public final class SessionManager: ObservableObject {
                 if isKeychainAccessBlocked || Self.isInteractionOrAccessDenied(addStatus) {
                     isKeychainAccessBlocked = true
                     publishAccessIssueOnce()
-                    return
                 }
-                // Metadata cutoff preserves encrypted backup but prevents automatic stale restore.
-                invalidateSnapshot(forHost: host)
+                return
             }
         } else if updateStatus != errSecSuccess {
             if isKeychainAccessBlocked || Self.isInteractionOrAccessDenied(updateStatus) {
                 isKeychainAccessBlocked = true
                 publishAccessIssueOnce()
-                return
             }
-            // Metadata cutoff preserves encrypted backup but prevents automatic stale restore.
-            invalidateSnapshot(forHost: host)
+            return
         }
     }
 
@@ -515,8 +520,15 @@ public final class SessionManager: ObservableObject {
         HTDBrowserDefaults.standard.set(cutoffs, forKey: Self.snapshotCutoffKey)
     }
 
-    private func loadKeychainSnapshot(forHost host: String) -> SnapshotData? {
-        guard persistent, !isKeychainAccessBlocked else { return nil }
+    private enum SnapshotLoadResult {
+        case found(SnapshotData)
+        case notFoundOrStale
+        case accessError(OSStatus)
+    }
+
+    private func loadKeychainSnapshotResult(forHost host: String) -> SnapshotLoadResult {
+        guard persistent else { return .notFoundOrStale }
+        guard !isKeychainAccessBlocked else { return .accessError(errSecInteractionNotAllowed) }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: Self.keychainService,
@@ -532,15 +544,21 @@ public final class SessionManager: ObservableObject {
         if isKeychainAccessBlocked || Self.isInteractionOrAccessDenied(status) {
             isKeychainAccessBlocked = true
             publishAccessIssueOnce()
-            return nil
+            return .accessError(status)
         }
-        guard status == errSecSuccess, let data = item as? Data else { return nil }
-        guard let snapshot = try? JSONDecoder().decode(SnapshotData.self, from: data),
-              snapshot.host == host else { return nil }
+        if status == errSecItemNotFound {
+            return .notFoundOrStale
+        }
+        guard status == errSecSuccess else {
+            return .accessError(status)
+        }
+        guard let data = item as? Data,
+              let snapshot = try? JSONDecoder().decode(SnapshotData.self, from: data),
+              snapshot.host == host else { return .notFoundOrStale }
         let globalCutoff = HTDBrowserDefaults.standard.double(forKey: Self.globalSnapshotCutoffKey)
         let hostCutoff = HTDBrowserDefaults.standard.dictionary(forKey: Self.snapshotCutoffKey)?[host] as? Double ?? 0
         let cutoff = max(globalCutoff, hostCutoff)
-        return snapshot.createdAt.timeIntervalSince1970 >= cutoff ? snapshot : nil
+        return snapshot.createdAt.timeIntervalSince1970 >= cutoff ? .found(snapshot) : .notFoundOrStale
     }
 
     private func deleteKeychainSnapshot(forHost host: String) {

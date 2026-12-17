@@ -118,9 +118,7 @@ public final class CCMBIntegration: ObservableObject {
     }
 
     public var effectiveDataSource: String {
-        if !isNASAvailable {
-            return Self.sourceLocalMac
-        }
+        // 사용자가 설정한 소스만 사용한다. 놀이터 미연결이어도 로컬로 자동 전환하지 않는다.
         return dataSource
     }
 
@@ -353,7 +351,8 @@ public final class CCMBIntegration: ObservableObject {
                 self?.loginItem?.status == .enabled
             },
             onDataSourceChanged: { [weak self] newSource in
-                guard let self, self.dataSource != newSource else { return }
+                guard let self, self.dataSource != newSource,
+                      newSource == Self.sourceNAS || newSource == Self.sourceLocalMac else { return }
                 self.invalidateAsyncWork(closeLogin: true)
                 self.dataSource = newSource
                 UserDefaults.standard.set(newSource, forKey: Self.dataSourceKey)

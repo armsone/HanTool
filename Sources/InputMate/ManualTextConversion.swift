@@ -332,6 +332,16 @@ enum ManualTextConversion {
         return nil
     }
 
+    private static let exactLineTranslations: [String: String] = [
+        "베러 디스플레이": "BetterDisplay"
+    ]
+
+    /// 앞뒤 공백이 제거된 줄 원문이 알려진 고유명사·공식 표기와 정확히 일치할 때만 모델 호출 없이 반환한다.
+    static func exactLineTranslation(for request: LineRequest) -> String? {
+        guard request.direction == .koreanToEnglish else { return nil }
+        return exactLineTranslations[request.text]
+    }
+
     /// 번역 결과의 바깥 공백만 다듬고 내부 공백은 유지한다. 비었거나 원문과 같거나 여러 줄이거나
     /// 목표 언어로 바뀌지 않은 결과는 nil.
     static func acceptedLineTranslation(_ translated: String, for request: LineRequest, originalLine: String) -> String? {

@@ -49,6 +49,7 @@
   const REFINE_CONTEXT_CHARS = 300;
   const REFINE_CONTEXT_TOTAL = 1200;
   const LETTER = /\p{L}/u;
+  const COMIC_CANVAS_SELECTOR = "canvas.page-image, .page-image canvas, .js-page-area canvas";
   const SKIP_SELECTOR = [
     "script", "style", "noscript", "template", "textarea", "input", "select", "option", "code", "pre", "kbd",
     "samp", "var", "svg", "math", "canvas", "iframe", "object", "[translate='no']", ".notranslate",
@@ -875,7 +876,7 @@
     for (let node = walker.nextNode(); node && walked < MAX_WALK; node = walker.nextNode()) {
       walked += 1;
       const value = node.nodeValue;
-      if (!value || value.length < 2) continue;
+      if (!value) continue;
       const record = records.get(node);
       let source = value;
       let finished = false;
@@ -888,7 +889,7 @@
         else if (value !== record.original) records.delete(node);
       }
       const trimmed = source.trim();
-      if (trimmed.length < 2 || trimmed.length > MAX_TEXT || !LETTER.test(trimmed)) continue;
+      if (trimmed.length > MAX_TEXT || !LETTER.test(trimmed)) continue;
       const parent = node.parentElement;
       if (!parent) continue;
       let ok = parentOK.get(parent);
@@ -1297,16 +1298,33 @@
 
   // MARK: 이미지 OCR
 
+  /** 그림 조각이 다 그려졌는지: img는 로드 완료, 캔버스는 화면 크기의 버퍼가 있는지만 본다(캔버스의 픽셀은 읽지 않는다). */
+  function memberLoaded(m) {
+    if (m.tagName === "CANVAS") return m.isConnected && m.width > 0 && m.height > 0;
+    return m.isConnected && m.complete;
+  }
+
+  /** 캡처 전에 새 그림이 디코딩됐는지 확인한다. 캔버스는 이미 그려진 버퍼라 decode()가 없으므로 그 사실을
+   *  img 전용 메서드의 부재로 착각해 예외로 패스 전체를 실패시키지 않는다. */
+  function memberDecoded(m) {
+    return typeof m.decode === "function" ? m.decode() : Promise.resolve();
+  }
+
   // 요청한 주소(src)와 실제로 그려진 주소(currentSrc)를 함께 쓴다. 새 src를 불러오는 동안 currentSrc는 이전 그림
-  // 그대로일 수 있어 currentSrc만으로는 그림이 바뀐 것을 알 수 없다.
+  // 그대로일 수 있어 currentSrc만으로는 그림이 바뀐 것을 알 수 없다. 캔버스에는 주소가 없으므로 그림 버퍼의
+  // 크기로 같은 그림인지 가린다(그림을 다시 그려도 크기가 같으면 같은 후보 자리를 다시 채우는 것으로 본다).
   // 조각 묶음은 모든 조각의 주소를 차례로 이어 키로 쓴다(조각 하나만 바뀌어도 다른 그림). 조각 하나면 그 img 하나의 키다.
   function membersKey(members) {
-    return `${profile()}|${members.map((m) => `${m.src}|${m.currentSrc}`).join("|")}`;
+    return `${profile()}|${members.map((m) => m.tagName === "CANVAS"
+      ? `canvas:${m.width}x${m.height}`
+      : `${m.src}|${m.currentSrc}`).join("|")}`;
   }
 
   /** 번역 설정과 무관한 그림 신원: 모든 조각의 주소·그려진 주소·원본 크기. 번역 서비스를 바꿀 때 같은 그림인지 가리는 데만 쓴다. */
   function sourceKey(members) {
-    return members.map((m) => `${m.src}|${m.currentSrc}|${m.naturalWidth}x${m.naturalHeight}`).join("|");
+    return members.map((m) => m.tagName === "CANVAS"
+      ? `canvas:${m.width}x${m.height}`
+      : `${m.src}|${m.currentSrc}|${m.naturalWidth}x${m.naturalHeight}`).join("|");
   }
 
   // 네이티브는 인식 원문(o)을 700자까지만 보낸다(배경도 UTF-16 700자로 자른다). 그 길이에 닿은 항목은 원문 전체라는 보장이
@@ -1320,7 +1338,7 @@
     if (!record || !record.held || !record.done || record.held.url !== location.href || !record.box.isConnected) return null;
     const members = candidate.members || [candidate.img];
     if (record.members.length !== members.length || record.members.some((m, i) => m !== members[i])) return null;
-    if (record.source !== sourceKey(members) || !members.every((m) => m.isConnected && m.complete)) return null;
+    if (record.source !== sourceKey(members) || !members.every((m) => m.isConnected && memberLoaded(m))) return null;
     const { rect, clip } = candidate;
     if (Math.abs(rect.width - record.elemW) > 2 || Math.abs(rect.height - record.elemH) > 2) return null;
     // 그때 인식한 영역이 지금 보이는 영역을 덮어야 한다(이미 그린 그림을 다시 하지 않는 기존 기준과 같다).
@@ -1359,7 +1377,7 @@
     if (!record || !record.held || !record.done || record.held.url !== location.href) return false;
     if (!Array.isArray(record.items) || !Array.isArray(record.patches)) return false;
     if (record.source !== sourceKey(record.members)) return false;
-    if (!record.members.every((m) => m.isConnected && m.complete && isImageVisible(m))) return false;
+    if (!record.members.every((m) => m.isConnected && memberLoaded(m) && isImageVisible(m))) return false;
     const geometry = recordGeometry(img, record);
     const rect = geometry ? geometry.rect : null;
     if (!rect || rect.width <= 0 || Math.abs(rect.width - record.elemW) > 2 || Math.abs(rect.height - record.elemH) > 2) return false;
@@ -1446,10 +1464,10 @@
   function verticalImageStrip(img) {
     let ancestor = img.parentElement;
     for (let depth = 0; ancestor && ancestor !== document.body && depth < 4; ancestor = ancestor.parentElement, depth += 1) {
-      const imgs = ancestor.getElementsByTagName("img");
-      if (imgs.length < 2) continue;
-      if (imgs.length > STRIP_MAX || ancestor.textContent.trim().length > 40) return null;
-      const members = Array.from(imgs);
+      // 광고 슬롯의 그림은 작품 페이지의 조각 묶음에 섞지 않는다.
+      const members = Array.from(ancestor.getElementsByTagName("img")).filter((m) => !m.closest(".link-slot"));
+      if (members.length < 2) continue;
+      if (members.length > STRIP_MAX || ancestor.textContent.trim().length > 40) return null;
       for (const m of members) {
         if (!m.complete || !m.naturalWidth || !m.naturalHeight || m.closest(SKIP_SELECTOR) || !isImageVisible(m)) return null;
       }
@@ -1489,7 +1507,7 @@
       for (const member of all) {
         const r = member.getBoundingClientRect();
         if (seen.has(member) || Math.min(innerWidth, r.right) - Math.max(0, r.left) < r.width * 0.3 || r.bottom <= 0 || r.top >= innerHeight ||
-            !member.complete || !member.naturalWidth || member.closest(SKIP_SELECTOR) || !isImageVisible(member)) continue;
+            !member.complete || !member.naturalWidth || member.closest(SKIP_SELECTOR) || member.closest(".link-slot") || !isImageVisible(member)) continue;
         const strip = verticalImageStrip(member);
         const members = strip ? strip.members : [member];
         members.forEach((m) => seen.add(m));
@@ -1534,6 +1552,7 @@
 
   // 뷰어의 메뉴가 그림을 잠시 어둡게 만든 상태를 배경색으로 저장하지 않는다.
   function isImageCaptureReady(img) {
+    if (img.tagName === "CANVAS" && (!img.width || !img.height)) return false;
     for (let el = img; el instanceof Element; el = el.parentElement) {
       const style = getComputedStyle(el);
       if (Number(style.opacity) < 0.98) return false;
@@ -1628,7 +1647,9 @@
         for (const fy of COVER_PROBE) {
           for (const fx of COVER_PROBE) {
             const stack = document.elementsFromPoint(x + w * fx, y + h * fy);
-            const at = stack.findIndex((el) => members.includes(el));
+            // 캔버스가 pointer-events:none이면 elementsFromPoint는 캔버스 자신이 아니라 그 부모를 돌려준다. 부모도
+            // 후보 자리로 받아들이되, 그 위에 실제로 칠해진 층만 덮개로 판정한다(부모 자신은 coverAlpha에서 0).
+            const at = stack.findIndex((el) => members.some((m) => el === m || el.contains(m)));
             if (at < 0) continue;
             probed += 1;
             for (let k = 0; k < at; k += 1) {
@@ -1672,7 +1693,7 @@
       const geometry = recordGeometry(img, record);
       const rect = geometry ? geometry.rect : null;
       if (!rect || rect.width === 0 || Math.abs(rect.width - record.elemW) > 2 || Math.abs(rect.height - record.elemH) > 2 ||
-          !img.complete || !isImageVisible(img) ||
+          !memberLoaded(img) || !isImageVisible(img) ||
           (record.held ? record.source !== sourceKey(record.members) : record.key !== membersKey(record.members))) {
         record.box.remove();
         imageRecords.delete(img);
@@ -1692,6 +1713,8 @@
     const grouped = new Set();
     for (const img of document.images) {
       if (grouped.has(img) || !img.complete) continue;
+      // 광고 슬롯 안의 그림은 페이지에 실제로 보이는 작품 페이지라도 캡처·번역하지 않는다.
+      if (img.closest(".link-slot")) continue;
       const own = img.getBoundingClientRect();
       // 화면과 겹치지 않는 그림은 단일로도 고르지 않으므로 묶음도 보이는 조각 쪽에서만 찾는다.
       if (own.bottom <= 0 || own.top >= innerHeight || own.right <= 0 || own.left >= innerWidth) continue;
@@ -1712,7 +1735,7 @@
       const candidateArea = Math.min(rect.width, innerWidth) * Math.min(rect.height, innerHeight);
       if (w < 60 || h < 30 || w * h < candidateArea * 0.3) continue;
       // 묶음 조각은 imageStrip이 이미 확인했다.
-      if (!strip && img.closest(SKIP_SELECTOR)) continue;
+      if (!strip && (img.closest(SKIP_SELECTOR) || img.closest(".link-slot"))) continue;
       // 미리 불러 둔 다음 장처럼 투명하게 겹쳐 둔 이미지는 캡처에 그 위 다른 그림이 찍히므로 고르지 않는다.
       if (!strip && !isImageVisible(img)) continue;
       if (!members.every(isImageCaptureReady)) continue;
@@ -1728,6 +1751,36 @@
           existing.offX + existing.w >= offX + w - 1 && existing.offY + existing.h >= offY + h - 1;
       if (stable && !includeStable) continue;
       list.push({ img: anchor, members, rects, key, rect, clip: { x: clip.x, y: clip.y, w, h }, area: w * h, stable });
+    }
+    // 캔버스 페이지는 complete·naturalWidth가 없고 그림을 다시 그려도 엘리먼트가 그대로 남는 경우가 많다. 화면에
+    // 실제로 그려진 버퍼가 있는 캔버스만 단일 이미지 후보로 넣고, 그림의 원본 픽셀은 꺼내지 않는다.
+    for (const canvas of document.querySelectorAll(COMIC_CANVAS_SELECTOR)) {
+      if (!canvas.isConnected || canvas.closest(".link-slot") || canvas.closest("smt-translator-layer")) continue;
+      if (canvas.width < 64 || canvas.height < 32) continue;
+      if (roots && !roots.some((root) => root.contains(canvas))) continue;
+      const own = canvas.getBoundingClientRect();
+      if (own.bottom <= 0 || own.top >= innerHeight || own.right <= 0 || own.left >= innerWidth) continue;
+      if (own.width < 80 || own.height < 40) continue;
+      const clip = {
+        x: Math.max(0, own.left), y: Math.max(0, own.top),
+        r: Math.min(innerWidth, own.right), b: Math.min(innerHeight, own.bottom)
+      };
+      const w = clip.r - clip.x;
+      const h = clip.b - clip.y;
+      // 화면 밖으로 밀려난 그림(다음 장·광고 등)은 보이는 비율이 작으므로 고르지 않는다.
+      const candidateArea = Math.min(own.width, innerWidth) * Math.min(own.height, innerHeight);
+      if (w < 60 || h < 30 || w * h < candidateArea * 0.3) continue;
+      if (!isImageVisible(canvas) || !isImageCaptureReady(canvas)) continue;
+      const members = [canvas];
+      const rects = [own];
+      const key = membersKey(members);
+      const existing = imageRecords.get(canvas);
+      const offX = clip.x - own.left;
+      const offY = clip.y - own.top;
+      const stable = existing && !existing.held && existing.key === key && existing.offX <= offX + 1 && existing.offY <= offY + 1 &&
+          existing.offX + existing.w >= offX + w - 1 && existing.offY + existing.h >= offY + h - 1;
+      if (stable && !includeStable) continue;
+      list.push({ img: canvas, members, rects, key, rect: own, clip: { x: clip.x, y: clip.y, w, h }, area: w * h, stable });
     }
     const covered = coveredCandidates(list);
     return list.filter((candidate) => !covered.has(candidate)).sort((a, b) => b.area - a.area).slice(0, MAX_IMAGES);
@@ -2744,7 +2797,7 @@
     const rects = candidate.rects || [candidate.rect];
     if (candidate.key !== membersKey(members)) return false;
     return members.every((img, index) => {
-      if (!img.isConnected || !img.complete) return false;
+      if (!img.isConnected || !memberLoaded(img)) return false;
       // 백그라운드 캡처 빈도 제한으로 기다리는 사이 보이지 않게 된(투명해지거나 숨겨진) 그림은 캡처에 찍히지 않는다.
       if (!isImageVisible(img)) return false;
       const now = img.getBoundingClientRect();
@@ -2907,7 +2960,7 @@
       // 그동안 화면에는 이전 그림이 남을 수 있다). 디코딩이 끝난 뒤 프레임을 넘겨야 캡처에 새 그림이 찍힌다.
       // 디코딩이 실패한(깨졌거나 취소된) 그림은 화면에 제대로 그려지지 않으므로 애초에 캡처·OCR 대상에서 뺀다.
       const decoded = await Promise.all(candidates.map((c) =>
-        Promise.all(c.members.map((m) => m.decode())).then(() => true, () => false)));
+        Promise.all(c.members.map((m) => memberDecoded(m))).then(() => true, () => false)));
       candidates = candidates.filter((c, index) => decoded[index]);
       if (!candidates.length) return;
       // 자기 덮개를 OCR하지 않도록 캡처 동안만 숨기고, 같은 동안만 밝기 보정 견본을 가장자리에 그린다.
@@ -3391,7 +3444,7 @@
           for (const [img, record] of imageRecords) {
             if (record.members.some((m) => target.contains(m))) { relevant = true; }
           }
-          if (!relevant && target.querySelector("img")) relevant = true;
+          if (!relevant && (target.matches(COMIC_CANVAS_SELECTOR) || target.querySelector(`img, ${COMIC_CANVAS_SELECTOR}`))) relevant = true;
           // 그림을 덮던 막(또는 그 조상)의 class/style 변화는 막이 걷혔을 수 있으므로 다시 본다.
           if (!relevant && touchesImageCover(target)) relevant = true;
           if (relevant) {
@@ -3436,10 +3489,20 @@
   // 로딩 중이라 이번 통과에서 건너뛴 이미지(imageCandidates의 !img.complete)는 로드가 끝나야 OCR할 수 있으므로,
   // 캡처링으로 하위 img의 load를 받아 그때 한 번 더 통과를 건다(자동 번역 중일 때만).
   function onImageLoad(event) {
-    if (event.target instanceof HTMLImageElement && isAutoLike()) {
-      pendingImageRoots.add(event.target);
+    const target = event.target;
+    if (!(target instanceof HTMLImageElement)) return;
+    if (isAutoLike()) {
+      pendingImageRoots.add(target);
       schedule(true);
+      return;
     }
+    // 글자 없이 그림만 있는 페이지는 최초 감지 시점에는 그림이 아직 로드 전일 수 있다. 로드가 끝나면
+    // 자동 감지를 한 번 더 평가해, 그때 보인 번역 가능 이미지로 OCR을 시작한다.
+    if (!state.autoDetectActive || state.autoDetectArmedUrl !== location.href ||
+        state.auto || state.pageEngineOverride || state.running || state.view === "translated") return;
+    if (state.autoDetectSuppressedUrl === location.href || state.autoDetectTriggeredUrl === location.href ||
+        state.autoDetectKoreanUrl === location.href) return;
+    scheduleAutoDetect(150);
   }
 
   // 그림을 덮던 막이 class 변화 뒤 서서히 사라지는(전환·애니메이션) 경우, 변화 순간의 통과는 아직 덮인 상태를 보므로
@@ -3973,15 +4036,8 @@
     } catch { /* 확장 컨텍스트 무효화 등 — 조용히 무시 */ }
   }
 
-  const AUTO_DETECT_EXCLUDE_SELECTOR = [
-    SKIP_SELECTOR,
-    "nav", "header", "footer", "aside", "form", "button",
-    "[role='navigation']", "[role='banner']", "[role='contentinfo']",
-    "[role='complementary']", "[role='menu']", "[role='menubar']", "[role='toolbar']"
-  ].join(",");
-  const AUTO_DETECT_MIN_LETTERS = 80;
-  const HANGUL_LETTER = /\p{Script=Hangul}/u;
-  const UNICODE_LETTER = /\p{L}/gu;
+  const AUTO_DETECT_EXCLUDE_SELECTOR = SKIP_SELECTOR;
+  const NON_KOREAN_LETTER = /(?!\p{Script=Hangul})\p{L}/gu;
 
   function isAutoDetectElementVisible(el) {
     if (!el || el.nodeType !== 1) return false;
@@ -3992,10 +4048,9 @@
   }
 
   function countProseLetters(root) {
-    if (!root) return { letters: 0, hangul: 0 };
-    if (!isAutoDetectElementVisible(root) || root.matches(AUTO_DETECT_EXCLUDE_SELECTOR)) return { letters: 0, hangul: 0 };
+    if (!root) return 0;
+    if (!isAutoDetectElementVisible(root) || root.matches(AUTO_DETECT_EXCLUDE_SELECTOR)) return 0;
     let letters = 0;
-    let hangul = 0;
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
         if (node.nodeType === Node.ELEMENT_NODE) {
@@ -4011,15 +4066,16 @@
     let visited = 0;
     while ((node = walker.nextNode()) && visited < MAX_WALK) {
       visited += 1;
-      const text = node.nodeValue;
-      const l = text.match(UNICODE_LETTER);
-      if (!l) continue;
-      letters += l.length;
-      for (const ch of l) {
-        if (HANGUL_LETTER.test(ch)) hangul += 1;
-      }
+      const l = node.nodeValue.match(NON_KOREAN_LETTER);
+      if (l) letters += l.length;
     }
-    return { letters, hangul };
+    return letters;
+  }
+
+  /** 지금 화면에 보이는, 아직 번역하지 않은 이미지 후보. 자동 감지에는 후보의 존재만 확인하고 캡처하지 않는다. */
+  function hasTranslatableImageCandidate() {
+    if (!state.images) return false;
+    try { return imageCandidates(false).length > 0; } catch { return false; }
   }
 
   function shouldAutoTranslateToKo() {
@@ -4029,26 +4085,15 @@
       !preferredRoots.some((other) => other !== el && other.contains(el))
     );
     let letters = 0;
-    let hangul = 0;
     if (topPreferredRoots.length > 0) {
       for (const root of topPreferredRoots) {
         if (!isAutoDetectElementVisible(root)) continue;
-        const c = countProseLetters(root);
-        letters += c.letters;
-        hangul += c.hangul;
+        letters += countProseLetters(root);
       }
     }
-    if (letters < AUTO_DETECT_MIN_LETTERS) {
-      const c = countProseLetters(document.body);
-      letters = c.letters;
-      hangul = c.hangul;
-    }
-    if (letters < AUTO_DETECT_MIN_LETTERS) return false;
-    if ((hangul / letters) >= 0.01) {
-      state.autoDetectKoreanUrl = location.href;
-      return false;
-    }
-    return true;
+    if (letters === 0) letters = countProseLetters(document.body);
+    // 글자가 하나라도 있으면 텍스트를 번역하고, 글자가 전혀 없는 페이지라도 번역 가능한 이미지가 한 장 있으면 OCR을 시작한다.
+    return letters > 0 || hasTranslatableImageCandidate();
   }
 
   function tryAutoDetectKo() {
@@ -4060,7 +4105,7 @@
     state.autoDetectTriggeredUrl = href;
     state.target = "ko";
     state.engine = LOCAL_ENGINE;
-    state.images = false;
+    state.images = true;
     setObserving(true);
     setView("translated");
     state.pendingAction = newAction(Date.now(), "auto");
@@ -4103,8 +4148,20 @@
     }, delayMs);
   }
 
+  // 자동 감지가 켜진 상태에서 그림만 있는 페이지는 감지 시점의 이미지가 아직 로드 중일 수 있다.
+  // 그때 로딩이 끝나는 사건도 한 번 더 평가하도록 load 감시를 자동 감지 쪽에도 건다(이 색인 스크립트로 한 번만).
+  function onAutoDetectImageLoad(event) {
+    if (!(event.target instanceof HTMLImageElement)) return;
+    if (!state.autoDetectActive || state.autoDetectArmedUrl !== location.href) return;
+    if (state.auto || state.pageEngineOverride || state.running || state.view === "translated") return;
+    if (state.autoDetectSuppressedUrl === location.href || state.autoDetectTriggeredUrl === location.href ||
+        state.autoDetectKoreanUrl === location.href) return;
+    scheduleAutoDetect(150);
+  }
+
   function ensureAutoDetectObserver() {
     if (state.autoDetectObserver || !document.body) return;
+    document.addEventListener("load", onAutoDetectImageLoad, true);
     state.autoDetectObserver = new MutationObserver(() => {
       if (handleSpaUrlChange()) return;
       const href = location.href;
@@ -4196,7 +4253,7 @@
         if (typeof message.fontStyle === "string" && FONT_STYLES.includes(message.fontStyle)) {
           state.fontStyle = message.fontStyle;
         }
-        state.images = message.images === true;
+        state.images = message.images !== false;
         state.autoDetectUrl = message.url;
         state.autoDetectArmedUrl = message.url;
         state.autoDetectActive = true;

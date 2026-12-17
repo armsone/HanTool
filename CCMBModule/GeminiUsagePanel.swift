@@ -526,3 +526,222 @@ enum GeminiUsageClient {
         }
     }
 }
+
+/// Outcome of reading `~/.local/state/gemini-accounts/snapshot.json` (and
+/// refreshing via `~/.local/bin/gemini-accounts refresh --json` when stale).
+enum GeminiMultiAccountFetchOutcome {
+    case success(account1: GeminiUsageSnapshot?, account2: GeminiUsageSnapshot?)
+    case unavailable
+    case skippedInFlight
+    case skippedThrottled
+    case refreshFailed(Int32)
+    case timedOut
+    case decodeFailure
+}
+
+/// Reads local multi-account Gemini quota from `~/.local/state/gemini-accounts/snapshot.json`.
+/// When the snapshot is missing or stale, runs `~/.local/bin/gemini-accounts refresh --json`
+/// (throttled) and re-reads `snapshot.json`. If neither the snapshot file nor the
+/// `gemini-accounts` binary exists, returns `.unavailable` so single-account `agy`
+/// environments continue working unchanged.
+enum GeminiMultiAccountClient {
+    private static let processTimeoutSeconds: TimeInterval = 15
+    private static let defaultStaleSeconds: TimeInterval = 300
+
+    @MainActor private static var isFetchInFlight = false
+    @MainActor private static var lastRefreshDate: Date?
+
+    private static var snapshotURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".local", isDirectory: true)
+            .appendingPathComponent("state", isDirectory: true)
+            .appendingPathComponent("gemini-accounts", isDirectory: true)
+            .appendingPathComponent("snapshot.json", isDirectory: false)
+    }
+
+    private static var executableURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".local", isDirectory: true)
+            .appendingPathComponent("bin", isDirectory: true)
+            .appendingPathComponent("gemini-accounts", isDirectory: false)
+    }
+
+    static var isSupportedOnThisMac: Bool {
+        let fm = FileManager.default
+        return fm.fileExists(atPath: snapshotURL.path) || fm.isExecutableFile(atPath: executableURL.path)
+    }
+
+    @MainActor
+    static func fetchIfDue(minimumInterval: TimeInterval, completion: @escaping (GeminiMultiAccountFetchOutcome) -> Void) {
+        guard isSupportedOnThisMac else {
+            completion(.unavailable)
+            return
+        }
+        guard !isFetchInFlight else {
+            completion(.skippedInFlight)
+            return
+        }
+
+        let now = Date()
+        let maxAge = minimumInterval > 0 ? minimumInterval : defaultStaleSeconds
+        let current = readSnapshot(now: now, maxAge: maxAge)
+        if let current, !current.isStale {
+            completion(.success(account1: current.account1, account2: current.account2))
+            return
+        }
+
+        if let lastRefreshDate, minimumInterval > 0, now.timeIntervalSince(lastRefreshDate) < minimumInterval {
+            completion(.skippedThrottled)
+            return
+        }
+
+        guard FileManager.default.isExecutableFile(atPath: executableURL.path) else {
+            if let current {
+                completion(.success(account1: current.account1, account2: current.account2))
+            } else {
+                completion(.unavailable)
+            }
+            return
+        }
+
+        isFetchInFlight = true
+        lastRefreshDate = now
+
+        runRefresh { refreshOutcome in
+            DispatchQueue.main.async { @MainActor in
+                isFetchInFlight = false
+                if let refreshOutcome {
+                    completion(refreshOutcome)
+                    return
+                }
+                let refreshed = readSnapshot(now: Date(), maxAge: maxAge)
+                if let refreshed, (refreshed.account1 != nil || refreshed.account2 != nil) {
+                    completion(.success(account1: refreshed.account1, account2: refreshed.account2))
+                } else {
+                    completion(.decodeFailure)
+                }
+            }
+        }
+    }
+
+    private struct SnapshotAccountBucket: Decodable {
+        let remaining_fraction: Double?
+        let resets_at: Double?
+    }
+
+    private struct SnapshotAccountEntry: Decodable {
+        let id: String?
+        let enabled: Bool?
+        let quota_fresh: Bool?
+        let fetched_at: Double?
+        let email: String?
+        let five_hour: SnapshotAccountBucket?
+        let weekly: SnapshotAccountBucket?
+    }
+
+    private struct SnapshotRoot: Decodable {
+        let accounts: [String: SnapshotAccountEntry]?
+    }
+
+    private struct ParsedSnapshot {
+        let account1: GeminiUsageSnapshot?
+        let account2: GeminiUsageSnapshot?
+        let isStale: Bool
+    }
+
+    private static func readSnapshot(now: Date, maxAge: TimeInterval) -> ParsedSnapshot? {
+        guard let data = try? Data(contentsOf: snapshotURL),
+              let root = try? JSONDecoder().decode(SnapshotRoot.self, from: data),
+              let accounts = root.accounts else {
+            return nil
+        }
+
+        var anyStale = false
+        func makeSnapshot(for key: String) -> GeminiUsageSnapshot? {
+            guard let entry = accounts[key], entry.enabled ?? true else { return nil }
+            guard let fetchedAtSeconds = entry.fetched_at, fetchedAtSeconds.isFinite else {
+                anyStale = true
+                return nil
+            }
+            let fetchedAt = Date(timeIntervalSince1970: fetchedAtSeconds)
+            if fetchedAt.timeIntervalSince(now) > 60 {
+                anyStale = true
+                return nil
+            }
+            if entry.quota_fresh == false || now.timeIntervalSince(fetchedAt) > maxAge {
+                anyStale = true
+            }
+            let fiveHourReset = entry.five_hour?.resets_at.flatMap { $0.isFinite ? Date(timeIntervalSince1970: $0) : nil }
+            let weeklyReset = entry.weekly?.resets_at.flatMap { $0.isFinite ? Date(timeIntervalSince1970: $0) : nil }
+            let fiveHourExpired = fiveHourReset.map { $0 <= now } ?? false
+            let weeklyExpired = weeklyReset.map { $0 <= now } ?? false
+            if fiveHourExpired || weeklyExpired {
+                anyStale = true
+            }
+            let fiveHourFraction = fiveHourExpired ? nil : entry.five_hour?.remaining_fraction.flatMap { $0.isFinite ? min(max($0, 0), 1) : nil }
+            let weeklyFraction = weeklyExpired ? nil : entry.weekly?.remaining_fraction.flatMap { $0.isFinite ? min(max($0, 0), 1) : nil }
+            guard fiveHourFraction != nil || weeklyFraction != nil else {
+                anyStale = true
+                return nil
+            }
+            return GeminiUsageSnapshot(
+                weeklyRemainingFraction: weeklyFraction,
+                weeklyResetsAt: weeklyReset,
+                fiveHourRemainingFraction: fiveHourFraction,
+                fiveHourResetsAt: fiveHourReset,
+                creditBalance: nil,
+                publishedAt: fetchedAt,
+                accountEmail: entry.email,
+                planTitle: nil
+            )
+        }
+
+        let acc1 = makeSnapshot(for: "account1")
+        let acc2 = makeSnapshot(for: "account2")
+        if acc1 == nil && acc2 == nil {
+            anyStale = true
+        }
+        return ParsedSnapshot(account1: acc1, account2: acc2, isStale: anyStale)
+    }
+
+    private static func runRefresh(completion: @escaping (GeminiMultiAccountFetchOutcome?) -> Void) {
+        DispatchQueue.global(qos: .utility).async {
+            let process = Process()
+            process.executableURL = executableURL
+            process.arguments = ["refresh", "--json"]
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            process.standardInput = FileHandle.nullDevice
+
+            let processExited = DispatchSemaphore(value: 0)
+            process.terminationHandler = { _ in processExited.signal() }
+
+            do {
+                try process.run()
+            } catch {
+                completion(.unavailable)
+                return
+            }
+
+            let timedOut = processExited.wait(timeout: .now() + processTimeoutSeconds) == .timedOut
+            if timedOut {
+                process.terminate()
+                if processExited.wait(timeout: .now() + 2) == .timedOut {
+                    kill(process.processIdentifier, SIGKILL)
+                    _ = processExited.wait(timeout: .now() + 2)
+                }
+                process.waitUntilExit()
+                completion(.timedOut)
+                return
+            }
+
+            process.waitUntilExit()
+            let status = process.terminationStatus
+            if status == 0 {
+                completion(nil)
+            } else {
+                completion(.refreshFailed(status))
+            }
+        }
+    }
+}

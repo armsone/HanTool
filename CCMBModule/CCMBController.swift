@@ -1547,6 +1547,7 @@ final class AppDelegate: NSObject, NSMenuDelegate {
     /// Gemini web ("Gemini 온라인") snapshot — sourced only from the CCMB-owned
     /// WebKit session's read of gemini.google.com/usage, never inferred from
     /// the CLI values.
+    private var lastGemini2Snapshot: GeminiUsageSnapshot?
     private var lastGeminiOnlineSnapshot: GeminiOnlineUsageSnapshot?
     private var geminiOnlineNeedsConnection = false
     private var geminiOnlineParseFailed = false
@@ -3008,6 +3009,73 @@ final class AppDelegate: NSObject, NSMenuDelegate {
     private func refreshGeminiUsageFromLocalMac(force: Bool) {
         let requestedGeneration = dataSourceGeneration
         let minimumInterval = force ? 0 : max(geminiRefreshInterval, GeminiUsageCore.minimumRequestIntervalSeconds)
+        if GeminiMultiAccountClient.isSupportedOnThisMac {
+            GeminiMultiAccountClient.fetchIfDue(minimumInterval: minimumInterval) { [weak self] outcome in
+                guard let self else { return }
+                guard self.acceptsResult(from: .localMac, generation: requestedGeneration, kind: "gemini_local_multi") else { return }
+                switch outcome {
+                case .success(let account1, let account2):
+                    self.lastGeminiSnapshot = account1
+                    self.lastGemini2Snapshot = account2
+                    let primary = account1 ?? self.lastGeminiSnapshot
+                    if let primary,
+                       self.geminiRefreshIntervalPreference == UsageCore.smartRefreshPreference,
+                       self.geminiSmartRefreshPolicy.update(
+                           values: [
+                               primary.fiveHourRemainingFraction.map { $0 * 100 },
+                               primary.weeklyRemainingFraction.map { $0 * 100 },
+                               account2?.fiveHourRemainingFraction.map { $0 * 100 },
+                               account2?.weeklyRemainingFraction.map { $0 * 100 }
+                           ],
+                           identityTokens: [
+                               primary.accountEmail,
+                               SmartRefreshPolicy.quotaResetIdentityToken(primary.fiveHourResetsAt, usedIsZero: (primary.fiveHourRemainingFraction ?? 1) >= 1),
+                               account2?.accountEmail,
+                               SmartRefreshPolicy.quotaResetIdentityToken(account2?.fiveHourResetsAt, usedIsZero: (account2?.fiveHourRemainingFraction ?? 1) >= 1)
+                           ]
+                       ) {
+                        self.smartCadenceDidChange(for: .gemini)
+                    }
+                    if primary != nil {
+                        self.recordGeminiConsumption()
+                        self.scheduleResetVerification(
+                            for: .gemini,
+                            candidates: [primary?.fiveHourResetsAt, primary?.weeklyResetsAt, account2?.fiveHourResetsAt, account2?.weeklyResetsAt].compactMap { $0 }
+                        )
+                    }
+                    self.lastGeminiFetchFailureLabel = nil
+                    if let lastSnapshot = self.lastSnapshot {
+                        self.publishSharedUsage(lastSnapshot, origin: "cache-republish")
+                    }
+                    self.refreshStatusTitle()
+                    self.updateSplitPanel()
+                case .unavailable:
+                    self.refreshSingleAccountGeminiFromLocalMac(minimumInterval: minimumInterval, requestedGeneration: requestedGeneration)
+                case .skippedInFlight, .skippedThrottled:
+                    break
+                case .refreshFailed(let status):
+                    self.lastGeminiFetchFailureLabel = "gemini-accounts 실행 오류 (\(status))"
+                    self.appLog("gemini-accounts refresh failed: exit \(status)")
+                    self.refreshStatusTitle()
+                    self.updateSplitPanel()
+                case .timedOut:
+                    self.lastGeminiFetchFailureLabel = "응답 시간 초과"
+                    self.appLog("gemini-accounts refresh timed out")
+                    self.refreshStatusTitle()
+                    self.updateSplitPanel()
+                case .decodeFailure:
+                    self.lastGeminiFetchFailureLabel = "응답 처리 실패"
+                    self.appLog("gemini-accounts snapshot decode failed")
+                    self.refreshStatusTitle()
+                    self.updateSplitPanel()
+                }
+            }
+            return
+        }
+        refreshSingleAccountGeminiFromLocalMac(minimumInterval: minimumInterval, requestedGeneration: requestedGeneration)
+    }
+
+    private func refreshSingleAccountGeminiFromLocalMac(minimumInterval: TimeInterval, requestedGeneration: Int) {
         GeminiUsageClient.fetchIfDue(minimumInterval: minimumInterval) { [weak self] outcome in
             guard let self else { return }
             guard self.acceptsResult(from: .localMac, generation: requestedGeneration, kind: "gemini_local") else { return }
@@ -3286,7 +3354,29 @@ final class AppDelegate: NSObject, NSMenuDelegate {
     }
 
     private func resolvedExaoneSnapshot(now: Date = Date()) -> EXAONEQuotaSnapshot? {
-        isNASMode ? nasState.nasExaone : nil
+        if isNASMode {
+            return nasState.nasExaone
+        }
+        return Self.readLocalExaoneSnapshot(now: now)
+    }
+
+    /// Reads the EXAONE helper's local quota file on demand. This is a plain
+    /// read rather than a poll: the file is consulted only when a panel,
+    /// status-title or sidebar path asks for the current snapshot.
+    private static func readLocalExaoneSnapshot(now: Date = Date()) -> EXAONEQuotaSnapshot? {
+        let url = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config", isDirectory: true)
+            .appendingPathComponent("exaone-agent", isDirectory: true)
+            .appendingPathComponent("exaone-quota.json", isDirectory: false)
+        guard let data = try? Data(contentsOf: url),
+              let snapshot = EXAONEQuotaCore.parse(data: data, source: .localFile),
+              snapshot.observedAt <= now,
+              // Keep an expired snapshot for the panel's "expired" state (and
+              // the expiry-transition refresh); consumers that need a live
+              // value reject it via `isExpired(at:)`.
+              snapshot.validUntil.map({ $0 >= snapshot.observedAt }) ?? true
+        else { return nil }
+        return snapshot
     }
 
     /// Aggregate task counts for the header pill, on the same trigger and
@@ -3917,35 +4007,45 @@ final class AppDelegate: NSObject, NSMenuDelegate {
                     setStatusTitle("…")
                     statusItem.button?.toolTip = Self.baseStatusToolTip
                     statusItem.button?.setAccessibilityValue("사용량 확인 중")
-                    HTTCCMBRuntime.onUsageUpdate?([
+                    var localValues: [Double?] = [
                         nil,
                         ClaudeUsageCore.remainingPercent(from: lastClaudeSnapshot?.fiveHourUsedPercent),
                         Self.geminiRemainingValue(cli: lastGeminiSnapshot),
-                        nil,
-                        Self.exaoneRemainingValue(from: exaone).map(Double.init)
-                    ])
+                        Self.geminiRemainingValue(cli: lastGemini2Snapshot)
+                    ]
+                    // A nil fifth element would make the sidebar treat the
+                    // runtime payload as authoritative and suppress its own
+                    // local EXAONE fallback. Omit the slot instead unless the
+                    // controller has a live, unexpired value.
+                    if let exaoneValue = Self.exaoneRemainingValue(from: exaone) {
+                        localValues.append(Double(exaoneValue))
+                    }
+                    HTTCCMBRuntime.onUsageUpdate?(localValues)
                 }
                 return
             }
-            HTTCCMBRuntime.onUsageUpdate?([
+            var localValues: [Double?] = [
                 snapshot.usedPercent.map(UsageCore.remainingPercent),
                 ClaudeUsageCore.remainingPercent(from: lastClaudeSnapshot?.fiveHourUsedPercent),
                 Self.geminiRemainingValue(cli: lastGeminiSnapshot),
-                nil,
-                Self.exaoneRemainingValue(from: exaone).map(Double.init)
-            ])
+                Self.geminiRemainingValue(cli: lastGemini2Snapshot)
+            ]
+            if let exaoneValue = Self.exaoneRemainingValue(from: exaone) {
+                localValues.append(Double(exaoneValue))
+            }
+            HTTCCMBRuntime.onUsageUpdate?(localValues)
             setStatusTitle(Self.statusTitleParts(
                 from: snapshot,
                 claude: lastClaudeSnapshot,
                 gemini: lastGeminiSnapshot,
-                gemini2: nil,
+                gemini2: lastGemini2Snapshot,
                 exaone: exaone
             ))
             let summary = Self.accessibilityStatus(
                 from: snapshot,
                 claude: lastClaudeSnapshot,
                 gemini: lastGeminiSnapshot,
-                gemini2: nil,
+                gemini2: lastGemini2Snapshot,
                 exaone: exaone
             )
             statusItem.button?.setAccessibilityValue(summary)
@@ -4016,14 +4116,21 @@ final class AppDelegate: NSObject, NSMenuDelegate {
                     fetchFailureLabel: lastClaudeFetchFailureLabel,
                     rateLimitRetryAt: lastClaudeRateLimitRetryAt
                 ),
-                gemini: geminiColumn(
-                    title: "Gemini",
-                    from: lastGeminiSnapshot,
-                    fetchFailureLabel: lastGeminiFetchFailureLabel,
-                    isStale: false,
-                    source: .localMac,
-                    colors: UsageBrandColors.geminiGradient
-                ),
+                gemini: lastGemini2Snapshot != nil
+                    ? localMultiGeminiColumn(
+                        title: "Gemini",
+                        primary: lastGeminiSnapshot,
+                        secondary: lastGemini2Snapshot,
+                        fetchFailureLabel: lastGeminiFetchFailureLabel
+                    )
+                    : geminiColumn(
+                        title: "Gemini",
+                        from: lastGeminiSnapshot,
+                        fetchFailureLabel: lastGeminiFetchFailureLabel,
+                        isStale: false,
+                        source: .localMac,
+                        colors: UsageBrandColors.geminiGradient
+                    ),
                 grok: grok
             )
         case .nas:
@@ -4187,6 +4294,55 @@ final class AppDelegate: NSObject, NSMenuDelegate {
             fetchFailureLabel: slot.issue,
             rateLimitRetryAt: nil,
             nasSlot: slot
+        )
+    }
+
+    private func localMultiGeminiColumn(
+        title: String,
+        primary: GeminiUsageSnapshot?,
+        secondary: GeminiUsageSnapshot?,
+        fetchFailureLabel: String?
+    ) -> UsagePanelColumn {
+        func quota(_ caption: String, _ value: Double?, _ color: NSColor, _ account: String) -> UsagePanelQuota {
+            let remaining = value.flatMap { GeminiUsageCore.remainingPercent(from: $0) }
+            return UsagePanelQuota(
+                caption: caption,
+                percentText: remaining.map(Self.percentTitle(from:)) ?? "—",
+                fraction: (remaining ?? 0) / 100,
+                color: color,
+                accessibilityValue: remaining.map { "\(account) \(caption) \(Self.percentTitle(from: $0))" } ?? "\(account) \(caption) 정보 없음"
+            )
+        }
+        func reset(_ date: Date?) -> String { date.map(Self.resetDateTimeTitle(_:)) ?? "정보 없음" }
+        let accounts = [("본계정", primary), ("부계정", secondary)]
+        let resetRows = [
+            UsagePanelRow(label: "본 세션 초기화", value: reset(primary?.fiveHourResetsAt)),
+            UsagePanelRow(label: "본 주간 초기화", value: reset(primary?.weeklyResetsAt)),
+            UsagePanelRow(label: "부 세션 초기화", value: reset(secondary?.fiveHourResetsAt)),
+            UsagePanelRow(label: "부 주간 초기화", value: reset(secondary?.weeklyResetsAt))
+        ]
+        var statuses: [String] = []
+        if let fetchFailureLabel {
+            statuses.append("본계정 · \(fetchFailureLabel)")
+        }
+        return UsagePanelColumn(
+            title: title,
+            accentColor: UsageBrandColors.geminiText,
+            quota: quota("세션", primary?.fiveHourRemainingFraction, UsageBrandColors.geminiMainAccount, "본계정"),
+            secondaryQuota: quota("주간", primary?.weeklyRemainingFraction, UsageBrandColors.geminiMainAccount, "본계정"),
+            tertiaryQuota: quota("세션", secondary?.fiveHourRemainingFraction, UsageBrandColors.geminiSecondAccount, "부계정"),
+            quaternaryQuota: quota("주간", secondary?.weeklyRemainingFraction, UsageBrandColors.geminiSecondAccount, "부계정"),
+            rowGroups: [UsagePanelRowGroup(rows: resetRows)],
+            accountLines: accounts.map { label, snapshot in
+                let email = snapshot?.accountEmail ?? "정보 없음"
+                let display = email.lowercased().hasSuffix("@gmail.com") ? String(email.dropLast(10)) : email
+                return "\(label) \(display)"
+            },
+            refreshLine: accounts.map { label, snapshot in
+                snapshot?.publishedAt.map { "\(label) \(Self.relativeFormatter.localizedString(for: $0, relativeTo: Date()))" } ?? "\(label) 미수집"
+            }.joined(separator: " · "),
+            statusLines: statuses,
+            statusColor: statuses.isEmpty ? CCMBColors.secondary : CCMBColors.danger
         )
     }
 

@@ -25,6 +25,7 @@ final class GlobalHotKey {
     nonisolated static let screenHotKeyID: UInt32 = 1
     nonisolated static let mailHotKeyID: UInt32 = 2
     nonisolated static let browserHotKeyID: UInt32 = 3
+    nonisolated static let appearanceHotKeyID: UInt32 = 7
 
     private var hotKeyRef: EventHotKeyRef?
     private var handlerRef: EventHandlerRef?

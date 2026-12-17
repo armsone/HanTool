@@ -16,12 +16,14 @@ struct BrowserSession: Codable, Equatable {
 
 /// 저장 파일 하나(`browser-session.json`, 0600). 주소는 저장할 때와 읽을 때 모두 `safeURL`을 통과해야 한다.
 @MainActor
-struct BrowserSessionStore {
+final class BrowserSessionStore {
     static let fileName = "browser-session.json"
     private static let maxFileBytes = 512 * 1024
     private static let maxTitleLength = 200
 
     let fileURL: URL
+    /// 이전 읽기 실패로 보존한 기존 파일을 다음 저장/정리에서 덮어쓰거나 지우지 않기 위한 표시.
+    private var unreadableStoreOnConsume = false
 
     init(directory: URL) {
         fileURL = directory.appendingPathComponent(Self.fileName, isDirectory: false)
@@ -29,16 +31,21 @@ struct BrowserSessionStore {
 
     /// 되살릴 것이 없으면(빈 목록, 시작 화면 탭 하나) 이전 파일을 지운다. 그 외에는 같은 폴더의 0600 임시 파일을
     /// 완전히 쓴 뒤 한 번에 바꿔치기한다. 인코딩·쓰기에 실패하면 이전 파일은 그대로 남는다.
-    func save(_ session: BrowserSession) {
+    @discardableResult
+    func save(_ session: BrowserSession) -> Bool {
+        guard !unreadableStoreOnConsume else { return false }
         guard !session.tabs.isEmpty, session.tabs.count > 1 || session.tabs[0].url != nil else {
             clear()
-            return
+            return true
         }
-        let temporary = fileURL.deletingLastPathComponent()
+        let parent = fileURL.deletingLastPathComponent()
+        let temporary = parent
             .appendingPathComponent(".\(Self.fileName).\(UUID().uuidString).tmp", isDirectory: false)
         // 성공하면 임시 이름은 이미 사라져 있다.
         defer { unlink(temporary.path) }
         do {
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
             let data = try JSONEncoder().encode(session)
             guard data.count <= Self.maxFileBytes else { throw POSIXError(.EFBIG) }
             let descriptor = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
@@ -50,23 +57,63 @@ struct BrowserSessionStore {
             guard rename(temporary.path, fileURL.path) == 0 else {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
+            return true
         } catch {
             // 주소나 제목은 진단에 남기지 않는다.
             NSLog("HanTool browser session save failed status=%ld", (error as NSError).code)
+            return false
         }
     }
 
     func clear() {
+        unreadableStoreOnConsume = false
         try? FileManager.default.removeItem(at: fileURL)
     }
 
     /// 한 번 읽으면 파일을 지운다(오래된 목록이 다시 살아나지 않게). 읽을 수 없거나 형식이 다르면 nil.
+    /// 일시적 읽기 오류(EINTR/EAGAIN 등)에서는 파일을 지우지 않고 보존한다.
     func consume(maxTabs: Int) -> BrowserSession? {
-        defer { clear() }
-        guard let size = (try? FileManager.default.attributesOfItem(atPath: fileURL.path))?[.size] as? Int,
-              size <= Self.maxFileBytes,
-              let data = try? Data(contentsOf: fileURL),
-              let stored = try? JSONDecoder().decode(BrowserSession.self, from: data),
+        let fm = FileManager.default
+        var st = stat()
+        if lstat(fileURL.path, &st) != 0 {
+            if errno == ENOENT {
+                unreadableStoreOnConsume = false
+            } else {
+                unreadableStoreOnConsume = true
+            }
+            return nil
+        }
+        let size: Int
+        do {
+            let attrs = try fm.attributesOfItem(atPath: fileURL.path)
+            guard let byteCount = (attrs[.size] as? NSNumber)?.intValue else {
+                clear()
+                return nil
+            }
+            size = byteCount
+        } catch let error as NSError where Self.isNoSuchFileError(error) {
+            unreadableStoreOnConsume = false
+            return nil
+        } catch {
+            unreadableStoreOnConsume = true
+            return nil
+        }
+        guard size <= Self.maxFileBytes else {
+            clear()
+            return nil
+        }
+        let data: Data
+        do {
+            data = try readDataRetryingTransient(at: fileURL)
+        } catch let error as NSError where Self.isNoSuchFileError(error) {
+            unreadableStoreOnConsume = false
+            return nil
+        } catch {
+            unreadableStoreOnConsume = true
+            return nil
+        }
+        clear()
+        guard let stored = try? JSONDecoder().decode(BrowserSession.self, from: data),
               stored.version == BrowserSession.currentVersion,
               !stored.tabs.isEmpty, stored.tabs.count <= maxTabs else { return nil }
         let entries: [BrowserSession.Tab?] = stored.tabs.map { tab in
@@ -74,6 +121,32 @@ struct BrowserSessionStore {
             return Self.safeTab(raw, title: tab.title)
         }
         return Self.session(entries, selected: stored.activeIndex)
+    }
+
+    private static func isNoSuchFileError(_ error: NSError) -> Bool {
+        if error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
+            return true
+        }
+        if error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) {
+            return true
+        }
+        if let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError {
+            return isNoSuchFileError(underlying)
+        }
+        return false
+    }
+
+    private func readDataRetryingTransient(at url: URL) throws -> Data {
+        do {
+            return try Data(contentsOf: url)
+        } catch let error as NSError {
+            let isTransientPosix = error.domain == NSPOSIXErrorDomain && (error.code == Int(EINTR) || error.code == Int(EAGAIN))
+            let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError
+            let isUnderlyingTransient = underlying?.domain == NSPOSIXErrorDomain &&
+                (underlying?.code == Int(EINTR) || underlying?.code == Int(EAGAIN))
+            guard isTransientPosix || isUnderlyingTransient else { throw error }
+            return try Data(contentsOf: url)
+        }
     }
 
     /// 제외된 자리(nil)를 빼고 순서를 유지한다. 선택 탭이 제외되면 그 앞의 가장 가까운 탭을 선택한다.

@@ -375,8 +375,10 @@ public final class AIServiceStore: ObservableObject {
 
         guard let encoded = try? JSONEncoder().encode(data) else { return false }
         let files = FileManager.default
-        let staging = storeURL.deletingLastPathComponent().appendingPathComponent(".ai-services-\(UUID().uuidString)")
+        let parent = storeURL.deletingLastPathComponent()
+        let staging = parent.appendingPathComponent(".ai-services-\(UUID().uuidString)")
         do {
+            try files.createDirectory(at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             try encoded.write(to: staging, options: .withoutOverwriting)
             defer { try? files.removeItem(at: staging) }
             try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: staging.path)

@@ -957,6 +957,21 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         restoresOnActivate = true
     }
 
+    private static func isNaverMapPCWithLocationQuery(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              url.host?.lowercased() == "map.naver.com",
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let queryItems = components.queryItems else {
+            return false
+        }
+        let path = components.path
+        guard path == "/p" || path == "/p/" || path.hasPrefix("/p/") else {
+            return false
+        }
+        let queryNames = Set(queryItems.map { $0.name.lowercased() })
+        return queryNames.contains("lat") && queryNames.contains("lng")
+    }
+
     /// What a normal quit saves for this tab. nil = left out: a project (SAW) tab, a form / POST result, or an
     /// address that is not an ordinary http(s) page.
     var sessionEntry: BrowserSession.Tab? {
@@ -965,6 +980,9 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         // `address` covers the moment between handing a URL to a new view and the view reporting it.
         guard currentMainFrameMethod == "GET",
               let url = currentURL ?? pendingURL ?? lastMainFrameURL ?? URL(string: address) else { return nil }
+        if Self.isNaverMapPCWithLocationQuery(url) {
+            return BrowserSessionStore.safeTab("https://map.naver.com/p", title: "")
+        }
         return BrowserSessionStore.safeTab(url.absoluteString, title: pageTitle)
     }
 
@@ -3250,6 +3268,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
 
     private func recordVisitIfNeeded(for url: URL?, title: String) {
         guard let url = url else { return }
+        guard !Self.isNaverMapPCWithLocationQuery(url) else { return }
         // Distinguish a real opened top-level page in a user-facing browser tab
         // from subresources/placeholder home/no real page or hidden background tooling.
         guard !isShowingHome, !isUnseenPreview else { return }

@@ -72,6 +72,7 @@ final class FirstWordRecovery {
     // 첫 단어 처리를 마친 입력창. Return, 같은 입력창이 내용 있음에서 빈 상태로 돌아온 시점(새 초안),
     // 다른 입력창에서의 새 세션 전까지 두 번째 단어를 추적하지 않는다.
     private var completedElement: AXUIElement?
+    private var completedPID: pid_t?
     private var completedWatch: CompletedWatch?
     private var submissionBoundarySeen = false
     private var probeSuppressed = false
@@ -112,6 +113,8 @@ final class FirstWordRecovery {
         ) { [weak self] _ in
             Task { @MainActor in
                 self?.cancelTracking()
+                // 앱이 바뀌면 돌아왔을 때 포커스 입력창이 달라졌을 수 있으므로 경계로 기록한다(재무장은 빈 입력창 확인 후에만).
+                if self?.completedElement != nil { self?.submissionBoundarySeen = true }
                 self?.dropCompletedIfOwnerGone()
             }
         }
@@ -239,8 +242,9 @@ final class FirstWordRecovery {
             return false
         }
 
-        // 그 외 키(숫자, Tab 등): 추적 취소 후 통과
+        // 그 외 키(숫자, Tab 등): 추적 취소 후 통과. Tab은 포커스 이동일 수 있어 경계로 기록한다.
         cancelTracking()
+        if keyCode == 48, completedElement != nil { submissionBoundarySeen = true }
         return false
     }
 
@@ -272,7 +276,15 @@ final class FirstWordRecovery {
         guard isApple2SetInputSource else { return }
         guard let sourceID = currentInputSourceID else { return }
 
-        guard let element = focusedElement(of: pid) else { return }
+        // 첫 단어 처리를 마친 입력창이고 전송·클릭·포커스 이동 경계가 없었다면, 글자마다 동기 AX 조회(타임아웃 최대 50ms씩)로
+        // 키 탭을 붙잡지 않고 바로 통과시킨다. 경계가 기록되면 아래에서 한 번만 다시 확인한다.
+        if completedElement != nil, !submissionBoundarySeen, completedPID == pid { return }
+
+        // 포커스 요소를 못 읽는 앱(Electron AX 미활성 등)에서 글자마다 타임아웃을 기다리지 않도록 이번 단어 동안 조회를 억제한다.
+        guard let element = focusedElement(of: pid) else {
+            probeSuppressed = true
+            return
+        }
 
         // 이미 첫 단어가 처리된 필드인지 확인
         if let completed = completedElement {
@@ -290,7 +302,10 @@ final class FirstWordRecovery {
             }
         }
 
-        guard isEditableTextElement(element) else { return }
+        guard isEditableTextElement(element) else {
+            probeSuppressed = true
+            return
+        }
 
         guard let baseline = editorBaseline(element) else {
             // 초기 빈 필드 검사에 실패한 경우, 이번 세션 동안 반복적인 AX 조회를 억제
@@ -388,6 +403,13 @@ final class FirstWordRecovery {
             return
         }
 
+        // 실제 값이 마지막 키들을 아직 반영하지 못한 지연 스냅샷(앱이 앞선 키를 처리하는 중)일 수 있다.
+        // 이 경우 삭제 개수가 어긋나 글자가 중복·누락되므로, 기록된 키의 앞부분 조합과 같은 값이면 건드리지 않는다.
+        if Self.matchesShorterKeyPrefix(actualWord, keys: active.recordedKeys) {
+            setCompleted(active.element, pid: active.pid)
+            return
+        }
+
         // 불일치 시 합성 이벤트 시퀀스 생성:
         // Right arrow(조합 확정) -> Backspace N회(실제 표시 글자 수만큼 삭제) -> Unicode 입력(예상 단어)
         var events: [CGEvent] = []
@@ -443,6 +465,16 @@ final class FirstWordRecovery {
         setCompleted(active.element, pid: active.pid)
     }
 
+    private static func matchesShorterKeyPrefix(_ word: String, keys: [Character]) -> Bool {
+        guard keys.count > 1 else { return false }
+        for length in 1..<keys.count {
+            if let shown = DubeolsikComposer.render(keys: Array(keys.prefix(length)))?.text, shown == word {
+                return true
+            }
+        }
+        return false
+    }
+
     private static func isSubsequence<S1: Sequence, S2: Sequence>(_ sub: S1, of target: S2) -> Bool
         where S1.Element == Character, S2.Element == Character {
         var targetIterator = target.makeIterator()
@@ -464,11 +496,13 @@ final class FirstWordRecovery {
     private func setCompleted(_ element: AXUIElement, pid: pid_t) {
         clearCompleted()
         completedElement = element
+        completedPID = pid
         startCompletedWatch(element, pid: pid)
     }
 
     private func clearCompleted() {
         completedElement = nil
+        completedPID = nil
         submissionBoundarySeen = false
         completedWatch?.stop()
         completedWatch = nil

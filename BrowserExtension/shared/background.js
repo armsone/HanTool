@@ -1726,7 +1726,7 @@ async function applyAutoToTab(tabId, epoch, options = {}) {
       await sendIfCurrent(tabId, epoch, { cmd: "disarmAutoDetectKo" }, { url, host });
       return null;
     }
-    return sendIfCurrent(tabId, epoch, { cmd: "autoDetectKo", epoch, fontStyle: latest.fontStyle, images: false, url, ...(options.rearm ? { rearm: true } : {}) }, { url, host });
+    return sendIfCurrent(tabId, epoch, { cmd: "autoDetectKo", epoch, fontStyle: latest.fontStyle, images: true, url, ...(options.rearm ? { rearm: true } : {}) }, { url, host });
   }
   if (!(await autoStillAllowed(epoch, origin, tabId))) return null;
   const present = await sendToTab(tabId, { cmd: "state" });
