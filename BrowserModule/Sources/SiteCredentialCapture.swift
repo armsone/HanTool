@@ -198,7 +198,35 @@ final class SiteCredentialCapture: NSObject, WKScriptMessageHandler {
                 if (pickerOfferedForDocument && !isGoogleLogin) return;
 
                 var target = e.target;
-                if (!target || !target.form) return;
+                if (!target) return;
+
+                if (isGoogleLogin) {
+                    var path = location.pathname || '';
+                    var isGoogleIdentifierStep = path.indexOf('/v3/signin/identifier') === 0;
+                    var isGooglePasswordStep = path.indexOf('/v3/signin/challenge/pwd') === 0;
+                    if ((isGoogleIdentifierStep || isGooglePasswordStep) && target.tagName === 'INPUT' && isVisible(target)) {
+                        var targetType = (target.getAttribute('type') || target.type || '').toLowerCase();
+                        var isGoogleIdInput = isGoogleIdentifierStep && target.id === 'identifierId' && targetType !== 'password' && targetType !== 'hidden';
+                        var isGooglePwInput = isGooglePasswordStep && target.name === 'Passwd' && targetType === 'password';
+                        if (isGoogleIdInput || isGooglePwInput) {
+                            if (isGooglePwInput) {
+                                if (pickerOfferedGooglePassword) return;
+                                pickerOfferedGooglePassword = true;
+                            } else {
+                                if (pickerOfferedForDocument) return;
+                                pickerOfferedForDocument = true;
+                            }
+                            window.webkit.messageHandlers.siteCredentialCapture.postMessage({
+                                type: 'focus',
+                                href: window.location.href,
+                                actionOrigin: location.origin
+                            });
+                            return;
+                        }
+                    }
+                }
+
+                if (!target.form) return;
                 if (!isVisible(target)) return;
 
                 var form = target.form;
