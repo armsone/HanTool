@@ -48,6 +48,9 @@ struct BrowserView: View {
     var body: some View {
         BrowserPane(appModel: appModel, model: appModel.displayedBrowser, isSurfaceActive: isSurfaceActive)
             .background(palette.cardColor)
+            .onAppear {
+                SiteCredentialStore.migrateLegacyGoogleCredentialIfNeeded()
+            }
     }
 }
 
@@ -145,7 +148,6 @@ struct BrowserPane: View {
     @ObservedObject var preferences: BrowserPreferences
     @ObservedObject var addressStore: AddressSearchStore
     @StateObject private var addressFlow = AddressRouteFlow()
-    @State private var showGoogleAutofill = false
     @State private var showSiteCredentialSheet = false
     @ObservedObject var extensions: BrowserExtensionManager
     @ObservedObject private var installedAppsIndex = InstalledAppsIndex.shared
@@ -476,11 +478,6 @@ struct BrowserPane: View {
             BrowserHomeSettingsSheet(preferences: preferences, model: model) {
                 showingHomeSettings = false
             }
-            .byungkiThemed(palette)
-        }
-        .sheet(isPresented: $showGoogleAutofill) {
-            GoogleAutofillSheet(fillNow: { if let wv = model.webView { model.googleFill.fillNow(in: wv) } },
-                                arm: { model.armGoogleFill() })
             .byungkiThemed(palette)
         }
         .sheet(isPresented: $showSiteCredentialSheet) {
@@ -1799,12 +1796,6 @@ struct BrowserPane: View {
             }
 
             Divider()
-
-            Button {
-                showGoogleAutofill = true
-            } label: {
-                Label("Google 계정 자동 입력 설정…", systemImage: "key")
-            }
 
             Button {
                 showSiteCredentialSheet = true

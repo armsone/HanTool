@@ -55,7 +55,6 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
     /// Bumped whenever this tab stops being the active one: automatic recovery of an older activation
     /// (timer, helper acknowledgement) is dropped.
     private var activationEpoch = 0
-    let googleFill = GoogleAutofill()
     private var credentialAutofillPromptedForDocument = false
     private var activeCredentialAlertPresented = false
     /// A pop-up tab's first navigation waits (in the policy decision, without a second request) for the helper.
@@ -887,7 +886,6 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         guard popupCommittedURL != nil else { return }   // 아직 열리는 중이면 didCommit 이 기록한다.
         recordVisitIfNeeded(for: webView.url, title: webView.title ?? pageTitle)
         if previewPageReady {
-            armGoogleFill()
             scheduleBookmarkThumbnailExtraction(for: webView)
             scheduleAutoLoginAfterPageReady(for: webView)
         }
@@ -2191,7 +2189,6 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             locationDecisionObserver = nil
         }
         resetAutoLoginAttemptState()
-        googleFill.cancel()
         recoveryEnabled = false
         stopEpoch += 1
         cancelScheduledRecovery()
@@ -3329,7 +3326,6 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         recordVisitIfNeeded(for: webView.url, title: webView.title ?? pageTitle)
         previewPageReady = true
         appModel?.captureTabThumbnail(for: self, force: true)
-        if !isUnseenPreview { armGoogleFill() }
         scheduleAdWallChecks(for: webView)
         BrowserAdHideManager.shared.reapply(for: self)
         handleMLBPARKPageFinished(webView)
@@ -3480,17 +3476,6 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         } else if case .openingArticle = mlbparkLoginState,
                   Self.isMLBPARKSameSiteArticleURL(finishedURL) {
             mlbparkLoginState = .idle
-        }
-    }
-
-    /// Arms the Google password step for the current view only (page finished, or the user just saved/enabled it).
-    func armGoogleFill() {
-        guard let webView = webView, !isShowingHome else { return }
-        let token = sessionToken
-        googleFill.onNotice = { [weak self] text in self?.notice = text }
-        googleFill.pageFinished(in: webView) { [weak self, weak webView] in
-            guard let self = self, let webView = webView else { return false }
-            return self.webView === webView && self.sessionToken == token && !self.isShowingHome
         }
     }
 

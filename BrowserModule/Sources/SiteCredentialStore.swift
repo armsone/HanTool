@@ -35,6 +35,83 @@ public enum SiteCredentialStore {
     private static let syncMetadataKey = "siteAutofillSyncMetadata" // [AccountKey: LocalMutationMeta]
     private static let syncStateLock = NSRecursiveLock()
     private static var lastMutationTimestampMs: Int64 = 0
+    private static var didFinishLegacyGoogleMigration = false
+    private static var isMigratingLegacyGoogle = false
+
+    private struct LegacyGoogleRecord: Codable {
+        var account: String
+        var password: String
+    }
+
+    /// Migrates the legacy Google-only Keychain item ("com.hanstree.HttpsDown.google-autofill" / "accounts.google.com")
+    /// into the unified "https://accounts.google.com" site credential store. Preserves the original item on any
+    /// conflict or failure, and removes the legacy item only after re-verifying both the index and Keychain read.
+    public static func migrateLegacyGoogleCredentialIfNeeded() {
+        syncStateLock.lock()
+        defer { syncStateLock.unlock() }
+        if didFinishLegacyGoogleMigration || isMigratingLegacyGoogle {
+            return
+        }
+        isMigratingLegacyGoogle = true
+        defer { isMigratingLegacyGoogle = false }
+
+        let legacyQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "com.hanstree.HttpsDown.google-autofill",
+            kSecAttrAccount as String: "accounts.google.com"
+        ]
+        var readQuery = legacyQuery
+        readQuery[kSecReturnData as String] = true
+        readQuery[kSecMatchLimit as String] = kSecMatchLimitOne
+
+        var out: CFTypeRef?
+        let status = SecItemCopyMatching(readQuery as CFDictionary, &out)
+        if status == errSecItemNotFound {
+            didFinishLegacyGoogleMigration = true
+            return
+        }
+        guard status == errSecSuccess,
+              let data = out as? Data,
+              let legacy = try? JSONDecoder().decode(LegacyGoogleRecord.self, from: data) else {
+            return
+        }
+
+        let username = legacy.account.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let password = legacy.password
+        guard !username.isEmpty, !password.isEmpty else { return }
+
+        let targetOrigin = "https://accounts.google.com"
+        if let existing = read(origin: targetOrigin, username: username) {
+            // Conflict: preserve both existing site credential and legacy Google credential.
+            guard existing.password.utf8.elementsEqual(password.utf8) else { return }
+            if !(index[targetOrigin]?.contains(username) == true) {
+                var idx = index
+                var userList = idx[targetOrigin] ?? []
+                if !userList.contains(username) {
+                    userList.append(username)
+                    idx[targetOrigin] = userList
+                    index = idx
+                }
+                recordLocalMutationLocked(origin: targetOrigin, username: username, deleted: false)
+                postNotificationOnMain(didChangeNotification)
+            }
+        } else {
+            guard save(origin: targetOrigin, username: username, password: password, replacing: false) else { return }
+        }
+
+        // Re-verify both index and Keychain read before deleting the legacy item.
+        guard index[targetOrigin]?.contains(username) == true,
+              let verified = read(origin: targetOrigin, username: username),
+              verified.password.utf8.elementsEqual(password.utf8) else {
+            return
+        }
+
+        let deleteStatus = SecItemDelete(legacyQuery as CFDictionary)
+        if deleteStatus == errSecSuccess || deleteStatus == errSecItemNotFound {
+            HTDBrowserDefaults.standard.removeObject(forKey: "googleAutofillAccount")
+            didFinishLegacyGoogleMigration = true
+        }
+    }
 
     public struct Record: Codable {
         public var origin: String
@@ -104,12 +181,14 @@ public enum SiteCredentialStore {
     }
 
     public static func accounts(forOrigin origin: String) -> [String] {
+        migrateLegacyGoogleCredentialIfNeeded()
         let trimmed = origin.trimmingCharacters(in: .whitespacesAndNewlines)
         return index[trimmed] ?? []
     }
 
     public static func savedOrigins() -> [String] {
-        Array(index.keys).sorted()
+        migrateLegacyGoogleCredentialIfNeeded()
+        return Array(index.keys).sorted()
     }
 
     public static func hasSavedCredential(forOrigin origin: String) -> Bool {
@@ -489,6 +568,7 @@ public enum SiteCredentialStore {
     }
 
     static func indexedEntriesSnapshot() -> [IndexedEntry] {
+        migrateLegacyGoogleCredentialIfNeeded()
         syncStateLock.lock()
         let currentIndex = index
         syncStateLock.unlock()
@@ -1234,6 +1314,7 @@ public final class SiteAutofill {
         }
 
         var filledInputs = null;
+        var expectedValues = [userVal, passVal];
         var selectedSubmitter = null;
         var selectedForm = null;
         var code = await (async function() {
@@ -1248,7 +1329,111 @@ public final class SiteAutofill {
                 }
 
                 var sel = selectTargetFormInfo(allowedActionOrigins, autoSubmit);
-                if (!sel.info) return sel.status;
+                if (!sel.info) {
+                    if (autoSubmit || location.origin !== 'https://accounts.google.com') return sel.status;
+
+                    function isSafeGoogleForm(form) {
+                        if (!form) return true;
+                        if (isNonLoginAuthForm(form)) return false;
+                        var baseEl = document.querySelector('base[target]');
+                        var formTarget = (form.getAttribute('target') || (baseEl ? baseEl.getAttribute('target') : '') || '').trim().toLowerCase();
+                        if (formTarget !== '' && formTarget !== '_self') return false;
+                        var rawMethod = form.getAttribute('method');
+                        var formMethod = (rawMethod || form.method || 'get').trim().toLowerCase();
+                        if (formMethod !== 'post' && rawMethod !== null) return false;
+                        var baseForAction = document.baseURI || window.location.href;
+                        var rawAction = form.getAttribute('action');
+                        try {
+                            var resolvedAction = new URL(rawAction !== null ? rawAction : (form.action || ''), baseForAction);
+                            if (allowedActionOrigins.indexOf(resolvedAction.origin) === -1) return false;
+                        } catch (_) {
+                            return false;
+                        }
+                        var formInputs = form.querySelectorAll('input');
+                        for (var fi = 0; fi < formInputs.length; fi++) {
+                            var fac = (formInputs[fi].getAttribute('autocomplete') || '').toLowerCase();
+                            if (fac.split(/\\s+/).indexOf('new-password') !== -1) return false;
+                        }
+                        var submitBtns = queryAllDeep('button, input[type=submit], input[type=image]');
+                        for (var sb = 0; sb < submitBtns.length; sb++) {
+                            var btn = submitBtns[sb];
+                            if (btn.form !== form || (btn.type !== 'submit' && btn.type !== 'image')) continue;
+                            if (btn.hasAttribute('formmethod') && (btn.getAttribute('formmethod') || '').trim().toLowerCase() !== 'post') return false;
+                            if (btn.hasAttribute('formtarget')) {
+                                var bt = (btn.getAttribute('formtarget') || '').trim().toLowerCase();
+                                if (bt !== '' && bt !== '_self') return false;
+                            }
+                            if (btn.hasAttribute('formaction')) {
+                                try {
+                                    var ba = new URL(btn.getAttribute('formaction') || '', baseForAction);
+                                    if (allowedActionOrigins.indexOf(ba.origin) === -1) return false;
+                                } catch (_) {
+                                    return false;
+                                }
+                            }
+                        }
+                        return true;
+                    }
+
+                    // Two-step login fallback (manual fill on https://accounts.google.com only):
+                    var candidatePws = queryAllDeep('input[type=password]').filter(isCandidateInput);
+                    for (var pi = 0; pi < candidatePws.length; pi++) {
+                        var pwAc = (candidatePws[pi].getAttribute('autocomplete') || '').toLowerCase();
+                        if (pwAc.split(/\\s+/).indexOf('new-password') !== -1) return 4;
+                    }
+
+                    // 1) Password-only screen (Google password step)
+                    if (candidatePws.length === 1) {
+                        var soloPw = candidatePws[0];
+                        if (!isSafeGoogleForm(soloPw.form)) return 4;
+                        if ((soloPw.value || '') !== '') return 4;
+                        var shown = '';
+                        var chip = document.querySelector('[data-email], [data-identifier], #profileIdentifier');
+                        if (chip) {
+                            shown = chip.getAttribute('data-email') || chip.getAttribute('data-identifier') || chip.textContent || '';
+                        }
+                        if (!shown) {
+                            var idf = document.querySelector('#identifierId');
+                            if (idf) shown = idf.value || '';
+                        }
+                        shown = shown.trim().toLowerCase();
+                        if (!shown || shown !== userVal.trim().toLowerCase()) return 4;
+                        setNativeValue(soloPw, passVal);
+                        soloPw.dispatchEvent(new Event('input', { bubbles: true }));
+                        soloPw.dispatchEvent(new Event('change', { bubbles: true }));
+                        if (soloPw.value !== passVal) return 4;
+                        filledInputs = [soloPw, soloPw];
+                        expectedValues = [passVal, passVal];
+                        return 2;
+                    }
+                    // 2) Username-only screen (Google email step)
+                    if (candidatePws.length === 0) {
+                        var visibleTextInputs = queryAllDeep('input[type=email], input[type=text], input:not([type])').filter(function(inp) {
+                            if (!isCandidateInput(inp)) return false;
+                            var t = (inp.getAttribute('type') || inp.type || 'text').toLowerCase();
+                            return t !== 'hidden' && t !== 'password' && t !== 'submit' && t !== 'button' && t !== 'reset' && t !== 'checkbox' && t !== 'radio' && t !== 'file' && t !== 'image' && t !== 'search';
+                        });
+                        if (visibleTextInputs.length !== 1) return sel.status;
+                        var soloUser = visibleTextInputs[0];
+                        var ac = (soloUser.getAttribute('autocomplete') || '').toLowerCase();
+                        var meta = ((soloUser.name || '') + ' ' + (soloUser.id || '')).toLowerCase();
+                        var isUserField = ac.indexOf('username') !== -1 || ac.indexOf('email') !== -1 ||
+                            meta.indexOf('identifier') !== -1 || meta.indexOf('user') !== -1 ||
+                            meta.indexOf('login') !== -1 || meta.indexOf('email') !== -1 ||
+                            meta.indexOf('account') !== -1 || meta.indexOf('mb_id') !== -1;
+                        if (!isUserField || !isSafeGoogleForm(soloUser.form)) return 4;
+                        var curU = (soloUser.value || '').trim();
+                        if (curU !== '' && curU !== userVal) return 4;
+                        setNativeValue(soloUser, userVal);
+                        soloUser.dispatchEvent(new Event('input', { bubbles: true }));
+                        soloUser.dispatchEvent(new Event('change', { bubbles: true }));
+                        if (soloUser.value !== userVal) return 4;
+                        filledInputs = [soloUser, soloUser];
+                        expectedValues = [userVal, userVal];
+                        return 2;
+                    }
+                    return sel.status;
+                }
                 var targetFormInfo = sel.info;
 
                 if (autoSubmit && targetFormInfo.eligibleSubmitters.length > 1) {
@@ -1344,7 +1529,7 @@ public final class SiteAutofill {
         if (code === 2) {
             await nextFrame();
             if (!filledInputs[0].isConnected || !filledInputs[1].isConnected ||
-                filledInputs[0].value !== userVal || filledInputs[1].value !== passVal) {
+                filledInputs[0].value !== expectedValues[0] || filledInputs[1].value !== expectedValues[1]) {
                 return 5;
             }
             if (autoSubmit) {

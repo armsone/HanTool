@@ -44,7 +44,6 @@ final class ProfileSyncLocalStore: ProfileLocal {
     private static let liveWidgetDisplayKey = "lounge.liveWidgetDisplay"
     private static let loungeReaderShareKey = "lounge.readerShare"
     private static let selectedAIServiceKey = "SelectedAIServiceID"
-    private static let googleAutofillEnabledKey = "googleAutofillEnabled"
     private static let customColorKey = "clipboardPanelCustomColorHex"
     private static let customColorEnabledKey = "clipboardPanelUseCustomColor"
     private static let clipboardOpacityKey = "clipboardPanelOpacity"
@@ -141,7 +140,6 @@ final class ProfileSyncLocalStore: ProfileLocal {
         for (key, value) in hooks.shortcuts() ?? [:] { doc.settings[key] = .string(value) }
         if let count = hooks.maxConcurrentJobs() { doc.settings["maxConcurrentJobs"] = .int(Int64(count)) }
         if let selected = suite.string(forKey: Self.selectedAIServiceKey) { doc.settings["aiSites.selected"] = .string(selected) }
-        doc.settings["googleAutofill.enabled"] = .bool(bool(suite, Self.googleAutofillEnabledKey, false))
         doc.settings["appleIntelligenceRefine.enabled"] = .bool(bool(standard, Self.appleIntelligenceRefineKey, true))
         doc.settings["aibi.alwaysShowBrowser"] = .bool(bool(standard, Self.aibiAlwaysShowBrowserKey, false))
         doc.settings["clipboard.useCustomColor"] = .bool(bool(standard, Self.customColorEnabledKey, false))
@@ -226,7 +224,6 @@ final class ProfileSyncLocalStore: ProfileLocal {
             "inputMate.rulesEnabled": .bool(false), "inputMate.appLanguageRules": .object([:]),
             "inputMate.personalDictionary": .object(["한병기": .string("Han byoungki")]),
             "inputMate.personalDictionaryOrigins": .object(["한병기": .string("unknown")]),
-            "googleAutofill.enabled": .bool(false),
             "appleIntelligenceRefine.enabled": .bool(true), "aibi.alwaysShowBrowser": .bool(false),
             "clipboard.useCustomColor": .bool(false), "clipboard.customColorHex": .string(""), "clipboard.opacityPermille": .int(1000),
             "appearance.iconStyle": .string("simple"), "lounge.widgetDisplay": .string("shown"), "lounge.readerSharePermille": .int(580),
@@ -340,7 +337,6 @@ final class ProfileSyncLocalStore: ProfileLocal {
         if let v = changed("networkRate.location")?.stringValue { hooks.setNetworkRate(v) }
         if let v = changed("maxConcurrentJobs")?.intValue, (1...8).contains(v) { hooks.setMaxConcurrentJobs(Int(v)) }
         if let v = changed("aiSites.selected")?.stringValue, !v.isEmpty { aiServices.selectService(id: v) }
-        if let v = changed("googleAutofill.enabled")?.boolValue { suite.set(v, forKey: Self.googleAutofillEnabledKey) }
         if let v = changed("appleIntelligenceRefine.enabled")?.boolValue { standard.set(v, forKey: Self.appleIntelligenceRefineKey) }
         if let v = changed("aibi.alwaysShowBrowser")?.boolValue { standard.set(v, forKey: Self.aibiAlwaysShowBrowserKey) }
         if let v = changed("clipboard.useCustomColor")?.boolValue { standard.set(v, forKey: Self.customColorEnabledKey) }

@@ -25,6 +25,7 @@ final class SiteCredentialCapture: NSObject, WKScriptMessageHandler {
             window.__siteCredentialCaptureInstalled = true;
 
             var pickerOfferedForDocument = false;
+            var pickerOfferedGooglePassword = false;
 
             function isVisible(el) {
                 if (!el) return false;
@@ -193,7 +194,8 @@ final class SiteCredentialCapture: NSObject, WKScriptMessageHandler {
             function offerFill(e) {
                 if (!e.isTrusted) return;
                 if (!navigator.userActivation || !navigator.userActivation.isActive) return;
-                if (pickerOfferedForDocument) return;
+                var isGoogleLogin = (location.origin === 'https://accounts.google.com');
+                if (pickerOfferedForDocument && !isGoogleLogin) return;
 
                 var target = e.target;
                 if (!target || !target.form) return;
@@ -205,12 +207,14 @@ final class SiteCredentialCapture: NSObject, WKScriptMessageHandler {
                 if (!actionOrigin) return;
                 if (isSignupForm(form)) return;
 
-                // Form must have exactly one visible eligible current password field
+                // Form must have at most one visible eligible current password field (0 allowed for two-step username screens)
                 var pwInputs = Array.prototype.slice.call(form.querySelectorAll('input[type="password"]')).filter(function(input) { return input.form === form && isVisible(input); });
-                if (pwInputs.length !== 1) return;
-                var pwInput = pwInputs[0];
-                var pwAuto = (pwInput.getAttribute('autocomplete') || '').toLowerCase();
-                if (pwAuto.split(/\\s+/).includes('new-password')) return;
+                if (pwInputs.length > 1) return;
+                var pwInput = pwInputs.length === 1 ? pwInputs[0] : null;
+                if (pwInput) {
+                    var pwAuto = (pwInput.getAttribute('autocomplete') || '').toLowerCase();
+                    if (pwAuto.split(/\\s+/).includes('new-password')) return;
+                }
 
                 // Check hidden inputs in form for disabled/readOnly
                 var hiddenInputs = Array.prototype.slice.call(form.querySelectorAll('input[type="hidden"]'));
@@ -226,7 +230,7 @@ final class SiteCredentialCapture: NSObject, WKScriptMessageHandler {
                 var targetType = (target.getAttribute('type') || target.type || '').toLowerCase();
                 if (targetType === 'search') return;
 
-                var isTargetPassword = (target === pwInput);
+                var isTargetPassword = (pwInput !== null && target === pwInput);
                 var isTargetUsername = false;
 
                 if (!isTargetPassword) {
@@ -245,7 +249,7 @@ final class SiteCredentialCapture: NSObject, WKScriptMessageHandler {
                             break;
                         }
                         var nameOrId = ((inp.name || '') + ' ' + (inp.id || '')).toLowerCase();
-                        if (nameOrId.indexOf('user') !== -1 || nameOrId.indexOf('login') !== -1 || nameOrId.indexOf('email') !== -1 || nameOrId.indexOf('account') !== -1 || nameOrId.indexOf('mb_id') !== -1) {
+                        if (nameOrId.indexOf('user') !== -1 || nameOrId.indexOf('login') !== -1 || nameOrId.indexOf('email') !== -1 || nameOrId.indexOf('account') !== -1 || nameOrId.indexOf('mb_id') !== -1 || nameOrId.indexOf('identifier') !== -1) {
                             usernameCandidates.push(inp);
                         }
                     }
@@ -259,7 +263,17 @@ final class SiteCredentialCapture: NSObject, WKScriptMessageHandler {
 
                 if (!isTargetPassword && !isTargetUsername) return;
 
-                pickerOfferedForDocument = true;
+                if (isGoogleLogin) {
+                    if (isTargetPassword) {
+                        if (pickerOfferedGooglePassword) return;
+                        pickerOfferedGooglePassword = true;
+                    } else {
+                        if (pickerOfferedForDocument) return;
+                        pickerOfferedForDocument = true;
+                    }
+                } else {
+                    pickerOfferedForDocument = true;
+                }
                 window.webkit.messageHandlers.siteCredentialCapture.postMessage({
                     type: 'focus',
                     href: window.location.href,
