@@ -460,6 +460,7 @@ struct LoungeWorkspaceView: View {
                 .padding(.leading, leadingPadding)
                 .padding(.trailing, trailingPadding)
             LoungeMarketPanel(appModel: appModel, lounge: store)
+                .equatable()
                 .padding(.leading, leadingPadding)
                 .padding(.trailing, trailingPadding)
             LiveWidgetDockView(slot: .readerBottom, columnWidth: innerWidth, docking: docking)

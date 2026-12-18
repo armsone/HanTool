@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import Charts
 
-struct LoungeMarketGraphPoint: Identifiable {
+struct LoungeMarketGraphPoint: Identifiable, Equatable {
     let date: Date
     let value: Double
     /// 값이 실제로 관측된 날. 달력 날짜와 다르면 직전 관측값을 이어 온 날이다.
@@ -50,7 +50,7 @@ enum LoungeDailyCarry {
 }
 
 /// Shared compact graph treatment for all Lounge market cards.
-struct LoungeMarketGraph: View {
+struct LoungeMarketGraph: View, Equatable {
     let points: [LoungeMarketGraphPoint]
     let label: String
     @Environment(\.loungeMarketGraphTint) private var color
@@ -63,9 +63,19 @@ struct LoungeMarketGraph: View {
     var dateDomain: ClosedRange<Date>? = nil
     /// When false the graph draws no hover overlay, so callers can supply their own.
     var showsHover = true
+    /// Distinguishes formatDate/formatValue closure captures when inputs otherwise match.
+    var formatID: String = ""
 
     @State private var hoveredDate: Date?
     @Environment(\.bkPalette) private var palette
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.points == rhs.points &&
+        lhs.label == rhs.label &&
+        lhs.dateDomain == rhs.dateDomain &&
+        lhs.showsHover == rhs.showsHover &&
+        lhs.formatID == rhs.formatID
+    }
 
     /// Only points inside the shared domain are drawn, hovered and scaled.
     private var visiblePoints: [LoungeMarketGraphPoint] {
@@ -695,6 +705,7 @@ struct LoungeMarketBenchmarkCard: View {
                 formatDate: { LoungeFXDates.short($0) },
                 formatValue: { "\($0.formatted(.number.precision(.fractionLength(2)).locale(Locale(identifier: "ko_KR"))))p" },
                 dateDomain: domain)
+                .equatable()
                 .layoutValue(key: LoungeMarketChartSlot.self, value: true)
         } else {
             indexNote(dailyFailed ? "\(period.title) 일봉 그래프를 불러오지 못했습니다" : "\(period.title) 일봉 그래프를 불러오는 중…")
@@ -766,6 +777,7 @@ struct LoungeMarketBenchmarkCard: View {
                 formatDate: { LoungeFXDates.label($0) },
                 formatValue: { "\($0.formatted(.number.precision(.fractionLength(0)).locale(Locale(identifier: "ko_KR"))))원" },
                 dateDomain: domain)
+                .equatable()
                 .layoutValue(key: LoungeMarketChartSlot.self, value: true)
         } else {
             HStack(spacing: 4) {
@@ -1091,6 +1103,7 @@ struct LoungeCryptoCard: View {
                 formatDate: { LoungeFXDates.label($0) },
                 formatValue: { "\($0.formatted(.number.precision(.fractionLength(0)).locale(Locale(identifier: "ko_KR"))))원" },
                 dateDomain: domain)
+                .equatable()
                 .layoutValue(key: LoungeMarketChartSlot.self, value: true)
         } else {
             Text(store.candleFailed ? "\(period.title) 그래프를 불러오지 못했습니다" : "\(period.title) 그래프를 불러오는 중…")

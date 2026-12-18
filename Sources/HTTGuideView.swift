@@ -65,6 +65,7 @@ public struct HTTGuideView: View {
                 Text("• 왼쪽 사이드바: 위쪽에서는 브라우저 탭과 라운지를, 가운데에서는 다운로드·플래너·번역·입력 도우미·Mac 관리·USB 드라이브·서버 현황·클립보드·캡처·녹화·받아쓰기를 바로 엽니다. 아래쪽에는 설정과 사용 안내가 있습니다.")
                 Text("• 화면 우측 비서 패널: 어느 메뉴를 보든 오른쪽 비서 버튼을 눌러 '비서' 패널을 열고 닫을 수 있으며, 닫아도 대화 내용은 유지됩니다.")
                 Text("• 독립 실행과 데이터 보존: 각 도구는 필요한 것만 켜서 쓸 수 있고, 다른 메뉴로 이동해도 진행 중인 작업은 이어집니다. 기존 독립 앱의 설정·개인 사전·Mac 관리 기록도 안전하게 보존합니다.")
+                Text("• 한툴 메뉴 배터리 안내: 한툴 메뉴에서 충전 중에는 완충까지 시간을, 배터리 사용 중에는 잔량과 예상 남은 시간을 바로 확인할 수 있습니다.")
 
                 HStack(spacing: 12) {
                     Button("홈 화면 보기") {
@@ -407,7 +408,13 @@ public struct HTTGuideView: View {
         HistoryEntry(date: "2026-12-08", description: "시장 차트 일관성 및 드래그 재정렬 기능 추가"),
         HistoryEntry(date: "2026-12-09", description: "다운로드 재시도·마지막 탭 닫은 뒤 돌아가기·캡처 복사"),
         HistoryEntry(date: "2026-12-10", description: "브라우저 탭별 모바일 디바이스 에뮬레이션 기능 추가"),
-        HistoryEntry(date: "2026-12-11", description: "라운지 실시간 위젯 동작 개선 및 제품 개발 히스토리 추가")
+        HistoryEntry(date: "2026-12-11", description: "라운지 실시간 위젯 동작 개선 및 제품 개발 히스토리 추가"),
+        HistoryEntry(date: "2026-12-12", description: "창 자원 관리·공유 글꼴 개선 및 로그인 후 UniPost 위젯 새로고침"),
+        HistoryEntry(date: "2026-12-13", description: "로그인 시 암호화 프로필 자동 동기화, NAS 자동 새로고침, 빠른 키보드 입력·두 번 누르기 단축키 개선"),
+        HistoryEntry(date: "2026-12-14", description: "홈 외부 폴더 단축키 동기화, 전체 화면 사이드바 자동 숨김, 탭 유지·하단 중앙 알림·서버 현황 개선"),
+        HistoryEntry(date: "2026-12-15", description: "허용된 HTTPS 사이트 위치 처리, 안전한 받아쓰기 대상 감지, NAS 전용 EXAONE 사용 기록 추가"),
+        HistoryEntry(date: "2026-12-16", description: "사용량 공백과 측정된 0 값 구분 표시 개선"),
+        HistoryEntry(date: "2026-12-17", description: "이미지 자동 번역, 사용량 출처 선택 유지, Google 계정 사이트 자동 입력 통합, 한툴 메뉴 배터리 상태(충전 중 완충까지 시간·사용 중 잔량과 예상 남은 시간) 표시")
     ]
 
     private struct HistoryEntry: Identifiable {

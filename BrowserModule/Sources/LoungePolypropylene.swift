@@ -776,6 +776,7 @@ private struct LoungePPChartView: View {
                 dateDomain: startDate...endDate,
                 showsHover: false
             )
+            .equatable()
             GeometryReader { geo in
                 ZStack(alignment: .topLeading) {
                     Color.clear

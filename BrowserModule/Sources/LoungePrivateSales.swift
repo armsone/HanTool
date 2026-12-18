@@ -1635,7 +1635,9 @@ struct LoungePrivateSalesCard: View {
                         label: "한통 \(period.title) 매출 그래프 (만원 단위)",
                         formatDate: { Self.hoverDateLabel($0, isMonthly: period == .halfYear || period == .year) },
                         formatValue: { "\($0.formatted(.number.precision(.fractionLength(0)).locale(Locale(identifier: "ko_KR"))))만원" },
-                        dateDomain: period.dateDomain())
+                        dateDomain: period.dateDomain(),
+                        formatID: period.rawValue)
+                        .equatable()
                         .layoutValue(key: LoungeMarketChartSlot.self, value: true)
                 } else {
                     HStack(spacing: 4) {

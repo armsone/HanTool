@@ -84,7 +84,7 @@ final class HandyDictationController: NSObject {
         let token: UInt64
         let dir: URL
         let wav: URL
-        let target: DictationTarget
+        var target: DictationTarget
         var job: WhisperJob?
     }
     private var session: Session?
@@ -827,6 +827,13 @@ final class HandyDictationController: NSObject {
             recorder = r; recordingStart = Date()
             session = Session(token: token, dir: dir, wav: url, target: t, job: nil)
             state = .recording
+            if t.isCopyOnly, !t.isNonEditable,
+               NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.openai.codex",
+               let initialWindow = DictationTarget.focusedWindow(for: t.pid) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                    self?.refreshCodexTargetIfNeeded(token: token, expectedPID: t.pid, expectedWindow: initialWindow, attempt: 0)
+                }
+            }
             recordingTimer = Timer.scheduledTimer(withTimeInterval: maxRecordingSeconds, repeats: false) { [weak self] _ in
                 Task { @MainActor in
                     guard let self, self.session?.token == token, self.state == .recording else { return }
@@ -836,6 +843,39 @@ final class HandyDictationController: NSObject {
         } catch {
             try? FileManager.default.removeItem(at: dir)
             flash("녹음을 시작하지 못했습니다.", isError: true)
+        }
+    }
+
+    /// com.openai.codex 에서 AXManualAccessibility 활성화 직후 지연 노출되는 입력 요소를 비동기로 재확인한다.
+    private func refreshCodexTargetIfNeeded(token: UInt64, expectedPID: pid_t, expectedWindow: AXUIElement, attempt: Int) {
+        guard isEnabled, state == .recording, var currentSession = session,
+              currentSession.token == token, currentSession.target.isCopyOnly else { return }
+        if IsSecureEventInputEnabled() {
+            cancelSession(); state = isEnabled ? .idle : .off
+            flash("보안 입력 중에는 받아쓰기를 사용할 수 없습니다.", isError: true)
+            return
+        }
+        guard let front = NSWorkspace.shared.frontmostApplication,
+              front.processIdentifier == expectedPID,
+              front.bundleIdentifier == "com.openai.codex",
+              let currentWindow = DictationTarget.focusedWindow(for: expectedPID),
+              CFEqual(currentWindow, expectedWindow) else { return }
+        let refreshed = DictationTarget.capture()
+        if refreshed.isSecure {
+            cancelSession(); state = isEnabled ? .idle : .off
+            flash("비밀번호 칸에는 받아쓰기를 사용할 수 없습니다.", isError: true)
+            return
+        }
+        if refreshed.isNonEditable { return }
+        if !refreshed.isCopyOnly {
+            currentSession.target = refreshed
+            session = currentSession
+            return
+        }
+        if attempt + 1 < 10 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                self?.refreshCodexTargetIfNeeded(token: token, expectedPID: expectedPID, expectedWindow: expectedWindow, attempt: attempt + 1)
+            }
         }
     }
 
@@ -1084,6 +1124,7 @@ private struct DictationTarget {
     let windowTitle: String?
     let windowNumber: Int
     let isSecure: Bool
+    let isNonEditable: Bool
 
     var isCopyOnly: Bool { element == nil && responder == nil && window == nil }
 
@@ -1099,8 +1140,8 @@ private struct DictationTarget {
         kAXWindowRole as String, kAXSheetRole as String, "AXDialog", kAXDrawerRole as String,
     ]
 
-    private static func copyOnly(pid: pid_t, isSecure: Bool = false) -> DictationTarget {
-        DictationTarget(pid: pid, element: nil, responder: nil, window: nil, windowTitle: nil, windowNumber: 0, isSecure: isSecure)
+    private static func copyOnly(pid: pid_t, isSecure: Bool = false, isNonEditable: Bool = false) -> DictationTarget {
+        DictationTarget(pid: pid, element: nil, responder: nil, window: nil, windowTitle: nil, windowNumber: 0, isSecure: isSecure, isNonEditable: isNonEditable)
     }
 
     static func capture() -> DictationTarget {
@@ -1110,6 +1151,9 @@ private struct DictationTarget {
 
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(appElement, 0.5)
+        if app.bundleIdentifier == "com.openai.codex" {
+            AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        }
 
         let candidates = focusedElements(for: app.processIdentifier, appElement: appElement)
         for element in candidates where isSecureElement(element) {
@@ -1124,16 +1168,20 @@ private struct DictationTarget {
                 return copyOnly(pid: app.processIdentifier)
             }
             return DictationTarget(pid: app.processIdentifier, element: first, responder: nil,
-                                   window: nil, windowTitle: nil, windowNumber: 0, isSecure: false)
+                                   window: nil, windowTitle: nil, windowNumber: 0, isSecure: false, isNonEditable: false)
         }
 
         if isTrustedWindowEditor(bundleIdentifier: app.bundleIdentifier),
            let (win, title) = focusedStandardWindow(for: app.processIdentifier, appElement: appElement),
            candidates.allSatisfy({ isAllowedWindowFallbackCandidate($0, window: win) }) {
             return DictationTarget(pid: app.processIdentifier, element: nil, responder: nil,
-                                   window: win, windowTitle: title, windowNumber: 0, isSecure: false)
+                                   window: win, windowTitle: title, windowNumber: 0, isSecure: false, isNonEditable: false)
         }
-        return copyOnly(pid: app.processIdentifier)
+        let hasNonEditable = candidates.contains { element in
+            guard let role = stringAttribute(element, kAXRoleAttribute as CFString) else { return false }
+            return nonEditableRoles.contains(role)
+        }
+        return copyOnly(pid: app.processIdentifier, isNonEditable: hasNonEditable)
     }
 
     private static func focusedElements(for pid: pid_t, appElement: AXUIElement) -> [AXUIElement] {
@@ -1168,6 +1216,20 @@ private struct DictationTarget {
         stringAttribute(element, kAXSubroleAttribute as CFString) == (kAXSecureTextFieldSubrole as String)
     }
 
+    static func focusedWindow(for pid: pid_t) -> AXUIElement? {
+        guard pid != 0 else { return nil }
+        let appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElement, 0.5)
+        var winRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
+              let winRef, CFGetTypeID(winRef) == AXUIElementGetTypeID() else { return nil }
+        let win = winRef as! AXUIElement
+        AXUIElementSetMessagingTimeout(win, 0.5)
+        var winPID: pid_t = 0
+        guard AXUIElementGetPid(win, &winPID) == .success, winPID == pid else { return nil }
+        return win
+    }
+
     private static func focusedStandardWindow(for pid: pid_t, appElement: AXUIElement) -> (AXUIElement, String)? {
         var winRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
@@ -1200,7 +1262,8 @@ private struct DictationTarget {
            let editable = editableRef as? Bool, editable {
             return true
         }
-        return selectedTextSettable(element) || attributeSettable(element, kAXSelectedTextRangeAttribute as CFString)
+        return selectedTextSettable(element)
+            || attributeSettable(element, kAXSelectedTextRangeAttribute as CFString)
     }
 
     private static func captureOwn() -> DictationTarget {
@@ -1214,7 +1277,7 @@ private struct DictationTarget {
         }
         if secure { return copyOnly(pid: ownPID, isSecure: true) }
         return DictationTarget(pid: ownPID, element: nil, responder: r,
-                               window: nil, windowTitle: nil, windowNumber: window.windowNumber, isSecure: false)
+                               window: nil, windowTitle: nil, windowNumber: window.windowNumber, isSecure: false, isNonEditable: false)
     }
 
     func matches(_ other: DictationTarget) -> Bool {
@@ -1245,8 +1308,9 @@ private struct DictationTarget {
     /// 1순위: AX 선택 텍스트 교체(클립보드 미사용). 2순위: 우리 앱 입력 클라이언트. 3순위: 대상 PID 로 보내는 유니코드 키 이벤트.
     func deliver(_ text: String) -> Bool {
         if let element {
-            // Codex 의 AXTextArea 는 AXSelectedText 쓰기에 성공을 반환하지만 값이 바뀌지 않는다 → 검증된 유니코드 키 이벤트로 직접 입력(AX 쓰기와 중복하지 않음).
-            if NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.openai.codex" {
+            // Codex 앱의 입력창은 AXSelectedText 쓰기에 성공을 반환해도 값이 바뀌지 않을 수 있어 유니코드 키 이벤트로 직접 입력한다.
+            if let bundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier,
+               bundleID == "com.openai.codex" {
                 return postUnicode(text)
             }
             if Self.selectedTextSettable(element),

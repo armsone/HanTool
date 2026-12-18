@@ -97,6 +97,7 @@ struct LoungeWTICard: View {
                     points: visiblePoints,
                     label: "WTI 원유 선물 \(period.title) 그래프",
                     dateDomain: period.dateDomain())
+                    .equatable()
                     .layoutValue(key: LoungeMarketChartSlot.self, value: true)
             }
         }

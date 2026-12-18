@@ -301,10 +301,14 @@ final class LoungeFXStore: ObservableObject {
 // MARK: - 패널
 
 /// 모아보기 바로 위의 시세. 선택한 통화·지수와 카드 순서를 로컬 설정에 저장한다.
-struct LoungeMarketPanel: View {
+struct LoungeMarketPanel: View, Equatable {
     let appModel: AppModel
     /// 한통 매출을 보여도 되는지 판단할 때 라운지의 현재 로그인 계정을 함께 본다.
     @ObservedObject var lounge: LoungeStore
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.appModel === rhs.appModel && lhs.lounge === rhs.lounge
+    }
     @ObservedObject private var playground = HanstreePlaygroundStore.shared
     @ObservedObject private var fx = LoungeFXStore.shared
     @AppStorage("lounge.market.period", store: HTDBrowserDefaults.standard)
@@ -1254,6 +1258,7 @@ private struct LoungeFXCard: View {
             formatDate: { LoungeFXDates.label($0) },
             formatValue: { "\(number($0))원" },
             dateDomain: domain)
+            .equatable()
     }
 
     /// 원본 전체 이력에서 일별로 직전 관측값을 이어, 휴일·주말·최근 빈 날도 값을 가진다.

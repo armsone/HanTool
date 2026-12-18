@@ -50,6 +50,7 @@ struct BrowserView: View {
             .background(palette.cardColor)
             .onAppear {
                 SiteCredentialStore.migrateLegacyGoogleCredentialIfNeeded()
+                appModel.siteLoginKeeper.start()
             }
     }
 }
@@ -158,6 +159,7 @@ struct BrowserPane: View {
     @State private var bookmarkTarget: BookmarkItem?
     @State private var showingHomeSettings = false
     @State private var showingCacheSettings = false
+    @State private var siteLoginPolicyRevision = 0
     @AppStorage(AutoShorts.storageKey, store: HTDBrowserDefaults.standard) private var autoShortsEnabled = true
     @State private var showingPopupSettings = false
     @State private var showingAdManagement = false
@@ -1730,7 +1732,52 @@ struct BrowserPane: View {
     }
 
     private var secondaryOverflowMenu: some View {
-        Menu {
+        let siteURL = model.webView?.url ?? model.currentURL
+        let isPersistentStore = model.webView?.configuration.websiteDataStore.isPersistent == true
+        let isSiteLoginEligible = model.usesPrimaryStore && isPersistentStore && !model.isShowingHome && SiteLoginPolicy.isEligible(siteURL)
+        let siteLoginDisabledReason: String? = {
+            if isSiteLoginEligible { return nil }
+            if !model.usesPrimaryStore {
+                return "별도 연결에서는 로그인 유지를 지원하지 않습니다"
+            }
+            if model.isShowingHome || siteURL == nil {
+                return "웹페이지가 열리면 설정할 수 있습니다"
+            }
+            if !isPersistentStore {
+                return "임시 세션에서는 로그인 유지를 지원하지 않습니다"
+            }
+            return "이 주소에서는 로그인 유지를 지원하지 않습니다"
+        }()
+
+        let committedURL = model.popupCommittedURL
+        let liveURL = model.webView?.url
+        let continuityHost: String? = {
+            guard model.usesPrimaryStore, !model.isShowingHome,
+                  let committedURL, let liveURL,
+                  committedURL.scheme?.lowercased() == "https",
+                  liveURL.scheme?.lowercased() == "https",
+                  let committedHost = committedURL.host?.lowercased(), !committedHost.isEmpty,
+                  let liveHost = liveURL.host?.lowercased(), liveHost == committedHost,
+                  committedURL.port == liveURL.port else {
+                return nil
+            }
+            return committedHost
+        }()
+        let continuityDisabledReason: String? = {
+            if continuityHost != nil { return nil }
+            if !model.usesPrimaryStore {
+                return "별도 연결에서는 로그인 복원을 지원하지 않습니다"
+            }
+            if model.isShowingHome || committedURL == nil || liveURL == nil {
+                return "웹페이지가 열리면 설정할 수 있습니다"
+            }
+            if committedURL?.scheme?.lowercased() != "https" || liveURL?.scheme?.lowercased() != "https" {
+                return "HTTPS 웹페이지에서만 설정할 수 있습니다"
+            }
+            return "페이지 이동이 완료되면 설정할 수 있습니다"
+        }()
+
+        return Menu {
             Menu {
                 Button {
                     if plannerSession == nil, appModel.supportsFavoritesHome { appModel.selectFavoritesHome() }
@@ -1968,16 +2015,60 @@ struct BrowserPane: View {
                 }
             }
 
-            // Login continuity snapshots belong to the primary store only (nothing is copied between route stores).
-            if model.usesPrimaryStore, let committedURL = model.popupCommittedURL, model.webView?.url == committedURL,
-               let scheme = committedURL.scheme?.lowercased(), scheme == "https",
-               let host = committedURL.host, !host.isEmpty {
-                Toggle(isOn: Binding(
-                    get: { session.isLoginContinuityEnabled(forHost: host) },
-                    set: { session.setLoginContinuityEnabled($0, forHost: host) }
-                )) {
-                    Label("앱 재시작 후에도 이 사이트 로그인 유지", systemImage: "arrow.clockwise.circle")
+            let _ = siteLoginPolicyRevision
+            Toggle(isOn: Binding(
+                get: {
+                    guard isSiteLoginEligible, let siteURL else { return false }
+                    return SiteLoginPolicy.isEnabled(siteURL)
+                },
+                set: { newValue in
+                    guard isSiteLoginEligible, let siteURL else { return }
+                    let currentURL = model.webView?.url ?? model.currentURL
+                    guard let currentURL,
+                          currentURL.scheme?.lowercased() == siteURL.scheme?.lowercased(),
+                          currentURL.host?.lowercased() == siteURL.host?.lowercased(),
+                          currentURL.port == siteURL.port else {
+                        return
+                    }
+                    appModel.setSiteLoginKeepEnabled(newValue, for: model)
+                    siteLoginPolicyRevision &+= 1
                 }
+            )) {
+                Label("탭을 열어 둔 동안 로그인 유지", systemImage: "person.crop.circle.badge.checkmark")
+            }
+            .disabled(!isSiteLoginEligible)
+            .help("이 사이트를 사용하지 않아도 로그인을 연장합니다. 사이트에 따라 연장되지 않을 수 있습니다.")
+            if let siteLoginDisabledReason {
+                Text(siteLoginDisabledReason)
+            }
+
+            // Login continuity snapshots belong to the primary store only (nothing is copied between route stores).
+            Toggle(isOn: Binding(
+                get: {
+                    guard let continuityHost else { return false }
+                    return session.isLoginContinuityEnabled(forHost: continuityHost)
+                },
+                set: { newValue in
+                    guard let continuityHost,
+                          model.usesPrimaryStore, !model.isShowingHome,
+                          let currentCommitted = model.popupCommittedURL,
+                          let currentLive = model.webView?.url,
+                          currentCommitted.scheme?.lowercased() == "https",
+                          currentLive.scheme?.lowercased() == "https",
+                          currentCommitted.host?.lowercased() == continuityHost,
+                          currentLive.host?.lowercased() == continuityHost,
+                          currentCommitted.port == currentLive.port else {
+                        return
+                    }
+                    session.setLoginContinuityEnabled(newValue, forHost: continuityHost)
+                }
+            )) {
+                Label("앱 재시작 시 로그인 복원", systemImage: "arrow.clockwise.circle")
+            }
+            .disabled(continuityHost == nil)
+            .help("한툴을 다시 열 때 이 사이트의 저장된 로그인 상태를 불러옵니다.")
+            if let continuityDisabledReason {
+                Text(continuityDisabledReason)
             }
 
             Button(role: .destructive) {
@@ -1994,6 +2085,7 @@ struct BrowserPane: View {
         .fixedSize()
         .help("더보기 (즐겨찾기, Google 자동 입력, 번역 진단, 세션 관리 등)")
         .accessibilityLabel("브라우저 추가 기능 및 설정 더보기")
+        .id("\(model.tabID)|\(model.usesPrimaryStore)|\(isPersistentStore)|\(model.isShowingHome)|\(siteURL?.absoluteString ?? "-")|\(committedURL?.absoluteString ?? "-")|\(siteLoginPolicyRevision)|\(appModel.autoLoginSettingsRevision)|\(isSiteLoginEligible)|\(continuityHost ?? "-")")
     }
 
     private var mobileModeMenu: some View {

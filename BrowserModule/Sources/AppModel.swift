@@ -206,6 +206,18 @@ public final class AppModel: ObservableObject {
     public let session: SessionManager
     /// Separately installed HTT translation extension (see BrowserExtensions.swift); created on first use.
     lazy var extensions: BrowserExtensionManager = BrowserExtensionManager(appModel: self, persists: config.usesUserDefaults)
+    /// 일반 브라우저 열린 웹 탭의 로그인 세션을 4분 간격으로 유지한다.
+    lazy var siteLoginKeeper = SiteLoginKeeper(appModel: self)
+
+    func setSiteLoginKeepEnabled(_ enabled: Bool, for tab: LoginBrowserModel) {
+        let url = tab.webView?.url ?? tab.currentURL
+        guard SiteLoginPolicy.isEligible(url) else { return }
+        SiteLoginPolicy.setEnabled(enabled, for: url)
+        if enabled {
+            siteLoginKeeper.resetFailureState(for: url)
+            siteLoginKeeper.start()
+        }
+    }
     /// Open browser tabs (written to disk only by `saveBrowserSession`, once per normal quit). Each tab is its own
     /// LoginBrowserModel with its own WebView, history, candidates and callbacks; they share this app's one session store.
     @Published private(set) var tabs: [LoginBrowserModel]

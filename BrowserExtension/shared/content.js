@@ -4037,20 +4037,26 @@
   }
 
   const AUTO_DETECT_EXCLUDE_SELECTOR = SKIP_SELECTOR;
-  const NON_KOREAN_LETTER = /(?!\p{Script=Hangul})\p{L}/gu;
+  const UNICODE_LETTER = /\p{L}/gu;
+  const HANGUL_LETTER = /(?=\p{L})\p{Script=Hangul}/gu;
 
   function isAutoDetectElementVisible(el) {
     if (!el || el.nodeType !== 1) return false;
     if (el.hidden || el.getAttribute("aria-hidden") === "true" || el.isContentEditable) return false;
     const style = getComputedStyle(el);
-    if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
+    if (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse" ||
+        Number(style.opacity) <= 0.01 || style.contentVisibility === "hidden") return false;
+    if (style.display === "contents") return true;
     return el.getClientRects().length > 0;
   }
 
   function countProseLetters(root) {
-    if (!root) return 0;
-    if (!isAutoDetectElementVisible(root) || root.matches(AUTO_DETECT_EXCLUDE_SELECTOR)) return 0;
-    let letters = 0;
+    if (!root) return { total: 0, hangul: 0 };
+    if (!isAutoDetectElementVisible(root) || root.matches(AUTO_DETECT_EXCLUDE_SELECTOR)) {
+      return { total: 0, hangul: 0 };
+    }
+    let total = 0;
+    let hangul = 0;
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
         if (node.nodeType === Node.ELEMENT_NODE) {
@@ -4066,10 +4072,15 @@
     let visited = 0;
     while ((node = walker.nextNode()) && visited < MAX_WALK) {
       visited += 1;
-      const l = node.nodeValue.match(NON_KOREAN_LETTER);
-      if (l) letters += l.length;
+      const value = node.nodeValue;
+      const all = value.match(UNICODE_LETTER);
+      if (all) {
+        total += all.length;
+        const ko = value.match(HANGUL_LETTER);
+        if (ko) hangul += ko.length;
+      }
     }
-    return letters;
+    return { total, hangul };
   }
 
   /** 지금 화면에 보이는, 아직 번역하지 않은 이미지 후보. 자동 감지에는 후보의 존재만 확인하고 캡처하지 않는다. */
@@ -4079,21 +4090,11 @@
   }
 
   function shouldAutoTranslateToKo() {
-    if (!document.body) return false;
-    const preferredRoots = Array.from(document.querySelectorAll("main, article, [role='main']"));
-    const topPreferredRoots = preferredRoots.filter((el) =>
-      !preferredRoots.some((other) => other !== el && other.contains(el))
-    );
-    let letters = 0;
-    if (topPreferredRoots.length > 0) {
-      for (const root of topPreferredRoots) {
-        if (!isAutoDetectElementVisible(root)) continue;
-        letters += countProseLetters(root);
-      }
-    }
-    if (letters === 0) letters = countProseLetters(document.body);
-    // 글자가 하나라도 있으면 텍스트를 번역하고, 글자가 전혀 없는 페이지라도 번역 가능한 이미지가 한 장 있으면 OCR을 시작한다.
-    return letters > 0 || hasTranslatableImageCandidate();
+    if (document.readyState !== "complete") return "loading";
+    if (!document.body) return "empty";
+    const { total, hangul } = countProseLetters(document.body);
+    if (total === 0) return hasTranslatableImageCandidate() ? "translate" : "empty";
+    return hangul * 100 <= total ? "translate" : "korean";
   }
 
   function tryAutoDetectKo() {
@@ -4101,7 +4102,12 @@
     if (!state.autoDetectActive || state.autoDetectArmedUrl !== href) return;
     if (state.auto || state.pageEngineOverride || state.running || state.view === "translated") return;
     if (state.autoDetectSuppressedUrl === href || state.autoDetectTriggeredUrl === href || state.autoDetectKoreanUrl === href) return;
-    if (!shouldAutoTranslateToKo()) return;
+    const decision = shouldAutoTranslateToKo();
+    if (decision === "loading" || decision === "empty") return;
+    if (decision === "korean") {
+      state.autoDetectKoreanUrl = href;
+      return;
+    }
     state.autoDetectTriggeredUrl = href;
     state.target = "ko";
     state.engine = LOCAL_ENGINE;
@@ -4159,15 +4165,38 @@
     scheduleAutoDetect(150);
   }
 
+  function onAutoDetectWindowLoad() {
+    if (!state.autoDetectActive || state.autoDetectArmedUrl !== location.href) return;
+    if (state.auto || state.pageEngineOverride || state.running || state.view === "translated") return;
+    if (state.autoDetectSuppressedUrl === location.href || state.autoDetectTriggeredUrl === location.href ||
+        state.autoDetectKoreanUrl === location.href) return;
+    scheduleAutoDetect(200);
+  }
+
   function ensureAutoDetectObserver() {
     if (state.autoDetectObserver || !document.body) return;
+    if (document.readyState !== "complete") window.addEventListener("load", onAutoDetectWindowLoad, { once: true });
     document.addEventListener("load", onAutoDetectImageLoad, true);
-    state.autoDetectObserver = new MutationObserver(() => {
+    state.autoDetectObserver = new MutationObserver((mutations) => {
       if (handleSpaUrlChange()) return;
       const href = location.href;
       if (!state.autoDetectActive || state.autoDetectArmedUrl !== href) return;
       if (state.view === "translated" || state.running || state.auto || state.pageEngineOverride) return;
-      if (state.autoDetectSuppressedUrl === href || state.autoDetectTriggeredUrl === href || state.autoDetectKoreanUrl === href) return;
+      if (state.autoDetectSuppressedUrl === href || state.autoDetectTriggeredUrl === href) return;
+      const hasRelevantMutation = mutations.some((m) => {
+        const target = m.target && m.target.nodeType === 1 ? m.target : m.target && m.target.parentElement;
+        if (!target || target.isContentEditable || target.closest(AUTO_DETECT_EXCLUDE_SELECTOR)) return false;
+        if (state.autoDetectKoreanUrl === href) {
+          return m.type === "childList" && (m.addedNodes.length > 0 || m.removedNodes.length > 0);
+        }
+        return true;
+      });
+      if (!hasRelevantMutation) return;
+      if (state.autoDetectKoreanUrl === href) {
+        state.autoDetectKoreanUrl = null;
+        scheduleAutoDetect(500);
+        return;
+      }
       scheduleAutoDetect(300);
     });
     state.autoDetectObserver.observe(document.body, { childList: true, subtree: true, characterData: true });

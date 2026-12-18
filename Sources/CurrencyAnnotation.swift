@@ -530,6 +530,29 @@ enum CurrencyParser {
         formatter.locale = Locale(identifier: "en_US")
         formatter.numberStyle = .decimal
         formatter.usesGroupingSeparator = true
+        if value >= 100_000_000 {
+            let eok = (value / 100_000_000).rounded()
+            guard eok < Double(Int64.max) else {
+                // 억 단위 정수 변환이 Int64 범위를 넘는 경우는 원본 값을 그대로 표시한다.
+                formatter.maximumFractionDigits = 0
+                guard let s = formatter.string(from: NSNumber(value: value)) else { return nil }
+                return "약 \(s)원"
+            }
+            let eokInt = Int64(eok)
+            let jo = eokInt / 10_000
+            let remainder = eokInt % 10_000
+            var parts: [String] = []
+            if jo > 0 {
+                guard let s = formatter.string(from: NSNumber(value: jo)) else { return nil }
+                parts.append("\(s)조")
+            }
+            if remainder > 0 {
+                guard let s = formatter.string(from: NSNumber(value: remainder)) else { return nil }
+                parts.append("\(s)억")
+            }
+            return "약 " + parts.joined(separator: " ") + " 원"
+        }
+
         let rounded: Double
         if value >= 100 { formatter.maximumFractionDigits = 0; rounded = value.rounded() }
         else if value >= 1 { formatter.maximumFractionDigits = 1; rounded = (value * 10).rounded() / 10 }

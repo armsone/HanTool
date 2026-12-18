@@ -88,9 +88,48 @@ public final class SessionManager: ObservableObject {
         return []
     }
 
+    private struct SharedCookieScope: Hashable {
+        let storageKey: String
+        let parentDomain: String
+        let hosts: Set<String>
+    }
+
+    private static let sharedCookieScopes: [SharedCookieScope] = [
+        SharedCookieScope(
+            storageKey: "shared:.aliexpress.com",
+            parentDomain: ".aliexpress.com",
+            hosts: ["aliexpress.com", "ko.aliexpress.com", "www.aliexpress.com"]
+        ),
+        SharedCookieScope(
+            storageKey: "shared:.donga.com",
+            parentDomain: ".donga.com",
+            hosts: ["donga.com", "mlbpark.donga.com", "secure.donga.com"]
+        )
+    ]
+
+    private static func sharedCookieScope(forHost host: String) -> SharedCookieScope? {
+        sharedCookieScopes.first { $0.hosts.contains(host) }
+    }
+
+    private enum RestoreTarget {
+        case host(String)
+        case shared(SharedCookieScope)
+
+        var key: String {
+            switch self {
+            case .host(let host): return host
+            case .shared(let scope): return scope.storageKey
+            }
+        }
+    }
+
     private var restoredHosts = Set<String>()
-    private var inFlightRestores = Set<String>()
+    private var restoredSharedKeys = Set<String>()
+    private var inFlightRestoreGenerations: [String: UInt64] = [:]
     private var restoreWaiters: [String: [CheckedContinuation<Void, Never>]] = [:]
+    private var deferredSnapshotTargets = Set<String>()
+    private var hasUnrestoredCookieChange = false
+    private var needsSnapshotOnAttach = false
     private var cookieObserver: CookieObserverBridge?
     private var activeObserverStore: WKWebsiteDataStore?
     private var observerGeneration: UInt64 = 0
@@ -107,6 +146,11 @@ public final class SessionManager: ObservableObject {
         self.optOutHosts = persistent ? Self.loadOptOutHosts() : []
     }
 
+    private func isSharedContinuityEnabled(for scope: SharedCookieScope) -> Bool {
+        guard persistent else { return false }
+        return !scope.hosts.contains(where: { optOutHosts.contains($0) })
+    }
+
     public func isLoginContinuityEnabled(forHost host: String?) -> Bool {
         guard persistent else { return false }
         guard let h = sanitizeHost(host) else { return false }
@@ -117,17 +161,31 @@ public final class SessionManager: ObservableObject {
         guard persistent else { return }
         guard let h = sanitizeHost(host) else { return }
         hostsWithoutSnapshot.remove(h)
+        deferredSnapshotTargets.remove(h)
+        let sharedScope = Self.sharedCookieScope(forHost: h)
         if enabled {
             invalidateSnapshot(forHost: h)
             optOutHosts.remove(h)
             // Enabling must snapshot existing cookies immediately and set host restored to avoid old copy
             restoredHosts.insert(h)
+            if let sharedScope, isSharedContinuityEnabled(for: sharedScope) {
+                hostsWithoutSnapshot.remove(sharedScope.storageKey)
+                deferredSnapshotTargets.remove(sharedScope.storageKey)
+                invalidateSnapshot(forHost: sharedScope.storageKey)
+                restoredSharedKeys.insert(sharedScope.storageKey)
+            }
             handleCookiesChanged()
         } else {
             invalidateSnapshot(forHost: h)
             optOutHosts.insert(h)
             restoredHosts.remove(h)
             deleteKeychainSnapshot(forHost: h)
+            if let sharedScope {
+                hostsWithoutSnapshot.remove(sharedScope.storageKey)
+                deferredSnapshotTargets.remove(sharedScope.storageKey)
+                restoredSharedKeys.remove(sharedScope.storageKey)
+                deleteKeychainSnapshot(forHost: sharedScope.storageKey)
+            }
             observerGeneration &+= 1
         }
         HTDBrowserDefaults.standard.set(Array(optOutHosts).sorted(), forKey: Self.optOutDefaultsKey)
@@ -150,41 +208,66 @@ public final class SessionManager: ObservableObject {
         cookieObserver = bridge
         activeObserverStore = store
         store.httpCookieStore.add(bridge)
+        if needsSnapshotOnAttach {
+            needsSnapshotOnAttach = false
+            handleCookiesChanged()
+        }
+    }
+
+    private func isRepresentableSessionCookie(_ cookie: HTTPCookie, now: Date) -> Bool {
+        guard cookie.isSessionOnly else { return false }
+        if Self.isPartitioned(cookie) || cookie.name.isEmpty || cookie.portList?.isEmpty == false {
+            return false
+        }
+        if let exp = cookie.expiresDate, exp <= now {
+            return false
+        }
+        return true
     }
 
     private func filterSessionOnlyCookies(from all: [HTTPCookie], forHost host: String) -> [HTTPCookie] {
+        let now = Date()
         return all.filter { cookie in
-            // Filter cookie.isSessionOnly
-            guard cookie.isSessionOnly else { return false }
-
-            // Trimmed exact domain == host (exclude parent-domain cookies)
+            guard isRepresentableSessionCookie(cookie, now: now) else { return false }
+            // Trimmed exact domain == host (exclude shared parent-domain cookies handled by shared scopes)
             let cDomain = cookie.domain.lowercased()
+            if Self.sharedCookieScopes.contains(where: { $0.parentDomain == cDomain }) {
+                return false
+            }
             let trimmedDomain = cDomain.trimmingCharacters(in: CharacterSet(charactersIn: "."))
-            guard trimmedDomain == host else { return false }
+            return trimmedDomain == host
+        }
+    }
 
-            // Skip partitioned/port
-            if Self.isPartitioned(cookie) || cookie.name.isEmpty || cookie.portList?.isEmpty == false {
-                return false
-            }
-
-            if let exp = cookie.expiresDate, exp <= Date() {
-                return false
-            }
-
-            return true
+    private func filterSharedSessionOnlyCookies(from all: [HTTPCookie], for scope: SharedCookieScope) -> [HTTPCookie] {
+        let now = Date()
+        return all.filter { cookie in
+            guard isRepresentableSessionCookie(cookie, now: now) else { return false }
+            let cDomain = cookie.domain.lowercased()
+            return cDomain == scope.parentDomain && cDomain.hasPrefix(".")
         }
     }
 
     private func handleCookiesChanged() {
         guard persistent, !isClearing, dataStore != nil else { return }
+        if !inFlightRestoreGenerations.isEmpty {
+            deferredSnapshotTargets.formUnion(inFlightRestoreGenerations.keys)
+        }
         snapshotPasses.signal()
     }
 
     private func snapshotChangedCookies() async {
         guard persistent, !isClearing, let store = dataStore else { return }
         let activeHosts = restoredHosts.subtracting(optOutHosts)
-        guard !activeHosts.isEmpty else { return }
+        let activeSharedScopes = Self.sharedCookieScopes.filter {
+            restoredSharedKeys.contains($0.storageKey) && isSharedContinuityEnabled(for: $0)
+        }
+        guard !activeHosts.isEmpty || !activeSharedScopes.isEmpty else {
+            hasUnrestoredCookieChange = true
+            return
+        }
         let currentGeneration = observerGeneration
+        hasUnrestoredCookieChange = false
 
         let all = await store.httpCookieStore.allCookies()
 
@@ -192,8 +275,30 @@ public final class SessionManager: ObservableObject {
         // or before a host has finished its first restore.
         guard !isClearing, observerGeneration == currentGeneration, dataStore === store else { return }
 
+        let now = Date()
+        for cookie in all {
+            guard isRepresentableSessionCookie(cookie, now: now) else { continue }
+            let cDomain = cookie.domain.lowercased()
+            if cDomain.hasPrefix("."),
+               let scope = Self.sharedCookieScopes.first(where: { $0.parentDomain == cDomain }),
+               isSharedContinuityEnabled(for: scope),
+               !restoredSharedKeys.contains(scope.storageKey) {
+                deferredSnapshotTargets.insert(scope.storageKey)
+            }
+            let trimmed = cDomain.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            if !trimmed.isEmpty,
+               !optOutHosts.contains(trimmed),
+               !restoredHosts.contains(trimmed),
+               deferredSnapshotTargets.count < 256 {
+                deferredSnapshotTargets.insert(trimmed)
+            }
+        }
+
         for host in activeHosts.intersection(restoredHosts).subtracting(optOutHosts) {
-            guard !inFlightRestores.contains(host) else { continue }
+            if inFlightRestoreGenerations[host] != nil {
+                deferredSnapshotTargets.insert(host)
+                continue
+            }
             let validRepresentable = filterSessionOnlyCookies(from: all, forHost: host)
             if !validRepresentable.isEmpty {
                 // Replace snapshot with fresh state (no write when unchanged)
@@ -203,41 +308,135 @@ public final class SessionManager: ObservableObject {
                 deleteKeychainSnapshot(forHost: host)
             }
         }
+
+        for scope in activeSharedScopes where restoredSharedKeys.contains(scope.storageKey) && isSharedContinuityEnabled(for: scope) {
+            if inFlightRestoreGenerations[scope.storageKey] != nil {
+                deferredSnapshotTargets.insert(scope.storageKey)
+                continue
+            }
+            let validRepresentable = filterSharedSessionOnlyCookies(from: all, for: scope)
+            if !validRepresentable.isEmpty {
+                saveKeychainSnapshot(cookies: validRepresentable, forHost: scope.storageKey, sharedScope: scope)
+            } else if hostsWithoutSnapshot.insert(scope.storageKey).inserted {
+                deleteKeychainSnapshot(forHost: scope.storageKey)
+            }
+        }
     }
 
     public func restoreSessionCookiesIfNeeded(forHost rawHost: String, store: WKWebsiteDataStore) async {
         guard persistent, !isClearing, dataStore === store else { return }
         guard let host = sanitizeHost(rawHost) else { return }
-        guard !optOutHosts.contains(host) else { return }
-        guard !restoredHosts.contains(host) else { return }
+        if let scope = Self.sharedCookieScope(forHost: host) {
+            await restoreTargetIfNeeded(.shared(scope), store: store)
+            guard persistent, !isClearing, dataStore === store else { return }
+        }
+        await restoreTargetIfNeeded(.host(host), store: store)
+    }
 
-        // Concurrent same-host navigation waits for in-flight restore rather than returns early
-        if inFlightRestores.contains(host) {
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                restoreWaiters[host, default: []].append(continuation)
+    private func isTargetRestored(_ target: RestoreTarget) -> Bool {
+        switch target {
+        case .host(let host): return restoredHosts.contains(host)
+        case .shared(let scope): return restoredSharedKeys.contains(scope.storageKey)
+        }
+    }
+
+    private func markTargetRestored(_ target: RestoreTarget) {
+        switch target {
+        case .host(let host): restoredHosts.insert(host)
+        case .shared(let scope): restoredSharedKeys.insert(scope.storageKey)
+        }
+    }
+
+    private func isTargetContinuityEnabled(_ target: RestoreTarget) -> Bool {
+        switch target {
+        case .host(let host): return !optOutHosts.contains(host)
+        case .shared(let scope): return isSharedContinuityEnabled(for: scope)
+        }
+    }
+
+    private func matchesTargetScope(record: CookieRecord, target: RestoreTarget) -> Bool {
+        let domain = record.domain.lowercased()
+        switch target {
+        case .host(let host):
+            if Self.sharedCookieScopes.contains(where: { $0.parentDomain == domain }) {
+                return false
             }
-            return
+            let recordTrimmed = domain.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            guard recordTrimmed == host else { return false }
+            if let hostOnly = record.hostOnly {
+                return !domain.hasPrefix(".") == hostOnly
+            }
+            return true
+        case .shared(let scope):
+            return domain == scope.parentDomain && domain.hasPrefix(".") && record.hostOnly == false
+        }
+    }
+
+    private func matchesTargetCookie(_ cookie: HTTPCookie, record: CookieRecord, target: RestoreTarget) -> Bool {
+        let domain = cookie.domain.lowercased()
+        guard domain == record.domain.lowercased(), cookie.path == record.path else { return false }
+        switch target {
+        case .host(let host):
+            if Self.sharedCookieScopes.contains(where: { $0.parentDomain == domain }) {
+                return false
+            }
+            let cookieTrimmed = domain.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            guard cookieTrimmed == host else { return false }
+            if let hostOnly = record.hostOnly {
+                return !domain.hasPrefix(".") == hostOnly
+            }
+            return true
+        case .shared(let scope):
+            return domain == scope.parentDomain && domain.hasPrefix(".")
+        }
+    }
+
+    private func restoreTargetIfNeeded(_ target: RestoreTarget, store: WKWebsiteDataStore) async {
+        let targetKey = target.key
+        guard persistent, !isClearing, dataStore === store else { return }
+        guard isTargetContinuityEnabled(target) else { return }
+        guard !isTargetRestored(target) else { return }
+
+        // Concurrent same-target navigation waits for in-flight restore; re-enters only if the awaited attempt belonged to a superseded generation.
+        while let activeGen = inFlightRestoreGenerations[targetKey] {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                restoreWaiters[targetKey, default: []].append(continuation)
+            }
+            guard persistent, !isClearing, dataStore === store,
+                  isTargetContinuityEnabled(target), !isTargetRestored(target),
+                  !isKeychainAccessBlocked,
+                  observerGeneration != activeGen else {
+                return
+            }
         }
 
-        inFlightRestores.insert(host)
         let restoreGen = observerGeneration
+        inFlightRestoreGenerations[targetKey] = restoreGen
+        var shouldSignalDeferredSnapshot = false
         defer {
-            inFlightRestores.remove(host)
-            let waiters = restoreWaiters.removeValue(forKey: host) ?? []
+            inFlightRestoreGenerations.removeValue(forKey: targetKey)
+            let waiters = restoreWaiters.removeValue(forKey: targetKey) ?? []
             for waiter in waiters {
                 waiter.resume()
             }
+            if shouldSignalDeferredSnapshot {
+                handleCookiesChanged()
+            }
         }
 
-        guard !isClearing, !optOutHosts.contains(host), observerGeneration == restoreGen else { return }
+        guard !isClearing, isTargetContinuityEnabled(target), observerGeneration == restoreGen else { return }
 
         let snapshot: SnapshotData
-        switch loadKeychainSnapshotResult(forHost: host) {
+        switch loadKeychainSnapshotResult(forHost: targetKey) {
         case .found(let loaded):
             snapshot = loaded
         case .notFoundOrStale:
-            if !isKeychainAccessBlocked && !optOutHosts.contains(host) && observerGeneration == restoreGen {
-                restoredHosts.insert(host)
+            if !isKeychainAccessBlocked && isTargetContinuityEnabled(target) && observerGeneration == restoreGen {
+                markTargetRestored(target)
+                let hadDeferred = deferredSnapshotTargets.remove(targetKey) != nil
+                if hasUnrestoredCookieChange || hadDeferred {
+                    shouldSignalDeferredSnapshot = true
+                }
             }
             return
         case .accessError:
@@ -246,9 +445,13 @@ public final class SessionManager: ObservableObject {
 
         // Check if snapshot is expired (Keep snapshot max 7 days)
         if Date().timeIntervalSince(snapshot.createdAt) > Self.snapshotValidityDuration {
-            deleteKeychainSnapshot(forHost: host)
-            if !isKeychainAccessBlocked && !optOutHosts.contains(host) && observerGeneration == restoreGen {
-                restoredHosts.insert(host)
+            deleteKeychainSnapshot(forHost: targetKey)
+            if !isKeychainAccessBlocked && isTargetContinuityEnabled(target) && observerGeneration == restoreGen {
+                markTargetRestored(target)
+                let hadDeferred = deferredSnapshotTargets.remove(targetKey) != nil
+                if hasUnrestoredCookieChange || hadDeferred {
+                    shouldSignalDeferredSnapshot = true
+                }
             }
             return
         }
@@ -256,7 +459,7 @@ public final class SessionManager: ObservableObject {
         let existingCookies = await store.httpCookieStore.allCookies()
         // Clear/detach/opt-out invalidate in-flight restores; do not restore after opt-out
         guard !isClearing,
-              !optOutHosts.contains(host),
+              isTargetContinuityEnabled(target),
               observerGeneration == restoreGen,
               dataStore === store else { return }
 
@@ -267,9 +470,7 @@ public final class SessionManager: ObservableObject {
         }
 
         for record in snapshot.cookies {
-            // Scope check: record domain trimmed must match host
-            let recordTrimmed = record.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
-            guard recordTrimmed == host else { continue }
+            guard matchesTargetScope(record: record, target: target) else { continue }
 
             let key = "\(record.name)#\(record.domain.lowercased())#\(record.path)"
             // Never overwrite existing cookie
@@ -311,8 +512,7 @@ public final class SessionManager: ObservableObject {
                 continue
             }
 
-            let cookieTrimmed = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
-            guard cookieTrimmed == host, cookie.domain.lowercased() == record.domain.lowercased() else {
+            guard matchesTargetCookie(cookie, record: record, target: target) else {
                 continue
             }
 
@@ -323,17 +523,22 @@ public final class SessionManager: ObservableObject {
                 guard record.sameSitePolicy == nil else { continue }
             }
 
+            existingKeys.insert(key)
             await store.httpCookieStore.setCookie(cookie)
 
             // Recheck state after await
             guard !isClearing,
-                  !optOutHosts.contains(host),
+                  isTargetContinuityEnabled(target),
                   observerGeneration == restoreGen,
                   dataStore === store else { return }
         }
 
-        if !optOutHosts.contains(host) && observerGeneration == restoreGen {
-            restoredHosts.insert(host)
+        if isTargetContinuityEnabled(target) && observerGeneration == restoreGen {
+            markTargetRestored(target)
+            let hadDeferred = deferredSnapshotTargets.remove(targetKey) != nil
+            if hasUnrestoredCookieChange || hadDeferred {
+                shouldSignalDeferredSnapshot = true
+            }
         }
     }
 
@@ -416,8 +621,13 @@ public final class SessionManager: ObservableObject {
         return opStatus
     }
 
-    private func saveKeychainSnapshot(cookies: [HTTPCookie], forHost host: String) {
-        guard persistent, !isClearing, !isKeychainAccessBlocked, !optOutHosts.contains(host) else { return }
+    private func saveKeychainSnapshot(cookies: [HTTPCookie], forHost host: String, sharedScope: SharedCookieScope? = nil) {
+        guard persistent, !isClearing, !isKeychainAccessBlocked else { return }
+        if let sharedScope {
+            guard isSharedContinuityEnabled(for: sharedScope), host == sharedScope.storageKey else { return }
+        } else {
+            guard !optOutHosts.contains(host) else { return }
+        }
         var records: [CookieRecord] = []
         // WebKit does not promise an order; a stable one keeps an unchanged cookie set from looking changed.
         let ordered = cookies.sorted { ($0.name, $0.domain.lowercased(), $0.path) < ($1.name, $1.domain.lowercased(), $1.path) }
@@ -426,6 +636,9 @@ public final class SessionManager: ObservableObject {
 
             let rawDomain = c.domain.lowercased()
             let hasLeadingDot = rawDomain.hasPrefix(".")
+            if let sharedScope {
+                guard hasLeadingDot, rawDomain == sharedScope.parentDomain else { continue }
+            }
             // Exact host-only preferred: host-only cookies do not have a leading dot.
             // Preserve leading dot bit with equality
             let isHostOnly = !hasLeadingDot
@@ -451,6 +664,7 @@ public final class SessionManager: ObservableObject {
             )
             records.append(r)
         }
+        guard !records.isEmpty else { return }
 
         // A valid backup with the same contents needs no write (and keeps its age).
         switch loadKeychainSnapshotResult(forHost: host) {
@@ -667,6 +881,9 @@ public final class SessionManager: ObservableObject {
         cookieObserver = nil
         activeObserverStore = nil
         observerGeneration &+= 1
+        if !isClearing && snapshotPasses.hasPendingWork {
+            needsSnapshotOnAttach = true
+        }
         snapshotPasses.cancel()
         dataStore = nil
         proxyGeneration = nil
@@ -701,12 +918,16 @@ public final class SessionManager: ObservableObject {
         isClearing = true
         let store = dataStore ?? makeStore()
         let otherStore: WKWebsiteDataStore? = alternateStoreMayHoldData ? (alternateStore ?? makeAlternateStore()) : nil
+        needsSnapshotOnAttach = false
         detachConnectionStore()
         detachAlternateStore()
         isAlive = false
         visitedSites = []
         restoredHosts.removeAll()
+        restoredSharedKeys.removeAll()
         hostsWithoutSnapshot.removeAll()
+        deferredSnapshotTargets.removeAll()
+        hasUnrestoredCookieChange = false
         if persistent {
             HTDBrowserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.globalSnapshotCutoffKey)
             HTDBrowserDefaults.standard.removeObject(forKey: LoginBrowserModel.mlbparkNaverChoiceKey)
@@ -715,7 +936,7 @@ public final class SessionManager: ObservableObject {
 
         Task { @MainActor in
             // Let WebKit finish any already-issued writes before deleting its site data.
-            for host in Array(inFlightRestores) where inFlightRestores.contains(host) {
+            for host in Array(inFlightRestoreGenerations.keys) where inFlightRestoreGenerations[host] != nil {
                 await withCheckedContinuation { (waiter: CheckedContinuation<Void, Never>) in
                     restoreWaiters[host, default: []].append(waiter)
                 }
@@ -817,9 +1038,11 @@ final class CookiePassCoalescer {
     private let action: @MainActor () async -> Void
     private var task: Task<Void, Never>?
     private var pending = false
+    private var isExecuting = false
     private var token: UInt64 = 0
 
     var isIdle: Bool { task == nil }
+    var hasPendingWork: Bool { pending || isExecuting }
 
     init(interval: Duration, action: @escaping @MainActor () async -> Void) {
         self.interval = interval
@@ -833,10 +1056,15 @@ final class CookiePassCoalescer {
         task = Task { @MainActor [weak self] in
             while let self, self.token == mine, self.pending {
                 self.pending = false
+                self.isExecuting = true
                 await self.action()
+                if self.token == mine { self.isExecuting = false }
                 try? await Task.sleep(for: self.interval)
             }
-            if let self, self.token == mine { self.task = nil }
+            if let self, self.token == mine {
+                self.isExecuting = false
+                self.task = nil
+            }
         }
     }
 
@@ -845,6 +1073,7 @@ final class CookiePassCoalescer {
         task?.cancel()
         task = nil
         pending = false
+        isExecuting = false
     }
 }
 

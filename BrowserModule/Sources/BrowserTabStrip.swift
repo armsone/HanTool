@@ -307,6 +307,8 @@ private struct BrowserTabItem: View {
             }
 
             if canClose {
+                Divider()
+
                 Button("탭 닫기") {
                     appModel.closeTabFromUser(tab.tabID)
                 }

@@ -55,7 +55,7 @@ struct UsageTrendBucket {
     let firstAt: Date
     let lastAt: Date
     let segment: Int?
-    /// The half hour that is still running (right edge).
+    /// The half hour that is still running (left edge).
     let isInProgress: Bool
     /// Cut short at the older edge by the window or by the first recording.
     var isClipped: Bool
@@ -156,14 +156,15 @@ enum UsageTrendBucketing {
 }
 
 /// Trailing 24-hour line chart with a restrained gradient under each line.
-/// 24 hours ago is on the LEFT, now on the RIGHT. Each series plots the
-/// measured consumption of every 30-minute stretch (the sum of its real
-/// per-refresh amounts), so the line reads as a trend. Nothing is
-/// interpolated across a gap, summed across series or baseline segments, or
-/// padded: an empty stretch is left open, the stretch older than the first
-/// recorded sample may be hatched and labelled instead of being drawn as zeros,
-/// and the vertical scale is the actual consumption (never a normalised
-/// 0–100%). The right-most half hour is still running and is drawn as such.
+/// now is on the LEFT, 24 hours ago on the RIGHT: the window runs newest to
+/// oldest from left to right. Each series plots the measured consumption of
+/// every 30-minute stretch (the sum of its real per-refresh amounts), so the
+/// line reads as a trend. Nothing is interpolated across a gap, summed across
+/// series or baseline segments, or padded: an empty stretch is left open, the
+/// stretch older than the first recorded sample may be hatched and labelled
+/// instead of being drawn as zeros, and the vertical scale is the actual
+/// consumption (never a normalised 0–100%). The left-most half hour is still
+/// running and is drawn as such.
 @MainActor
 final class UsageTrendPlotView: NSView {
     static let windowDuration: TimeInterval = 24 * 60 * 60
@@ -303,14 +304,22 @@ final class UsageTrendPlotView: NSView {
         effectivePlot()
     }
 
-    /// Newest at the right edge, 24 hours ago at the left edge.
+    /// Newest at the left edge, 24 hours ago at the right edge.
     private func x(for date: Date, now: Date, in rect: NSRect) -> CGFloat {
         let elapsed = min(max(now.timeIntervalSince(date) / Self.windowDuration, 0), 1)
-        return rect.maxX - CGFloat(elapsed) * rect.width
+        return rect.minX + CGFloat(elapsed) * rect.width
     }
 
     private func x(for date: Date, now: Date) -> CGFloat {
         x(for: date, now: now, in: plot)
+    }
+
+    /// Inverse of `x(for:now:in:)`: a horizontal position maps back to a time
+    /// clamped to the visible window.
+    private func date(atX: CGFloat, now: Date, in rect: NSRect) -> Date {
+        guard rect.width > 0 else { return now }
+        let elapsed = min(max((atX - rect.minX) / rect.width, 0), 1)
+        return now.addingTimeInterval(-Self.windowDuration * Double(elapsed))
     }
 
     private func y(for amount: Double, yMax: Double, in rect: NSRect) -> CGFloat {
@@ -426,16 +435,16 @@ final class UsageTrendPlotView: NSView {
         // Older than the first recorded sample: only marked when the chart opts
         // in with a pre-sample label. Otherwise the stretch stays ordinary
         // empty grid rather than being presented as uncollected. With time
-        // running left to right, that stretch sits left of the first sample.
+        // running right to left, that stretch sits right of the first sample.
         let earliestX = x(for: earliest, now: now, in: rect)
-        if let pastLabel = pastEmptyStateMessage, !pastLabel.isEmpty, earliestX - rect.minX > 6 {
-            let blank = NSRect(x: rect.minX, y: rect.minY, width: earliestX - rect.minX, height: rect.height)
+        if let pastLabel = pastEmptyStateMessage, !pastLabel.isEmpty, rect.maxX - earliestX > 6 {
+            let blank = NSRect(x: earliestX, y: rect.minY, width: rect.maxX - earliestX, height: rect.height)
             drawHatch(in: blank, context: context)
             let size = (pastLabel as NSString).size(withAttributes: noteAttributes)
             if size.width + 8 <= blank.width {
                 let xOrigin = centersPastEmptyStateMessage
                     ? blank.midX - size.width / 2
-                    : blank.maxX - size.width - 6
+                    : blank.minX + 6
                 let yOrigin = centersPastEmptyStateMessage
                     ? blank.midY - size.height / 2
                     : max(blank.minY + 2, blank.midY - size.height / 2)
@@ -579,15 +588,15 @@ final class UsageTrendPlotView: NSView {
             let labelX = max(2, rect.minX - 4 - size.width)
             label.draw(at: NSPoint(x: labelX, y: labelY), withAttributes: tickAttributes)
         }
-        // Faint vertical guides at every 6 hours, measured back from the right.
+        // Faint vertical guides at every 6 hours, measured from now at the left.
         for hours in [6.0, 12.0, 18.0] {
-            let guideX = rect.maxX - CGFloat(hours / 24) * rect.width
+            let guideX = rect.minX + CGFloat(hours / 24) * rect.width
             gridColor.withAlphaComponent(0.5).setFill()
             NSBezierPath(rect: NSRect(x: guideX - 0.25, y: rect.minY, width: 0.5, height: rect.height)).fill()
         }
     }
 
-    /// 24시간 전 (left) … 지금 (right), at the real window positions.
+    /// now (left) … 24시간 전 (right), at the real window positions.
     private func drawTimeAxis(in rect: NSRect, now: Date, attributes: [NSAttributedString.Key: Any]) {
         let fontSize: CGFloat = showsAxisLabels ? 10 : 9
         let font = NSFont.systemFont(ofSize: fontSize, weight: .medium)
@@ -595,9 +604,9 @@ final class UsageTrendPlotView: NSView {
         fontAttributes[.font] = font
 
         if !showsAxisLabels {
-            // iPhone style compact labels: "24시간 전" at left, "지금" at right.
-            let leftText = "24시간 전" as NSString
-            let rightText = "지금" as NSString
+            // iPhone style compact labels: "지금" at left, "24시간 전" at right.
+            let leftText = "지금" as NSString
+            let rightText = "24시간 전" as NSString
             let rightSize = rightText.size(withAttributes: fontAttributes)
             let leftSize = leftText.size(withAttributes: fontAttributes)
             let textH = max(leftSize.height, rightSize.height)
@@ -609,15 +618,15 @@ final class UsageTrendPlotView: NSView {
         }
 
         let stops: [(hoursAgo: Double, text: String)] = [
-            (24, "24시간 전"), (18, "18h"), (12, "12h"), (6, "6h"), (0, "지금")
+            (0, "지금"), (6, "6h"), (12, "12h"), (18, "18h"), (24, "24시간 전")
         ]
         for stop in stops {
-            let tickX = rect.maxX - CGFloat(stop.hoursAgo / 24) * rect.width
+            let tickX = rect.minX + CGFloat(stop.hoursAgo / 24) * rect.width
             let text = stop.text as NSString
             let size = text.size(withAttributes: fontAttributes)
             var originX = tickX - size.width / 2
-            if stop.hoursAgo == 24 { originX = rect.minX }
-            if stop.hoursAgo == 0 { originX = rect.maxX - size.width }
+            if stop.hoursAgo == 0 { originX = rect.minX }
+            if stop.hoursAgo == 24 { originX = rect.maxX - size.width }
             originX = min(max(originX, 0), bounds.width - size.width - 1)
             let labelY = min(rect.maxY + 2, bounds.height - ceil(size.height) - 1)
             text.draw(at: NSPoint(x: originX, y: labelY), withAttributes: fontAttributes)

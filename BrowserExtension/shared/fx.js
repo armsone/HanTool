@@ -506,6 +506,15 @@
   /** 원화 표시 문자열("약 138,600원"). 너무 작은 값은 null. */
   function formatKRW(value) {
     if (!(value > 0) || !isFinite(value)) return null;
+    if (value >= 100000000) {
+        const eok = Math.round(value / 100000000);
+        const jo = Math.floor(eok / 10000);
+        const remainder = eok - jo * 10000;
+        const parts = [];
+        if (jo > 0) parts.push(`${jo.toLocaleString("en-US")}조`);
+        if (remainder > 0) parts.push(`${remainder.toLocaleString("en-US")}억`);
+        return `약 ${parts.join(" ")} 원`;
+    }
     let n;
     if (value >= 100) n = Math.round(value).toLocaleString("en-US");
     else if (value >= 1) n = (Math.round(value * 10) / 10).toLocaleString("en-US", { maximumFractionDigits: 1 });

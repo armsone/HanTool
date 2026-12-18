@@ -113,6 +113,7 @@ final class FirstWordRecovery {
         ) { [weak self] _ in
             Task { @MainActor in
                 self?.cancelTracking()
+                self?.probeSuppressed = false
                 // 앱이 바뀌면 돌아왔을 때 포커스 입력창이 달라졌을 수 있으므로 경계로 기록한다(재무장은 빈 입력창 확인 후에만).
                 if self?.completedElement != nil { self?.submissionBoundarySeen = true }
                 self?.dropCompletedIfOwnerGone()
@@ -125,6 +126,7 @@ final class FirstWordRecovery {
         ) { [weak self] _ in
             Task { @MainActor in
                 self?.cancelTracking()
+                self?.probeSuppressed = false
             }
         }
     }
@@ -149,7 +151,15 @@ final class FirstWordRecovery {
     }
 
     func cancelTracking() {
+        if tracking != nil {
+            probeSuppressed = true
+        }
         tracking = nil
+    }
+
+    func suppressTrackingUntilBoundary() {
+        tracking = nil
+        probeSuppressed = true
     }
 
     func handleEvent(type: CGEventType, event: CGEvent, proxy: CGEventTapProxy) -> Bool {
@@ -244,7 +254,10 @@ final class FirstWordRecovery {
 
         // 그 외 키(숫자, Tab 등): 추적 취소 후 통과. Tab은 포커스 이동일 수 있어 경계로 기록한다.
         cancelTracking()
-        if keyCode == 48, completedElement != nil { submissionBoundarySeen = true }
+        if keyCode == 48 {
+            probeSuppressed = false
+            if completedElement != nil { submissionBoundarySeen = true }
+        }
         return false
     }
 

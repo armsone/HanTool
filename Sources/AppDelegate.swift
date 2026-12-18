@@ -199,8 +199,7 @@ private enum BatteryChargingInfo {
             break
         }
 
-        guard let battery = internalBattery,
-              (battery[kIOPSIsChargingKey] as? Bool) == true else {
+        guard let battery = internalBattery else {
             return nil
         }
 
@@ -212,6 +211,41 @@ private enum BatteryChargingInfo {
             percentageText = "\(pct)%"
         } else {
             percentageText = "잔량 미상"
+        }
+
+        guard (battery[kIOPSIsChargingKey] as? Bool) == true else {
+            if (battery[kIOPSPowerSourceStateKey] as? String) == kIOPSACPowerValue {
+                return ["배터리 잔량 \(percentageText) · 전원 연결됨"]
+            }
+
+            let remainingMinutes: Int?
+            if let minutes = battery[kIOPSTimeToEmptyKey] as? Int, minutes > 0 {
+                remainingMinutes = minutes
+            } else {
+                let estimateSeconds = IOPSGetTimeRemainingEstimate()
+                if estimateSeconds.isFinite, estimateSeconds > 0 {
+                    remainingMinutes = max(1, Int((estimateSeconds / 60.0).rounded()))
+                } else {
+                    remainingMinutes = nil
+                }
+            }
+
+            let remainingText: String
+            if let minutes = remainingMinutes {
+                let hours = minutes / 60
+                let mins = minutes % 60
+                if hours > 0 && mins > 0 {
+                    remainingText = "약 \(hours)시간 \(mins)분 남음"
+                } else if hours > 0 {
+                    remainingText = "약 \(hours)시간 남음"
+                } else {
+                    remainingText = "약 \(mins)분 남음"
+                }
+            } else {
+                remainingText = "계산 중"
+            }
+
+            return ["배터리 잔량 \(percentageText) · \(remainingText)"]
         }
 
         let timeText: String

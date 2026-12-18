@@ -71,7 +71,7 @@ final class InputMateAppState: ObservableObject {
             // 메인 스레드가 바빠 통과시킨 키가 있으면 키 순서 기반 추적(교정 버퍼·첫 단어·실시간 단어)이 화면과 어긋난다.
             guard let self, self.isStarted else { return }
             self.typoCorrector.reset()
-            self.firstWordRecovery.cancelTracking()
+            self.firstWordRecovery.suppressTrackingUntilBoundary()
         }
         firstWordRecovery.replacementProvider = { [weak typoCorrector] in
             typoCorrector?.cachedReplacements ?? [:]
