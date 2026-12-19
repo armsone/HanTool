@@ -1443,6 +1443,11 @@ final class AppDelegate: NSObject, NSMenuDelegate {
     private var codexSparkConsumption = UsageConsumptionTracker()
     private var claudeConsumption = UsageConsumptionTracker()
     private var claudeFableConsumption = UsageConsumptionTracker()
+    /// Claude 5-hour session consumption of the local Mac source (persisted in
+    /// the local store) and of the NAS source (own NAS-scoped store, built from
+    /// the NAS snapshots this app already receives).
+    private var claudeSessionConsumption = UsageConsumptionTracker()
+    private var claudeSessionNASConsumption = UsageConsumptionTracker()
     private var geminiConsumption = UsageConsumptionTracker()
     private var grokConsumption = UsageConsumptionTracker()
     private let checkForUpdatesItem = NSMenuItem(
@@ -1777,6 +1782,8 @@ final class AppDelegate: NSObject, NSMenuDelegate {
 
     func handleServerTargetChanged(newTarget: String) {
         CCMBPreferences.shared.serverTarget = newTarget
+        // The NAS session history belongs to the previous server.
+        claudeSessionNASConsumption = UsageConsumptionTracker()
         if isNASMode {
             NASFourServiceClient.cancelInFlight()
             NASHistoryClient.cancelInFlight()
@@ -3206,6 +3213,7 @@ final class AppDelegate: NSObject, NSMenuDelegate {
                 self.nasState.apply(snapshot)
                 self.lastNASSnapshotReceivedAt = Date()
                 self.persistNASServiceCache()
+                self.recordNASClaudeSessionConsumption()
                 self.updateNASSmartRefreshPolicies()
                 self.resetCountdown()
                 _ = ExaoneHistory.samples(recording: self.resolvedExaoneSnapshot())
@@ -3519,6 +3527,10 @@ final class AppDelegate: NSObject, NSMenuDelegate {
            let parsed = NASHistoryV2Core.parse(data) {
             lastNASHistory = parsed
         }
+        if let data = CCMBPreferences.shared.defaults.data(forKey: CCMBPreferences.nasClaudeSessionDefaultsKey),
+           let restored = try? JSONDecoder().decode(UsageConsumptionTracker.self, from: data) {
+            claudeSessionNASConsumption = restored
+        }
     }
 
     private func persistNASServiceCache() {
@@ -3765,7 +3777,79 @@ final class AppDelegate: NSObject, NSMenuDelegate {
             isDecreasing: false,
             metricKey: "claude.fable.weekly"
         )
+        recordLocalClaudeSessionConsumption(snapshot, publishedAt: publishedAt)
         persistConsumptionTrackers()
+    }
+
+    /// Gap (seconds) beyond which the session chart treats collection as
+    /// missing for the local Mac source, and beyond which two readings are not
+    /// differenced into one bar. Matches the chart's lower bound for sources
+    /// that declare no gap of their own.
+    private static let claudeSessionLocalGap: TimeInterval = 3_600
+
+    /// The 5-hour session meter as its own series next to weekly and Fable.
+    /// Only a session figure the snapshot really carries is recorded; a
+    /// missing one or one whose window already ended adds nothing.
+    private func recordLocalClaudeSessionConsumption(_ snapshot: ClaudeUsageSnapshot, publishedAt: Date) {
+        let reading = ClaudeSessionTrackingCore.usableReading(
+            snapshot.fiveHourUsedPercent,
+            resetsAt: snapshot.fiveHourResetsAt,
+            publishedAt: publishedAt
+        )
+        claudeSessionConsumption.record(
+            reading: reading,
+            at: publishedAt,
+            isDecreasing: false,
+            metricKey: ClaudeSessionTrackingCore.metricKey(
+                source: .localMac,
+                serverTarget: nil,
+                account: ClaudeSessionTrackingCore.accountIdentity(snapshot.account),
+                current: claudeSessionConsumption.currentMetricKey
+            ),
+            windowToken: reading.flatMap {
+                ClaudeSessionTrackingCore.windowToken(resetsAt: snapshot.fiveHourResetsAt, usedPercent: $0)
+            },
+            maximumGap: Self.claudeSessionLocalGap
+        )
+    }
+
+    /// The NAS source's own gap threshold (15 minutes unless the 24-hour
+    /// envelope declares another one) — used for the session series too.
+    private var nasSessionGap: TimeInterval { lastNASHistory?.window?.gapSeconds ?? 900 }
+
+    /// NAS mode: the same session series, built from the NAS Claude snapshot
+    /// this app already received. Only a fresh (not stale/cached) NAS read is
+    /// recorded, and the tracker drops a repeated NAS timestamp, so redraws,
+    /// retries and unchanged NAS data never add bars. Nothing is sent to or
+    /// changed on the NAS.
+    private func recordNASClaudeSessionConsumption() {
+        guard isNASMode else { return }
+        let slot = nasState.slot(.claude)
+        guard !slot.isStale, let snapshot = nasState.claudeSnapshot, let publishedAt = snapshot.publishedAt else { return }
+        let target = CCMBPreferences.shared.serverTarget
+        let reading = ClaudeSessionTrackingCore.usableReading(
+            snapshot.fiveHourUsedPercent,
+            resetsAt: snapshot.fiveHourResetsAt,
+            publishedAt: publishedAt
+        )
+        claudeSessionNASConsumption.record(
+            reading: reading,
+            at: publishedAt,
+            isDecreasing: false,
+            metricKey: ClaudeSessionTrackingCore.metricKey(
+                source: .nas,
+                serverTarget: target,
+                account: ClaudeSessionTrackingCore.accountIdentity(snapshot.account),
+                current: claudeSessionNASConsumption.currentMetricKey
+            ),
+            windowToken: reading.flatMap {
+                ClaudeSessionTrackingCore.windowToken(resetsAt: snapshot.fiveHourResetsAt, usedPercent: $0)
+            },
+            maximumGap: nasSessionGap
+        )
+        if let data = try? JSONEncoder().encode(claudeSessionNASConsumption) {
+            CCMBPreferences.shared.defaults.set(data, forKey: CCMBPreferences.nasClaudeSessionDefaultsKey)
+        }
     }
 
     /// Caption/accessibility text shared by the multi-bucket strips.
@@ -3808,7 +3892,7 @@ final class AppDelegate: NSObject, NSMenuDelegate {
 
     private func claudeHistoryStrip() -> UsageHistoryStrip? {
         let usesWeekly = lastClaudeSnapshot?.weeklyUsedPercent != nil
-        let series = [
+        var series = [
             UsageHistorySeries(
                 label: usesWeekly ? "주간" : "세션",
                 samples: claudeConsumption.samples,
@@ -3821,12 +3905,25 @@ final class AppDelegate: NSObject, NSMenuDelegate {
             )
         ]
         let texts = Self.stackedStripTexts(series: series, unit: "%")
+        // An account that reports only the session meter already draws it as
+        // its main series above; the separate session line is for accounts
+        // whose main series is the weekly meter.
+        if usesWeekly {
+            series.append(UsageHistorySeries(
+                label: "세션(5시간)",
+                samples: ClaudeSessionTrackingCore.belongs(claudeSessionConsumption, source: .localMac, serverTarget: nil)
+                    ? claudeSessionConsumption.samples : [],
+                color: UsageBrandColors.claudeSession,
+                gapSeconds: Self.claudeSessionLocalGap
+            ))
+        }
         return UsageHistoryStrip(
             caption: texts.caption,
             series: series,
             slotCount: UsageConsumptionTracker.defaultCapacity,
             unitSuffix: "%",
-            accessibilityValue: texts.accessibilityValue
+            accessibilityValue: texts.accessibilityValue,
+            marksMissingCollection: true
         )
     }
 
@@ -3886,7 +3983,22 @@ final class AppDelegate: NSObject, NSMenuDelegate {
             nasSeries(label: "주간", history.series["claude"], unit: .percent, color: UsageBrandColors.claude),
             nasSeries(label: "Fable", history.series["claudeFable"], unit: .percent, color: UsageBrandColors.claudeFable)
         ]
-        return nasStrip(series: series, unit: "%")
+        // The NAS history carries no session series. The session line comes
+        // from the NAS Claude readings this app recorded itself, scoped to
+        // this NAS server and account, so it can have gaps the NAS history
+        // does not — those are shaded, never drawn as zero.
+        let belongs = ClaudeSessionTrackingCore.belongs(
+            claudeSessionNASConsumption,
+            source: .nas,
+            serverTarget: CCMBPreferences.shared.serverTarget
+        )
+        let session = UsageHistorySeries(
+            label: "세션(5시간)",
+            samples: belongs ? claudeSessionNASConsumption.samples : [],
+            color: UsageBrandColors.claudeSession,
+            gapSeconds: nasSessionGap
+        )
+        return nasStrip(series: series, extra: [session], unit: "%", marksMissingCollection: true)
     }
 
     /// NAS consumption points are used as-is, with each account kept separate
@@ -3925,8 +4037,16 @@ final class AppDelegate: NSObject, NSMenuDelegate {
         )
     }
 
-    private func nasStrip(series: [UsageHistorySeries], unit: String) -> UsageHistoryStrip {
-        let texts = Self.stackedStripTexts(series: series, unit: unit)
+    /// `extra` series are drawn after `series` but kept out of the stacked
+    /// caption, whose slots are aligned by exact NAS timestamp.
+    private func nasStrip(
+        series baseSeries: [UsageHistorySeries],
+        extra: [UsageHistorySeries] = [],
+        unit: String,
+        marksMissingCollection: Bool = false
+    ) -> UsageHistoryStrip {
+        let series = baseSeries + extra
+        let texts = Self.stackedStripTexts(series: baseSeries, unit: unit)
         let failure = lastNASHistoryFetchFailureLabel.map { " · \($0)" } ?? ""
         let asOf = lastNASHistory.map { Self.nasHistoryTimeFormatter.string(from: $0.generatedAt) }
         // Only the 24-hour envelope reaches back a day; the older helper hands
@@ -3940,7 +4060,8 @@ final class AppDelegate: NSObject, NSMenuDelegate {
             slotCount: UsageConsumptionTracker.defaultCapacity,
             unitSuffix: unit,
             accessibilityValue: "NAS 기록 · \(texts.accessibilityValue)\(failure)",
-            sourceNote: sourceNote
+            sourceNote: sourceNote,
+            marksMissingCollection: marksMissingCollection
         )
     }
 
@@ -3981,6 +4102,7 @@ final class AppDelegate: NSObject, NSMenuDelegate {
         codexSparkConsumption = store.codexSpark
         claudeConsumption = store.claude
         claudeFableConsumption = store.claudeFable
+        claudeSessionConsumption = store.claudeSession
         geminiConsumption = store.gemini
         grokConsumption = store.grok
     }
@@ -3992,7 +4114,8 @@ final class AppDelegate: NSObject, NSMenuDelegate {
             claude: claudeConsumption,
             claudeFable: claudeFableConsumption,
             gemini: geminiConsumption,
-            grok: grokConsumption
+            grok: grokConsumption,
+            claudeSession: claudeSessionConsumption
         )
         guard let data = try? JSONEncoder().encode(store) else { return }
         CCMBPreferences.shared.defaults.set(data, forKey: Self.consumptionHistoryDefaultsKey)

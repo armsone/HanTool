@@ -244,6 +244,10 @@ struct UsageHistoryStrip {
     let accessibilityValue: String
     /// Where the numbers come from and as of when, e.g. "NAS 기록 18:53 기준".
     let sourceNote: String?
+    /// Opt-in: the trend chart shades stretches in which a series stopped
+    /// reporting for longer than its own gap threshold and labels them
+    /// "수집 누락", so uncollected time reads differently from a real zero.
+    let marksMissingCollection: Bool
 
     init(
         caption: String,
@@ -251,7 +255,8 @@ struct UsageHistoryStrip {
         slotCount: Int,
         unitSuffix: String,
         accessibilityValue: String,
-        sourceNote: String? = nil
+        sourceNote: String? = nil,
+        marksMissingCollection: Bool = false
     ) {
         self.caption = caption
         self.series = series
@@ -259,6 +264,7 @@ struct UsageHistoryStrip {
         self.unitSuffix = unitSuffix
         self.accessibilityValue = accessibilityValue
         self.sourceNote = sourceNote
+        self.marksMissingCollection = marksMissingCollection
     }
 
     /// Single-bucket strip, the shape Gemini and Grok still use.

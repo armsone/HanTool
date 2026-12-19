@@ -152,6 +152,234 @@ struct BrowserPane: View {
     @ObservedObject var addressStore: AddressSearchStore
     @StateObject private var addressFlow = AddressRouteFlow()
     @State private var showSiteCredentialSheet = false
+    @State private var isShorteningLink = false
+    @State private var shortLinkGeneration = 0
+    @State private var shortLinkFeedback: ShortLinkFeedback?
+    @State private var shortLinkFeedbackTask: Task<Void, Never>?
+
+    private enum ShortLinkFeedback: Equatable {
+        case creating
+        case copied
+        case unsupported
+        case createFailed
+        case copyFailed
+
+        var label: String {
+            switch self {
+            case .creating: return "만드는 중"
+            case .copied: return "복사 완료"
+            case .unsupported: return "단축 불가"
+            case .createFailed: return "생성 실패"
+            case .copyFailed: return "복사 실패"
+            }
+        }
+
+        var isFailure: Bool {
+            switch self {
+            case .unsupported, .createFailed, .copyFailed: return true
+            case .creating, .copied: return false
+            }
+        }
+
+        var hideDelayNanoseconds: UInt64? {
+            switch self {
+            case .creating: return nil
+            case .copied: return 2_000_000_000
+            case .unsupported, .createFailed, .copyFailed: return 3_200_000_000
+            }
+        }
+    }
+
+    private var shortLinkCandidateURL: URL? {
+        guard !model.isShowingHome,
+              let url = model.currentURL,
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              components.user == nil,
+              components.password == nil,
+              let host = components.host?.lowercased(),
+              !host.isEmpty,
+              !Self.isLocalHost(host) else {
+            return nil
+        }
+        let sensitiveKeys: Set<String> = [
+            "token", "access_token", "id_token", "refresh_token",
+            "auth", "authorization", "key", "api_key", "apikey",
+            "secret", "password", "passwd", "pwd", "session",
+            "sessionid", "sid", "code", "state", "sig", "signature",
+            "credential", "bearer", "cookie", "jwt"
+        ]
+        if let items = components.queryItems,
+           items.contains(where: { sensitiveKeys.contains($0.name.lowercased()) }) {
+            return nil
+        }
+        if let fragment = components.fragment, !fragment.isEmpty {
+            let fragmentKeys = fragment
+                .split(whereSeparator: { $0 == "&" || $0 == ";" })
+                .compactMap { $0.split(separator: "=", maxSplits: 1).first?.lowercased() }
+            if fragmentKeys.contains(where: { sensitiveKeys.contains($0) }) {
+                return nil
+            }
+        }
+        return url
+    }
+
+    private static func isLocalHost(_ host: String) -> Bool {
+        if host.hasSuffix(".") || !host.contains(".") {
+            return true
+        }
+        if host.contains(":") || host.hasPrefix("[") || host.hasSuffix("]") {
+            return true
+        }
+        let internalSuffixes = [
+            ".localhost", ".local", ".internal", ".home.arpa",
+            ".lan", ".corp", ".intranet", ".localdomain"
+        ]
+        if host == "localhost" || internalSuffixes.contains(where: { host.hasSuffix($0) }) {
+            return true
+        }
+        let labels = host.split(separator: ".")
+        if labels.count == 4 && labels.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isNumber) }) {
+            return true
+        }
+        return false
+    }
+
+    private static func validatedShortLink(from data: Data) -> URL? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let raw = (object["shortUrl"] ?? object["short_url"] ?? object["shortURL"] ?? object["url"]) as? String,
+              let components = URLComponents(string: raw),
+              components.scheme?.lowercased() == "https",
+              components.host?.lowercased() == "hanstree.com",
+              components.port == nil,
+              components.user == nil,
+              components.password == nil,
+              components.query == nil,
+              components.fragment == nil,
+              components.path.hasPrefix("/s/") else {
+            return nil
+        }
+        let code = components.path.dropFirst(3)
+        guard !code.isEmpty,
+              code.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else {
+            return nil
+        }
+        return components.url
+    }
+
+    private final class ShortLinkRedirectBlocker: NSObject, URLSessionTaskDelegate {
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
+    }
+
+    private func cancelShortLinkState() {
+        shortLinkGeneration += 1
+        shortLinkFeedbackTask?.cancel()
+        shortLinkFeedbackTask = nil
+        isShorteningLink = false
+        shortLinkFeedback = nil
+    }
+
+    private func showShortLinkFeedback(_ feedback: ShortLinkFeedback, generation: Int) {
+        shortLinkFeedbackTask?.cancel()
+        shortLinkFeedbackTask = nil
+        shortLinkFeedback = feedback
+        guard let delay = feedback.hideDelayNanoseconds else { return }
+        shortLinkFeedbackTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: delay)
+            guard !Task.isCancelled, shortLinkGeneration == generation else { return }
+            shortLinkFeedback = nil
+            shortLinkFeedbackTask = nil
+        }
+    }
+
+    private func copyShortLink() {
+        guard !isShorteningLink else { return }
+        guard let targetURL = shortLinkCandidateURL else {
+            shortLinkGeneration += 1
+            showShortLinkFeedback(.unsupported, generation: shortLinkGeneration)
+            return
+        }
+        guard let endpoint = URL(string: "https://hanstree.com/api/short-links"),
+              let body = try? JSONSerialization.data(withJSONObject: ["url": targetURL.absoluteString]) else {
+            shortLinkGeneration += 1
+            showShortLinkFeedback(.createFailed, generation: shortLinkGeneration)
+            return
+        }
+
+        shortLinkGeneration += 1
+        let generation = shortLinkGeneration
+        let targetModelID = ObjectIdentifier(model)
+        let targetURLString = targetURL.absoluteString
+        isShorteningLink = true
+        showShortLinkFeedback(.creating, generation: generation)
+
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        config.httpCookieStorage = nil
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+
+        let urlSession = URLSession(configuration: config, delegate: ShortLinkRedirectBlocker(), delegateQueue: nil)
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("https://hanstree.com", forHTTPHeaderField: "Origin")
+        request.httpBody = body
+
+        Task { @MainActor in
+            defer {
+                urlSession.finishTasksAndInvalidate()
+                if shortLinkGeneration == generation {
+                    isShorteningLink = false
+                    if shortLinkFeedback == .creating {
+                        shortLinkFeedback = nil
+                    }
+                }
+            }
+            do {
+                let (data, response) = try await urlSession.data(for: request)
+                guard shortLinkGeneration == generation,
+                      ObjectIdentifier(model) == targetModelID,
+                      !model.isShowingHome,
+                      model.currentURL?.absoluteString == targetURLString else {
+                    return
+                }
+                guard let http = response as? HTTPURLResponse,
+                      (200...299).contains(http.statusCode),
+                      let shortURL = Self.validatedShortLink(from: data) else {
+                    showShortLinkFeedback(.createFailed, generation: generation)
+                    return
+                }
+                let pasteboard = NSPasteboard.general
+                pasteboard.clearContents()
+                guard pasteboard.setString(shortURL.absoluteString, forType: .string),
+                      pasteboard.string(forType: .string) == shortURL.absoluteString else {
+                    showShortLinkFeedback(.copyFailed, generation: generation)
+                    return
+                }
+                showShortLinkFeedback(.copied, generation: generation)
+            } catch {
+                guard shortLinkGeneration == generation,
+                      ObjectIdentifier(model) == targetModelID,
+                      !model.isShowingHome,
+                      model.currentURL?.absoluteString == targetURLString else {
+                    return
+                }
+                showShortLinkFeedback(.createFailed, generation: generation)
+            }
+        }
+    }
+
     @ObservedObject var extensions: BrowserExtensionManager
     @ObservedObject private var installedAppsIndex = InstalledAppsIndex.shared
     @ObservedObject private var contactsIndex = LocalContactsIndex.shared
@@ -318,7 +546,6 @@ struct BrowserPane: View {
                             Color.clear
                         } else if model.isShowingHome {
                             VStack(spacing: 0) {
-                                BrowserHomeQuickActionRow(appModel: appModel, model: model)
                                 BrowserHomeView(appModel: appModel, model: model, preferences: preferences, onOpenNewTab: { target in
                                     guard let validated = BrowserPreferences.validateWebURL(target),
                                           let url = URL(string: validated) else { return }
@@ -727,6 +954,63 @@ struct BrowserPane: View {
                 .help("짧게 누르면 주소 열기, 길게 누르면 클립보드 주소 붙여 넣고 바로 열기")
                 .accessibilityLabel("주소 열기")
                 .accessibilityHint("짧게 누르면 주소 열기, 길게 누르면 클립보드 주소 붙여 넣고 바로 열기")
+
+            Button {
+                copyShortLink()
+            } label: {
+                Group {
+                    switch shortLinkFeedback {
+                    case .creating:
+                        ProgressView()
+                            .controlSize(.mini)
+                    case .copied:
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                    case .unsupported, .createFailed, .copyFailed:
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                    case nil:
+                        Image(systemName: "link")
+                    }
+                }
+                .frame(width: 16, height: 16)
+            }
+            .buttonStyle(.borderless)
+            .controlSize(.small)
+            .disabled(isShorteningLink || shortLinkCandidateURL == nil)
+            .help("단축 주소 복사 (현재 페이지 전체 주소를 Hanstree로 보내 단축 주소를 만듭니다)")
+            .accessibilityLabel("단축 주소 복사")
+            .accessibilityValue(shortLinkFeedback?.label ?? "")
+            .accessibilityHint("누르면 현재 페이지의 전체 주소를 Hanstree로 보내 단축 주소를 만들고 클립보드에 복사합니다")
+            .overlay(alignment: .leading) {
+                if let feedback = shortLinkFeedback {
+                    Text(feedback.label)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.primary)
+                        .lineLimit(1)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(
+                            Capsule()
+                                .fill(Color(nsColor: .windowBackgroundColor))
+                        )
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 0.5)
+                        )
+                        .fixedSize()
+                        .allowsHitTesting(false)
+                        .alignmentGuide(.leading) { dimensions in
+                            dimensions[.trailing] + 6
+                        }
+                        .accessibilityHidden(true)
+                }
+            }
+            .zIndex(1)
+            .onChange(of: ObjectIdentifier(model)) { _, _ in cancelShortLinkState() }
+            .onChange(of: model.currentURL) { _, _ in cancelShortLinkState() }
+            .onChange(of: model.isShowingHome) { _, _ in cancelShortLinkState() }
+            .onDisappear { cancelShortLinkState() }
 
             siteRouteControl
         }

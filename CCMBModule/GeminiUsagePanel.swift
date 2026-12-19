@@ -266,6 +266,9 @@ enum UsageBrandColors {
     static let claude = NSColor(ccmbHex: 0xD97757)
     static let claudeFable = NSColor(ccmbHex: 0xE69A7F)
     static let claudeWeekly = NSColor(ccmbHex: 0xC45D42)
+    /// 24-hour trend line of Claude's 5-hour session meter: a different hue
+    /// from the weekly/Fable oranges so the three lines never read alike.
+    static let claudeSession = NSColor(ccmbHex: 0x6F7BD8)
 
     /// Google's four brand colors, in their canonical order. Used as a
     /// gradient rather than reduced to a single solid accent, since Gemini

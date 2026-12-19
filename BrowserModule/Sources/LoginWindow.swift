@@ -86,6 +86,9 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
     /// The committed main-frame URL of this tab's webView, reset at view install/teardown/home.
     @Published public private(set) var popupCommittedURL: URL?
     /// The last URL recorded into visit history for this tab, preventing duplicate records on commit+finish or KVO.
+    private var currentHistoryID: UUID?
+    private var historyPreviewTask: Task<Void, Never>?
+    private var historyPreviewSavedID: UUID?
     private var lastRecordedVisitURL: URL?
     @Published var pageTitle = ""
     @Published var isLoading = false
@@ -3275,7 +3278,269 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             return
         }
         lastRecordedVisitURL = url
-        appModel?.visitHistory.recordVisit(urlString: url.absoluteString, title: title)
+        currentHistoryID = appModel?.visitHistory.recordVisit(urlString: url.absoluteString, title: title)
+        scheduleHistoryPreview(for: url)
+    }
+
+    /// Retry gaps (ns) for the history thumbnail: lazy-loaded and late-rendered main images are picked up on later tries.
+    private static let historyPreviewGaps: [UInt64] = [950_000_000, 1_200_000_000, 2_000_000_000, 3_500_000_000]
+
+    /// 공개 http(s) 웹페이지만 (localhost, 사설/링크로컬 IP, .local/.internal, 점 없는 내부 호스트 제외).
+    private static func isPublicWebURL(_ url: URL) -> Bool {
+        guard ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.user == nil, url.password == nil,
+              let host = url.host?.lowercased(), host.contains("."), host != "localhost" else { return false }
+        if host.hasSuffix(".local") || host.hasSuffix(".internal") || host.hasSuffix(".localhost") || host.hasSuffix(".lan") { return false }
+        if host.contains(":") { return false }
+        let p = host.split(separator: ".").compactMap { Int($0) }
+        if p.count == 4 {
+            if p[0] == 10 || p[0] == 127 || p[0] == 0 || (p[0] == 169 && p[1] == 254) || (p[0] == 192 && p[1] == 168) || (p[0] == 172 && (16...31).contains(p[1])) { return false }
+        }
+        return true
+    }
+
+    private static func isAliExpressItemPage(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https", let host = url.host?.lowercased(),
+              host == "aliexpress.com" || host.hasSuffix(".aliexpress.com") else { return false }
+        return url.path.range(of: #"^/item/\d+\.html$"#, options: .regularExpression) != nil
+    }
+
+    private static func isCoupangItemPage(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https", url.user == nil, url.password == nil, url.port == nil,
+              let host = url.host?.lowercased(), host == "coupang.com" || host.hasSuffix(".coupang.com") else { return false }
+        return url.path.range(of: #"^/vp/products/\d+/?$"#, options: .regularExpression) != nil
+    }
+
+    /// Only https://thumbnail*.coupangcdn.com/thumbnails/... or https://image*.coupangcdn.com/image/... is fetched (query dropped).
+    private static func trustedCoupangImageURLs(from raw: String) -> [URL] {
+        guard let u = URL(string: raw), u.scheme?.lowercased() == "https", u.user == nil, u.password == nil,
+              u.port == nil, let host = u.host?.lowercased(),
+              host.range(of: #"^(thumbnail|image)\d{0,3}\.coupangcdn\.com$"#, options: .regularExpression) != nil,
+              u.path.hasPrefix(host.hasPrefix("thumbnail") ? "/thumbnails/" : "/image/"),
+              u.path.count < 400, !u.path.contains("..") else { return [] }
+        var c = URLComponents()
+        c.scheme = "https"; c.host = host; c.percentEncodedPath = u.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? ""
+        return c.url.map { [$0] } ?? []
+    }
+
+    /// Only https://*.aliexpress-media.com/kf/<file>.<jpg|jpeg|png|webp> is fetched. Size/format suffixes that follow the
+    /// extension (e.g. `_960x960q75.jpg_.avif`) are removed so a decodable original is requested; the query is dropped.
+    private static func trustedAliImageURLs(from raw: String) -> [URL] {
+        guard let u = URL(string: raw), u.scheme?.lowercased() == "https", u.user == nil, u.password == nil,
+              u.port == nil, let host = u.host?.lowercased(), host.hasSuffix(".aliexpress-media.com"),
+              u.path.hasPrefix("/kf/"), u.path.count < 300 else { return [] }
+        var results: [URL] = []
+        func make(_ path: String) {
+            var c = URLComponents()
+            c.scheme = "https"; c.host = host; c.percentEncodedPath = path
+            if let r = c.url, !results.contains(r) { results.append(r) }
+        }
+        let path = u.path
+        if let r = path.range(of: #"\.(jpe?g|png|webp)"#, options: [.regularExpression, .caseInsensitive]) {
+            make(String(path[..<r.upperBound]).addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "")
+        }
+        if !path.lowercased().hasSuffix(".avif"), !path.lowercased().contains(".avif") {
+            make(path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "")
+        }
+        return results
+    }
+
+    private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
+
+    /// Cookie-less, credential-less, referrer-less, redirect-less fetch with a hard byte cap; returns a downsampled JPEG.
+    private static func fetchAliThumbnailJPEG(_ url: URL, configure: (URLSessionConfiguration) -> Void) async -> Data? {
+        let maxBytes = 6_000_000
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCredentialStorage = nil
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.urlCache = nil
+        configure(config)
+        config.timeoutIntervalForRequest = 5
+        config.timeoutIntervalForResource = 8
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+        request.httpShouldHandleCookies = false
+        request.setValue("image/jpeg,image/png,image/webp", forHTTPHeaderField: "Accept")
+        guard let (bytes, response) = try? await session.bytes(for: request, delegate: NoRedirectDelegate()),
+              let http = response as? HTTPURLResponse, http.statusCode == 200, http.url == url,
+              let type = http.value(forHTTPHeaderField: "Content-Type")?.lowercased(),
+              type.hasPrefix("image/jpeg") || type.hasPrefix("image/png") || type.hasPrefix("image/webp"),
+              http.expectedContentLength <= Int64(maxBytes) else { return nil }
+        var data = Data()
+        do {
+            for try await byte in bytes {
+                data.append(byte)
+                if data.count > maxBytes || Task.isCancelled { return nil }
+            }
+        } catch { return nil }
+        guard data.count > 512, let src = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetCount(src) >= 1,
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? Int, let h = props[kCGImagePropertyPixelHeight] as? Int,
+              w >= 100, h >= 76, w * h <= 40_000_000 else { return nil }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: 400
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+        return NSBitmapImageRep(cgImage: cg).representation(using: .jpeg, properties: [.compressionFactor: 0.7])
+    }
+
+    private func scheduleHistoryPreview(for url: URL) {
+        historyPreviewTask?.cancel()
+        guard let id = currentHistoryID, let view = webView,
+              ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+              view.configuration.websiteDataStore.isPersistent else { return }
+        if historyPreviewSavedID == id { return }
+        let isAliItem = Self.isAliExpressItemPage(url)
+        let isCoupangItem = Self.isCoupangItemPage(url)
+        historyPreviewTask = Task { @MainActor [weak self, weak view] in
+            @MainActor func isCurrent() -> Bool {
+                guard !Task.isCancelled, let self, let view, self.webView === view,
+                      self.currentHistoryID == id, view.url == url, !view.isLoading,
+                      !self.isShowingHome, !self.isUnseenPreview, let app = self.appModel,
+                      app.tabs.contains(where: { $0 === self }),
+                      app.visitHistory.items.contains(where: { $0.id == id && !$0.isRedacted }) else { return false }
+                return true
+            }
+            // Sensitive pages return null; an AliExpress item page additionally reports its main-image URLs.
+            // The crop box needs the image fully painted and on top (5 sample points), so it is retried as it lazy-loads.
+            let script = #"""
+            (() => {
+              if (document.querySelector('input[type=password],input[autocomplete^="cc-"],input[autocomplete="one-time-code"],input[autocomplete$="-password"],input[inputmode="numeric"][maxlength="6"],input[name*="otp" i],input[id*="otp" i],input[name*="cvc" i],input[name*="cvv" i],input[name*="cardnum" i],input[name*="card-num" i],input[name*="passwd" i],input[name*="ssn" i],input[name*="captcha" i]') ||
+                  /(?:otp|verify|verification|2fa|mfa|pay\b|billing|인증|비밀번호|결제)/i.test(location.pathname) ||
+                  /(?:login|signin|checkout|payment|account|mail|bank|wallet|health|patient|medical|profile|messages|inbox|auth\.|\/auth\b)/i.test(location.hostname+location.pathname))
+                return null;
+              const urls = [];
+              if (isAli) {
+                const add = r => { try { const u = new URL(r, document.baseURI); if (u.protocol === 'https:' && !urls.includes(u.href)) urls.push(u.href); } catch (_) {} };
+                const m = document.querySelector('img[class*="magnifier--image"]');
+                if (m) { add(m.currentSrc); add(m.getAttribute('src')); add(m.getAttribute('data-src')); add(m.getAttribute('data-lazy-src')); }
+                add(document.querySelector('meta[property="og:image"]')?.content);
+              }
+              let pool = document.images;
+              if (isAli) pool = document.querySelectorAll('img[class*="magnifier--image"]');
+              if (isCoupang) {
+                // Product main image only (never recommendations): og:image and the main gallery image.
+                const add = r => { try { if (!r) return; const u = new URL(r, document.baseURI); if (u.protocol === 'https:' && !urls.includes(u.href)) urls.push(u.href); } catch (_) {} };
+                const mains = Array.from(document.querySelectorAll('img.prod-image__detail, .prod-image__detail img, .prod-image__item img, .twc-prod-image img, .prod-image img'));
+                for (const m of mains.slice(0, 3)) { add(m.currentSrc); add(m.getAttribute('src')); add(m.getAttribute('data-src')); add(m.getAttribute('data-lazy-src')); }
+                add(document.querySelector('meta[property="og:image"]')?.content);
+                pool = mains;
+              }
+              // A hit is fine if it is the image itself or a text-free wrapper around it (not a banner/popup/consent overlay).
+              // Only the image, its descendants, or a near (<=3 levels), text-free, visible wrapper of similar size qualify.
+              const clear = (img, el) => {
+                if (!el) return false;
+                if (el === img) return true;
+                if ((el.innerText || '').trim()) return false;
+                if (img.contains(el)) return true;
+                let p = img, n = 0;
+                while (p && n < 3) { p = p.parentElement; n++; if (p === el) break; }
+                if (p !== el) return false;
+                const cs = getComputedStyle(el);
+                if (cs.visibility === 'hidden' || cs.display === 'none' || parseFloat(cs.opacity) === 0) return false;
+                const a = img.getBoundingClientRect(), b = el.getBoundingClientRect();
+                return b.width * b.height <= 2 * a.width * a.height + 1;
+              };
+              let best = null, score = 0;
+              for (const img of pool) {
+                if (!img.complete || img.naturalWidth < 100 || img.naturalHeight < 70) continue;
+                const r = img.getBoundingClientRect();
+                const x = Math.max(0,r.left), y = Math.max(0,r.top);
+                const w = Math.min(innerWidth,r.right)-x, h = Math.min(innerHeight,r.bottom)-y;
+                if (w < 80 || h < 60 || w/h > 5 || h/w > 5 || w*h <= score) continue;
+                if (w*h < 0.5*r.width*r.height) continue;
+                if (!clear(img, document.elementFromPoint(x+w*.5,y+h*.5))) continue;
+                if ([[.1,.1],[.9,.1],[.1,.9],[.9,.9]].filter(
+                    ([u,v]) => clear(img, document.elementFromPoint(x+w*u,y+h*v))).length < 3) continue;
+                score = w*h;
+                best = [x/innerWidth,y/innerHeight,w/innerWidth,h/innerHeight];
+              }
+              return { urls: urls, box: best };
+            })()
+            """#
+            let fullScript = "const isAli = \(isAliItem ? "true" : "false"); const isCoupang = \(isCoupangItem ? "true" : "false");\n" + "return " + script
+            var fallbackSaved = false
+            for gap in Self.historyPreviewGaps {
+                var tried = Set<URL>()   // per round: failed images are retried on later rounds, never twice in one
+                try? await Task.sleep(nanoseconds: gap)
+                guard !Task.isCancelled else { return }
+                guard isCurrent(), let self, let view, let app = self.appModel else { continue }
+                let store = app.visitHistory
+                store.finishVisit(id: id, url: url, title: view.title, jpeg: nil)
+                guard let value = try? await view.callAsyncJavaScript(fullScript, arguments: [:], in: nil, contentWorld: .defaultClient),
+                      let dict = value as? [String: Any], isCurrent() else {
+                    continue   // null = sensitive page (retries stay null) or not ready
+                }
+                // 1) Main product image from the trusted AliExpress CDN (same photo as the on-page main image).
+                if isAliItem, let raws = dict["urls"] as? [String] {
+                    for raw in raws {
+                        for candidate in Self.trustedAliImageURLs(from: raw) where tried.insert(candidate).inserted {
+                            guard isCurrent() else { break }
+                            let store0 = view.configuration.websiteDataStore
+                            guard let jpeg = await Self.fetchAliThumbnailJPEG(candidate, configure: { $0.proxyConfigurations = store0.proxyConfigurations }), isCurrent() else { continue }
+                            store.finishVisit(id: id, url: url, title: view.title, jpeg: jpeg)
+                            self.historyPreviewSavedID = id
+                            return
+                        }
+                    }
+                }
+                if isCoupangItem, let raws = dict["urls"] as? [String] {
+                    for raw in raws {
+                        for candidate in Self.trustedCoupangImageURLs(from: raw) where tried.insert(candidate).inserted {
+                            guard isCurrent() else { break }
+                            let store0 = view.configuration.websiteDataStore
+                            guard let jpeg = await Self.fetchAliThumbnailJPEG(candidate, configure: { $0.proxyConfigurations = store0.proxyConfigurations }), isCurrent() else { continue }
+                            store.finishVisit(id: id, url: url, title: view.title, jpeg: jpeg)
+                            self.historyPreviewSavedID = id
+                            return
+                        }
+                    }
+                }
+                // 2) Crop the dominant, unobstructed visible image from the page itself.
+                guard let box = dict["box"] as? [NSNumber], box.count == 4 else {
+                    // 큰 사진이 없거나 아직 안 뜸: 보이는 웹페이지 영역을 축소해 빠르게 한 번 저장하고, 이후 라운드에서 대표사진이 뜨면 갱신한다.
+                    if !fallbackSaved, Self.isPublicWebURL(url) {
+                        let fb = WKSnapshotConfiguration()
+                        fb.rect = view.bounds   // WKWebView 영역만 (주소창/데스크톱 제외)
+                        fb.snapshotWidth = 240
+                        if let image = try? await view.takeSnapshot(configuration: fb), isCurrent(),
+                           // 촬영 중 민감 화면으로 바뀌지 않았는지 다시 확인
+                           let again = try? await view.callAsyncJavaScript(fullScript, arguments: [:], in: nil, contentWorld: .defaultClient),
+                           again is [String: Any], isCurrent(),
+                           let bytes = image.tiffRepresentation, let bitmap = NSBitmapImageRep(data: bytes),
+                           let jpeg = bitmap.representation(using: .jpeg, properties: [.compressionFactor: 0.5]) {
+                            store.finishVisit(id: id, url: url, title: view.title, jpeg: jpeg, isFallback: true)
+                            fallbackSaved = true
+                        }
+                    }
+                    continue
+                }
+                let bounds = view.bounds
+                let rect = CGRect(x: bounds.width * box[0].doubleValue, y: bounds.height * box[1].doubleValue,
+                                  width: bounds.width * box[2].doubleValue, height: bounds.height * box[3].doubleValue)
+                    .intersection(bounds)
+                guard rect.width > 1, rect.height > 1 else { continue }
+                let config = WKSnapshotConfiguration()
+                config.rect = rect
+                config.snapshotWidth = NSNumber(value: min(200, 240 * rect.width / rect.height))
+                guard let image = try? await view.takeSnapshot(configuration: config), isCurrent(),
+                      let bytes = image.tiffRepresentation, let bitmap = NSBitmapImageRep(data: bytes),
+                      let jpeg = bitmap.representation(using: .jpeg, properties: [.compressionFactor: 0.64]) else { continue }
+                store.finishVisit(id: id, url: url, title: view.title, jpeg: jpeg)
+                self.historyPreviewSavedID = id
+                return
+            }
+        }
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
@@ -3324,6 +3589,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         }
         guard webView === self.webView, !isShowingHome else { return }
         recordVisitIfNeeded(for: webView.url, title: webView.title ?? pageTitle)
+        if let url = webView.url, url == lastRecordedVisitURL { scheduleHistoryPreview(for: url) }
         previewPageReady = true
         appModel?.captureTabThumbnail(for: self, force: true)
         scheduleAdWallChecks(for: webView)

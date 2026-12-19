@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import ImageIO
 import SwiftUI
 
 // MARK: - Studio Mode & Display Helpers
@@ -38,7 +39,9 @@ private final class HanRegionSelectionController {
     private var windows: [NSWindow] = []
     private var completion: ((CGRect?) -> Void)?
 
-    func selectRegion(completion: @escaping (CGRect?) -> Void) {
+    /// backdrops: 먼저 고정해 둔 화면 이미지(키: CGDirectDisplayID). 있으면 오버레이가 그 이미지를 배경으로 그려
+    /// 열려 있던 메뉴가 닫힌 뒤에도 같은 화면에서 영역을 고를 수 있다.
+    func selectRegion(backdrops: [CGDirectDisplayID: NSImage] = [:], completion: @escaping (CGRect?) -> Void) {
         self.completion = completion
         let screens = NSScreen.screens
         guard !screens.isEmpty else {
@@ -62,6 +65,11 @@ private final class HanRegionSelectionController {
             overlay.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
             let selectionView = HanRegionOverlayView(frame: NSRect(origin: .zero, size: screen.frame.size))
+            if let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+               let img = backdrops[CGDirectDisplayID(num.uint32Value)] {
+                selectionView.backdrop = img
+                overlay.isOpaque = true
+            }
             selectionView.onComplete = { [weak self] appKitGlobalRect in
                 self?.finish(with: appKitGlobalRect)
             }
@@ -109,10 +117,12 @@ private final class HanRegionOverlayWindow: NSWindow {
 
 private final class HanRegionOverlayView: NSView {
     var onComplete: ((CGRect?) -> Void)?
+    var backdrop: NSImage?
     private var startLocalPoint: CGPoint?
     private var currentLocalPoint: CGPoint?
 
     override var acceptsFirstResponder: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func resetCursorRects() {
         addCursorRect(bounds, cursor: .crosshair)
@@ -127,6 +137,7 @@ private final class HanRegionOverlayView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        if let w = window, !w.isKeyWindow { w.makeKey() }
         window?.makeFirstResponder(self)
         let pt = convert(event.locationInWindow, from: nil)
         startLocalPoint = pt
@@ -156,10 +167,11 @@ private final class HanRegionOverlayView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
+        backdrop?.draw(in: bounds)
         NSColor.black.withAlphaComponent(0.24).setFill()
         bounds.fill()
 
-        let promptText = "녹화할 영역을 드래그하세요 (ESC: 취소)" as NSString
+        let promptText = (backdrop != nil ? "캡처할 영역을 드래그하세요 (ESC: 취소)" : "녹화할 영역을 드래그하세요 (ESC: 취소)") as NSString
         let attrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 15, weight: .semibold),
             .foregroundColor: NSColor.white
@@ -182,8 +194,15 @@ private final class HanRegionOverlayView: NSView {
             width: abs(end.x - start.x),
             height: abs(end.y - start.y)
         )
-        NSColor.clear.setFill()
-        selectionRect.fill(using: .copy)
+        if let backdrop {
+            NSGraphicsContext.saveGraphicsState()
+            NSBezierPath(rect: selectionRect).addClip()
+            backdrop.draw(in: bounds)
+            NSGraphicsContext.restoreGraphicsState()
+        } else {
+            NSColor.clear.setFill()
+            selectionRect.fill(using: .copy)
+        }
         NSColor.white.setStroke()
         let border = NSBezierPath(rect: selectionRect)
         border.lineWidth = 2
@@ -1124,18 +1143,47 @@ final class HanCaptureStudioViewModel: ObservableObject {
         // 숨김 옵션이 켜져 있고 창이 떠 있을 때만 임시로 숨기고 끝나면 복원한다.
         // 성공하면 숨김 옵션과 관계없이 편집 창을 앞으로 가져온다.
         let currentlyVisible = (isStudioWindowVisible?() ?? false) && hideStudioDuringCapture
+        // 한툴 자신의 팝업 메뉴(… 메뉴 등)가 펼쳐져 있으면, 메뉴가 닫히기 전에 모든 화면을 먼저 고정한다.
+        let proceed: (HanFrozenScreens?) -> Void = { frozen in
         if currentlyVisible {
-            onHideWindowForCapture?()
+            self.onHideWindowForCapture?()
         }
 
         // 스튜디오 창이 화면에서 완전히 사라진 뒤에 찍어 스튜디오 자신이 캡처에 들어가지 않게 한다.
-        let delay: TimeInterval = currentlyVisible ? 0.35 : 0.05
-        let generation = screenshotGeneration
+        let delay: TimeInterval = currentlyVisible ? 0.35 : (frozen != nil ? 0.2 : 0.05)
+        let generation = self.screenshotGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, generation == self.screenshotGeneration else { return }
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-
+            // 메뉴가 열려 있던 경우: 고정해 둔 화면에서 영역을 고르거나(영역/창) 그대로 쓴다(전체 화면).
+            if let frozen, mode != .screen {
+                let selector = HanRegionSelectionController()
+                self.regionSelector = selector
+                selector.selectRegion(backdrops: frozen.images) { [weak self] quartzRect in
+                    guard let self else { return }
+                    self.regionSelector = nil
+                    guard generation == self.screenshotGeneration else { frozen.cleanup(); return }
+                    guard let quartzRect, let cropURL = frozen.cropToFile(quartzRect: quartzRect) else {
+                        frozen.cleanup()
+                        self.isCapturingScreenshot = false
+                        self.screenshotBannerMessage = "캡처를 취소했습니다. 기존 편집 내용은 그대로 유지됩니다."
+                        if currentlyVisible { self.onRestoreWindowAfterCapture?() }
+                        return
+                    }
+                    self.runScreenshotProcess(executable: "/bin/cp", args: [cropURL.path, tempURL.path], mode: mode,
+                                              sourceLabel: "선택한 영역", isInteractive: false, tempURL: tempURL,
+                                              displayTarget: displayTarget, currentlyVisible: currentlyVisible,
+                                              generation: generation, cleanup: { frozen.cleanup() })
+                }
+                return
+            }
+            if let frozen, let url = frozen.writeFullDisplay(forQuartzBounds: displayTarget.quartzBounds) {
+                self.runScreenshotProcess(executable: "/bin/cp", args: [url.path, tempURL.path], mode: mode,
+                                          sourceLabel: displayTarget.label, isInteractive: false, tempURL: tempURL,
+                                          displayTarget: displayTarget, currentlyVisible: currentlyVisible,
+                                          generation: generation, cleanup: { frozen.cleanup() })
+                return
+            }
+            frozen?.cleanup()
             var args = ["-x", "-t", "png"]
             let sourceLabel: String
             let isInteractive: Bool
@@ -1155,7 +1203,36 @@ final class HanCaptureStudioViewModel: ObservableObject {
                 args += ["-i"]
                 sourceLabel = "선택한 영역"
             }
-            args.append(tempURL.path)
+            self.runScreenshotProcess(executable: "/usr/sbin/screencapture", args: args + [tempURL.path], mode: mode,
+                                      sourceLabel: sourceLabel, isInteractive: isInteractive, tempURL: tempURL,
+                                      displayTarget: displayTarget, currentlyVisible: currentlyVisible,
+                                      generation: generation, cleanup: nil)
+        }
+        }
+        // 메뉴가 열려 있었으면(단축키 콜백에서 미리 시작한 고정 포함) 고정이 끝난 뒤에만 메뉴를 닫는다.
+        let prefetched = HanFrozenScreens.takePrefetch()
+        if prefetched != nil || HanFrozenScreens.isOwnMenuOpen() {
+            let startGeneration = screenshotGeneration
+            Task { @MainActor [weak self] in
+                let raw: HanFrozenScreens.Raw?
+                if let prefetched { raw = await prefetched.value } else { raw = await HanFrozenScreens.captureRaw() }
+                let frozen = HanFrozenScreens.make(from: raw)
+                guard let self, startGeneration == self.screenshotGeneration else { frozen?.cleanup(); return }
+                if frozen != nil { HanFrozenScreens.dismissOwnMenu() }
+                proceed(frozen)
+            }
+        } else {
+            proceed(nil)
+        }
+    }
+
+    private func runScreenshotProcess(executable: String, args: [String], mode: ScreenshotCaptureMode,
+                                      sourceLabel: String, isInteractive: Bool, tempURL: URL,
+                                      displayTarget: RecordingSourceDescriptor, currentlyVisible: Bool,
+                                      generation: Int, cleanup: (() -> Void)?) {
+        do {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: executable)
             proc.arguments = args
 
             let errPipe = Pipe()
@@ -1180,6 +1257,7 @@ final class HanCaptureStudioViewModel: ObservableObject {
                     .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
                 DispatchQueue.main.async { [weak self] in
+                    cleanup?()
                     guard let self, generation == self.screenshotGeneration else {
                         // 정리된 세션의 결과: 이번 캡처의 임시 파일만 지우고 UI는 건드리지 않는다.
                         try? FileManager.default.removeItem(at: tempURL)
@@ -1966,5 +2044,194 @@ struct HanCaptureStudioView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(24)
+    }
+}
+
+// MARK: - Frozen screens (own popup menu support)
+
+/// 한툴 자신의 팝업 메뉴(오른쪽 위 … 메뉴 등)가 펼쳐진 상태에서 캡처 단축키가 눌렸을 때,
+/// 메뉴가 닫히기 전에 모든 화면을 먼저 찍어 두는 스냅샷. 이후 영역 선택/전체 화면은 이 이미지를 쓴다.
+@MainActor
+final class HanFrozenScreens {
+    private(set) var images: [CGDirectDisplayID: NSImage] = [:]
+    /// 화면 고정본은 메모리에만 둔다(사용하지 않는 화면을 디스크에 쓰지 않는다).
+    private var cgImages: [CGDirectDisplayID: CGImage] = [:]
+    private var extraFiles: [URL] = []
+
+    /// 자기 프로세스의 팝업 메뉴 창(레이어 101)이 화면에 있는지(어느 스레드에서나 호출 가능).
+    nonisolated static func isOwnMenuOpen() -> Bool {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else { return false }
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let menuLayer = Int(CGWindowLevelForKey(.popUpMenuWindow))
+        return list.contains { info in
+            (info[kCGWindowOwnerPID as String] as? Int32) == pid
+                && (info[kCGWindowLayer as String] as? Int) == menuLayer
+        }
+    }
+
+    /// 화면 고정본(CGImage)을 스레드 사이로 넘기기 위한 상자.
+    struct Raw: @unchecked Sendable { var images: [CGDirectDisplayID: CGImage] }
+
+    private final class Pending: @unchecked Sendable {
+        let lock = NSLock()
+        var task: Task<Raw?, Never>?
+        var startedAt: Date = .distantPast
+    }
+    private nonisolated static let pending = Pending()
+
+    /// 단축키 이벤트가 앱에 전달되기 전(탭 스레드/Carbon 콜백)에 호출한다.
+    /// 자기 메뉴가 열려 있으면 메인 큐/ScreenCaptureKit을 거치지 않고, 백그라운드에서 시스템 screencapture로
+    /// 모든 화면을 한 번에 고정한 뒤 메뉴가 남아 있으면 자기 PID로 Esc를 보내 메뉴 추적을 풀어 준다.
+    /// 이 함수는 즉시 반환한다(탭 스레드를 막지 않는다). 진행 중이면 중복 시작하지 않는다.
+    nonisolated static func prefetchIfOwnMenuOpen() {
+        pending.lock.lock()
+        defer { pending.lock.unlock() }
+        if pending.task != nil, Date().timeIntervalSince(pending.startedAt) < 6 { return }
+        guard isOwnMenuOpen() else { return }
+        pending.startedAt = Date()
+        pending.task = Task.detached(priority: .userInitiated) {
+            let raw = await captureRaw()
+            if raw != nil {
+                // 메인 큐와 무관하게, 고정이 끝난 즉시 메뉴를 닫는다(최대 3회 재시도).
+                for _ in 0..<3 {
+                    guard isOwnMenuOpen() else { break }
+                    dismissOwnMenu()
+                    try? await Task.sleep(nanoseconds: 120_000_000)
+                }
+            }
+            return raw
+        }
+    }
+
+    /// 미리 시작된 고정 작업이 있으면 가져온다(한 번만).
+    nonisolated static func takePrefetch() -> Task<Raw?, Never>? {
+        pending.lock.lock()
+        defer { pending.lock.unlock() }
+        let t = pending.task
+        pending.task = nil
+        return Date().timeIntervalSince(pending.startedAt) < 6 ? t : nil
+    }
+
+    /// 시스템 screencapture로 모든 디스플레이를 한 번에 메모리로 고정한다(실패 시 nil → 기존 경로로 폴백).
+    /// 임시 파일은 0700 비공개 폴더에만 쓰고 읽자마자 폴더째 삭제한다. 메인 스레드를 쓰지 않는다.
+    nonisolated static func captureRaw() async -> Raw? {
+        await withCheckedContinuation { (cont: CheckedContinuation<Raw?, Never>) in
+            DispatchQueue.global(qos: .userInitiated).async { cont.resume(returning: captureRawBlocking()) }
+        }
+    }
+
+    private nonisolated static func captureRawBlocking() -> Raw? {
+        var count: UInt32 = 0
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+        guard CGGetActiveDisplayList(16, &ids, &count) == .success, count > 0 else { return nil }
+        let displays = Array(ids.prefix(Int(count)))
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("hantool-frozen-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+        } catch { return nil }
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let files = displays.indices.map { dir.appendingPathComponent("d\($0).png") }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+        proc.arguments = ["-x", "-t", "png"] + files.map(\.path)
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        let done = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in done.signal() }
+        do { try proc.run() } catch { return nil }
+        if done.wait(timeout: .now() + 8) == .timedOut { proc.terminate(); return nil }
+        guard proc.terminationStatus == 0 else { return nil }
+
+        var loaded: [CGImage] = []
+        for url in files {
+            let opts = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+            guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  let img = CGImageSourceCreateImageAtIndex(src, 0, opts) else { continue }
+            loaded.append(img)
+        }
+        guard !loaded.isEmpty else { return nil }
+
+        // 화면 매칭: 픽셀 크기(모드의 pixelWidth/Height 또는 bounds×배율)가 맞는 이미지를 우선 배정하고,
+        // 크기가 같은 화면끼리는 활성 디스플레이 목록 순서를 따른다.
+        var remaining = loaded
+        var out: [CGDirectDisplayID: CGImage] = [:]
+        for id in displays {
+            let b = CGDisplayBounds(id)
+            let mode = CGDisplayCopyDisplayMode(id)
+            let pw = mode?.pixelWidth ?? Int(b.width), ph = mode?.pixelHeight ?? Int(b.height)
+            if let idx = remaining.firstIndex(where: { abs($0.width - pw) <= 2 && abs($0.height - ph) <= 2 }) {
+                out[id] = remaining.remove(at: idx)
+            }
+        }
+        // 크기로 못 찾은 화면은 같은 비율의 남은 이미지로 보충한다.
+        for id in displays where out[id] == nil {
+            let b = CGDisplayBounds(id)
+            if let idx = remaining.firstIndex(where: { abs(CGFloat($0.width) / CGFloat($0.height) - b.width / b.height) < 0.02 }) {
+                out[id] = remaining.remove(at: idx)
+            }
+        }
+        return out.isEmpty ? nil : Raw(images: out)
+    }
+
+    /// 고정 결과를 편집용 객체로 만든다(메인 액터).
+    static func make(from raw: Raw?) -> HanFrozenScreens? {
+        guard let raw else { return nil }
+        let frozen = HanFrozenScreens()
+        for (id, cg) in raw.images {
+            frozen.cgImages[id] = cg
+            frozen.images[id] = NSImage(cgImage: cg, size: CGDisplayBounds(id).size)
+        }
+        return frozen.images.isEmpty ? nil : frozen
+    }
+
+    /// 화면이 고정된 뒤 메뉴가 아직 열려 있을 때만 닫는다(자기 프로세스에만 Esc를 보낸다).
+    nonisolated static func dismissOwnMenu() {
+        guard isOwnMenuOpen() else { return }
+        let pid = ProcessInfo.processInfo.processIdentifier
+        for down in [true, false] {
+            CGEvent(keyboardEventSource: nil, virtualKey: 53, keyDown: down)?.postToPid(pid)
+        }
+    }
+
+    /// 해당 디스플레이 전체 고정본을 PNG 파일로 저장한다(선택된 화면만 디스크에 쓴다).
+    func writeFullDisplay(forQuartzBounds bounds: CGRect) -> URL? {
+        guard let (id, _) = cgImages.first(where: { CGDisplayBounds($0.key).equalTo(bounds) }),
+              let img = cgImages[id] else { return nil }
+        return writePNG(img)
+    }
+
+    /// Quartz 전역 좌표 영역을 해당 디스플레이의 고정 이미지에서 잘라 PNG 파일로 저장한다.
+    func cropToFile(quartzRect: CGRect) -> URL? {
+        // 선택 영역과 가장 많이 겹치는 디스플레이를 고른다(중심이 경계 밖이어도 처리).
+        let best = cgImages.keys.max { a, b in
+            let ia = CGDisplayBounds(a).intersection(quartzRect), ib = CGDisplayBounds(b).intersection(quartzRect)
+            return ia.width * ia.height < ib.width * ib.height
+        }
+        guard let id = best, let full = cgImages[id] else { return nil }
+        let b = CGDisplayBounds(id)
+        let inter = quartzRect.intersection(b)
+        guard !inter.isNull, inter.width >= 1, inter.height >= 1 else { return nil }
+        let scale = CGFloat(full.width) / b.width
+        let local = inter.offsetBy(dx: -b.minX, dy: -b.minY)
+        let px = CGRect(x: local.minX * scale, y: local.minY * scale, width: local.width * scale, height: local.height * scale).integral
+        guard px.width >= 1, px.height >= 1, let cropped = full.cropping(to: px) else { return nil }
+        return writePNG(cropped)
+    }
+
+    private func writePNG(_ image: CGImage) -> URL? {
+        let out = FileManager.default.temporaryDirectory.appendingPathComponent("hantool-frozen-out-\(UUID().uuidString).png")
+        guard let dest = CGImageDestinationCreateWithURL(out as CFURL, "public.png" as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(dest, image, nil)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        extraFiles.append(out)
+        return out
+    }
+
+    func cleanup() {
+        for url in extraFiles { try? FileManager.default.removeItem(at: url) }
+        extraFiles.removeAll(); images.removeAll(); cgImages.removeAll()
     }
 }

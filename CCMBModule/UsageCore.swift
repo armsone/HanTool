@@ -317,11 +317,15 @@ struct UsageConsumptionHistoryStore: Codable, Equatable {
     var claude: UsageConsumptionTracker
     /// Claude's Fable-specific weekly limit from `modelWeeklyLimits`.
     var claudeFable: UsageConsumptionTracker
+    /// Claude's 5-hour session meter, tracked beside the weekly and Fable
+    /// meters of the local Mac source. NAS-mode session readings live in
+    /// their own store and never enter this blob.
+    var claudeSession: UsageConsumptionTracker
     var gemini: UsageConsumptionTracker
     var grok: UsageConsumptionTracker
 
     enum CodingKeys: String, CodingKey {
-        case codex, codexSpark, claude, claudeFable, gemini, grok
+        case codex, codexSpark, claude, claudeFable, claudeSession, gemini, grok
     }
 
     init(
@@ -330,12 +334,14 @@ struct UsageConsumptionHistoryStore: Codable, Equatable {
         claude: UsageConsumptionTracker = UsageConsumptionTracker(),
         claudeFable: UsageConsumptionTracker = UsageConsumptionTracker(),
         gemini: UsageConsumptionTracker = UsageConsumptionTracker(),
-        grok: UsageConsumptionTracker = UsageConsumptionTracker()
+        grok: UsageConsumptionTracker = UsageConsumptionTracker(),
+        claudeSession: UsageConsumptionTracker = UsageConsumptionTracker()
     ) {
         self.codex = codex
         self.codexSpark = codexSpark
         self.claude = claude
         self.claudeFable = claudeFable
+        self.claudeSession = claudeSession
         self.gemini = gemini
         self.grok = grok
     }
@@ -346,6 +352,7 @@ struct UsageConsumptionHistoryStore: Codable, Equatable {
         claude = try container.decode(UsageConsumptionTracker.self, forKey: .claude)
         codexSpark = (try? container.decodeIfPresent(UsageConsumptionTracker.self, forKey: .codexSpark)) ?? UsageConsumptionTracker()
         claudeFable = (try? container.decodeIfPresent(UsageConsumptionTracker.self, forKey: .claudeFable)) ?? UsageConsumptionTracker()
+        claudeSession = (try? container.decodeIfPresent(UsageConsumptionTracker.self, forKey: .claudeSession)) ?? UsageConsumptionTracker()
         gemini = (try? container.decodeIfPresent(UsageConsumptionTracker.self, forKey: .gemini)) ?? UsageConsumptionTracker()
         grok = (try? container.decodeIfPresent(UsageConsumptionTracker.self, forKey: .grok)) ?? UsageConsumptionTracker()
     }
@@ -365,10 +372,17 @@ struct UsageConsumptionTracker: Codable, Equatable {
     private var lastReading: Double?
     private var lastRecordedAt: Date?
     private var metricKey: String?
+    /// Identity of the quota window the last reading belonged to (optional;
+    /// older stored blobs simply decode it as nil).
+    private var windowToken: String?
 
     init() {}
 
     var amounts: [Double] { samples.map(\.amount) }
+
+    /// The metric key the stored samples were recorded under, so a caller can
+    /// tell whether they still belong to the source/account it is about to draw.
+    var currentMetricKey: String? { metricKey }
 
     /// - Parameters:
     ///   - reading: the metric's current absolute value. A `nil` reading is
@@ -377,21 +391,39 @@ struct UsageConsumptionTracker: Codable, Equatable {
     ///     before the last recorded timestamp are dropped, which is what stops
     ///     plain UI redraws — menu opens, file-watcher hits, offline retries —
     ///     from inventing bars for data that has not actually changed.
+    ///   - windowToken: identity of the quota window (e.g. the session reset
+    ///     instant). When it changes between two readings, the new reading is
+    ///     only a fresh baseline: nothing is differenced across two windows.
+    ///     `nil` (the default) leaves that check off.
+    ///   - maximumGap: when the previous reading is older than this, the new
+    ///     reading is only a fresh baseline too, so a stretch that was never
+    ///     collected is not folded into one bar at the new timestamp. `nil`
+    ///     (the default) leaves that check off.
     mutating func record(
         reading: Double?,
         at date: Date,
         isDecreasing: Bool,
         metricKey: String,
-        capacity: Int = defaultCapacity
+        capacity: Int = defaultCapacity,
+        windowToken: String? = nil,
+        maximumGap: TimeInterval? = nil
     ) {
         if self.metricKey != metricKey {
             self.metricKey = metricKey
             samples.removeAll()
             lastReading = nil
             lastRecordedAt = nil
+            self.windowToken = nil
         }
         guard let reading else { return }
         if let lastRecordedAt, date <= lastRecordedAt { return }
+        if let maximumGap, let lastRecordedAt, date.timeIntervalSince(lastRecordedAt) > maximumGap {
+            lastReading = nil
+        }
+        if let stored = self.windowToken, let windowToken, stored != windowToken {
+            lastReading = nil
+        }
+        self.windowToken = windowToken
         defer {
             lastReading = reading
             lastRecordedAt = date
@@ -410,6 +442,87 @@ struct UsageConsumptionTracker: Codable, Equatable {
         if samples.count > capacity {
             samples.removeFirst(samples.count - capacity)
         }
+    }
+}
+
+/// Source/account scoping for the Claude session (5-hour) consumption
+/// trackers. The key is stored with the samples, so a different source,
+/// NAS server or account starts from an empty history instead of continuing
+/// another one. Raw addresses and e-mails are never persisted, only a short
+/// stable fingerprint of them.
+enum ClaudeSessionTrackingCore {
+    enum Source: String {
+        case localMac = "local"
+        case nas = "nas"
+    }
+
+    static let baseKey = "claude.session5h"
+
+    /// FNV-1a over the UTF-8 bytes. `Hasher` is randomly seeded per launch and
+    /// would make every stored key mismatch after a restart.
+    static func fingerprint(_ text: String) -> String {
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in text.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x100000001b3
+        }
+        return String(hash, radix: 16)
+    }
+
+    /// Everything of the key except the account: source and, for NAS, the
+    /// configured server.
+    static func keyPrefix(source: Source, serverTarget: String?) -> String {
+        let scope = source == .nas ? fingerprint(serverTarget ?? "") : "-"
+        return "\(baseKey)|\(source.rawValue)|\(scope)|"
+    }
+
+    /// True when stored samples were recorded for this source (and NAS
+    /// server). A history of another source or server is never drawn.
+    static func belongs(_ tracker: UsageConsumptionTracker, source: Source, serverTarget: String?) -> Bool {
+        tracker.currentMetricKey?.hasPrefix(keyPrefix(source: source, serverTarget: serverTarget)) == true
+    }
+
+    /// `account` is the e-mail or organization id of the snapshot, when it
+    /// carries one. A snapshot that momentarily has none keeps the account of
+    /// the stored history rather than resetting it; only a different known
+    /// account does.
+    static func metricKey(
+        source: Source,
+        serverTarget: String?,
+        account: String?,
+        current: String?
+    ) -> String {
+        let prefix = keyPrefix(source: source, serverTarget: serverTarget)
+        let accountPart: String
+        if let account, !account.isEmpty {
+            accountPart = fingerprint(account.lowercased())
+        } else if let current, current.hasPrefix(prefix) {
+            accountPart = String(current.dropFirst(prefix.count))
+        } else {
+            accountPart = "unknown"
+        }
+        return prefix + accountPart
+    }
+
+    /// Account identity of a Claude snapshot, if any.
+    static func accountIdentity(_ account: ClaudeAccountInfo?) -> String? {
+        if let email = account?.email, !email.isEmpty { return email }
+        if let uuid = account?.organizationUUID, !uuid.isEmpty { return uuid }
+        return nil
+    }
+
+    /// A session percentage is only a usable reading while it is a finite
+    /// percentage whose window had not already ended when it was published.
+    static func usableReading(_ usedPercent: Double?, resetsAt: Date?, publishedAt: Date) -> Double? {
+        guard let usedPercent, usedPercent.isFinite, usedPercent >= 0 else { return nil }
+        if let resetsAt, resetsAt <= publishedAt { return nil }
+        return min(usedPercent, 100)
+    }
+
+    /// Window identity for the tracker; `nil` for a fully unused window, whose
+    /// reset instant rolls forward on every read.
+    static func windowToken(resetsAt: Date?, usedPercent: Double) -> String? {
+        SmartRefreshPolicy.quotaResetIdentityToken(resetsAt, usedIsZero: usedPercent == 0)
     }
 }
 

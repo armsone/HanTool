@@ -2675,9 +2675,18 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
     /// Returns how many were opened and how many were not (invalid, duplicate, over the list bound or the tab cap).
     @discardableResult
     func openExternalURLs(_ rawURLs: [String]) -> (opened: Int, skipped: Int) {
+        openURLs(rawURLs, limit: Self.maxExternalURLsPerRequest)
+    }
+
+    @discardableResult
+    func openHistoryURLs(_ urls: [String]) -> (opened: Int, skipped: Int) {
+        openURLs(urls, limit: Self.maxOpenTabs)
+    }
+
+    private func openURLs(_ rawURLs: [String], limit: Int) -> (opened: Int, skipped: Int) {
         var valid: [String] = []
         for raw in rawURLs.prefix(64) {   // bounded scan
-            if valid.count >= Self.maxExternalURLsPerRequest { break }
+            if valid.count >= limit { break }
             if let fileCandidate = URL(string: raw), fileCandidate.isFileURL {
                 let standardized = fileCandidate.standardizedFileURL.resolvingSymlinksInPath()
                 let path = standardized.path
@@ -2700,7 +2709,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                 valid.append(url)
             }
         }
-        let candidates = Array(valid.prefix(Self.maxExternalURLsPerRequest))
+        let candidates = Array(valid.prefix(limit))
         var opened = 0
         // Saved tabs come first, so these addresses open on top of them in either launch order.
         guard !candidates.isEmpty else { return (0, rawURLs.count) }

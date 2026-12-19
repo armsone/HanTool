@@ -66,8 +66,50 @@ struct UsageTrendBucket {
     var midpoint: Date { Date(timeIntervalSince1970: (from.timeIntervalSince1970 + to.timeIntervalSince1970) / 2) }
 }
 
+/// A stretch in which a series should have reported but did not: older
+/// `from`, newer `to`. It is *uncollected*, which is a different thing from a
+/// measured zero.
+struct UsageTrendMissingSpan: Equatable {
+    let from: Date
+    let to: Date
+
+    func overlaps(_ start: Date, _ end: Date) -> Bool { from < end && to > start }
+    func contains(_ date: Date) -> Bool { date >= from && date <= to }
+}
+
 enum UsageTrendBucketing {
     static let bucketSeconds: TimeInterval = 30 * 60
+
+    /// Stretches inside the window in which one series stopped reporting for
+    /// longer than its own `gap`: before its first sample (once other series
+    /// had started, `collectedSince`), between two samples, and after its last
+    /// sample up to `now`. Only elapsed time counts — a baseline restart or a
+    /// quota reset between two samples that are close together is not a
+    /// collection gap. A series without any sample yields nothing.
+    static func missingSpans(
+        sampleDates: [Date],
+        gap: TimeInterval,
+        now: Date,
+        windowStart: Date,
+        collectedSince: Date?
+    ) -> [UsageTrendMissingSpan] {
+        let dates = sampleDates
+            .filter { $0 >= windowStart && $0 <= now.addingTimeInterval(300) }
+            .map { min($0, now) }
+            .sorted()
+        guard let first = dates.first, let last = dates.last else { return [] }
+        var spans: [UsageTrendMissingSpan] = []
+        if let collectedSince, first.timeIntervalSince(max(collectedSince, windowStart)) > gap {
+            spans.append(UsageTrendMissingSpan(from: max(collectedSince, windowStart), to: first))
+        }
+        for (older, newer) in zip(dates, dates.dropFirst()) where newer.timeIntervalSince(older) > gap {
+            spans.append(UsageTrendMissingSpan(from: older, to: newer))
+        }
+        if now.timeIntervalSince(last) > gap {
+            spans.append(UsageTrendMissingSpan(from: last, to: now))
+        }
+        return spans
+    }
 
     /// Start of the local half hour that contains `date`.
     static func boundary(for date: Date) -> Date {
@@ -197,12 +239,25 @@ final class UsageTrendPlotView: NSView {
     var strip: UsageHistoryStrip? {
         didSet {
             hoveredStart = nil
+            hoveredMissing = []
             needsDisplay = true
         }
     }
 
     /// Aligned start of the half hour under the pointer.
     private var hoveredStart: Date?
+
+    /// One shaded "수집 누락" stretch under the pointer: which series and
+    /// where it began; `at` is only used to place the guide line.
+    private struct MissingKey: Equatable {
+        let series: Int
+        let from: Date
+        let at: Date
+        static func == (lhs: MissingKey, rhs: MissingKey) -> Bool {
+            lhs.series == rhs.series && lhs.from == rhs.from
+        }
+    }
+    private var hoveredMissing: [MissingKey] = []
 
     override var isFlipped: Bool { true }
 
@@ -228,6 +283,7 @@ final class UsageTrendPlotView: NSView {
     var customPlotHeight: CGFloat? {
         didSet {
             hoveredStart = nil
+            hoveredMissing = []
             needsDisplay = true
         }
     }
@@ -353,6 +409,31 @@ final class UsageTrendPlotView: NSView {
         let earliest: Date?
         let gaps: [TimeInterval]
         let buckets: [[UsageTrendBucket]]
+        /// Per series, newest-agnostic list of uncollected stretches; empty
+        /// unless the strip opted in.
+        let missing: [[UsageTrendMissingSpan]]
+    }
+
+    /// Uncollected stretches per series, from the same gap thresholds the
+    /// chart splits its lines at. Shared with the legend so both agree.
+    static func missingSpans(for strip: UsageHistoryStrip, now: Date) -> [[UsageTrendMissingSpan]] {
+        guard strip.marksMissingCollection else { return strip.series.map { _ in [] } }
+        let windowStart = now.addingTimeInterval(-windowDuration)
+        let inWindow = strip.series.map { entry in
+            entry.samples.filter { $0.at >= windowStart && $0.at <= now.addingTimeInterval(300) }
+        }
+        let all = inWindow.flatMap { $0 }
+        let earliest = all.map(\.at).min()
+        let fallback = fallbackGap(for: all)
+        return zip(strip.series, inWindow).map { entry, samples in
+            UsageTrendBucketing.missingSpans(
+                sampleDates: samples.map(\.at),
+                gap: entry.gapSeconds ?? fallback,
+                now: now,
+                windowStart: windowStart,
+                collectedSince: earliest
+            )
+        }
     }
 
     private func plotted(now: Date) -> Plotted {
@@ -370,7 +451,8 @@ final class UsageTrendPlotView: NSView {
                 samples, gap: gap, now: now, windowStart: windowStart, earliest: earliest ?? windowStart
             ))
         }
-        return Plotted(now: now, earliest: earliest, gaps: gaps, buckets: buckets)
+        let missing = strip.map { Self.missingSpans(for: $0, now: now) } ?? []
+        return Plotted(now: now, earliest: earliest, gaps: gaps, buckets: buckets, missing: missing)
     }
 
     private func x(for bucket: UsageTrendBucket, now: Date, in rect: NSRect) -> CGFloat {
@@ -455,6 +537,8 @@ final class UsageTrendPlotView: NSView {
             }
         }
 
+        drawMissingBands(data: data, rect: rect, context: context, noteAttributes: noteAttributes)
+
         // Later series first, so the first (main) line ends up on top.
         for index in data.buckets.indices.reversed() {
             guard let strip, index < strip.series.count, !data.buckets[index].isEmpty else { continue }
@@ -473,12 +557,107 @@ final class UsageTrendPlotView: NSView {
 
         if let hoveredStart {
             drawHover(start: hoveredStart, data: data, yMax: yMax, rect: rect, context: context)
+        } else if !hoveredMissing.isEmpty {
+            drawMissingHover(hoveredMissing, data: data, rect: rect)
         }
+    }
+
+    private static let missingFont = NSFont.systemFont(ofSize: 9.5, weight: .medium)
+
+    /// Name of a series inside a "수집 누락" label; a single unnamed series
+    /// needs none.
+    private func missingTitle(of index: Int) -> String {
+        guard let strip, index < strip.series.count else { return "수집 누락" }
+        let label = strip.series[index].label
+        return label.isEmpty ? "수집 누락" : "\(label) 수집 누락"
+    }
+
+    /// Subtle shaded band (tinted with the series colour, dashed edges) over
+    /// every stretch a series stopped reporting, labelled "수집 누락". It sits
+    /// under the lines, and each series' label has its own row so labels of
+    /// different series never print over each other. Real zeros are never
+    /// shaded: they are measured points on the line.
+    private func drawMissingBands(data: Plotted, rect: NSRect, context: CGContext, noteAttributes: [NSAttributedString.Key: Any]) {
+        guard let strip else { return }
+        let labelAttributes: [NSAttributedString.Key: Any] = [
+            .font: Self.missingFont,
+            .foregroundColor: BKStyleTokens.mutedInk
+        ]
+        let rowHeight: CGFloat = 12
+        for (index, spans) in data.missing.enumerated() where index < strip.series.count {
+            let color = CCMBColors.series(strip.series[index].color)
+            for span in spans {
+                let left = x(for: span.to, now: data.now, in: rect)
+                let right = x(for: span.from, now: data.now, in: rect)
+                let band = NSRect(x: left, y: rect.minY, width: right - left, height: rect.height)
+                guard band.width >= 2 else { continue }
+                context.saveGState()
+                context.clip(to: rect)
+                color.withAlphaComponent(0.075).setFill()
+                context.fill(band)
+                color.withAlphaComponent(0.35).setStroke()
+                let edges = NSBezierPath()
+                edges.lineWidth = 0.5
+                edges.setLineDash([2, 2], count: 2, phase: 0)
+                for edgeX in [band.minX, band.maxX] where edgeX > rect.minX + 0.5 && edgeX < rect.maxX - 0.5 {
+                    edges.move(to: NSPoint(x: edgeX, y: rect.minY))
+                    edges.line(to: NSPoint(x: edgeX, y: rect.maxY))
+                }
+                edges.stroke()
+                context.restoreGState()
+
+                let rowY = rect.minY + 2 + CGFloat(index) * rowHeight
+                guard rowY + rowHeight <= rect.maxY else { continue }
+                for title in [missingTitle(of: index), "수집 누락"] {
+                    let size = (title as NSString).size(withAttributes: labelAttributes)
+                    if size.width + 6 <= band.width {
+                        (title as NSString).draw(
+                            at: NSPoint(x: band.minX + 3, y: rowY),
+                            withAttributes: labelAttributes
+                        )
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    /// Hover over a shaded band: says in words that nothing was collected
+    /// there, which is not the same as zero consumption.
+    private func drawMissingHover(_ keys: [MissingKey], data: Plotted, rect: NSRect) {
+        guard let strip else { return }
+        var parts: [String] = []
+        var hoverX: CGFloat?
+        for key in keys where key.series < data.missing.count && key.series < strip.series.count {
+            guard let span = data.missing[key.series].first(where: { $0.from == key.from }) else { continue }
+            hoverX = hoverX ?? x(for: key.at, now: data.now, in: rect)
+            let range = "\(Self.hoverTimeFormatter.string(from: span.from))–\(Self.hoverTimeFormatter.string(from: span.to))"
+            parts.append("\(missingTitle(of: key.series)) \(range)")
+        }
+        guard let hoverX, !parts.isEmpty else { return }
+        CCMBColors.ink.withAlphaComponent(0.3).setFill()
+        NSBezierPath(rect: NSRect(x: hoverX - 0.5, y: rect.minY, width: 1, height: rect.height)).fill()
+        drawBubble("\(parts.joined(separator: " · ")) · 값 없음(0 아님)", centeredAt: hoverX, rect: rect)
+    }
+
+    private func drawBubble(_ string: String, centeredAt hoverX: CGFloat, rect: NSRect) {
+        let text = string as NSString
+        let attributes: [NSAttributedString.Key: Any] = [.font: Self.bubbleFont, .foregroundColor: NSColor.htt(CCMBColors.tokens.paper)]
+        let size = text.size(withAttributes: attributes)
+        let bubble = NSRect(
+            x: min(max(hoverX - size.width / 2 - 6, rect.minX), max(rect.minX, rect.maxX - size.width - 12)),
+            y: rect.minY + 2,
+            width: size.width + 12,
+            height: size.height + 4
+        )
+        CCMBColors.ink.withAlphaComponent(0.94).setFill()
+        NSBezierPath(roundedRect: bubble, xRadius: 5, yRadius: 5).fill()
+        text.draw(at: NSPoint(x: bubble.minX + 6, y: bubble.minY + 2), withAttributes: attributes)
     }
 
     /// Without a gap the NAS declared (the local tracker), unconnected means
     /// "further apart than four typical refreshes", at least an hour.
-    private static func fallbackGap(for samples: [UsageConsumptionSample]) -> TimeInterval {
+    fileprivate static func fallbackGap(for samples: [UsageConsumptionSample]) -> TimeInterval {
         let ordered = samples.map(\.at).sorted()
         let gaps = zip(ordered, ordered.dropFirst()).map { $1.timeIntervalSince($0) }.filter { $0 > 0 }.sorted()
         guard !gaps.isEmpty else { return 3_600 }
@@ -682,7 +861,15 @@ final class UsageTrendPlotView: NSView {
             let prefix = entry.label.isEmpty ? "" : "\(entry.label) "
             // Newest baseline segment first when a half hour holds two.
             guard let bucket = buckets.first(where: { $0.start == start }) else {
-                parts.append(entry.label.isEmpty ? "—" : "\(entry.label) —")
+                // Inside a shaded stretch the series was not collected at all;
+                // elsewhere it simply has no bucket in this half hour.
+                let uncollected = index < data.missing.count
+                    && data.missing[index].contains { $0.overlaps(start, start.addingTimeInterval(UsageTrendBucketing.bucketSeconds)) }
+                if uncollected {
+                    parts.append(missingTitle(of: index))
+                } else {
+                    parts.append(entry.label.isEmpty ? "—" : "\(entry.label) —")
+                }
                 continue
             }
             let point = NSPoint(x: x(for: bucket, now: now, in: rect), y: y(for: bucket.amount, yMax: yMax, in: rect))
@@ -736,22 +923,47 @@ final class UsageTrendPlotView: NSView {
         return best?.start
     }
 
-    private func updateHover(to start: Date?) {
-        guard start != hoveredStart else { return }
+    /// Shaded "수집 누락" stretches under the pointer, one entry per series
+    /// (only consulted when no bucket is close enough to be hovered).
+    private func missingKeys(at point: NSPoint) -> [MissingKey] {
+        let rect = plot
+        guard let strip, strip.marksMissingCollection,
+              point.x >= rect.minX, point.x <= rect.maxX,
+              point.y >= 0, point.y <= rect.maxY
+        else { return [] }
+        let now = Date()
+        let hovered = date(atX: point.x, now: now, in: rect)
+        var keys: [MissingKey] = []
+        for (index, spans) in Self.missingSpans(for: strip, now: now).enumerated() {
+            if let span = spans.first(where: { $0.contains(hovered) }) {
+                keys.append(MissingKey(series: index, from: span.from, at: hovered))
+            }
+        }
+        return keys
+    }
+
+    private func updateHover(at point: NSPoint) {
+        let start = bucketStart(at: point)
+        let missing = start == nil ? missingKeys(at: point) : []
+        guard start != hoveredStart || missing != hoveredMissing else { return }
         hoveredStart = start
+        hoveredMissing = missing
         needsDisplay = true
     }
 
     override func mouseMoved(with event: NSEvent) {
-        updateHover(to: bucketStart(at: convert(event.locationInWindow, from: nil)))
+        updateHover(at: convert(event.locationInWindow, from: nil))
     }
 
     override func mouseEntered(with event: NSEvent) {
-        updateHover(to: bucketStart(at: convert(event.locationInWindow, from: nil)))
+        updateHover(at: convert(event.locationInWindow, from: nil))
     }
 
     override func mouseExited(with event: NSEvent) {
-        updateHover(to: nil)
+        guard hoveredStart != nil || !hoveredMissing.isEmpty else { return }
+        hoveredStart = nil
+        hoveredMissing = []
+        needsDisplay = true
     }
 }
 
@@ -935,6 +1147,27 @@ final class UsageHistoryChartView: NSView {
         let unit = metric as NSString
         let attributes: [NSAttributedString.Key: Any] = [.font: Self.footerFont, .foregroundColor: secondary]
         let size = unit.size(withAttributes: attributes)
+        // Legend entry for the shaded stretches, only while the chart shows
+        // any, and only when it still leaves room for the unit text.
+        if UsageTrendPlotView.missingSpans(for: strip, now: Date()).contains(where: { !$0.isEmpty }) {
+            let title = "수집 누락" as NSString
+            let titleSize = title.size(withAttributes: attributes)
+            let swatch = NSRect(x: currentX, y: y + (Self.legendRowHeight - 8) / 2, width: 12, height: 8)
+            if swatch.maxX + 4 + titleSize.width + 10 + size.width + 8 <= rightEdge {
+                secondary.withAlphaComponent(0.16).setFill()
+                NSBezierPath(roundedRect: swatch, xRadius: 1.5, yRadius: 1.5).fill()
+                let outline = NSBezierPath(roundedRect: swatch.insetBy(dx: 0.25, dy: 0.25), xRadius: 1.5, yRadius: 1.5)
+                secondary.withAlphaComponent(0.55).setStroke()
+                outline.lineWidth = 0.5
+                outline.setLineDash([2, 1.5], count: 2, phase: 0)
+                outline.stroke()
+                title.draw(
+                    at: NSPoint(x: swatch.maxX + 4, y: y + (Self.legendRowHeight - titleSize.height) / 2),
+                    withAttributes: attributes
+                )
+                currentX = swatch.maxX + 4 + ceil(titleSize.width) + 10
+            }
+        }
         if currentX + size.width + 8 <= rightEdge {
             unit.draw(at: NSPoint(x: rightEdge - size.width, y: y + (Self.legendRowHeight - size.height) / 2), withAttributes: attributes)
         }
@@ -956,7 +1189,11 @@ final class UsageHistoryChartView: NSView {
         let start = Date().addingTimeInterval(-UsageTrendPlotView.windowDuration)
         let latest = strip.series.flatMap { $0.samples.map(\.at) }.filter { $0 >= start }.max()
             .map { "마지막 기록 \(Self.timeFormatter.string(from: $0))" }
-        toolTip = [strip.sourceNote, latest].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+        // Claude draws meters of different windows on one scale; say so.
+        let scaleNote = strip.marksMissingCollection
+            ? "세션=5시간 한도 기준 %, 주간·Fable=주간 한도 기준 % · 음영 '수집 누락'은 0이 아니라 기록 없음"
+            : nil
+        toolTip = [strip.sourceNote, latest, scaleNote].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     // MARK: - Tabs

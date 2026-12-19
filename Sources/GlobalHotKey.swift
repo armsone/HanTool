@@ -34,6 +34,8 @@ final class GlobalHotKey {
     nonisolated private let hotKeyID: UInt32
     let display: String
     private let action: () -> Void
+    /// 메인 큐 예약 전에 콜백 안에서 즉시 실행할 선처리(메뉴 추적 중 화면 고정 시작 등). 어느 스레드에서도 안전해야 한다.
+    nonisolated(unsafe) var immediate: (@Sendable () -> Void)?
 
     /// 등록 결과를 메뉴/진단에 표시하기 위한 상태 문구
     private(set) var statusDescription = "아직 켜지지 않음"
@@ -73,9 +75,12 @@ final class GlobalHotKey {
             guard status == noErr, id.signature == GlobalHotKey.signature, id.id == hotKey.hotKeyID else {
                 return OSStatus(eventNotHandledErr)
             }
-            DispatchQueue.main.async {
+            hotKey.immediate?()
+            // 메뉴 추적 모드에서도 실행되도록 공통 모드로 예약한다.
+            CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) {
                 MainActor.assumeIsolated { hotKey.action() }
             }
+            CFRunLoopWakeUp(CFRunLoopGetMain())
             return noErr
         }, 1, &eventType, userData, &handlerRef)
 

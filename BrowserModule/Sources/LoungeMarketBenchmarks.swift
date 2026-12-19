@@ -65,6 +65,11 @@ struct LoungeMarketGraph: View, Equatable {
     var showsHover = true
     /// Distinguishes formatDate/formatValue closure captures when inputs otherwise match.
     var formatID: String = ""
+    /// When true the y-axis starts at 0 and tops out at the highest visible value (0...1 if none is positive).
+    var zeroBased = false
+    /// When true, monthly sales fit the plot to the visible first...last date instead of the
+    /// shared date domain, removing trailing empty space while keeping the date filter intact.
+    var fitMonthlySales = false
 
     @State private var hoveredDate: Date?
     @Environment(\.bkPalette) private var palette
@@ -74,6 +79,8 @@ struct LoungeMarketGraph: View, Equatable {
         lhs.label == rhs.label &&
         lhs.dateDomain == rhs.dateDomain &&
         lhs.showsHover == rhs.showsHover &&
+        lhs.zeroBased == rhs.zeroBased &&
+        lhs.fitMonthlySales == rhs.fitMonthlySales &&
         lhs.formatID == rhs.formatID
     }
 
@@ -97,12 +104,16 @@ struct LoungeMarketGraph: View, Equatable {
             let low = values.min() ?? first.value
             let high = values.max() ?? first.value
             let inset = max(max((high - low) * 0.12, abs(high) * 0.001), 0.01)
-            let domain = dateDomain.flatMap { $0.lowerBound < $0.upperBound ? $0 : nil }
-            let xStart = domain?.lowerBound ?? (points.count > 1 ? first.date : first.date.addingTimeInterval(-86_400))
-            let xEnd = domain?.upperBound ?? (points.count > 1 ? last.date : last.date.addingTimeInterval(86_400))
-            let yFloor = low - inset
-            // The highest visible value sits exactly on top; flat series stay centered.
-            let yCeil = high > low ? high : high + inset
+            let hasSpan = fitMonthlySales ? first.date < last.date : points.count > 1
+            let domain: ClosedRange<Date>? = fitMonthlySales ? (hasSpan ? first.date...last.date : nil) : dateDomain.flatMap { $0.lowerBound < $0.upperBound ? $0 : nil }
+            let xStart = domain?.lowerBound ?? (hasSpan ? first.date : first.date.addingTimeInterval(-86_400))
+            let xEnd = domain?.upperBound ?? (hasSpan ? last.date : last.date.addingTimeInterval(86_400))
+            let yFloor = zeroBased ? 0 : low - inset
+            // Keep about 4% headroom above a positive peak for monthly sales; other zero-based
+            // graphs top out at the raw peak.
+            let yCeil = zeroBased
+                ? (high > 0 ? (fitMonthlySales ? high * 1.04 : high) : 1)
+                : (high > low ? high : high + inset)
             let tickHalfSpan = max(xEnd.timeIntervalSince(xStart) * 0.025, 1_800)
             let active = hoveredPoint
             Chart {

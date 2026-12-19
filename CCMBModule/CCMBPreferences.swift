@@ -68,10 +68,14 @@ public final class CCMBPreferences: @unchecked Sendable {
 
     public static let nasServiceCacheDefaultsKey = "nasFourServiceCacheV1"
     public static let nasHistoryV2DefaultsKey = "nasConsumptionHistoryV2"
+    /// Claude 세션 소모량을 NAS 모드에서 이 앱이 직접 쌓은 기록. NAS 서버/계정 범위의
+    /// 캐시이므로 NAS 캐시와 함께 지워지고, 로컬 기록 저장소와는 섞이지 않는다.
+    public static let nasClaudeSessionDefaultsKey = "nasClaudeSessionConsumptionV1"
 
     public func clearNASCaches() {
         defaults.removeObject(forKey: Self.nasServiceCacheDefaultsKey)
         defaults.removeObject(forKey: Self.nasHistoryV2DefaultsKey)
+        defaults.removeObject(forKey: Self.nasClaudeSessionDefaultsKey)
         NASHTTPClient.shared.clearSessionCache()
     }
 }

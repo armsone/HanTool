@@ -1636,7 +1636,9 @@ struct LoungePrivateSalesCard: View {
                         formatDate: { Self.hoverDateLabel($0, isMonthly: period == .halfYear || period == .year) },
                         formatValue: { "\($0.formatted(.number.precision(.fractionLength(0)).locale(Locale(identifier: "ko_KR"))))만원" },
                         dateDomain: period.dateDomain(),
-                        formatID: period.rawValue)
+                        formatID: period.rawValue,
+                        zeroBased: true,
+                        fitMonthlySales: period == .halfYear || period == .year)
                         .equatable()
                         .layoutValue(key: LoungeMarketChartSlot.self, value: true)
                 } else {

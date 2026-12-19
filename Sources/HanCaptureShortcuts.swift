@@ -223,9 +223,15 @@ private final class CaptureEventTapState: @unchecked Sendable {
         let trigger = onTrigger
         lock.unlock()
 
-        DispatchQueue.main.async {
+        // 키 이벤트가 앱(메뉴)에 전달되기 전에, 자기 메뉴가 열려 있으면 화면 고정을 즉시 시작한다.
+        if action == .screenshotScreen || action == .screenshotRegion {
+            HanFrozenScreens.prefetchIfOwnMenuOpen()
+        }
+        // 메뉴 추적(eventTracking) 모드에서도 실행되도록 공통 모드로 예약한다.
+        CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) {
             trigger?(action)
         }
+        CFRunLoopWakeUp(CFRunLoopGetMain())
         return nil
     }
 }
@@ -362,6 +368,7 @@ final class HanCaptureShortcuts: ObservableObject {
         let shottrActive = isShottrRunning()
         var pendingFallback: [(action: HanCaptureShortcutAction, reason: String)] = []
         var resolved: [HanCaptureShortcutAction: HanCaptureShortcutStatus] = [:]
+        var preferTap: [HanCaptureShortcutAction] = []
 
         for action in HanCaptureShortcutAction.allCases {
             let symbolicEnabled = isSymbolicHotKeyEnabled(action.symbolicHotKeyID)
@@ -383,28 +390,36 @@ final class HanCaptureShortcuts: ObservableObject {
                 continue
             }
 
-            let hotKey = GlobalHotKey(
-                keyCode: action.keyCode,
-                id: action.carbonHotKeyID,
-                modifiers: UInt32(cmdKey | shiftKey),
-                display: action.keyDisplay
-            ) { [weak self] in
-                self?.trigger(action)
+            // ⇧⌘3/4는 전용 스레드 이벤트 탭을 먼저 쓴다(Carbon은 메뉴 추적 중 콜백이 지연됨).
+            if action == .screenshotScreen || action == .screenshotRegion {
+                preferTap.append(action)
+                continue
             }
-            hotKey.register()
 
-            if hotKey.isRegistered {
-                carbonHotKeys[action] = hotKey
-                resolved[action] = HanCaptureShortcutStatus(
-                    action: action,
-                    method: .carbonExclusive,
-                    conflictNote: nil
-                )
+            if registerCarbon(action) {
+                resolved[action] = HanCaptureShortcutStatus(action: action, method: .carbonExclusive, conflictNote: nil)
             } else {
-                pendingFallback.append((
-                    action,
-                    "다른 앱과 단축키 충돌"
-                ))
+                pendingFallback.append((action, "다른 앱과 단축키 충돌"))
+            }
+        }
+
+        var preferTapInstalled: HanCaptureShortcutMethod?
+        if !preferTap.isEmpty {
+            let tapActions = pendingFallback.map(\.action) + preferTap
+            if let method = installEventTap(for: tapActions) {
+                preferTapInstalled = method
+                for action in preferTap {
+                    resolved[action] = HanCaptureShortcutStatus(action: action, method: method, conflictNote: nil)
+                }
+            } else {
+                // 권한 없음/탭 생성 실패: 기존 Carbon 등록 유지
+                for action in preferTap {
+                    if registerCarbon(action) {
+                        resolved[action] = HanCaptureShortcutStatus(action: action, method: .carbonExclusive, conflictNote: nil)
+                    } else {
+                        pendingFallback.append((action, "다른 앱과 단축키 충돌"))
+                    }
+                }
             }
         }
 
@@ -412,7 +427,8 @@ final class HanCaptureShortcuts: ObservableObject {
 
         if !pendingFallback.isEmpty {
             let fallbackActions = pendingFallback.map(\.action)
-            if let tapMethod = installEventTap(for: fallbackActions) {
+            // 위에서 이미 탭을 설치했다면 중복 설치하지 않고 같은 탭에 포함된 것으로 처리한다.
+            if let tapMethod = preferTapInstalled ?? installEventTap(for: fallbackActions) {
                 for entry in pendingFallback {
                     resolved[entry.action] = HanCaptureShortcutStatus(
                         action: entry.action,
@@ -467,6 +483,24 @@ final class HanCaptureShortcuts: ObservableObject {
         } else {
             self.statusSummaryBanner = nil
         }
+    }
+
+    private func registerCarbon(_ action: HanCaptureShortcutAction) -> Bool {
+        let hotKey = GlobalHotKey(
+            keyCode: action.keyCode,
+            id: action.carbonHotKeyID,
+            modifiers: UInt32(cmdKey | shiftKey),
+            display: action.keyDisplay
+        ) { [weak self] in
+            self?.trigger(action)
+        }
+        if action == .screenshotScreen || action == .screenshotRegion {
+            hotKey.immediate = { HanFrozenScreens.prefetchIfOwnMenuOpen() }
+        }
+        hotKey.register()
+        guard hotKey.isRegistered else { return false }
+        carbonHotKeys[action] = hotKey
+        return true
     }
 
     private func unregisterAll() {

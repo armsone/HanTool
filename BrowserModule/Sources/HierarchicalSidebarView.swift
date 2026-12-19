@@ -658,13 +658,33 @@ struct HierarchicalSidebarView: View {
             ) {
                 selectBrowserWebFirst()
             }
-            childLeafRow(label: "방문 기록", icon: "clock", isSelected: isBrowserPaneSelected(.history)) {
+            childLeafRow(
+                label: "방문 기록",
+                icon: "clock",
+                isSelected: isBrowserPaneSelected(.history),
+                help: visitHistoryInstantClearEnabled
+                    ? "방문 기록 (⚠️ 우클릭 시 확인 없이 전체 삭제)"
+                    : nil,
+                onSecondaryClick: visitHistoryInstantClearEnabled ? { instantClearVisitHistory() } : nil
+            ) {
                 openBrowserPane(.history)
             }
             childLeafRow(label: "제스쳐", icon: "hand.draw", isSelected: isBrowserPaneSelected(.gestures), help: "제스쳐: 마우스 제스쳐와 단축키") {
                 openBrowserPane(.gestures)
             }
         }
+    }
+
+    @AppStorage(VisitHistoryInstantClear.defaultsKey) private var visitHistoryInstantClearEnabled: Bool = true
+
+    /// 방문 기록 메뉴 우클릭 즉시 삭제. 기존 clearAllHistory 경로 재사용, 실패 시 무알림, 재우클릭으로 재시도.
+    private func instantClearVisitHistory() {
+        guard VisitHistoryInstantClear.isEnabled else { return }
+        let store = appModel.visitHistory
+        // 이미 비어 있어도 clearAllHistory로 쓰기 차단 여부를 확인한다. 실패 시 화면을 열지 않는다.
+        // 실패 시 알림/화면 전환 없이 조용히 종료한다. 다시 우클릭하면 재시도된다.
+        guard store.clearAllHistory(silently: true), store.items.isEmpty else { return }
+        openBrowserPane(.history)
     }
 
     private func isBrowserPaneSelected(_ pane: BrowserSettingsPane) -> Bool {
@@ -687,6 +707,7 @@ struct HierarchicalSidebarView: View {
         icon: String,
         isSelected: Bool,
         help: String? = nil,
+        onSecondaryClick: (() -> Void)? = nil,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
@@ -714,6 +735,11 @@ struct HierarchicalSidebarView: View {
                 .fill(isSelected ? palette.accentSoftColor : Color.clear)
         )
         .sidebarRowHover(isSelected: isSelected, cornerRadius: 6)
+        .overlay {
+            if let onSecondaryClick {
+                SidebarRightClickCatcher(action: onSecondaryClick)
+            }
+        }
         .help(help ?? label)
         .accessibilityLabel(label)
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
@@ -1302,5 +1328,41 @@ private struct SidebarIndeterminateSegment: View {
                     moved = true
                 }
             }
+    }
+}
+
+
+/// 우클릭(rightMouseDown)만 가로채는 투명 오버레이. 좌클릭·hover·툴팁은 아래 뷰로 통과한다.
+private struct SidebarRightClickCatcher: NSViewRepresentable {
+    let action: () -> Void
+
+    func makeNSView(context: Context) -> CatcherView {
+        let v = CatcherView()
+        v.action = action
+        return v
+    }
+
+    func updateNSView(_ nsView: CatcherView, context: Context) {
+        nsView.action = action
+    }
+
+    final class CatcherView: NSView {
+        var action: (() -> Void)?
+        private var lastFire: TimeInterval = 0
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            guard let event = NSApp.currentEvent, event.type == .rightMouseDown,
+                  bounds.contains(convert(point, from: superview)) else { return nil }
+            return self
+        }
+
+        override func rightMouseDown(with event: NSEvent) {
+            // 중복 발동 방지 (한 번의 우클릭 = 한 번의 삭제)
+            guard event.timestamp - lastFire > 0.5 else { return }
+            lastFire = event.timestamp
+            action?()
+        }
+
+        override func menu(for event: NSEvent) -> NSMenu? { nil }
     }
 }
