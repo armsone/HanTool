@@ -414,7 +414,8 @@ public struct HTTGuideView: View {
         HistoryEntry(date: "2026-12-14", description: "홈 외부 폴더 단축키 동기화, 전체 화면 사이드바 자동 숨김, 탭 유지·하단 중앙 알림·서버 현황 개선"),
         HistoryEntry(date: "2026-12-15", description: "허용된 HTTPS 사이트 위치 처리, 안전한 받아쓰기 대상 감지, NAS 전용 EXAONE 사용 기록 추가"),
         HistoryEntry(date: "2026-12-16", description: "사용량 공백과 측정된 0 값 구분 표시 개선"),
-        HistoryEntry(date: "2026-12-17", description: "이미지 자동 번역, 사용량 출처 선택 유지, Google 계정 사이트 자동 입력 통합, 한툴 메뉴 배터리 상태(충전 중 완충까지 시간·사용 중 잔량과 예상 남은 시간) 표시")
+        HistoryEntry(date: "2026-12-17", description: "이미지 자동 번역, 사용량 출처 선택 유지, Google 계정 사이트 자동 입력 통합, 한툴 메뉴 배터리 상태(충전 중 완충까지 시간·사용 중 잔량과 예상 남은 시간) 표시"),
+        HistoryEntry(date: "2026-12-19", description: "새 브라우저 창(⌘N)과 탭을 끌어 다른 창으로 옮기거나 새 창으로 분리, ⌘W 두 번으로 홈·라운지에서 창 닫기, 한브라 두 번 누르기가 부를 창(가장 나중/먼저 연 창) 선택")
     ]
 
     private struct HistoryEntry: Identifiable {

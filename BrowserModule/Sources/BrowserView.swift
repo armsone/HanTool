@@ -8,6 +8,8 @@ extension AppModel {
     @MainActor
     @discardableResult
     func startMagnetDownload(_ rawInput: String) -> MagnetEnqueueOutcome {
+        // 추가 브라우저 창에서도 토렌트 작업은 작업 대기열을 가진 주 모델 하나가 받는다.
+        if let primary = primaryModel { return primary.startMagnetDownload(rawInput) }
         TorrentPeerDownloadSession.shared.bind(appModel: self)
         let outcome = TorrentPeerDownloadSession.shared.enqueueMagnet(
             rawInput: rawInput,
@@ -221,7 +223,7 @@ struct BrowserPane: View {
         guard plannerSession == nil, model.webView != nil, !model.isShowingHome else { return false }
         // Same condition the overlay uses to actually draw the lounge, so a page is never hidden under nothing.
         let loungeDrawn = appModel.isLoungePresented && !appModel.isTabOverviewPresented
-            && appModel.lounge?.reader != nil
+            && appModel.loungeReader != nil
         guard loungeDrawn || !isSurfaceActive else { return false }
         guard !screenshotManager.isCapturing, screenshotManager.captureStatus == nil else { return false }
         switch webPageAgent.mode {
@@ -234,7 +236,7 @@ struct BrowserPane: View {
     /// No page tab is open (only the lounge's backing start page exists) and the lounge is actually drawn over it.
     private var isBackingHomeCoveredByLounge: Bool {
         plannerSession == nil && model.isShowingHome && appModel.pageTabs.isEmpty
-            && appModel.isLoungePresented && !appModel.isTabOverviewPresented && appModel.lounge?.reader != nil
+            && appModel.isLoungePresented && !appModel.isTabOverviewPresented && appModel.loungeReader != nil
     }
 
     private var isUnseenRestoration: Bool {
@@ -345,15 +347,16 @@ struct BrowserPane: View {
             .overlay {
                 if plannerSession == nil && appModel.isTabOverviewPresented {
                     TabOverviewView(appModel: appModel)
-                } else if plannerSession == nil && appModel.isLoungePresented, let lounge = appModel.lounge, let reader = lounge.reader {
+                } else if plannerSession == nil && appModel.isLoungePresented, let lounge = appModel.lounge, let reader = appModel.loungeReader {
                     LoungeWorkspaceView(
                         store: lounge, preferences: preferences, reader: reader, appearance: appearance,
                         currentPage: loungeCurrentPage,
                         openLinks: { appModel.openLoungeLinks($0) },
                         openHana: {
-                            appModel.temporaryShowHanaPanel = true
-                            appModel.setAIPanelOpen(true)
+                            appModel.serviceOwner.temporaryShowHanaPanel = true
+                            appModel.serviceOwner.setAIPanelOpen(true)
                         },
+                        onUserClose: appModel.isSatellite ? { appModel.closeLounge() } : nil,
                         appModel: appModel)
                 }
             }
@@ -1929,7 +1932,7 @@ struct BrowserPane: View {
                     Label("YouTube 쇼츠 자동 넘김", systemImage: "film")
                 }
                 .onChange(of: autoShortsEnabled) { enabled in
-                    for tab in appModel.tabs where AutoShorts.isShortsURL(tab.webView?.url) || AutoShorts.isYouTubeHost(tab.webView?.url?.host) {
+                    for tab in appModel.allBrowserTabs where AutoShorts.isShortsURL(tab.webView?.url) || AutoShorts.isYouTubeHost(tab.webView?.url?.host) {
                         tab.webView?.evaluateJavaScript("window.__htdAutoShorts?.setEnabled(\(enabled));", completionHandler: nil)
                     }
                 }
@@ -3381,7 +3384,7 @@ struct BrowserAdManagementSheet: View {
 
     private func finish(_ saved: Bool) {
         if saved {
-            BrowserAdHideManager.shared.refreshAfterRuleChange(tabs: appModel.tabs)
+            BrowserAdHideManager.shared.refreshAfterRuleChange(tabs: appModel.allBrowserTabs)
             resultText = "삭제했습니다. 열려 있는 탭에는 남은 규칙만 다시 적용했습니다."
         } else {
             resultText = "저장하지 못해 변경하지 않았습니다."

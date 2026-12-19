@@ -1622,6 +1622,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
         EmbeddedBrowser.open()
     }
 
+    /// 파일 › 새 브라우저 창(⌘N): 지금 앞의 창은 그대로 두고 독립된 브라우저 창을 하나 더 연다.
+    @objc private func openNewBrowserWindow() {
+        showDockIconForBrowser()
+        EmbeddedBrowser.openNewWindow()
+    }
+
     @objc private func showBrowserSetup() {
         MailWindowCoordinator.shared.presentWorkbenchPreservingSelection()
         UnifiedNavigationModel.shared.openFeatureSettings(
@@ -1864,6 +1870,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
     /// 네 손가락 닫기 등 내부 호출용: ⌘W와 동일한 정상 닫기 경로(메인 스레드 AppKit만 사용).
     func closeKeyWindowLikeShortcut() {
         if let key = NSApp.keyWindow {
+            // ⌘N·탭 분리로 만든 추가 브라우저 창이 앞이면 그 창의 탭 닫기 규칙을 따른다(창마다 따로).
+            if UnifiedBrowserManager.shared.handleCloseShortcutInAdditionalWindow(key) {
+                return
+            }
             if key !== overlay.panel, MailWindowCoordinator.shared.isWorkbenchWindow(key) {
                 if UnifiedBrowserManager.shared.closeLoungeIfShown(in: key) {
                     return
@@ -1892,6 +1902,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
             if window.isVisible {
                 window.performClose(nil)
             }
+        }
+        // ⌘N·탭 분리로 연 추가 브라우저 창도 '브라우저 창 닫기'에 함께 닫는다.
+        for window in NSApp.windows where UnifiedBrowserManager.shared.isAdditionalBrowserWindow(window) {
+            window.performClose(nil)
         }
         UnifiedBrowserManager.shared.terminateBrowserExecution()
     }
@@ -2090,6 +2104,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
         // 3. 파일 / 메일 번역: 파일 열기, 메일 번역 등 기존 파일 관련 기능 유지
         let mailMenuItem = NSMenuItem()
         let mailMenu = NSMenu(title: "파일")
+        let newBrowserWindow = NSMenuItem(title: "새 브라우저 창", action: #selector(openNewBrowserWindow), keyEquivalent: "n")
+        newBrowserWindow.target = self
+        mailMenu.addItem(newBrowserWindow)
+        mailMenu.addItem(.separator())
         let openFile = NSMenuItem(title: "파일 열기…", action: #selector(openMailFile), keyEquivalent: "o")
         openFile.target = self
         mailMenu.addItem(openFile)

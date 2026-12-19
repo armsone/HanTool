@@ -67,6 +67,15 @@ public final class UnifiedBrowserManager {
     /// 모듈이 소유한 캐시된 단일 컨트롤러(내부에 통합 바깥 사이드바 + 브라우저/Planner + 주입된 단일 불투명 toolView 포함)를 반환한다.
     public func makeMainBrowserViewController(toolView: AnyView) -> NSViewController? {
         guard ensureReady() else { return nil }
+        installHostHooks()
+        return HTDHostExport.shared.makeMainBrowserViewController(toolView: toolView) { [weak self] toolID in
+            self?.handleToolSelectedFromModule(toolID)
+        }
+    }
+
+    /// 모듈이 호스트 기능(번역 단추·설정 화면·단축키 동기화·OCR·화면 번역)을 부를 연결. 주 창을 만들 때와 주 창 없이 추가 브라우저 창을
+    /// 먼저 열 때 모두 필요하며, 같은 값을 다시 넣어도 무해하다.
+    private func installHostHooks() {
         HTDHostExport.shared.hostedTranslationControl = { id in
             guard id == "mail" || id == "screen" else { return nil }
             return AnyView(HostedTranslationToolbarButton(context: id))
@@ -164,9 +173,6 @@ public final class UnifiedBrowserManager {
         HTDHostExport.shared.onScreenCaptureRequested = {
             MailWindowCoordinator.shared.startCaptureModeFromWorkbench()
         }
-        return HTDHostExport.shared.makeMainBrowserViewController(toolView: toolView) { [weak self] toolID in
-            self?.handleToolSelectedFromModule(toolID)
-        }
     }
 
     /// 호스트에서 모듈로 특정 도구 표시를 요청한다. (재귀 호출 방지)
@@ -188,9 +194,15 @@ public final class UnifiedBrowserManager {
 
     /// 실제 보이는 비서 패널을 닫고 주소줄 포커스로 복귀한다.
     @discardableResult
-    public func closeAssistantIfVisible(requireActiveWindow: Bool = true) -> Bool {
+    public func closeAssistantIfVisible(requireActiveWindow: Bool = true, additionalWindow: NSWindow? = nil) -> Bool {
         guard isInitialized else { return false }
-        return HTDHostExport.shared.closeAssistantIfVisible(requireActiveWindow: requireActiveWindow)
+        return HTDHostExport.shared.closeAssistantIfVisible(requireActiveWindow: requireActiveWindow, additionalWindow: additionalWindow)
+    }
+
+    /// 호출 대상이 추가 브라우저 창일 때 그 창에 비서 대화창을 보인다.
+    func showAssistant(inAdditionalWindow window: NSWindow, toggleClose: Bool) -> Bool {
+        guard isInitialized else { return false }
+        return HTDHostExport.shared.showAssistant(inAdditionalWindow: window, toggleClose: toggleClose)
     }
     /// 브라우저가 앞에 보일 때만 보던 페이지와 라운지를 번갈아 보인다.
     public func toggleLoungeIfBrowserFrontmost() -> Bool {
@@ -208,6 +220,60 @@ public final class UnifiedBrowserManager {
     public func prepareBrowserForAddressEditing() {
         guard isInitialized else { return }
         HTDHostExport.shared.prepareBrowserForAddressEditing()
+    }
+
+    // MARK: - 추가 브라우저 창(⌘N·탭 분리)과 두 번 누르기 대상 창
+
+    /// 주 작업 창이 화면에 나왔다/닫혔다(열린 순서 기록. 닫힌 창은 호출 대상에서 빠진다).
+    func noteWorkbenchWindowOpened(_ window: NSWindow) {
+        guard isInitialized else { return }
+        HTDHostExport.shared.noteWorkbenchWindowOpened(window)
+    }
+
+    func noteWorkbenchWindowClosed(_ window: NSWindow) {
+        guard isInitialized else { return }
+        HTDHostExport.shared.noteWorkbenchWindowClosed(window)
+    }
+
+    /// 두 번 누르기로 호출할 창: 열린 한브라 창 중 연 순서 기준(포커스 무관). 열린 창이 없으면 nil.
+    func invocationTargetWindow(oldestFirst: Bool) -> NSWindow? {
+        guard isInitialized else { return nil }
+        return HTDHostExport.shared.invocationTargetWindow(oldestFirst: oldestFirst)
+    }
+
+    func isAdditionalBrowserWindow(_ window: NSWindow?) -> Bool {
+        guard isInitialized else { return false }
+        return HTDHostExport.shared.isAdditionalBrowserWindow(window)
+    }
+
+    /// 새 브라우저 창(⌘N).
+    @discardableResult
+    func openNewBrowserWindow() -> NSWindow? {
+        guard ensureReady() else { return nil }
+        installHostHooks()
+        return HTDHostExport.shared.openNewBrowserWindow()
+    }
+
+    @discardableResult
+    func focusAdditionalBrowserWindow(_ window: NSWindow, closingLounge: Bool = false) -> Bool {
+        guard isInitialized else { return false }
+        return HTDHostExport.shared.focusAdditionalBrowserWindow(window, closingLounge: closingLounge)
+    }
+
+    func toggleLoungeIfFrontmost(additionalWindow window: NSWindow) -> Bool {
+        guard isInitialized else { return false }
+        return HTDHostExport.shared.toggleLoungeIfFrontmost(additionalWindow: window)
+    }
+
+    func openLoungeIfAddressEditorFocused(additionalWindow window: NSWindow) -> Bool {
+        guard isInitialized else { return false }
+        return HTDHostExport.shared.openLoungeIfAddressEditorFocused(additionalWindow: window)
+    }
+
+    /// 앞의 창이 추가 브라우저 창이면 그 창의 ⌘W 규칙으로 처리하고 true.
+    func handleCloseShortcutInAdditionalWindow(_ window: NSWindow) -> Bool {
+        guard isInitialized else { return false }
+        return HTDHostExport.shared.handleCloseBrowserShortcut(in: window)
     }
 
     /// 브라우저 창에서 비서를 열고 입력 포커스를 부여한다.

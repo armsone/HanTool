@@ -152,6 +152,7 @@ final class MailWindowCoordinator: NSObject, NSWindowDelegate {
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
         window.orderFrontRegardless()
+        UnifiedBrowserManager.shared.noteWorkbenchWindowOpened(window)
         if forceLayout { window.contentView?.layoutSubtreeIfNeeded() }
     }
 
@@ -417,6 +418,7 @@ final class MailWindowCoordinator: NSObject, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window === workbenchWindow else { return }
         persistWorkbenchGeometry(for: window)
+        UnifiedBrowserManager.shared.noteWorkbenchWindowClosed(window)
         // 잠시 내려 둔 캡처가 있으면 복귀 없이 포기한다(복귀 표시를 먼저 지운 뒤 화면 번역 취소).
         abandonSuspendedCapture()
         // 열려 있던 브라우저 화면·웹 번역 진행 줄은 사용자가 닫은 것과 같게 취소한다(onUserClose).

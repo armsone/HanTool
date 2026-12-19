@@ -9,16 +9,36 @@ struct BrowserSession: Codable, Equatable {
     }
     var version = BrowserSession.currentVersion
     var tabs: [Tab]
+    /// 주 창(첫 창)의 선택 탭 번호. 옛 파일과 같은 뜻이다.
     var activeIndex: Int
+    /// 창별 탭 수(첫 값이 주 창, 합이 `tabs.count`). nil = 한 창뿐인 옛 파일. 옛 버전은 이 항목을 무시하고 모든 탭을 한 창으로 읽는다.
+    var windowTabCounts: [Int]?
+    /// 창별 선택 탭 번호(그 창의 탭 안에서).
+    var windowActiveIndexes: [Int]?
 
     static let currentVersion = 1
+
+    /// 창별로 나눈 탭. 창 정보가 없거나 맞지 않으면 모두 한 창으로 본다(탭을 잃지 않는다).
+    var windowSlices: [(tabs: [Tab], active: Int)] {
+        guard let counts = windowTabCounts, counts.count > 1, counts.allSatisfy({ $0 >= 0 }),
+              counts.reduce(0, +) == tabs.count else { return [(tabs, activeIndex)] }
+        var start = 0
+        var slices: [(tabs: [Tab], active: Int)] = []
+        for (index, count) in counts.enumerated() {
+            let part = Array(tabs[start..<(start + count)])
+            start += count
+            let saved = (windowActiveIndexes.flatMap { $0.indices.contains(index) ? $0[index] : nil }) ?? 0
+            slices.append((part, max(0, min(saved, max(0, count - 1)))))
+        }
+        return slices
+    }
 }
 
 /// 저장 파일 하나(`browser-session.json`, 0600). 주소는 저장할 때와 읽을 때 모두 `safeURL`을 통과해야 한다.
 @MainActor
 final class BrowserSessionStore {
     static let fileName = "browser-session.json"
-    private static let maxFileBytes = 512 * 1024
+    private static let maxFileBytes = 8 * 1024 * 1024
     private static let maxTitleLength = 200
 
     let fileURL: URL
@@ -120,7 +140,35 @@ final class BrowserSessionStore {
             guard let raw = tab.url else { return BrowserSession.Tab() }
             return Self.safeTab(raw, title: tab.title)
         }
-        return Self.session(entries, selected: stored.activeIndex)
+        // 창 구분을 유지한 채 다시 걸러 낸다(걸러진 탭만 빠지고 창별 순서는 그대로).
+        var offset = 0
+        var windows: [(entries: [BrowserSession.Tab?], selected: Int)] = []
+        for slice in stored.windowSlices {
+            windows.append((Array(entries[offset..<(offset + slice.tabs.count)]), slice.active))
+            offset += slice.tabs.count
+        }
+        return Self.merged(windows)
+    }
+
+    /// 창마다 걸러 낸 탭을 한 파일 형태로 합친다. 첫 창(주 창)은 비어도 자리를 지키고, 탭이 없는 추가 창은 뺀다.
+    /// 합친 탭 수에는 창당 한도(100)를 적용하지 않는다(창마다 따로 100개까지이므로 합이 넘어도 잃지 않는다).
+    static func merged(_ windows: [(entries: [BrowserSession.Tab?], selected: Int)]) -> BrowserSession {
+        var tabs: [BrowserSession.Tab] = []
+        var counts: [Int] = []
+        var actives: [Int] = []
+        for (index, window) in windows.enumerated() {
+            let part = session(window.entries, selected: window.selected)
+            if index > 0 && part.tabs.isEmpty { continue }
+            tabs += part.tabs
+            counts.append(part.tabs.count)
+            actives.append(part.activeIndex)
+        }
+        var result = BrowserSession(tabs: tabs, activeIndex: actives.first ?? 0)
+        if counts.count > 1 {
+            result.windowTabCounts = counts
+            result.windowActiveIndexes = actives
+        }
+        return result
     }
 
     private static func isNoSuchFileError(_ error: NSError) -> Bool {

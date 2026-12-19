@@ -195,19 +195,24 @@ public final class AppModel: ObservableObject {
     }
 
     /// "연결 도움" (app-only loopback proxy). Off by default.
-    public let connection = ConnectionManager()
+    public let connection: ConnectionManager
     /// Per-site "HTTPS 연결 도움" choices of the in-app browser (exact host, unset/on/off).
     let siteRoutes: SiteRouteRules
     /// Helper for the browser's assist route while the global switch is OFF (a site was set to ON). It serves browser
     /// tabs only: downloads, the queue, speed checks and the header switch keep using `connection` alone, and a tab
     /// whose site needs it never falls back to a direct connection when it is not ready.
-    let browsingConnection = ConnectionManager()
+    let browsingConnection: ConnectionManager
     /// App-owned login session (own persistent WebKit store; cleared only by the user).
     public let session: SessionManager
     /// Separately installed HTT translation extension (see BrowserExtensions.swift); created on first use.
-    lazy var extensions: BrowserExtensionManager = BrowserExtensionManager(appModel: self, persists: config.usesUserDefaults)
+    private lazy var ownExtensions: BrowserExtensionManager = BrowserExtensionManager(appModel: self, persists: config.usesUserDefaults)
+    /// 추가 브라우저 창은 확장 컨트롤러를 따로 만들지 않고 주 창의 것을 함께 쓴다(공유 서비스 중복 방지).
+    var extensions: BrowserExtensionManager { primaryModel?.extensions ?? ownExtensions }
+    /// 확장에 탭 수명 주기를 알리는 통로. 확장 컨트롤러는 창 하나만 알기 때문에 추가 창의 탭은 알리지 않는다.
+    private var extensionLifecycle: BrowserExtensionManager? { primaryModel == nil ? ownExtensions : nil }
     /// 일반 브라우저 열린 웹 탭의 로그인 세션을 4분 간격으로 유지한다.
-    lazy var siteLoginKeeper = SiteLoginKeeper(appModel: self)
+    private lazy var ownSiteLoginKeeper = SiteLoginKeeper(appModel: self)
+    var siteLoginKeeper: SiteLoginKeeper { primaryModel?.siteLoginKeeper ?? ownSiteLoginKeeper }
 
     func setSiteLoginKeepEnabled(_ enabled: Bool, for tab: LoginBrowserModel) {
         let url = tab.webView?.url ?? tab.currentURL
@@ -229,6 +234,8 @@ public final class AppModel: ObservableObject {
     /// Bound of saved and restored tabs, and of what the lounge may open: its bulk lists (up to 30) are added next to
     /// the tabs already open, so a saved session can be larger than the limits above and must come back whole.
     static let maxSessionTabs = 100
+    /// 저장 파일에서 되살릴 탭 수의 안전 한도(창당 한도 100과 별개로, 여러 창의 합).
+    static let maxStoredSessionTabs = 5000
     /// Whether the browser tab overview grid is shown over the browser content area (memory only).
     @Published public private(set) var isTabOverviewPresented: Bool = false {
         didSet {
@@ -362,7 +369,22 @@ public final class AppModel: ObservableObject {
     /// Whether the passive video candidates popover in the browser toolbar is currently open.
     @Published public var isMediaCandidatePresented: Bool = false
     /// Set when a specific '하나' command routed explicitly to Hana while a non-Hana provider is selected.
-    @Published public var temporaryShowHanaPanel: Bool = false
+    @Published public var temporaryShowHanaPanel: Bool = false {
+        didSet {
+            // 추가 창에서 쓴 값도 패널을 가진 주 모델의 것이다.
+            if let primary = primaryModel, primary.temporaryShowHanaPanel != temporaryShowHanaPanel {
+                primary.temporaryShowHanaPanel = temporaryShowHanaPanel
+            }
+        }
+    }
+    /// 비서 대화창이 붙어 있는 창(그 창 모델의 `ownerUUID`). nil 이면 주 창. 추가 창 모델은 주 모델의 값을 그대로 따라 본다.
+    @Published var assistantHostID: UUID?
+    private var primaryAssistantHostObservation: AnyCancellable?
+    /// 비서 대화창(공유 패널 하나)을 이 창에 보여야 하는지.
+    var hostsAssistantDock: Bool {
+        if let id = assistantHostID { return id == ownerUUID }
+        return !isSatellite
+    }
     /// Transient queue of batch tabs opened for navigation across candidate panels.
     @Published private var batchMediaTabs: [(id: UUID, url: URL)] = []
     /// Sanitized diagnostic trace (memory ring + `<storeDirectory>/Diagnostics`), see Diagnostics.swift.
@@ -372,15 +394,18 @@ public final class AppModel: ObservableObject {
     /// Supervised AI Work (SAW) persistent project workspace with independent tab pools.
     private var _sawWorkspace: SAWWorkspace?
     var sawWorkspace: SAWWorkspace {
+        if let primary = primaryModel { return primary.sawWorkspace }
         if let existing = _sawWorkspace { return existing }
         let ws = SAWWorkspace(appModel: self)
         _sawWorkspace = ws
         return ws
     }
 
-    /// All browser tabs including ordinary tabs and all active SAW project session tabs.
+    /// All browser tabs including ordinary tabs, the tabs of every additional browser window and all active SAW project session tabs.
     var allBrowserTabs: [LoginBrowserModel] {
+        if let primary = primaryModel { return primary.allBrowserTabs }
         var list = tabs
+        for satellite in liveSatellites { list.append(contentsOf: satellite.tabs) }
         if let ws = _sawWorkspace {
             for session in ws.sessions.values {
                 list.append(contentsOf: session.tabs)
@@ -388,6 +413,38 @@ public final class AppModel: ObservableObject {
         }
         return list
     }
+
+    /// 모든 브라우저 창의 사용자에게 보이는 탭(주 창 + 추가 창).
+    var allPageTabs: [LoginBrowserModel] {
+        if let primary = primaryModel { return primary.allPageTabs }
+        return pageTabs + liveSatellites.flatMap(\.pageTabs)
+    }
+
+    /// 창마다 지금 보이는 탭(연결 방식이 바뀌어 탭을 다시 열 때 각 창의 보이는 탭을 먼저 연다).
+    private var allSelectedTabIDs: Set<UUID> {
+        if let primary = primaryModel { return primary.allSelectedTabIDs }
+        var ids: Set<UUID> = [selectedTabID]
+        for satellite in liveSatellites { ids.insert(satellite.selectedTabID) }
+        return ids
+    }
+
+    // MARK: - 추가 브라우저 창(⌘N·탭 분리)
+
+    /// 이 모델이 추가 브라우저 창의 모델이면 서비스(작업 대기열·연결 도움·세션·확장·플래너·라운지)를 가진 주 모델.
+    /// 추가 창은 자기 탭 묶음과 창 상태만 따로 갖고 나머지는 주 모델의 것을 그대로 쓴다(중복 생성 없음).
+    private(set) weak var primaryModel: AppModel?
+    private var primaryAIPanelObservation: AnyCancellable?
+    var isSatellite: Bool { primaryModel != nil }
+    private struct WeakAppModel { weak var model: AppModel? }
+    private var satelliteRefs: [WeakAppModel] = []
+    /// 주 모델이 거느린 열린 추가 창 모델(생성 순서).
+    var liveSatellites: [AppModel] {
+        satelliteRefs.compactMap(\.model)
+    }
+    /// 작업 대기열·엔진·다운로드를 소유한 모델(주 모델).
+    var serviceOwner: AppModel { primaryModel ?? self }
+    /// 이 창이 사라져 달라고 요청할 때(마지막 탭이 닫힘 등) 창 쪽에서 처리하는 연결.
+    var onRequestWindowClose: (() -> Void)?
     /// Keys (never values) of the last engine context, for diagnostics/verification.
     private(set) var debugLastContextKeys: [String] = []
 
@@ -483,10 +540,10 @@ public final class AppModel: ObservableObject {
     private var speedSerial = 0
 
     /// True while an engine process or publish is in flight.
-    public var hasActiveRun: Bool { !activeRuns.isEmpty }
+    public var hasActiveRun: Bool { primaryModel?.hasActiveRun ?? !activeRuns.isEmpty }
 
     /// True from '속도 측정' until the measurement's own process group is gone.
-    public var isMeasuringSpeed: Bool { speedRun != nil }
+    public var isMeasuringSpeed: Bool { primaryModel?.isMeasuringSpeed ?? (speedRun != nil) }
 
     /// Generation of the running measurement (verification probes: a second press must not start another).
     var debugSpeedRunGeneration: Int? { speedRun?.generation }
@@ -500,6 +557,8 @@ public final class AppModel: ObservableObject {
     public init(configuration: AppConfiguration = .production()) {
         let firstTab = LoginBrowserModel()
         firstTab.startTarget = .newWindow
+        self.connection = ConnectionManager()
+        self.browsingConnection = ConnectionManager()
         self.tabs = [firstTab]
         self.selectedTabID = firstTab.tabID
         self.addressFocusRequest = AddressFocusRequest(tabID: firstTab.tabID, attemptId: nil, isNewTab: true)   // launch: built-in New Tab takes address focus
@@ -592,13 +651,102 @@ public final class AppModel: ObservableObject {
         observeHomeLoungeScreens()
     }
 
+    /// 추가 브라우저 창용 모델. 작업 대기열·엔진·연결 도움·로그인 세션·기록·즐겨찾기·설정은 모두 `primary` 의 것을 그대로 쓰고
+    /// (같은 객체를 가리키므로 두 번 만들어지거나 같은 파일을 두 곳에서 덮어쓰지 않는다), 이 창의 탭 묶음과 화면 상태만 따로 가진다.
+    /// `adopting` 이 있으면 그 탭(웹뷰·기록·로그인 그대로)이 첫 탭이 되고, 없으면 새 창 시작 화면의 빈 탭 하나로 시작한다.
+    init(satelliteOf primary: AppModel, adopting adopted: LoginBrowserModel? = nil) {
+        let firstTab = adopted ?? LoginBrowserModel()
+        if adopted == nil { firstTab.startTarget = .newWindow }
+        self.connection = primary.connection
+        self.browsingConnection = primary.browsingConnection
+        self.tabs = [firstTab]
+        self.selectedTabID = firstTab.tabID
+        self.addressFocusRequest = adopted == nil
+            ? AddressFocusRequest(tabID: firstTab.tabID, attemptId: nil, isNewTab: true) : nil
+        self.visitHistory = primary.visitHistory
+        self.browserSessionStore = primary.browserSessionStore
+        self.config = primary.config
+        self.session = primary.session
+        self.siteRoutes = primary.siteRoutes
+        self.destinationFolder = primary.destinationFolder
+        self.maxConcurrentJobs = primary.maxConcurrentJobs
+        self.storeURL = primary.storeURL
+        self.preferences = primary.preferences
+        self.aiServices = primary.aiServices
+        self.thirdPartyAIHost = primary.thirdPartyAIHost
+        self.diagnostics = primary.diagnostics
+        self.primaryModel = primary
+        // 이 창은 저장된 탭을 되살리지도(주 창만), 첫 화면을 라운지로 미루지도 않는다.
+        self.browserSessionPending = false
+        self.awaitsFirstBrowserScreen = false
+        firstTab.appModel = self
+        primary.satelliteRefs.removeAll { $0.model == nil }
+        primary.satelliteRefs.append(WeakAppModel(model: self))
+        observeHomeLoungeScreens()
+        // 하나 연결이 풀리면 이 창의 라운지도 걷는다(주 창은 자기 관찰에서 처리한다).
+        satelliteConnectionObservation = HanstreePlaygroundStore.shared.$isConnected.removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] connected in
+                MainActor.assumeIsolated {
+                    guard let self, !connected, self.isLoungePresented else { return }
+                    self.isLoungePresented = false
+                    self.releaseSatelliteLoungePresence()
+                }
+            }
+        // 비서 패널은 주 창에만 있다. 이 창의 비서 단추가 주 창의 열림 상태를 그대로 보이게 한다(누르면 주 창의 패널을 연다·닫는다).
+        primaryAIPanelObservation = primary.$isAIPanelOpen.removeDuplicates().sink { [weak self] open in
+            MainActor.assumeIsolated { self?.isAIPanelOpen = open }
+        }
+        primaryAssistantHostObservation = primary.$assistantHostID.removeDuplicates().sink { [weak self] id in
+            MainActor.assumeIsolated { self?.assistantHostID = id }
+        }
+    }
+
+    /// 추가 창이 닫힐 때: 이 창의 탭을 정리하고 주 모델의 목록에서 뺀다. 탭을 다른 창으로 옮긴 뒤라면 `tabs` 에 남은 것만 정리된다.
+    func satelliteWindowDidClose() {
+        guard let primary = primaryModel else { return }
+        // 이 창에 붙어 있던 비서 대화창은 주 창으로 돌려보낸다(열림 상태와 대화는 그대로).
+        if primary.assistantHostID == ownerUUID { primary.assistantHostID = nil }
+        cancelPendingPopupBurstFocus()
+        clearAllTabThumbnails()
+        isLoungePresented = false
+        releaseSatelliteLoungePresence()
+        satelliteConnectionObservation = nil
+        satelliteLoungeReader?.reset()
+        satelliteLoungeReader = nil
+        for tab in tabs {
+            tab.webView?.stopLoading()
+            tab.teardown()
+        }
+        tabOpeners.removeAll()
+        primary.satelliteRefs.removeAll { $0.model == nil || $0.model === self }
+        primary.objectWillChange.send()
+    }
+
     private(set) var profileSync: HanaProfileSync?
 
     // MARK: - 라운지(네이티브 화면)
 
     private var _lounge: LoungeStore?
-    var lounge: LoungeStore? { HanstreePlaygroundStore.shared.isConnected ? _lounge : nil }
-    var supportsFavoritesHome: Bool { _lounge != nil }
+    /// 추가 창은 주 모델의 라운지 스토어(데이터·계정·공유)를 그대로 쓰고, 보이는 상태와 모아보기 웹뷰만 창마다 따로 가진다.
+    private var sharedLoungeStore: LoungeStore? { primaryModel?._lounge ?? _lounge }
+    var lounge: LoungeStore? { HanstreePlaygroundStore.shared.isConnected ? sharedLoungeStore : nil }
+    var supportsFavoritesHome: Bool { sharedLoungeStore != nil }
+    /// 이 창에 붙일 모아보기 화면. 주 창은 스토어의 것, 추가 창은 창마다 따로 만든 것(웹뷰 하나를 여러 창에 붙이지 않는다).
+    var loungeReader: LoungeReaderHost? {
+        guard let store = lounge else { return nil }
+        guard isSatellite else { return store.reader }
+        if satelliteLoungeReader == nil {
+            let reader = LoungeReaderHost(origin: store.origin,
+                                          dataStore: HanstreePlaygroundStore.shared.activeStore)
+            reader.tabRoom = { [weak self] in self?.loungeTabRoom ?? 0 }
+            satelliteLoungeReader = reader
+        }
+        return satelliteLoungeReader
+    }
+    private var satelliteLoungeReader: LoungeReaderHost?
+    private var satellitePresentsLounge = false
+    private var satelliteConnectionObservation: AnyCancellable?
     /// 라운지가 지금 탭의 페이지 자리에 보이는지. 탭과 페이지는 그대로 남는다.
     @Published private(set) var isLoungePresented = false
     private var loungeObservation: AnyCancellable?
@@ -677,8 +825,8 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         tabs.insert(tab, at: index + 1)
         selectedTabID = tab.tabID
         favoritesHome = nil
-        extensions.tabOpened(tab)
-        extensions.tabActivated(tab, previous: previous)
+        extensionLifecycle?.tabOpened(tab)
+        extensionLifecycle?.tabActivated(tab, previous: previous)
         if let backing { discardBackingTab(backing) }
         clearAddressFocusRequest()
         return true
@@ -717,7 +865,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         removeTabThumbnail(for: tab.tabID)
         tab.teardown()
         tabs.removeAll { $0 === tab }
-        extensions.tabClosed(tab)
+        extensionLifecycle?.tabClosed(tab)
     }
 
     /// 라운지 닫힘 진단용 고정 사유 식별자(정적 문자열만 기록한다).
@@ -874,12 +1022,45 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             }
             if isTabOverviewPresented { isTabOverviewPresented = false }
             leaveFavoritesHome()
-            lounge.open()
+            if isSatellite { satelliteShowLounge(lounge) } else { lounge.open() }
         } else if isLoungePresented {
-            pendingLoungeCloseReason = why
-            lounge.close()
-            pendingLoungeCloseReason = .store
+            if isSatellite {
+                satelliteHideLounge(why)
+            } else {
+                pendingLoungeCloseReason = why
+                lounge.close()
+                pendingLoungeCloseReason = .store
+            }
         }
+    }
+
+    /// 추가 창의 라운지 열기: 주 창의 열림 상태(공유 스토어의 `isOpen`)는 바꾸지 않고 이 창만 라운지를 보인다.
+    private func satelliteShowLounge(_ store: LoungeStore) {
+        if selectedTab != .browser { selectedTab = .browser }
+        if isTabOverviewPresented { isTabOverviewPresented = false }
+        clearAddressFocusRequest()
+        isMediaCandidatePresented = false
+        browserWindow?.makeFirstResponder(nil)
+        guard !isLoungePresented else { return }
+        isLoungePresented = true
+        if !satellitePresentsLounge {
+            satellitePresentsLounge = true
+            store.windowDidPresent()
+        }
+    }
+
+    private func satelliteHideLounge(_ why: LoungeCloseReason) {
+        guard isLoungePresented else { return }
+        isLoungePresented = false
+        releaseSatelliteLoungePresence()
+        logLoungeClosed(why)
+        browser.scheduleAutoLoginIfNeeded()
+    }
+
+    private func releaseSatelliteLoungePresence() {
+        guard satellitePresentsLounge else { return }
+        satellitePresentsLounge = false
+        sharedLoungeStore?.windowDidDismiss()
     }
 
     /// 사용자가 직접 라운지를 닫을 때만 쓴다. 열린 페이지가 없으면 빈 새 탭 하나를 열어 주소줄에 포커스한다.
@@ -891,7 +1072,6 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
     func closeLounge(why: LoungeCloseReason) {
         guard lounge != nil, isLoungePresented else { return }
         if why == .user && !isHandlingUserClose {
-            if closeWindowAfterHomeLoungeShuffleIfNeeded() { return }
             isHandlingUserClose = true
             defer { isHandlingUserClose = false }
             if pageTabs.isEmpty {
@@ -1066,7 +1246,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         )
         let index = tabs.firstIndex { $0.tabID == selectedTabID }.map { $0 + 1 } ?? tabs.count
         tabs.insert(contentsOf: added, at: index)
-        for tab in added { extensions.tabOpened(tab) }
+        for tab in added { extensionLifecycle?.tabOpened(tab) }
         selectTab(first.tabID)
         if let backing { discardBackingTab(backing) }
         for tab in added.dropFirst() { tab.loadForOverviewPreview() }
@@ -1091,7 +1271,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         )
         let index = tabs.firstIndex { $0.tabID == selectedTabID }.map { $0 + 1 } ?? tabs.count
         tabs.insert(tab, at: index)
-        extensions.tabOpened(tab)
+        extensionLifecycle?.tabOpened(tab)
         selectTab(tab.tabID)
         if let backing { discardBackingTab(backing) }
         return tab
@@ -1124,10 +1304,16 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
     var assistantHandoffOwner: UUID?
 
     public func setDestinationFolder(_ path: String) {
+        if let primary = primaryModel {
+            primary.setDestinationFolder(path)
+            self.destinationFolder = primary.destinationFolder
+            return
+        }
         var isDir: ObjCBool = false
         if FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue {
             self.destinationFolder = path
             if config.usesUserDefaults { HTDBrowserDefaults.standard.set(path, forKey: "destinationFolder") }
+            for satellite in liveSatellites { satellite.destinationFolder = path }
         }
     }
 
@@ -1176,6 +1362,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
     /// 쿠키·로그인·비밀번호·북마크 및 백그라운드 다운로드/플래너 작업은 온전히 보존한 채
     /// 다음 실행 시 주소창 포커스를 가진 새 탭 홈 상태로 시작할 수 있도록 초기화한다.
     public func terminateBrowserExecution() {
+        homeLoungeTracker.reset()
         leaveFavoritesHome()
         // 마지막 브라우저 창을 닫으면 라운지 음악은 곡을 잃지 않고 멈춘다.
         LoungePpabangPlayerController.shared.pause()
@@ -1188,7 +1375,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         for tab in tabs {
             tab.webView?.stopLoading()
             tab.teardown()
-            extensions.tabClosed(tab)
+            extensionLifecycle?.tabClosed(tab)
         }
         let freshTab = LoginBrowserModel()
         freshTab.startTarget = .newWindow   // reopened window: its first tab starts with the new-window start page
@@ -1197,8 +1384,8 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         self.tabs = [freshTab]
         self.selectedTabID = freshTab.tabID
         // 확장 컨트롤러에도 새 탭을 알려야 번역 팝업·내용 스크립트의 발신 탭을 찾을 수 있다(없으면 "Tab not found").
-        extensions.tabOpened(freshTab)
-        extensions.tabActivated(freshTab, previous: nil)
+        extensionLifecycle?.tabOpened(freshTab)
+        extensionLifecycle?.tabActivated(freshTab, previous: nil)
         self.selectedTab = .browser
         if lounge != nil {
             markBackingTab(freshTab)
@@ -1216,9 +1403,19 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
     /// Called at a normal app quit, before any tab is torn down. Closing the browser window or ⌘Q already reset the
     /// tabs to one start page, so nothing the user closed is written.
     func saveBrowserSession() {
-        guard !browserSessionPending else { return }
+        // 추가 창은 저장 파일을 따로 쓰지 않는다(주 모델이 모든 창의 탭을 한 번에 저장해 서로 덮어쓰지 않는다).
+        guard primaryModel == nil, !browserSessionPending else { return }
         let selected = tabs.firstIndex { $0.tabID == selectedTabID } ?? 0
-        let snapshot = BrowserSessionStore.session(tabs.map(\.sessionEntry), selected: selected)
+        // 창마다 따로 걸러 창별 그룹과 순서를 남긴다. 추가 창은 실제 페이지 탭(빈 새 탭 제외)만 저장하며, 합친 탭 수로 자르지 않는다.
+        var windows: [(entries: [BrowserSession.Tab?], selected: Int)] = [(tabs.map(\.sessionEntry), selected)]
+        for satellite in liveSatellites {
+            let entries = satellite.tabs.map { tab -> BrowserSession.Tab? in
+                if let entry = tab.sessionEntry, entry.url != nil { return entry }
+                return nil
+            }
+            windows.append((entries, satellite.tabs.firstIndex { $0.tabID == satellite.selectedTabID } ?? 0))
+        }
+        let snapshot = BrowserSessionStore.merged(windows)
         guard snapshot != lastSavedBrowserSession else { return }
         if browserSessionStore.save(snapshot) {
             lastSavedBrowserSession = snapshot
@@ -1239,10 +1436,47 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         browserSessionPending = false
         guard tabs.count == 1, tabs[0].isShowingHome, tabs[0].address.isEmpty else { return }
         lastSavedBrowserSession = nil
-        guard let saved = browserSessionStore.consume(maxTabs: Self.maxSessionTabs), !saved.tabs.isEmpty else { return }
-        let entries = saved.tabs
-        let active = max(0, min(saved.activeIndex, entries.count - 1))
-        let restored = entries.map { entry -> LoginBrowserModel in
+        guard let saved = browserSessionStore.consume(maxTabs: Self.maxStoredSessionTabs), !saved.tabs.isEmpty else { return }
+        let slices = saved.windowSlices
+        if let first = slices.first, !first.tabs.isEmpty {
+            let restored = makeRestoredTabs(first.tabs)
+            let current = restored[max(0, min(first.active, restored.count - 1))]
+            cancelPendingPopupBurstFocus()
+            clearAllTabThumbnails()
+            tabOpeners.removeAll()
+            loungeReturnContext = nil
+            loungeLoginRestoreTabIDs.removeAll()
+            for tab in tabs {
+                tab.teardown()
+                extensionLifecycle?.tabClosed(tab)
+            }
+            tabs = restored
+            selectedTabID = current.tabID
+            for tab in restored { extensionLifecycle?.tabOpened(tab) }
+            extensionLifecycle?.tabActivated(current, previous: nil)
+            if current.isShowingHome {
+                requestAddressFocus(for: current, isNewTab: true, isExplicit: true)
+            } else {
+                clearAddressFocusRequest()
+            }
+        }
+        // 저장 때의 추가 창은 같은 순서로 다시 연다(열린 순서가 두 번 누르기 대상 순서이므로 순서를 지킨다).
+        #if HTT_HOST
+        let extra = slices.dropFirst().filter { !$0.tabs.isEmpty }
+        if !extra.isEmpty {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    for slice in extra {
+                        BrowserWindowManager.shared.openRestoredWindow(entries: slice.tabs, active: slice.active)
+                    }
+                }
+            }
+        }
+        #endif
+    }
+
+    private func makeRestoredTabs(_ entries: [BrowserSession.Tab]) -> [LoginBrowserModel] {
+        entries.map { entry -> LoginBrowserModel in
             let tab = LoginBrowserModel()
             tab.appModel = self
             if let raw = entry.url, let url = URL(string: raw) {
@@ -1253,25 +1487,23 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             }
             return tab
         }
-        cancelPendingPopupBurstFocus()
-        clearAllTabThumbnails()
-        tabOpeners.removeAll()
-        loungeReturnContext = nil
-        loungeLoginRestoreTabIDs.removeAll()
-        for tab in tabs {
-            tab.teardown()
-            extensions.tabClosed(tab)
-        }
+    }
+
+    /// 저장된 추가 창의 탭을 이 추가 창에 되살린다(처음 만든 빈 탭은 정리한다). 페이지는 보일 때 불러온다.
+    func restoreSatelliteSession(entries: [BrowserSession.Tab], active: Int) {
+        guard isSatellite, !entries.isEmpty, tabs.count == 1, tabs[0].isShowingHome, tabs[0].address.isEmpty else { return }
+        let restored = makeRestoredTabs(entries)
+        let current = restored[max(0, min(active, restored.count - 1))]
+        let old = tabs
         tabs = restored
-        let current = restored[active]
         selectedTabID = current.tabID
-        for tab in restored { extensions.tabOpened(tab) }
-        extensions.tabActivated(current, previous: nil)
-        if current.isShowingHome {
-            requestAddressFocus(for: current, isNewTab: true, isExplicit: true)
-        } else {
-            clearAddressFocusRequest()
+        for tab in old {
+            tab.teardown()
+            extensionLifecycle?.tabClosed(tab)
         }
+        for tab in restored { extensionLifecycle?.tabOpened(tab) }
+        extensionLifecycle?.tabActivated(current, previous: nil)
+        clearAddressFocusRequest()
     }
 
     // MARK: - Connection assist / login session
@@ -1280,6 +1512,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
     /// Mode changes only while nothing runs, so a job never silently switches its connection path mid-way.
     /// One actual change = one helper start/stop and one browser session reset.
     public func setConnectionAssist(_ on: Bool) {
+        if let primary = primaryModel { primary.setConnectionAssist(on); return }
         guard on != connection.enabled else { return }
         guard !hasActiveRun else {
             showAlert("다운로드·녹화가 진행 중일 때는 연결 방식을 바꿀 수 없습니다. 작업이 끝난 뒤 바꿔 주세요.")
@@ -1307,6 +1540,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
     }
 
     public func restartConnectionAssist() {
+        if let primary = primaryModel { primary.restartConnectionAssist(); return }
         guard !hasActiveRun else {
             showAlert("다운로드·녹화가 진행 중일 때는 연결 도움을 다시 시작할 수 없습니다.")
             return
@@ -1695,6 +1929,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
 
     /// Clears the one shared session: every tab's page is reset (their views used the cleared store).
     public func clearLoginSession() {
+        if let primary = primaryModel { primary.clearLoginSession(); return }
         clearAllTabThumbnails()
         for tab in allBrowserTabs { tab.teardown() }
         if let ws = _sawWorkspace {
@@ -1778,7 +2013,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         let previousSuppression = suppressTabStatusCallback
         suppressTabStatusCallback = true
         defer { suppressTabStatusCallback = previousSuppression }
-        let activeID = selectedTabID
+        let activeIDs = allSelectedTabIDs
         let inventory = allBrowserTabs
         let snapshots = inventory.compactMap { tab -> (LoginBrowserModel, LoginBrowserModel.ModeSnapshot)? in
             if tab === skippingActiveReopen {
@@ -1805,7 +2040,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                 let isProjSelected = tab.sawWorkspace?.selectedProjectID == pid
                 isActive = isSessActive && isProjSelected
             } else {
-                isActive = tab.tabID == activeID
+                isActive = activeIDs.contains(tab.tabID)
             }
             tab.reopenAfterModeChange(snapshot, active: isActive)
         }
@@ -1894,7 +2129,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         guard !connection.enabled, session.alternateStore != nil,
               session.alternateProxyGeneration != browsingConnection.generation else { return }
         let affected = allBrowserTabs.filter { !$0.usesPrimaryStore && $0.hasWebView }
-        let activeID = selectedTabID
+        let activeIDs = allSelectedTabIDs
         let snapshots = affected.map { ($0, $0.captureModeSnapshot(carryPending: true)) }
         for (tab, _) in snapshots {
             removeTabThumbnail(for: tab.tabID)
@@ -1909,7 +2144,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                 let isProjSelected = tab.sawWorkspace?.selectedProjectID == pid
                 isActive = isSessActive && isProjSelected
             } else {
-                isActive = tab.tabID == activeID
+                isActive = activeIDs.contains(tab.tabID)
             }
             tab.reopenAfterModeChange(snapshot, active: isActive)
         }
@@ -1929,7 +2164,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         tab.startOnRoute(url, route: route)
         if keepOpenerSelected {
             tabs.insert(tab, at: index + 1)
-            extensions.tabOpened(tab)
+            extensionLifecycle?.tabOpened(tab)
             schedulePopupBurstFocus(firstTabID: tab.tabID, openerID: opener.tabID)
             tab.prepare()
         } else {
@@ -1938,10 +2173,143 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             tabs.insert(tab, at: index + 1)
             selectedTabID = tab.tabID
             tab.activate()
-            extensions.tabOpened(tab)
-            extensions.tabActivated(tab, previous: opener)
+            extensionLifecycle?.tabOpened(tab)
+            extensionLifecycle?.tabActivated(tab, previous: opener)
         }
         return tab
+    }
+
+    // MARK: - 창 사이 탭 이동(탭 줄 드래그)
+
+    /// 창 사이를 옮겨 가는 탭. 웹뷰·기록·로그인(공유 세션)·모바일 보기 설정이 그대로 따라간다.
+    struct TransferredTab {
+        let tab: LoginBrowserModel
+        let mobileMode: TabMobileMode?
+    }
+
+    /// 이 창의 탭 줄 안에서 탭 순서만 바꾼다(탭·페이지·선택은 그대로). 바뀐 것이 없으면 false.
+    @discardableResult
+    func reorderTab(_ id: UUID, toIndex target: Int) -> Bool {
+        guard !isBackingOnly, let from = tabs.firstIndex(where: { $0.tabID == id }) else { return false }
+        let destination = max(0, min(target, tabs.count - 1))
+        guard destination != from else { return false }
+        var reordered = tabs
+        let moving = reordered.remove(at: from)
+        reordered.insert(moving, at: destination)
+        tabs = reordered
+        return true
+    }
+
+    /// 다른 창이 이 탭을 받을 수 있는지(플래너 프로젝트 탭·라운지 자리 탭은 옮기지 않는다).
+    func canGiveTab(_ id: UUID) -> Bool {
+        guard !isBackingOnly, let tab = tabs.first(where: { $0.tabID == id }) else { return false }
+        return tab.sawProjectID == nil
+    }
+
+    /// 이 창이 탭 하나를 더 받을 자리가 있는지.
+    var canReceiveTransferredTab: Bool { pageTabs.count < Self.maxTabs }
+
+    /// 탭을 이 창에서 떼어 낸다. 웹뷰는 해제하지 않고 그대로 넘기며(teardown 없음), 호출한 쪽이 곧바로 다른 창에 붙여야 한다.
+    /// 떼고 나면 이 창이 비는 경우: 추가 창은 빈 새 탭을 채우고(호출한 쪽이 창을 닫는다), 주 창은 평소 마지막 탭을 닫을 때와
+    /// 같게 라운지(또는 새 탭)로 돌아간다. 이동할 수 없으면 아무것도 바꾸지 않고 nil.
+    func takeTabForTransfer(_ id: UUID) -> TransferredTab? {
+        guard canGiveTab(id), let index = tabs.firstIndex(where: { $0.tabID == id }) else { return nil }
+        let tab = tabs[index]
+        if id == pendingPopupBurstFirstTabID { cancelPendingPopupBurstFocus() }
+        removeTabThumbnail(for: id)
+        previewRequests.remove(id)
+        previewLoads.removeValue(forKey: id)
+        previewRouteWaits.removeValue(forKey: id)
+        previewVisibleIDs.remove(id)
+        tabOpeners.removeValue(forKey: id)
+        for (child, opener) in tabOpeners where opener == id { tabOpeners.removeValue(forKey: child) }
+        loungeLoginRestoreTabIDs.remove(id)
+        if let batch = loungeReturnContext, batch.remainingTabIDs.contains(id) || batch.priorTabID == id {
+            loungeReturnContext = nil
+        }
+        let mobileMode = tabMobileModes.removeValue(forKey: id)
+        let wasSelected = id == selectedTabID
+        if wasSelected { tab.didDeactivate() }
+        extensionLifecycle?.tabClosed(tab)
+
+        if tabs.count == 1 {
+            if isSatellite {
+                let filler = LoginBrowserModel()
+                filler.startTarget = .newWindow
+                filler.appModel = self
+                tabs = [filler]
+                selectedTabID = filler.tabID
+            } else if lounge != nil {
+                let backing = LoginBrowserModel()
+                backing.appModel = self
+                backing.skipStartPage = true
+                clearAllTabThumbnails()
+                tabOpeners.removeAll()
+                loungeReturnContext = nil
+                loungeLoginRestoreTabIDs.removeAll()
+                isTabOverviewPresented = false
+                selectedTab = .browser
+                tabs = [backing]
+                selectedTabID = backing.tabID
+                markBackingTab(backing)
+                clearAddressFocusRequest()
+                extensionLifecycle?.tabOpened(backing)
+                extensionLifecycle?.tabActivated(backing, previous: nil)
+                if returnToFavoritesHome { selectFavoritesHome() } else { setLoungePresented(true) }
+            } else {
+                let fresh = LoginBrowserModel()
+                fresh.startTarget = .newWindow
+                fresh.appModel = self
+                isTabOverviewPresented = false
+                selectedTab = .browser
+                tabs = [fresh]
+                selectedTabID = fresh.tabID
+                fresh.activate()
+                extensionLifecycle?.tabOpened(fresh)
+                extensionLifecycle?.tabActivated(fresh, previous: nil)
+                requestAddressFocus(for: fresh, isNewTab: true)
+            }
+        } else {
+            tabs.remove(at: index)
+            pruneOrphanedTabThumbnails()
+            if wasSelected {
+                let next = tabs[min(index, tabs.count - 1)]
+                selectedTabID = next.tabID
+                next.activate()
+                extensionLifecycle?.tabActivated(next, previous: nil)
+            }
+        }
+        return TransferredTab(tab: tab, mobileMode: mobileMode)
+    }
+
+    /// `takeTabForTransfer` 로 떼어 낸 탭을 이 창에 붙이고 보여 준다(보던 탭 뒤, 이 창의 라운지·모아보기는 걷는다).
+    func adoptTransferredTab(_ moved: TransferredTab) {
+        let tab = moved.tab
+        leaveFavoritesHome()
+        let backing = isBackingOnly ? tabs[0] : nil
+        revealBackingTab()
+        setLoungePresented(false, why: .newTab)
+        if isTabOverviewPresented { isTabOverviewPresented = false }
+        selectedTab = .browser
+        tab.appModel = self
+        if let mode = moved.mobileMode { tabMobileModes[tab.tabID] = mode }
+        let previous = browser
+        captureTabThumbnail(for: previous, force: true)
+        previous.didDeactivate()
+        let index = tabs.firstIndex { $0.tabID == selectedTabID }.map { $0 + 1 } ?? tabs.count
+        tabs.insert(tab, at: index)
+        selectedTabID = tab.tabID
+        tab.activate()
+        extensionLifecycle?.tabOpened(tab)
+        extensionLifecycle?.tabActivated(tab, previous: previous)
+        if let backing { discardBackingTab(backing) }
+        clearAddressFocusRequest()
+    }
+
+    /// 새 창이 첫 탭으로 받은 탭에 필요한 마무리(모바일 보기 설정 인계·활성화).
+    func finishAdoptingFirstTab(_ moved: TransferredTab) {
+        if let mode = moved.mobileMode { tabMobileModes[moved.tab.tabID] = mode }
+        moved.tab.activate()
     }
 
     // MARK: - Browser tabs
@@ -2290,8 +2658,8 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         tabs.insert(tab, at: index + 1)
         selectedTabID = tab.tabID
         tab.activate()
-        extensions.tabOpened(tab)
-        extensions.tabActivated(tab, previous: previous)
+        extensionLifecycle?.tabOpened(tab)
+        extensionLifecycle?.tabActivated(tab, previous: previous)
         if let backing { discardBackingTab(backing) }
         requestAddressFocus(for: tab, isNewTab: true, isExplicit: !explicitURL)
         return tab
@@ -2385,7 +2753,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         browser.didDeactivate()
         selectedTabID = id
         next.activate()
-        extensions.tabActivated(next, previous: previous)
+        extensionLifecycle?.tabActivated(next, previous: previous)
         if next.isShowingHome && next.address.isEmpty { requestAddressFocus(for: next) } else { clearAddressFocusRequest() }
     }
 
@@ -2411,7 +2779,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         }
         guard let index = tabs.firstIndex(where: { $0.tabID == id }) else { return }
         let closing = tabs[index]
-        if lounge != nil && tabs.count == 1 {
+        if lounge != nil && tabs.count == 1 && !isSatellite {
             if !isBackingOnly { replaceLastTabWithBacking() }
             if returnToFavoritesHome {
                 selectFavoritesHome()
@@ -2421,6 +2789,16 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             return
         }
         if tabs.count == 1 && closing.isShowingHome {
+            if isSatellite {
+                // 추가 창의 마지막 빈 탭: 앱이 아니라 이 창만 닫는다(탭 정리는 창이 닫히며 한다).
+                onRequestWindowClose?()
+                return
+            }
+            // 다른 브라우저 창이 열려 있으면 앱을 끝내지 않고 이 창만 닫는다(그 창들의 탭을 잃지 않는다).
+            if !liveSatellites.isEmpty, let window = browserWindow {
+                window.performClose(nil)
+                return
+            }
             closing.teardown()
             NSApplication.shared.terminate(nil)
             return
@@ -2439,7 +2817,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         let wasSelected = id == selectedTabID
         tabs.remove(at: index)
         pruneOrphanedTabThumbnails()
-        extensions.tabClosed(closing)
+        extensionLifecycle?.tabClosed(closing)
         // 라운지로 돌아가는 묶음은 그 뒤에 새로 연 탭이나 실제 페이지가 남아 있으면 평소처럼 닫는다(새 탭을 가리지 않는다).
         if let batch = finishedBatch, batch.returnToLounge,
            !tabs.allSatisfy({ $0.isShowingHome && batch.earlierTabIDs.contains($0.tabID) }) {
@@ -2453,7 +2831,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             }
             selectedTabID = next.tabID
             next.activate()
-            extensions.tabActivated(next, previous: nil)
+            extensionLifecycle?.tabActivated(next, previous: nil)
         }
         if let batch = finishedBatch, batch.returnToLounge, selectedTab == .browser,
            wasSelected || selectedTabID == batch.priorTabID {
@@ -2479,16 +2857,17 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         selectedTabID = backing.tabID
         markBackingTab(backing)
         clearAddressFocusRequest()
-        extensions.tabClosed(closing)
-        extensions.tabOpened(backing)
-        extensions.tabActivated(backing, previous: nil)
+        extensionLifecycle?.tabClosed(closing)
+        extensionLifecycle?.tabOpened(backing)
+        extensionLifecycle?.tabActivated(backing, previous: nil)
     }
 
     /// The browser's main window (registered by the window's key monitor). Only this window gets tab-close semantics.
     nonisolated(unsafe) weak var browserWindow: NSWindow?
     private var isHandlingUserClose = false
 
-    /// 홈↔라운지 실제 화면 전환 추적(닫기 횟수·시간이 아니라 화면 기준). 다른 화면/모아보기/탭 선택은 초기화한다.
+    /// ⌘W 가 이 창의 홈↔라운지를 막 바꿔 놓았는지 기억한다(창마다 따로). 다음 ⌘W 가 같은 화면에서 이어지면 창을 닫고,
+    /// 그 사이에 사용자가 직접 다른 곳으로 옮기면(화면이 달라지면) 처음부터 다시 센다. 실제 화면 기준이며 시간·횟수 누적은 없다.
     private var homeLoungeTracker = HomeLoungeShuffleTracker()
     private var homeLoungeObservation: AnyCancellable?
 
@@ -2532,13 +2911,11 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             }
     }
 
-    /// 화면이 홈↔라운지로 실제 3번 이상 연속 바뀐 뒤 닫기가 오면 그 창을 닫는다(뒤에 웹 탭이 있어도 탭 데이터는 건드리지 않고 창만 닫는다).
-    /// 실제 웹페이지가 보이는 중이면 화면이 nil 이라 해당 없음(기존 닫기).
-    /// 닫기 경로(⌘W·메뉴·제스처·라운지 닫기 버튼)가 모두 이 판정을 거친다.
-    private func closeWindowAfterHomeLoungeShuffleIfNeeded() -> Bool {
-        homeLoungeTracker.observe(currentHomeLoungeScreen)
-        guard homeLoungeTracker.isArmed, currentHomeLoungeScreen != nil, browserWindow != nil else { return false }
-        homeLoungeTracker.reset()
+    /// ⌘W 두 번으로 창 닫기: 홈 → ⌘W(라운지) → ⌘W(창 닫기), 또는 라운지 → ⌘W(홈) → ⌘W(창 닫기).
+    /// 첫 ⌘W 가 이 창의 화면을 홈↔라운지로 실제로 바꿨고 그 화면이 그대로일 때만 다음 ⌘W 가 창을 닫는다(뒤에 웹 탭이 있어도 탭 데이터는
+    /// 건드리지 않고 창만 닫는다). 실제 웹페이지가 보이는 중이면 해당 없음(기존 탭 닫기). 창마다 따로 센다.
+    private func closeWindowAfterHomeLoungeStepIfNeeded() -> Bool {
+        guard browserWindow != nil, homeLoungeTracker.consumeIfArmed(current: currentHomeLoungeScreen) else { return false }
         closeBrowserWindow()
         return true
     }
@@ -2556,7 +2933,6 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             closeTab(id)
             return
         }
-        if closeWindowAfterHomeLoungeShuffleIfNeeded() { return }
         isHandlingUserClose = true
         defer { isHandlingUserClose = false }
         closeTab(id)
@@ -2583,10 +2959,21 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
     // MARK: - AI Side-Panel Control
 
     public var activeAIPanelIsHana: Bool {
-        (temporaryShowHanaPanel && HanstreePlaygroundStore.shared.isConnected) || aiServices.selectedService.isHana
+        (serviceOwner.temporaryShowHanaPanel && HanstreePlaygroundStore.shared.isConnected) || aiServices.selectedService.isHana
     }
 
     public func setAIPanelOpen(_ open: Bool) {
+        // 비서 패널(공유 패널 하나)은 한 번에 한 창에만 붙는다. 추가 창에서 열면 그 창에 붙고, 닫으면 패널이 닫힌다.
+        if let primary = primaryModel {
+            primary.setAIPanelOpen(open)
+            if open {
+                primary.assistantHostID = ownerUUID
+                browserWindow?.makeKeyAndOrderFront(nil)
+            }
+            return
+        }
+        if open && !isAIPanelOpen { assistantHostID = nil }
+        if !open { assistantHostID = nil }
         if temporaryShowHanaPanel && !HanstreePlaygroundStore.shared.isConnected {
             temporaryShowHanaPanel = false
         }
@@ -2617,6 +3004,11 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
     }
 
     public func toggleAIPanel() {
+        if primaryModel != nil {
+            // 다른 창에 붙어 있는 패널은 이 창으로 옮겨 오고, 이 창에 붙어 있으면 닫는다.
+            setAIPanelOpen(!(isAIPanelOpen && hostsAssistantDock))
+            return
+        }
         setAIPanelOpen(!isAIPanelOpen)
     }
 
@@ -2641,12 +3033,13 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             return
         }
         #if HTT_HOST
-        if HTDHostExport.shared.hostedToolID != nil {
+        // 추가 브라우저 창에는 호스트 도구·사이드바 이동이 없다(그 상태는 주 창의 것이다).
+        if !isSatellite, HTDHostExport.shared.hostedToolID != nil {
             HTDHostExport.shared.showBrowser()
             return
         }
         #endif
-        if UnifiedNavigationModel.shared.destination != .browser {
+        if !isSatellite, UnifiedNavigationModel.shared.destination != .browser {
             #if HTT_HOST
             HTDHostExport.shared.showBrowser()
             #else
@@ -2662,21 +3055,32 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         switch selectedTab {
         case .browser:
             guard !isHandlingUserClose else { return }
-            if closeWindowAfterHomeLoungeShuffleIfNeeded() { return }
+            if closeWindowAfterHomeLoungeStepIfNeeded() { return }
             isHandlingUserClose = true
             defer { isHandlingUserClose = false }
-            // 라운지가 보이면 ⌘W 는 뒤의 탭이 아니라 라운지를 닫는다.
-            if isFavoritesHomeVisible {
-                leaveFavoritesHome()
-                if isBackingOnly { setLoungePresented(true) }
-                return
+            let screenBefore = currentHomeLoungeScreen
+            // 라운지가 보이면 ⌘W 는 홈으로, 홈이 보이면 라운지로 옮긴다(뒤에 열린 페이지가 있어도 같다). 탭은 닫지 않는다.
+            switch screenBefore {
+            case .lounge:
+                selectFavoritesHome()
+            case .home:
+                setLoungePresented(true)
+            case nil:
+                if isLoungePresented { closeLounge(why: .user) } else { closeTab(selectedTabID) }
             }
-            if isLoungePresented {
-                closeLounge(why: .user)
-                return
+            // 이 ⌘W 가 홈↔라운지를 실제로 바꿨을 때만 다음 ⌘W 의 창 닫기를 예약한다(그 밖의 닫기는 예약을 지운다).
+            // 화면 상태가 자리잡은 다음 턴의 실제 화면을 본다.
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.homeLoungeTracker.noteCloseCommand(before: screenBefore, after: self.currentHomeLoungeScreen)
+                }
             }
-            closeTab(selectedTabID)
         default:
+            if isSatellite {
+                selectedTab = .browser
+                return
+            }
             #if HTT_HOST
             HTDHostExport.shared.showBrowser()
             #else
@@ -2705,7 +3109,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                              primaryStore: primaryStore) != nil else { return nil }
         if keepOpenerSelected {
             tabs.insert(tab, at: index + 1)
-            extensions.tabOpened(tab)
+            extensionLifecycle?.tabOpened(tab)
             schedulePopupBurstFocus(firstTabID: tab.tabID, openerID: opener.tabID)
         } else {
             captureTabThumbnail(for: opener, force: true)
@@ -2713,8 +3117,8 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             tabs.insert(tab, at: index + 1)
             selectedTabID = tab.tabID
             tab.activate()
-            extensions.tabOpened(tab)
-            extensions.tabActivated(tab, previous: opener)
+            extensionLifecycle?.tabOpened(tab)
+            extensionLifecycle?.tabActivated(tab, previous: opener)
         }
         return tab
     }
@@ -2795,6 +3199,13 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
     /// enqueues as analysis-only jobs, keeps the current tab, and starts queue processing.
     @discardableResult
     public func addJobs(from urlStrings: [String], bypassBrowserRouting: Bool = false) -> Int {
+        if let primary = primaryModel {
+            if !bypassBrowserRouting, urlStrings.count == 1, let single = urlStrings.first {
+                let route = routeBeegURLToBrowser(single)
+                if route.matched { return route.handled ? 1 : 0 }
+            }
+            return primary.addJobs(from: urlStrings, bypassBrowserRouting: true)
+        }
         if !bypassBrowserRouting, urlStrings.count == 1, let single = urlStrings.first {
             let route = routeBeegURLToBrowser(single)
             if route.matched {
@@ -2946,6 +3357,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
 
     /// "이 페이지를 다운로드에 사용" from the login window: the job is bound to that page's site and session.
     func addJobFromLoginPage(_ url: URL, route sourceRoute: BrowsingRoute? = nil) {
+        if let primary = primaryModel { primary.addJobFromLoginPage(url, route: sourceRoute); return }
         guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
               let host = url.host, let site = siteDomain(forHost: host) else {
             showAlert("이 페이지 주소는 다운로드에 사용할 수 없습니다.")
@@ -2979,6 +3391,9 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
     /// Cookie header). Returns the new job id.
     func addJobFromBrowserMedia(_ media: URL, pageURL: URL, refererURL: URL? = nil, title: String,
                                 route sourceRoute: BrowsingRoute? = nil) -> String? {
+        if let primary = primaryModel {
+            return primary.addJobFromBrowserMedia(media, pageURL: pageURL, refererURL: refererURL, title: title, route: sourceRoute)
+        }
         guard let scheme = media.scheme?.lowercased(), scheme == "http" || scheme == "https",
               let host = media.host, !host.isEmpty else {
             showAlert("이 영상 주소는 받을 수 없습니다 (http/https 주소만 가능합니다).")
@@ -4905,7 +5320,9 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
     /// Deleted by the user while its transfer was still being cancelled: removed from the list once cleanup is confirmed.
     private var fileDownloadDeletesPending: Set<String> = []
     private var fileDownloadStamps: [String: (time: Date, bytes: Int64)] = [:]
-    lazy var fileDownloads = FileDownloadCoordinator(app: self)
+    private lazy var ownFileDownloads = FileDownloadCoordinator(app: self)
+    /// 웹페이지의 파일 저장은 작업 대기열을 가진 주 모델이 받는다(추가 창에서 시작한 저장도 같은 목록에 쌓인다).
+    var fileDownloads: FileDownloadCoordinator { primaryModel?.fileDownloads ?? ownFileDownloads }
 
     func isFileDownload(_ job: JobRecord) -> Bool { job.extractor == Self.fileDownloadTag }
 
@@ -5341,20 +5758,33 @@ final class FileDownloadCoordinator: NSObject, WKDownloadDelegate {
 }
 
 
-/// 같은 창에서 홈↔라운지를 실제로 오간 횟수. 같은 화면 재선택은 세지 않고, 다른 화면(nil)을 거치면 처음부터 다시 센다.
+/// 한 창에서 ⌘W 가 홈↔라운지를 바꾼 직후의 상태. 바로 다음 ⌘W 가 같은 화면에서 이어질 때만 창을 닫는다.
+/// ⌘W 가 아닌 이동(직접 클릭·주소 입력·탭 선택 등)으로 화면이 달라지면 예약이 사라져 처음부터 다시 센다.
 struct HomeLoungeShuffleTracker {
     enum Screen { case home, lounge }
-    static let requiredAlternations = 3
-    private(set) var last: Screen?
-    private(set) var alternations = 0
+    /// 직전 ⌘W 가 만들어 낸 화면. nil 이면 예약 없음.
+    private(set) var armedScreen: Screen?
 
-    var isArmed: Bool { alternations >= Self.requiredAlternations }
-
-    mutating func observe(_ screen: Screen?) {
-        guard let screen else { reset(); return }
-        guard let previous = last else { last = screen; alternations = 0; return }
-        if previous != screen { alternations += 1; last = screen }
+    /// ⌘W 처리 직후 호출: 홈↔라운지로 실제로 바뀐 경우에만 예약한다.
+    mutating func noteCloseCommand(before: Screen?, after: Screen?) {
+        if let before, let after, before != after {
+            armedScreen = after
+        } else {
+            armedScreen = nil
+        }
     }
 
-    mutating func reset() { last = nil; alternations = 0 }
+    /// 화면이 바뀐 뒤(다음 런루프)의 실제 화면. 예약된 화면과 다르면(다른 화면·모아보기·탭 선택 등) 예약을 지운다.
+    mutating func observe(_ screen: Screen?) {
+        if screen != armedScreen { armedScreen = nil }
+    }
+
+    /// 다음 ⌘W 가 왔을 때: 예약된 화면이 그대로면 true(창을 닫는다). 어느 쪽이든 예약은 소모한다.
+    mutating func consumeIfArmed(current: Screen?) -> Bool {
+        defer { armedScreen = nil }
+        guard let armed = armedScreen, let current else { return false }
+        return armed == current
+    }
+
+    mutating func reset() { armedScreen = nil }
 }

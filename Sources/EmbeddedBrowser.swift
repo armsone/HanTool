@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import HTTHTDCore
 import UniformTypeIdentifiers
 
 /// HTT 내부에 통합된 HTTHTDCore 브라우저 모듈 인터페이스.
@@ -7,6 +8,15 @@ import UniformTypeIdentifiers
 /// - URL 유효성 검증 및 비공개 플래그 거부를 보존한다.
 /// - 기존 호출자 API(open, forwardableWebURLs, isEmbeddedRunning)를 온전히 유지한다.
 /// - updater 가드는 활성 브라우저 작업/Planner 유무(hasActiveWork)를 점검하여 진행 중인 작업을 절대 자동 강제 종료하지 않는다.
+
+/// 두 번 누르기 대상이 추가 브라우저 창일 때 그 창에서 할 라운지 동작.
+public enum AdditionalWindowLoungeAction: Equatable {
+    case none
+    case toggleIfFrontmost
+    case openIfAddressFocused
+}
+
+/// HTT 내부에 통합된 브라우저 모듈 인터페이스(메인 액터).
 @MainActor
 public enum EmbeddedBrowser {
     public static let bundleIdentifier = "com.hanstree.HttpsDown"
@@ -26,6 +36,43 @@ public enum EmbeddedBrowser {
 
         let validURLs = urls.isEmpty ? [] : forwardableURLs(urls)
         MailWindowCoordinator.shared.openBrowserMain(urls: validURLs)
+    }
+
+    /// '새 브라우저 창'(⌘N·메뉴). 활성 창은 그대로 두고, 세션·로그인을 공유하는 독립된 브라우저 창을 하나 더 연다.
+    public static func openNewWindow() {
+        _ = UnifiedBrowserManager.shared.openNewBrowserWindow()
+    }
+
+    /// 두 번 누르기 호출용: 열린 한브라 창 중 연 순서 기준(`oldestFirst` 면 가장 먼저, 아니면 가장 나중에 연 창)으로 고른 창이
+    /// 추가 브라우저 창이면 그 창을 앞으로 가져오고 주소줄에 포커스한다. 포커스가 어디 있든 같다. 대상이 주 창이거나 열린 창이
+    /// 없으면 false(호출한 쪽이 기존 열기 방식을 그대로 쓴다: 창이 없으면 만든다).
+    @discardableResult
+    public static func openAdditionalInvocationTarget(oldestFirst: Bool, lounge: AdditionalWindowLoungeAction = .none) -> Bool {
+        let manager = UnifiedBrowserManager.shared
+        guard let window = manager.invocationTargetWindow(oldestFirst: oldestFirst),
+              manager.isAdditionalBrowserWindow(window) else { return false }
+        // 두 번 누르기가 대상 창에만 가도록, 그 창이 앞에 있을 때의 라운지 동작도 그 창 모델에 한다(주 창은 건드리지 않는다).
+        if HanstreePlaygroundStore.shared.isConnected {
+            switch lounge {
+            case .toggleIfFrontmost:
+                if manager.toggleLoungeIfFrontmost(additionalWindow: window) { return true }
+            case .openIfAddressFocused:
+                if manager.openLoungeIfAddressEditorFocused(additionalWindow: window) { return true }
+            case .none:
+                break
+            }
+        }
+        return manager.focusAdditionalBrowserWindow(window, closingLounge: lounge == .openIfAddressFocused)
+    }
+
+    /// 비서 두 번 누르기 호출용: 호출 대상 창(연 순서 기준)이 추가 브라우저 창이면 그 창에 비서 대화창을 보이고 true.
+    /// `toggleClose` 면 그 창에 비서가 이미 보일 때는 닫고 주소줄로 돌아간다. 대상이 주 창이거나 열린 창이 없으면 false(기존 열기 그대로).
+    @discardableResult
+    public static func openAssistantInAdditionalInvocationTarget(oldestFirst: Bool, toggleClose: Bool) -> Bool {
+        let manager = UnifiedBrowserManager.shared
+        guard let window = manager.invocationTargetWindow(oldestFirst: oldestFirst),
+              manager.isAdditionalBrowserWindow(window) else { return false }
+        return manager.showAssistant(inAdditionalWindow: window, toggleClose: toggleClose)
     }
 
     /// '비서 열기'. 브라우저 창을 전면으로 가져오고 비서 입력창에 포커스한다.

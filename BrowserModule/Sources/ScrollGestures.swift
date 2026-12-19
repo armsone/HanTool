@@ -52,6 +52,14 @@ public final class ScrollGestureCenter {
         }
     }
 
+    /// 이 창의 브라우저 모델: ⌘N·탭 분리로 만든 추가 창이면 그 창의 모델, 그 밖에는 주 모델.
+    private func appModel(for window: NSWindow?) -> AppModel? {
+        #if HTT_HOST
+        if let window, let model = BrowserWindowRegistry.shared.model(for: window) { return model }
+        #endif
+        return app
+    }
+
     private func settings() -> (enabled: Bool, bindings: [MouseGestureBinding]) {
         if let app { return (app.preferences.mouseGesturesEnabled, app.preferences.mouseGestureBindings) }
         return BrowserPreferences.storedGestureSettings(in: AppConfiguration.production().storeDirectory)
@@ -141,7 +149,7 @@ public final class ScrollGestureCenter {
     /// never reach a browser that is not what the user is pointing at.
     private func browserSurface(at location: NSPoint, in window: NSWindow, web: WKWebView?)
         -> (surface: MouseGestureSurface, view: NSView, model: LoginBrowserModel)? {
-        guard let app, isBrowserVisible(app), !(window is NSPanel) else { return nil }
+        guard let app = appModel(for: window), isBrowserVisible(app), !(window is NSPanel) else { return nil }
         if let web, web === app.browser.webView, web.url != nil {
             return (.web, web, app.browser)
         }
@@ -156,8 +164,10 @@ public final class ScrollGestureCenter {
 
     private func isBrowserVisible(_ app: AppModel) -> Bool {
         #if HTT_HOST
-        // 한브라 보기는 다른 도구 화면 뒤에도 남아 있으므로 실제로 보일 때만 브라우저 화면으로 친다.
-        guard HTDHostExport.shared.hostedToolID == nil, UnifiedNavigationModel.shared.destination == .browser else { return false }
+        // 한브라 보기는 다른 도구 화면 뒤에도 남아 있으므로 실제로 보일 때만 브라우저 화면으로 친다(추가 창에는 도구 화면이 없다).
+        if !app.isSatellite {
+            guard HTDHostExport.shared.hostedToolID == nil, UnifiedNavigationModel.shared.destination == .browser else { return false }
+        }
         #endif
         return app.selectedTab == .browser
     }
@@ -189,7 +199,7 @@ public final class ScrollGestureCenter {
     private func isStillValid(_ current: Track) -> Bool {
         guard current.window.isVisible, current.window.attachedSheet == nil else { return false }
         if current.target.surface != .scrollArea {
-            guard let app, isBrowserVisible(app), let view = current.target.surfaceView, view.window === current.window,
+            guard let app = appModel(for: current.window), isBrowserVisible(app), let view = current.target.surfaceView, view.window === current.window,
                   let model = current.target.model, model.generation == current.target.generation else { return false }
             if current.target.surface == .web { return app.browser === model && model.webView === view }
             return (view as? BrowserPageGestureHostView)?.isSurfaceVisible?() == true
@@ -221,7 +231,7 @@ public final class ScrollGestureCenter {
         default: break
         }
         let name = "마우스 제스쳐 '\(action.title)'"
-        if target.surface != .scrollArea, let app, let model = target.model {
+        if target.surface != .scrollArea, let app = appModel(for: current.window), let model = target.model {
             MouseGestureDispatcher.perform(action, on: target.surface, app: app, model: model,
                                            scrollTop: { scroll(false) }, scrollBottom: { scroll(true) })
         } else if !action.isAvailable(on: .scrollArea) {

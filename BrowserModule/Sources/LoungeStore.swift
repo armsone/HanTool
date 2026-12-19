@@ -55,6 +55,9 @@ final class LoungeStore: NSObject, ObservableObject, WKHTTPCookieStoreObserver {
     }
 
     @Published private(set) var isOpen = false
+    /// 추가 브라우저 창이 라운지를 보이는 중인 수. 주 창의 `isOpen` 과 따로 세며, 하나라도 보이면 주기 갱신·계정 확인을 이어 간다.
+    private var extraPresenters = 0
+    private var isShownAnywhere: Bool { isOpen || extraPresenters > 0 }
     @Published var isExpanded = false
     @Published private(set) var session: Session = .checking
     @Published private(set) var community: Community = .loading
@@ -174,7 +177,7 @@ final class LoungeStore: NSObject, ObservableObject, WKHTTPCookieStoreObserver {
             .sink { [weak self] _ in
                 MainActor.assumeIsolated {
                     self?.pruneExpired()
-                    guard let self, self.isOpen, NSApp.isActive else { return }
+                    guard let self, self.isShownAnywhere, NSApp.isActive else { return }
                     Task { await self.refresh() }
                 }
             }
@@ -189,7 +192,7 @@ final class LoungeStore: NSObject, ObservableObject, WKHTTPCookieStoreObserver {
             .throttle(for: .seconds(10), scheduler: RunLoop.main, latest: true)
             .sink { [weak self] _ in
                 MainActor.assumeIsolated {
-                    guard let self, self.isOpen || self.shelf.needsSync else { return }
+                    guard let self, self.isShownAnywhere || self.shelf.needsSync else { return }
                     Task { await self.refresh() }
                 }
             }
@@ -214,7 +217,7 @@ final class LoungeStore: NSObject, ObservableObject, WKHTTPCookieStoreObserver {
         threads = []
         session = .checking
         reader?.reset()
-        if isOpen || shelf.needsSync {
+        if isShownAnywhere || shelf.needsSync {
             Task { await self.refresh() }
         }
     }
@@ -225,7 +228,7 @@ final class LoungeStore: NSObject, ObservableObject, WKHTTPCookieStoreObserver {
     }
 
     private func scheduleAccountCheck() {
-        guard !cookieCheckScheduled, isOpen || shelf.needsSync else { return }
+        guard !cookieCheckScheduled, isShownAnywhere || shelf.needsSync else { return }
         cookieCheckScheduled = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
             guard let self else { return }
@@ -253,6 +256,19 @@ final class LoungeStore: NSObject, ObservableObject, WKHTTPCookieStoreObserver {
         // 닫혀 있는 동안 계정이 바뀌었을 수 있으므로 확인한 뒤에 보여 준다.
         session = .checking
         Task { await refresh() }
+    }
+
+    /// 추가 브라우저 창이 자기 화면에 라운지를 보일 때(창마다 한 번). 주 창의 열림 상태(`isOpen`)는 건드리지 않는다.
+    func windowDidPresent() {
+        pruneExpired()
+        extraPresenters += 1
+        if !isOpen { session = .checking }
+        Task { await refresh() }
+    }
+
+    /// 추가 브라우저 창이 라운지를 걷거나 닫힐 때(`windowDidPresent` 와 짝).
+    func windowDidDismiss() {
+        extraPresenters = max(0, extraPresenters - 1)
     }
 
     func close() {
@@ -293,7 +309,7 @@ final class LoungeStore: NSObject, ObservableObject, WKHTTPCookieStoreObserver {
         let mine = epoch
         let response = await transport.identity()
         guard mine == epoch, adopt(response) else { return }
-        guard isOpen else { await loadCommunity(); return }
+        guard isShownAnywhere else { await loadCommunity(); return }
         // 날씨는 라운지 서버 상태와 관계없이 따로 채운다(모아보기는 원본 화면이 스스로 갱신한다).
         async let feed: Void = loadCommunity()
         async let dashboard: Void = loadDashboard()
@@ -556,7 +572,7 @@ final class LoungeStore: NSObject, ObservableObject, WKHTTPCookieStoreObserver {
         let removed = live.count != threads.count
         if removed { threads = live }
         scheduleExpiry()
-        if removed, isOpen || shelf.needsSync { Task { await self.refresh() } }
+        if removed, isShownAnywhere || shelf.needsSync { Task { await self.refresh() } }
     }
 
     /// 다음 만료 시점에 한 번만 깨어난다(앱이 켜져 있는 동안).

@@ -9,6 +9,7 @@ struct DoubleTapShortcutRows: View {
     var body: some View {
         row("한브라 호출", selection: $shortcut.browserModifier)
         row("비서 호출", selection: $shortcut.assistantModifier)
+        windowTargetRow
         if let appDelegate = NSApp.delegate as? AppDelegate {
             AppearanceShortcutPickerRow(appDelegate: appDelegate)
         }
@@ -29,6 +30,27 @@ struct DoubleTapShortcutRows: View {
                 .controlSize(.small)
             }
             .padding(.vertical, 2)
+        }
+    }
+
+    /// 브라우저 창이 여러 개일 때 두 번 누르기로 부를 창. 열린 창(닫힌 창 제외)의 연 순서만 보며 포커스와 무관하다.
+    private var windowTargetRow: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text("한브라·비서 창이 여러 개일 때")
+                Spacer()
+                Picker("한브라·비서 창이 여러 개일 때", selection: $shortcut.windowTarget) {
+                    ForEach(BrowserDoubleTapWindowTarget.allCases) { target in
+                        Text(target.displayName).tag(target)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(width: 170)
+            }
+            Text("한브라 두 번 누르기와 비서 두 번 누르기가 부를 창입니다. 열려 있는 창 중 연 순서로 고르며, 어느 창에 포커스가 있든 같습니다. 비서는 고른 창에 대화 그대로 붙어 나타나고, 열린 창이 없으면 새로 엽니다.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
         }
     }
 

@@ -136,6 +136,8 @@ struct LoungeWorkspaceView: View {
     var currentPage: LoungeLink?
     var openLinks: ([LoungeLink]) -> Void
     var openHana: () -> Void
+    /// 사용자의 닫기 동작(Esc·닫기 단추)을 이 창이 처리하게 한다. nil 이면 스토어의 기본 처리(주 창).
+    var onUserClose: (() -> Void)? = nil
     /// 라이브위젯이 브라우저와 같은 연결 경로·로그인 저장소로 다시 불러올 때 쓴다.
     var appModel: AppModel
     @ObservedObject private var liveWidgets = LiveWidgetStore.shared
@@ -206,7 +208,7 @@ struct LoungeWorkspaceView: View {
         .background(palette.bgColor)
         .contentShape(Rectangle())
         .foregroundColor(palette.textColor)
-        .onExitCommand { if isEditing { isEditingWidgets = false } else { store.onUserClose?() } }
+        .onExitCommand { if isEditing { isEditingWidgets = false } else { closeFromUser() } }
         .onChange(of: canEditWidgets) { _, can in if !can { isEditingWidgets = false } }
         .onAppear {
             reader.apply(theme: appearance.palette.id, backgroundColor: NSColor(palette.bgColor))
@@ -222,6 +224,10 @@ struct LoungeWorkspaceView: View {
         .onChange(of: palette.bgColor) { _, next in
             reader.apply(theme: appearance.palette.id, backgroundColor: NSColor(next))
         }
+    }
+
+    private func closeFromUser() {
+        if let onUserClose { onUserClose() } else { store.onUserClose?() }
     }
 
     private var showsWidgets: Bool { widgetDisplay == .shown }
@@ -289,7 +295,7 @@ struct LoungeWorkspaceView: View {
             .buttonStyle(.plain)
             .help("라운지 새로 고침")
             .accessibilityLabel("라운지 새로 고침")
-            Button("라운지 닫기") { store.onUserClose?() }
+            Button("라운지 닫기") { closeFromUser() }
                 .buttonStyle(.lounge)
                 .controlSize(.small)
                 .help("라운지를 닫고 보던 탭으로 돌아갑니다. 열린 탭이 없으면 새 탭을 엽니다 (Esc)")

@@ -108,7 +108,7 @@ final class SiteLoginKeeper {
         guard let appModel else { return }
 
         var activeOrigins = Set<String>()
-        for tab in appModel.pageTabs {
+        for tab in appModel.allPageTabs {
             guard !tab.isShowingHome,
                   let webView = tab.webView,
                   let url = webView.url ?? tab.currentURL,
@@ -127,7 +127,7 @@ final class SiteLoginKeeper {
         pausedOrigins = pausedOrigins.intersection(activeOrigins)
 
         var seenOrigins = Set<String>()
-        for tab in appModel.pageTabs {
+        for tab in appModel.allPageTabs {
             guard tab.usesPrimaryStore,
                   !tab.isShowingHome,
                   !tab.isLoading,

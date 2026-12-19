@@ -265,7 +265,8 @@ struct MainWindowKeyMonitor: NSViewRepresentable {
                 }
 
                 #if HTT_HOST
-                if HTDHostExport.shared.hostedToolID != nil {
+                // 추가 브라우저 창에는 호스트 도구 화면이 없다(주 창의 도구 선택과 무관하게 이 창의 브라우저 단축키가 동작한다).
+                if self.appModel?.isSatellite != true, HTDHostExport.shared.hostedToolID != nil {
                     self.sideBackDownSeen = false
                     return event
                 }
@@ -334,12 +335,12 @@ struct MainWindowKeyMonitor: NSViewRepresentable {
                 // Cmd + T on the main browser screen: same action as the tab strip's "+"
                 if flags == .command, event.keyCode == 17 || event.charactersIgnoringModifiers?.lowercased() == "t" {
                     #if HTT_HOST
-                    let hostsOtherTool = HTDHostExport.shared.hostedToolID != nil
+                    let hostsOtherTool = self.appModel?.isSatellite != true && HTDHostExport.shared.hostedToolID != nil
                     #else
                     let hostsOtherTool = false
                     #endif
                     if let app = self.appModel, app.selectedTab == .browser, !hostsOtherTool,
-                       UnifiedNavigationModel.shared.destination == .browser, window.attachedSheet == nil {
+                       app.isSatellite || UnifiedNavigationModel.shared.destination == .browser, window.attachedSheet == nil {
                         if !event.isARepeat {
                             Task { @MainActor in
                                 app.openExplicitBlankTab()
@@ -424,6 +425,8 @@ struct MainWindowKeyMonitor: NSViewRepresentable {
         /// Rebinds the standard Close (performClose:) menu item so Cmd+W and menu clicks
         /// on the main window go to the browser-tab logic instead of closing the window.
         func installCloseMenuHook() {
+            // 추가 브라우저 창은 닫기 메뉴를 다시 묶지 않는다(⌘W 는 창마다 이 모니터가 처리한다).
+            if MainActor.assumeIsolated({ appModel?.isSatellite == true }) { return }
             guard let mainMenu = NSApp.mainMenu else { return }
             applyEmbeddedMenuNames(mainMenu)
             if let item = closeItem, item.action == #selector(handleCloseMenu(_:)), item.target === self { return }
@@ -480,6 +483,8 @@ struct MainWindowKeyMonitor: NSViewRepresentable {
         func attachWindowAndRestoreSizeIfNeeded() {
             guard let window = attachedView?.window else { return }
             appModel?.browserWindow = window
+            // 추가 브라우저 창은 바깥 주소 전달·창 크기 저장 대상이 아니다(주 창이 맡는다).
+            if MainActor.assumeIsolated({ appModel?.isSatellite == true }) { return }
             if let appModel { MainActor.assumeIsolated { ExternalURLCoordinator.shared.bind(appModel) } }
             #if HTT_HOST
             return

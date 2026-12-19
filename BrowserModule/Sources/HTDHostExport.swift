@@ -123,35 +123,52 @@ public final class HTDHostExport: ObservableObject {
     }
 
     /// 호스트 코드에서 프로그래밍 방식으로 도구를 선택 표시합니다.
+    /// 비서 대화창이 지금 붙어 있는 창의 모델(주 창 또는 추가 창).
+    private func assistantHostModel() -> AppModel {
+        if let id = appModel.assistantHostID,
+           let model = appModel.liveSatellites.first(where: { $0.ownerUUID == id }) { return model }
+        return appModel
+    }
+
     /// 실제 보이는 비서 패널을 닫고 주소줄 포커스로 복귀합니다.
+    /// `additionalWindow` 가 있으면 그 추가 창이 호출 대상이다(패널이 그 창에 붙어 보일 때만 닫고, 주소줄도 그 창에 준다).
     @discardableResult
-    public func closeAssistantIfVisible(requireActiveWindow: Bool = true) -> Bool {
+    public func closeAssistantIfVisible(requireActiveWindow: Bool = true, additionalWindow: NSWindow? = nil) -> Bool {
+        let host = assistantHostModel()
+        let hostIsPrimary = host === appModel
+        let targetModel = additionalWindow.flatMap { BrowserWindowRegistry.shared.model(for: $0) }
         if requireActiveWindow {
-            guard let controller = cachedController,
-                  let window = controller.view.window,
+            let hostWindow = hostIsPrimary ? cachedController?.view.window : host.browserWindow
+            guard let window = hostWindow,
                   window.isVisible,
                   !window.isMiniaturized,
                   window.isKeyWindow,
                   NSApp.isActive,
                   !NSApp.isHidden,
-                  self.hostedToolID == nil else {
+                  (additionalWindow == nil ? hostIsPrimary : window === additionalWindow),
+                  !hostIsPrimary || self.hostedToolID == nil else {
                 return false
             }
-        } else {
+        } else if hostIsPrimary {
             guard self.hostedToolID == nil else {
                 return false
             }
         }
 
-        guard appModel.selectedTab == .browser,
-              UnifiedNavigationModel.shared.destination == .browser,
-              appModel.isAIPanelOpen else {
-            return false
+        if hostIsPrimary {
+            guard appModel.selectedTab == .browser,
+                  UnifiedNavigationModel.shared.destination == .browser,
+                  appModel.isAIPanelOpen else {
+                return false
+            }
+        } else {
+            guard host.selectedTab == .browser, appModel.isAIPanelOpen else { return false }
         }
 
         self.assistantFocusGeneration += 1
         appModel.setAIPanelOpen(false)
-        appModel.requestAddressFocus(for: appModel.browser, isExplicit: true)
+        let focusModel = targetModel ?? host
+        focusModel.requestAddressFocus(for: focusModel.browser, isExplicit: true)
         return true
     }
     /// 브라우저가 이미 앞에 보일 때만 라운지와 번갈아 보입니다. 숨김·다른 앱·다른 도구·다른 창이면 아무것도 하지 않고 false.
@@ -214,11 +231,15 @@ public final class HTDHostExport: ObservableObject {
 
     /// 브라우저 창에서 비서(Hana/AI 패널)를 열고 포커스합니다.
     @discardableResult
-    public func showAssistantInBrowser() -> Bool {
+    public func showAssistantInBrowser(additionalWindow: NSWindow? = nil) -> Bool {
         assistantFocusGeneration += 1
         let currentGeneration = assistantFocusGeneration
+        // 호출 대상이 추가 창이면 비서 대화창(공유 패널)을 그 창에 붙인다. 주 창이면 주 창으로 되가져온다.
+        let target: AppModel = additionalWindow.flatMap { BrowserWindowRegistry.shared.model(for: $0) }.flatMap { $0.isSatellite ? $0 : nil } ?? appModel
+        let targetIsPrimary = target === appModel
+        func targetWindow() -> NSWindow? { targetIsPrimary ? cachedController?.view.window : target.browserWindow }
 
-        appModel.clearAddressFocusRequest()
+        target.clearAddressFocusRequest()
         if !appModel.isAIPanelOpen {
             if appModel.aiServices.enabledServices.isEmpty {
                 guard HanstreePlaygroundStore.shared.isConnected else {
@@ -227,18 +248,25 @@ public final class HTDHostExport: ObservableObject {
                 }
                 appModel.temporaryShowHanaPanel = true
             }
-            appModel.setAIPanelOpen(true)
+            target.setAIPanelOpen(true)
+        } else if !target.hostsAssistantDock {
+            // 이미 열려 있는 패널을 대화 그대로 이 창으로 옮긴다.
+            appModel.assistantHostID = targetIsPrimary ? nil : target.ownerUUID
+        }
+        if target.isSatellite {
+            target.selectedTab = .browser
+            if target.isTabOverviewPresented { target.setTabOverviewPresented(false) }
         }
 
         // 최초 1회만 창을 표시 및 활성화 시도
-        if let window = cachedController?.view.window, window.isVisible, !window.isMiniaturized {
+        if let window = targetWindow(), window.isVisible, !window.isMiniaturized {
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
         }
 
         let launchUptime = ProcessInfo.processInfo.systemUptime
         let deadline = launchUptime + 10.0
-        let initialTabID = appModel.browser.tabID
+        let initialTabID = target.browser.tabID
         let initialServiceID = appModel.aiServices.selectedServiceID
 
         var didBecomeKey = false
@@ -252,20 +280,22 @@ public final class HTDHostExport: ObservableObject {
                 // 취소 조건: 다른 비서 포커스 세대, 패널 닫힘, 주소줄 포커스 요청 발생, deadline 초과
                 guard self.assistantFocusGeneration == currentGeneration,
                       self.appModel.isAIPanelOpen,
-                      self.appModel.addressFocusRequest == nil,
+                      target.hostsAssistantDock,
+                      target.addressFocusRequest == nil,
                       now < deadline else { return }
 
                 // 탭 ID 및 AI 서비스 선택 변경 감지 시 취소
-                guard self.appModel.browser.tabID == initialTabID,
+                guard target.browser.tabID == initialTabID,
                       self.appModel.aiServices.selectedServiceID == initialServiceID else { return }
 
                 // 브라우저/도구 이동 감지 시 취소
-                guard self.hostedToolID == nil,
-                      self.appModel.selectedTab == .browser,
-                      UnifiedNavigationModel.shared.destination == .browser else { return }
+                guard targetIsPrimary
+                        ? (self.hostedToolID == nil && self.appModel.selectedTab == .browser
+                           && UnifiedNavigationModel.shared.destination == .browser)
+                        : target.selectedTab == .browser else { return }
 
                 // 창 상태 확인: 최초 attach 전(window nil)이면 준비 대기, 보이지 않거나 최소화되었거나 sheet가 떠 있으면 취소
-                guard let window = self.cachedController?.view.window else {
+                guard let window = targetWindow() else {
                     if now + 0.1 < deadline { scheduleFocusAttempt(delay: 0.1) }
                     return
                 }
@@ -479,8 +509,119 @@ public final class HTDHostExport: ObservableObject {
         appModel.holdBrowserSession()
     }
 
+    // MARK: 추가 브라우저 창(⌘N·탭 분리)과 두 번 누르기 호출 대상
+
+    /// 주 작업 창이 화면에 나왔음을 알린다(열린 순서 기록). 이미 열린 것으로 올라 있으면 순서는 그대로다.
+    public func noteWorkbenchWindowOpened(_ window: NSWindow) {
+        BrowserWindowRegistry.shared.noteOpened(window: window, model: appModel, isPrimary: true)
+    }
+
+    /// 주 작업 창이 닫혔음을 알린다(닫힌 창은 호출 대상에서 빠진다).
+    public func noteWorkbenchWindowClosed(_ window: NSWindow) {
+        BrowserWindowRegistry.shared.noteClosed(window: window)
+    }
+
+    /// 두 번 누르기로 호출할 한브라 창. 열린 창(주 창 포함, 닫힌 창 제외) 중 연 순서만 보며 포커스와 무관하다.
+    /// 기본은 가장 나중에 연 창, `oldestFirst` 면 가장 먼저 연 창. 열린 창이 없으면 nil(호출한 쪽이 주 창을 새로 만든다).
+    public func invocationTargetWindow(oldestFirst: Bool) -> NSWindow? {
+        BrowserWindowRegistry.shared.invocationTarget(oldestFirst: oldestFirst)?.window
+    }
+
+    /// 추가 브라우저 창(주 창이 아닌 창)인지.
+    public func isAdditionalBrowserWindow(_ window: NSWindow?) -> Bool {
+        BrowserWindowRegistry.shared.model(for: window)?.isSatellite == true
+    }
+
+    /// 새 브라우저 창을 연다(⌘N). 활성 창 옆에 놓이고, 탭·세션·로그인은 기존 창과 공유 서비스를 그대로 쓴다.
+    @discardableResult
+    public func openNewBrowserWindow(urls: [URL] = []) -> NSWindow? {
+        BrowserWindowManager.shared.openWindow(urls: urls).browserWindow
+    }
+
+    /// 추가 창이 앞에 보이는 중이면 그 창의 보던 페이지 ↔ 라운지를 번갈아 보인다(주 창의 `toggleLoungeIfBrowserFrontmost` 와 같은 조건, 창만 다르다).
+    public func toggleLoungeIfFrontmost(additionalWindow window: NSWindow) -> Bool {
+        guard let model = BrowserWindowRegistry.shared.model(for: window), model.isSatellite,
+              window.isVisible, !window.isMiniaturized, window.isKeyWindow, window.attachedSheet == nil,
+              NSApp.isActive, !NSApp.isHidden, model.selectedTab == .browser, model.lounge != nil else { return false }
+        model.toggleLounge()
+        return true
+    }
+
+    /// 추가 창의 주소 입력창이 키보드 입력을 가지고 있을 때만 그 창의 라운지를 연다(주 창의 `openLoungeIfAddressEditorFocused` 와 같은 조건).
+    public func openLoungeIfAddressEditorFocused(additionalWindow window: NSWindow) -> Bool {
+        guard let model = BrowserWindowRegistry.shared.model(for: window), model.isSatellite,
+              window.isVisible, !window.isMiniaturized, window.isKeyWindow, window.attachedSheet == nil,
+              NSApp.isActive, !NSApp.isHidden, model.selectedTab == .browser,
+              !model.isLoungePresented, !model.isTabOverviewPresented, !model.isMediaCandidatePresented,
+              model.lounge != nil,
+              let editor = window.firstResponder as? NSTextView,
+              let anchor = model.activeAddressFieldAnchor, anchor.isEditing(editor) else { return false }
+        model.toggleLounge()
+        return true
+    }
+
+    /// 추가 창을 앞으로 가져와 주소줄에 입력 포커스를 준비한다. `urls` 가 있으면 그 창의 탭으로 연다. 열린 창이 아니면 false.
+    @discardableResult
+    public func focusAdditionalBrowserWindow(_ window: NSWindow, urls: [URL] = [], closingLounge: Bool = false) -> Bool {
+        guard let model = BrowserWindowRegistry.shared.model(for: window), model.isSatellite else { return false }
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        window.orderFrontRegardless()
+        if !urls.isEmpty {
+            model.openExternalURLs(urls.map(\.absoluteString))
+        } else {
+            prepareAdditionalBrowserWindowForAddressEditing(window, closingLounge: closingLounge)
+        }
+        return true
+    }
+
+    /// 비서 두 번 누르기: 호출 대상이 추가 창일 때 그 창에 비서 대화창을 보인다(`toggleClose` 면 이미 보일 때는 닫는다).
+    @discardableResult
+    public func showAssistant(inAdditionalWindow window: NSWindow, toggleClose: Bool) -> Bool {
+        guard let model = BrowserWindowRegistry.shared.model(for: window), model.isSatellite else { return false }
+        if toggleClose, closeAssistantIfVisible(additionalWindow: window) { return true }
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        window.orderFrontRegardless()
+        _ = showAssistantInBrowser(additionalWindow: window)
+        return true
+    }
+
+    /// Shift 두 번 누르기: 추가 창의 모아보기·미디어 목록을 닫고 보이는 탭의 주소줄 포커스를 준비한다.
+    public func prepareAdditionalBrowserWindowForAddressEditing(_ window: NSWindow, closingLounge: Bool = false) {
+        guard let model = BrowserWindowRegistry.shared.model(for: window), model.isSatellite else { return }
+        if closingLounge { model.closeLounge(why: .shiftShortcut) }
+        model.selectedTab = .browser
+        if model.isTabOverviewPresented { model.setTabOverviewPresented(false) }
+        if model.isMediaCandidatePresented { model.isMediaCandidatePresented = false }
+        model.requestAddressFocus(for: model.displayedBrowser, isExplicit: true)
+    }
+
+    /// 앞의 창이 추가 브라우저 창이면 ⌘W(메뉴·제스처 포함)를 그 창의 탭 닫기 규칙으로 처리하고 true.
+    public func handleCloseBrowserShortcut(in window: NSWindow) -> Bool {
+        guard let model = BrowserWindowRegistry.shared.model(for: window), model.isSatellite else { return false }
+        if window.attachedSheet != nil { return true }
+        model.handleCloseBrowserShortcut()
+        return true
+    }
+
+    /// 다른 창에서 주 창으로 탭을 옮긴 뒤, 주 창이 호스트 도구 화면이면 브라우저 화면으로 돌려 옮긴 탭이 보이게 한다.
+    func revealBrowserForTransferredTab() {
+        self.hostedToolID = nil
+        appModel.selectedTab = .browser
+        UnifiedNavigationModel.shared.navigateTo(
+            destination: .browser,
+            appModel: appModel,
+            selectTool: { [weak self] id in self?.selectToolFromSidebar(id) },
+            clearTool: { [weak self] in self?.clearHostedTool() }
+        )
+    }
+
     /// 호스트 종료 시 자식 프로세스(엔진, ffmpeg, deno 등)를 안전하게 정리합니다.
     public func shutdown() {
+        BrowserWindowManager.shared.shutdownAdditionalWindows()
         TorrentWatchFolderManager.shared.stop()
         TorrentPeerDownloadSession.shared.shutdownAll()
         appModel.shutdown()
@@ -503,7 +644,7 @@ public final class HTDHostExport: ObservableObject {
 
 /// AppearanceStore 관찰을 통해 테마 및 시스템 외형 변경을 뷰 트리에 반응형으로 전파하는 모디파이어
 @MainActor
-private struct AppearanceThemingModifier: ViewModifier {
+struct AppearanceThemingModifier: ViewModifier {
     @ObservedObject var appearance: AppearanceStore
 
     func body(content: Content) -> some View {

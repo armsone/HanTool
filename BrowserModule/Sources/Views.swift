@@ -379,7 +379,9 @@ public struct MainView: View {
                 HStack(alignment: .top, spacing: 0) {
                     detailContentView
                         .frame(minWidth: 320, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    GlobalAssistantDock(appModel: appModel)
+                    if appModel.hostsAssistantDock {
+                        GlobalAssistantDock(appModel: appModel)
+                    }
                 }
             }
 
@@ -1062,7 +1064,7 @@ fileprivate struct BrowserControlBarContent: View {
                         Button(appModel.preferences.adBlockingEnabled ? "광고 차단 끄기" : "광고 차단 켜기") {
                             let newVal = !appModel.preferences.adBlockingEnabled
                             appModel.preferences.setAdBlockingEnabled(newVal)
-                            for tab in appModel.tabs {
+                            for tab in appModel.allBrowserTabs {
                                 tab.setAdBlockingEnabled(newVal)
                             }
                         }
@@ -1151,7 +1153,7 @@ fileprivate struct BrowserControlBarContent: View {
                         get: { appModel.preferences.adBlockingEnabled },
                         set: { newValue in
                             appModel.preferences.setAdBlockingEnabled(newValue)
-                            for tab in appModel.tabs {
+                            for tab in appModel.allBrowserTabs {
                                 tab.setAdBlockingEnabled(newValue)
                             }
                         }))
@@ -1618,6 +1620,80 @@ fileprivate struct HTTNativeTitlebarToolbarInstaller: NSViewRepresentable {
             if abs(tabStripContainer.leadingConstraint.constant - newTabStripLeading) > 0.5 {
                 tabStripContainer.leadingConstraint.constant = newTabStripLeading
             }
+        }
+    }
+}
+
+/// ⌘N·탭 분리로 만든 추가 브라우저 창의 내용: 제목줄의 탭 줄·도구 줄과 이 창 모델의 브라우저 화면만 둔다
+/// (사이드바·호스트 도구·비서 패널은 주 창에만 있다). 모든 서비스는 주 모델과 공유한다.
+struct SatelliteBrowserRootView: View {
+    @ObservedObject var appModel: AppModel
+    @EnvironmentObject private var appearance: AppearanceStore
+    @Environment(\.bkPalette) private var palette
+    @State private var actualRootWidth: CGFloat = 1040
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let feedback = appModel.dropFeedback {
+                HStack(spacing: 8) {
+                    Image(systemName: "info.circle.fill")
+                        .foregroundColor(palette.accentColor)
+                    Text(feedback)
+                        .font(.caption)
+                        .foregroundColor(palette.textColor)
+                    Spacer()
+                    Button {
+                        appModel.dropFeedback = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2)
+                            .foregroundColor(palette.textColor.opacity(0.7))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("안내 닫기")
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 6)
+                .background(palette.accentSoftColor)
+            }
+            HStack(alignment: .top, spacing: 0) {
+                BrowserView(appModel: appModel, isSurfaceActive: true)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                // 비서 대화창은 주 창과 같은 패널을 쓰며, 이 창이 호출 대상일 때만 이 창에 붙는다(한 번에 한 창).
+                if appModel.hostsAssistantDock {
+                    GlobalAssistantDock(appModel: appModel)
+                }
+            }
+        }
+        .background(palette.bgColor)
+        .frame(minWidth: 640, maxWidth: .infinity, minHeight: 420, maxHeight: .infinity)
+        .background(
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear { actualRootWidth = geo.size.width }
+                    .onChange(of: geo.size.width) { newWidth in actualRootWidth = newWidth }
+            }
+        )
+        .background(MainWindowKeyMonitor(appModel: appModel))
+        .background(
+            HTTNativeTitlebarToolbarInstaller(
+                appModel: appModel,
+                showsBrowserTabs: true,
+                sidebarEdgeX: 0,
+                isNarrowToolbar: actualRootWidth <= 1200,
+                appearance: appearance,
+                palette: palette
+            )
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        )
+        .alert(isPresented: $appModel.showingAlert) {
+            Alert(
+                title: Text("안내"),
+                message: Text(appModel.alertMessage ?? ""),
+                dismissButton: .default(Text("확인"))
+            )
         }
     }
 }

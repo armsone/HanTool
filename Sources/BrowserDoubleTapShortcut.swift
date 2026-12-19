@@ -29,6 +29,22 @@ enum BrowserDoubleTapModifier: String, CaseIterable, Identifiable {
     }
 }
 
+/// 두 번 누르기로 호출할 한브라 창. 열린 한브라 창(주 창과 ⌘N·탭 분리로 만든 창, 닫힌 창 제외)의 연 순서만 본다.
+/// 키보드 포커스·앞뒤 순서와는 무관하며, 열린 창이 하나도 없으면 기존처럼 새로 만든다.
+enum BrowserDoubleTapWindowTarget: String, CaseIterable, Identifiable {
+    case newest = "newest"
+    case oldest = "oldest"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .newest: return "가장 나중에 연 창"
+        case .oldest: return "가장 먼저 연 창"
+        }
+    }
+}
+
 /// 보조키 두 번 탭 제스처의 공통 판정 기준(한브라·비서·클립보드 감지기가 함께 쓴다).
 enum ModifierTapGesture {
     /// 한 번 누른 키를 이 시간 안에 떼야 '탭'이다. 다른 입력 없이 이보다 오래 누르면 탭이 아니다.
@@ -61,6 +77,7 @@ final class BrowserDoubleTapShortcut: ObservableObject {
     private let legacyUserDefaultsKey = "BrowserDoubleTapModifier"
     private let browserUserDefaultsKey = "BrowserDoubleTapBrowserModifier"
     private let assistantUserDefaultsKey = "BrowserDoubleTapAssistantModifier"
+    private let windowTargetUserDefaultsKey = "BrowserDoubleTapWindowTarget"
 
     private var maxTapDuration: TimeInterval { ModifierTapGesture.maxTapDuration }
     private var maxTapInterval: TimeInterval { ModifierTapGesture.maxTapInterval }
@@ -79,6 +96,11 @@ final class BrowserDoubleTapShortcut: ObservableObject {
             resetGesture()
             cycleState = .browserNext
         }
+    }
+
+    /// 두 번 누르기로 호출할 창(기본: 가장 나중에 연 창). 설정으로 저장되어 다음 실행에도 유지된다.
+    @Published var windowTarget: BrowserDoubleTapWindowTarget {
+        didSet { UserDefaults.standard.set(windowTarget.rawValue, forKey: windowTargetUserDefaultsKey) }
     }
 
     /// 레거시 호환용 연산 프로퍼티
@@ -131,6 +153,8 @@ final class BrowserDoubleTapShortcut: ObservableObject {
 
         self.browserModifier = bMod
         self.assistantModifier = aMod
+        self.windowTarget = UserDefaults.standard.string(forKey: windowTargetUserDefaultsKey)
+            .flatMap(BrowserDoubleTapWindowTarget.init(rawValue:)) ?? .newest
         self.isAccessibilityTrusted = AXIsProcessTrusted()
     }
 
@@ -347,19 +371,35 @@ final class BrowserDoubleTapShortcut: ObservableObject {
     private func triggerDoubleTapAction(for modifier: BrowserDoubleTapModifier) {
         let isBrowserKey = (browserModifier == modifier)
         let isAssistantKey = (assistantModifier == modifier)
+        let oldestFirst = windowTarget == .oldest
 
         if isBrowserKey && isAssistantKey {
             // 같은 키: 첫 주소줄(패널이 열려 있으면 닫기), 다음 비서 열기, 다음 닫고 주소줄 순환
             switch cycleState {
             case .browserNext:
                 cycleState = .assistantNext
-                EmbeddedBrowser.open()
-                UnifiedBrowserManager.shared.closeAssistantIfVisible(requireActiveWindow: false)
+                // 호출 대상 창이 추가 브라우저 창이면 그 창만 앞으로 가져온다(그 밖에는 기존 열기 그대로).
+                if !EmbeddedBrowser.openAdditionalInvocationTarget(oldestFirst: oldestFirst) {
+                    EmbeddedBrowser.open()
+                }
+                UnifiedBrowserManager.shared.closeAssistantIfVisible(
+                    requireActiveWindow: false,
+                    additionalWindow: UnifiedBrowserManager.shared.invocationTargetWindow(oldestFirst: oldestFirst)
+                        .flatMap { UnifiedBrowserManager.shared.isAdditionalBrowserWindow($0) ? $0 : nil })
             case .assistantNext:
                 cycleState = .browserNext
-                EmbeddedBrowser.openAssistant()
+                // 호출 대상 창이 추가 브라우저 창이면 비서 대화창을 그 창에 보인다.
+                if !EmbeddedBrowser.openAssistantInAdditionalInvocationTarget(oldestFirst: oldestFirst, toggleClose: false) {
+                    EmbeddedBrowser.openAssistant()
+                }
             }
         } else if isBrowserKey {
+            // 호출 대상 창이 추가 브라우저 창이면 기존 호출 방식(Shift: 주소 입력 중이면 라운지, Command: 앞에 있으면 라운지 토글, 아니면 앞으로 + 주소줄)을 그 창에만 적용한다.
+            if EmbeddedBrowser.openAdditionalInvocationTarget(
+                oldestFirst: oldestFirst,
+                lounge: modifier == .shift ? .openIfAddressFocused : .toggleIfFrontmost) {
+                return
+            }
             if modifier == .shift {
                 if !HanstreePlaygroundStore.shared.isConnected || !UnifiedBrowserManager.shared.openLoungeIfAddressEditorFocused() {
                     EmbeddedBrowser.open()
@@ -373,6 +413,10 @@ final class BrowserDoubleTapShortcut: ObservableObject {
             }
         } else if isAssistantKey {
             // 다른 키: 비서 키 누를 때 활성 한브라에 비서 패널이 실제 보이면 비서만 닫고 주소줄 포커스, 아니면 기존 openAssistant()로 열기
+            // 호출 대상 창이 추가 브라우저 창이면 그 창 기준으로 보이면 닫고, 아니면 그 창에 비서를 보인다.
+            if EmbeddedBrowser.openAssistantInAdditionalInvocationTarget(oldestFirst: oldestFirst, toggleClose: true) {
+                return
+            }
             if !UnifiedBrowserManager.shared.closeAssistantIfVisible() {
                 EmbeddedBrowser.openAssistant()
             }

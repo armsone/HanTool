@@ -188,7 +188,7 @@ struct GlobalAssistantDock: View {
 
     private var isDockOpen: Bool {
         let isHana = appModel.activeAIPanelIsHana || (HanstreePlaygroundStore.shared.isConnected && hanaHost.isPanelOpen)
-        guard appModel.isAIPanelOpen else { return false }
+        guard appModel.isAIPanelOpen, appModel.hostsAssistantDock else { return false }
         return isHana ? (HanstreePlaygroundStore.shared.isConnected && hanaHost.isPanelOpen) : thirdPartyHost.isPanelOpen
     }
 
@@ -473,7 +473,7 @@ struct GlobalAssistantDock: View {
 
     private func presentAcceptedAssistantHandoff(_ handoff: AssistantWebHandoff, from session: AssistantWebSession) {
         defer { acceptedHandoffSource = nil }
-        guard appModel.assistantHandoffOwner == appModel.ownerUUID,
+        guard appModel.serviceOwner.assistantHandoffOwner == appModel.ownerUUID,
               let source = acceptedHandoffSource, source.request == handoff.requestUUID,
               session.originToken == handoff.identity.originToken, let binding = session.binding,
               binding.serviceID == handoff.identity.serviceID, binding.profileID == handoff.identity.profileID,
@@ -492,7 +492,7 @@ struct GlobalAssistantDock: View {
     }
 
     private func bindAssistantHandoff() {
-        appModel.assistantHandoffOwner = appModel.ownerUUID
+        appModel.serviceOwner.assistantHandoffOwner = appModel.ownerUUID
         for session in [hanaHost.plannerSession, thirdPartyHost.plannerSession].compactMap({ $0 }) {
             session.onHandoff = { [weak session] handoff in
                 guard let session = session else { return .refused("대화창이 바뀌어 넘기지 않았습니다.") }
@@ -510,8 +510,8 @@ struct GlobalAssistantDock: View {
     }
 
     private func releaseAssistantHandoff() {
-        guard appModel.assistantHandoffOwner == appModel.ownerUUID else { return }
-        appModel.assistantHandoffOwner = nil
+        guard appModel.serviceOwner.assistantHandoffOwner == appModel.ownerUUID else { return }
+        appModel.serviceOwner.assistantHandoffOwner = nil
         for session in [hanaHost.plannerSession, thirdPartyHost.plannerSession].compactMap({ $0 }) {
             session.onHandoff = nil
             session.onAcceptedPresentation = nil

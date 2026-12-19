@@ -204,7 +204,9 @@ private struct BrowserTabItem: View {
             #else
             let isInHostedTool = false
             #endif
-            let isOutsideBrowser = UnifiedNavigationModel.shared.destination != .browser || isInHostedTool
+            // 추가 브라우저 창에는 호스트 도구·사이드바 이동이 없다(주 창의 화면 상태를 바꾸지 않는다).
+            let isOutsideBrowser = !appModel.isSatellite
+                && (UnifiedNavigationModel.shared.destination != .browser || isInHostedTool)
             if isOutsideBrowser {
                 // navigateTo(.browser)가 clearTool을 정확히 한 번 호출한다.
                 UnifiedNavigationModel.shared.navigateTo(
@@ -297,6 +299,10 @@ private struct BrowserTabItem: View {
                 .allowsHitTesting(false)
             }
         }
+        #if HTT_HOST
+        // 탭을 끌어 정렬하거나 다른 창으로 옮기거나 새 창으로 분리한다(마우스는 가로채지 않는다).
+        .background(BrowserTabDragProbe(appModel: appModel, tab: tab))
+        #endif
         .onHover { isHovering = $0 }
         .help(tab.tabTitle)
         .accessibilityLabel("탭: \(displayTitle)")
