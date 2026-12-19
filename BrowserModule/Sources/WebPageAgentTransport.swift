@@ -4,6 +4,7 @@ import AppKit
 import WebKit
 import CryptoKit
 import Darwin
+import HTTThemeCore
 
 @MainActor
 final class WebPageAgentTransport: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
@@ -401,8 +402,7 @@ final class WebPageAgentTransport: NSObject, ObservableObject, WKNavigationDeleg
         config.websiteDataStore = dataStore
         config.defaultWebpagePreferences.allowsContentJavaScript = true
         config.preferences.javaScriptCanOpenWindowsAutomatically = true
-        let major = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
-        config.applicationNameForUserAgent = "Version/\(major >= 26 ? major : major + 3).0 Safari/605.1.15"
+        config.applicationNameForUserAgent = SystemSafariVersion.applicationName
 
         PageAudioController.shared.prepareConfiguration(config)
         ScrollGestureWeb.prepare(config)

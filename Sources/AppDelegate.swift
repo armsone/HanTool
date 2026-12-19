@@ -1026,6 +1026,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
                 let diagnosticsStart = InputDelayDiagnostics.shared.begin(diagnosticsActivity)
                 defer { InputDelayDiagnostics.shared.end(diagnosticsActivity, diagnosticsStart) }
                 self?.refreshHostCommandsIfNeeded()
+                // 시스템 설정에서 승인하고 돌아왔을 때 실제 로그인 항목 상태를 다시 읽는다.
+                self?.loginItem.refreshMenuStatus { [weak self] in
+                    self?.refreshHostCommandsIfNeeded()
+                }
             }
             .store(in: &hostCommandCancellables)
 
@@ -1398,7 +1402,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
         }
         items.append(HTDHostCommandItem(id: "diag.sep1", title: "", isEnabled: false, kind: .separator))
         let loginRequiresApproval = loginItem.menuStatus == .requiresApproval
-        let loginHasError = loginItem.lastError != nil
+        let loginHasError = loginItem.lastError != nil && loginItem.menuStatus != .enabled
         let loginBadge: String
         if loginRequiresApproval {
             loginBadge = "승인 필요"
@@ -1411,20 +1415,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
         } else {
             loginBadge = "확인됨"
         }
+        let loginDetail: String
+        if loginHasError {
+            loginDetail = loginItem.userFailureReason ?? "등록하지 못했습니다. 구체적인 원인은 확인되지 않았습니다."
+        } else if loginRequiresApproval {
+            loginDetail = "시스템 설정에서 한툴 허용이 필요합니다."
+        } else if loginItem.menuStatus == .notRegistered {
+            loginDetail = loginItem.isInstalledInApplications
+                ? "로그인해도 한툴이 자동으로 시작되지 않습니다."
+                : "응용 프로그램 폴더로 옮겨야 켤 수 있습니다."
+        } else {
+            loginDetail = loginItem.menuStatusDescription
+        }
         items.append(HTDHostCommandItem(
             id: "diag.loginItem",
-            title: "로그인 항목: \(loginItem.lastError ?? loginItem.menuStatusDescription)",
+            title: "로그인 항목: \(loginDetail)",
             shortcutHint: loginBadge,
             isEnabled: false,
             isChecked: !loginRequiresApproval && !loginHasError && loginItem.menuStatus == .enabled,
             isWarning: loginRequiresApproval || loginHasError,
             kind: .info
         ))
-        if loginItem.menuStatus == .requiresApproval {
+        if loginRequiresApproval {
             items.append(HTDHostCommandItem(
                 id: "diag.loginItemSettings",
                 title: "로그인 항목 열기…",
                 perform: { [weak self] in self?.openLoginItemsSettings() }
+            ))
+        } else if loginItem.menuStatus != .enabled {
+            // 사용자가 누를 때만 기존 ‘로그인 시 자동 시작’ 등록 경로(setEnabled(true))를 실행한다.
+            items.append(HTDHostCommandItem(
+                id: "diag.loginItemEnable",
+                title: loginHasError ? "다시 시도" : "자동 시작 켜기",
+                isEnabled: loginItem.isInstalledInApplications,
+                perform: { [weak self] in self?.enableLoginItemByUserClick() }
             ))
         }
         items.append(HTDHostCommandItem(id: "diag.sep2", title: "", isEnabled: false, kind: .separator))
@@ -1454,15 +1478,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
             ))
         }
         items.append(HTDHostCommandItem(id: "diag.sep3", title: "", isEnabled: false, kind: .separator))
+        let btn = BTNIntegration.shared
+        let macOff = !btn.isManagementEnabled && !btn.hasMigrationError
         items.append(HTDHostCommandItem(
             id: "diag.macManagement",
-            title: "Mac 관리: \(BTNIntegration.shared.statusSummary)",
-            shortcutHint: String(BTNIntegration.shared.statusSummary.components(separatedBy: " · ").first ?? "확인 중"),
+            title: macOff
+                ? "Mac 관리: Mac 점검·관리를 쓰지 않는 상태입니다."
+                : "Mac 관리: \(btn.statusSummary)",
+            shortcutHint: String(btn.statusSummary.components(separatedBy: " · ").first ?? "확인 중"),
             isEnabled: false,
-            isChecked: BTNIntegration.shared.isRuntimeActive,
-            isWarning: BTNIntegration.shared.hasMigrationError,
+            isChecked: btn.isRuntimeActive,
+            isWarning: btn.hasMigrationError,
             kind: .info
         ))
+        if macOff {
+            // 사용자가 누를 때만 기존 Mac 관리 사용 설정을 켠다. 정리 기능은 따로 켜지 않는다.
+            items.append(HTDHostCommandItem(
+                id: "diag.macManagementEnable",
+                title: "Mac 관리 켜기",
+                perform: {
+                    BTNIntegration.shared.isManagementEnabled = true
+                }
+            ))
+        } else if btn.hasMigrationError {
+            let alreadyOn = btn.isManagementEnabled
+            items.append(HTDHostCommandItem(
+                id: "diag.macManagementEnable",
+                title: alreadyOn ? "다시 시도" : "Mac 관리 켜기",
+                perform: {
+                    if alreadyOn {
+                        BTNIntegration.shared.startIfEnabled()
+                    } else {
+                        BTNIntegration.shared.isManagementEnabled = true
+                    }
+                }
+            ))
+        }
         items.append(HTDHostCommandItem(id: "diag.sep4", title: "", isEnabled: false, kind: .separator))
         items.append(HTDHostCommandItem(
             id: "diag.updater",
@@ -1971,6 +2022,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
                 self.requestDefaultBrowser(schemes: Array(schemes.dropFirst()))
             }
         }
+    }
+
+    private func enableLoginItemByUserClick() {
+        loginItem.enableByUserClick()
+        refreshHostCommandsIfNeeded()
     }
 
     @objc private func openLoginItemsSettings() {

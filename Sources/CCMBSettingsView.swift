@@ -5,7 +5,7 @@ import HTTHTDCore
 
 /// HTT 설정 창 내의 '서버 현황' 설정 화면.
 /// - CCMB 원본 대시보드(팝업, 그래프, 카드, 옵션)를 재그리지 않고 모듈 런타임의 `showDashboard()`를 통해 원본 그대로 엽니다.
-/// - 기능 활성화 토글, 메뉴 막대 요약 표시 토글, 데이터 소스 선택(놀이터 서버 / 이 Mac), SSH 대상 서버 설정(초안 및 적용)을 제공합니다.
+/// - 기능 활성화 토글, 메뉴 막대 요약 표시 토글, SSH 대상 서버 설정(초안 및 적용)을 제공합니다.
 public struct CCMBSettingsView: View {
     @ObservedObject private var integration = CCMBIntegration.shared
     @ObservedObject private var playgroundStore = HanstreePlaygroundStore.shared
@@ -49,29 +49,6 @@ public struct CCMBSettingsView: View {
                     .font(.subheadline.bold())
                     .foregroundStyle(palette.text)
                 Spacer()
-            }
-
-            Group {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("데이터 소스")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(palette.muted)
-
-                    Picker("데이터 소스", selection: Binding(
-                        get: { integration.dataSource },
-                        set: { integration.setDataSource($0) }
-                    )) {
-                        Text("놀이터 서버").tag(CCMBIntegration.sourceNAS)
-                        Text("이 Mac (로컬 수집)").tag(CCMBIntegration.sourceLocalMac)
-                    }
-                    .pickerStyle(.segmented)
-
-                    Text(integration.dataSource == CCMBIntegration.sourceNAS
-                         ? "놀이터 서버의 웹 연결을 통해 AI 사용량과 작업 상태를 수집합니다."
-                         : "이 Mac에서 사용 중인 AI 도구의 상태를 직접 확인합니다. Gemini·Grok은 별도 도구를 설치하지 않아도 앱 안 제공사 화면에서 볼 수 있습니다.")
-                        .font(.caption2)
-                        .foregroundStyle(palette.muted)
-                }
             }
 
             if integration.dataSource == CCMBIntegration.sourceNAS && !integration.isNASAvailable {
@@ -354,23 +331,6 @@ public struct CCMBInlineOptionsView: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Group {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("데이터 소스")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(palette.muted)
-
-                    Picker("데이터 소스", selection: Binding(
-                        get: { integration.dataSource },
-                        set: { integration.setDataSource($0) }
-                    )) {
-                        Text("놀이터 서버").tag(CCMBIntegration.sourceNAS)
-                        Text("이 Mac (로컬 수집)").tag(CCMBIntegration.sourceLocalMac)
-                    }
-                    .pickerStyle(.segmented)
-                }
-            }
-
             if integration.dataSource == CCMBIntegration.sourceNAS && !integration.isNASAvailable {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("놀이터 연결 대기 중입니다. 앱 설정의 ‘놀이터’에서 로그인하면 수집을 시작하며, 이 Mac에서는 자동으로 수집하지 않습니다.")

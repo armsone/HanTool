@@ -3,6 +3,7 @@ import Network
 import WebKit
 import Security
 import LocalAuthentication
+import HTTThemeCore
 
 /// The app's own login session ("전용 로그인").
 ///
@@ -18,7 +19,7 @@ import LocalAuthentication
 public final class SessionManager: ObservableObject {
     /// Stable desktop Safari-style UA, used by the login WebView and by engine requests that carry this session.
     public static let userAgent =
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15"
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) \(SystemSafariVersion.applicationName)"
 
     @Published public private(set) var isAlive = false
     /// Sites (eTLD+1) the user navigated to in this session; shown as choices, never used to dump everything.

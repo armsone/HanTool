@@ -2071,6 +2071,43 @@ enum EXAONEQuotaSource: String, Equatable, Sendable {
     case localFile
 }
 
+/// Server-reported usage recorded after `observedAt` (top-level
+/// `exaone_since_observed`). Informational only: never subtracted from the
+/// observed quota, never summed with boundary requests.
+struct EXAONESinceObserved: Equatable, Sendable {
+    let observedAt: Date
+    let requests: Int
+    let boundaryRequests: Int
+    let windowComplete: Bool
+
+    /// True when later usage may exist, so the observed quota can be outdated.
+    var mayBeOutdated: Bool { requests > 0 || boundaryRequests > 0 || !windowComplete }
+
+    static func parse(_ value: Any?) -> EXAONESinceObserved? {
+        guard let object = value as? [String: Any],
+              let at = NASJSON.positiveTimestamp(object["observedAt"]),
+              let requests = NASJSON.integer(object["requests"]), requests >= 0,
+              let boundary = NASJSON.integer(object["boundary_requests"]), boundary >= 0,
+              let complete = object["window_complete"] as? Bool
+        else { return nil }
+        return EXAONESinceObserved(observedAt: Date(timeIntervalSince1970: at), requests: requests, boundaryRequests: boundary, windowComplete: complete)
+    }
+}
+
+enum EXAONEProbeState: String, Equatable, Sendable {
+    case idle
+    case running
+    case ok
+    case busy
+    case failed
+
+    static func parse(_ value: Any?) -> EXAONEProbeState? {
+        guard let object = value as? [String: Any],
+              let raw = object["state"] as? String else { return nil }
+        return EXAONEProbeState(rawValue: raw)
+    }
+}
+
 struct EXAONEQuotaSnapshot: Equatable, Sendable {
     let left: Int
     let total: Int
@@ -2080,10 +2117,20 @@ struct EXAONEQuotaSnapshot: Equatable, Sendable {
     /// Server-provided 24h request history (newest first, real per-interval
     /// request counts). Empty when the server sent none.
     var serverHistory: [UsageConsumptionSample] = []
+    /// Only set when the server's `observedAt` equals this snapshot's.
+    var sinceObserved: EXAONESinceObserved? = nil
 
     func isExpired(at now: Date = Date()) -> Bool {
         guard let validUntil else { return false }
         return now >= validUntil
+    }
+
+    func isStale(at now: Date = Date(), maxAge: TimeInterval = 600) -> Bool {
+        now.timeIntervalSince(observedAt) > maxAge
+    }
+
+    func isPreviousDay(at now: Date = Date()) -> Bool {
+        !Calendar.autoupdatingCurrent.isDate(observedAt, inSameDayAs: now)
     }
 
     func remainingPercentInt() -> Int? {
@@ -2185,6 +2232,7 @@ struct NASSnapshotV2: Equatable {
     /// Optional top-level `exaone` request-quota object; absent or invalid
     /// never invalidates the four-service snapshot.
     var exaone: EXAONEQuotaSnapshot? = nil
+    var exaoneProbe: EXAONEProbeState? = nil
 
     func entry(_ id: NASServiceID) -> NASServiceEntry {
         entries.first { $0.id == id } ?? NASServiceEntry.schemaInvalid(id)
@@ -2263,7 +2311,12 @@ enum NASSnapshotV2Core {
         if exaone != nil, !NASJSON.isAbsent(object["exaone_history"]) {
             exaone?.serverHistory = EXAONEQuotaCore.parseHistory(object["exaone_history"])
         }
-        return NASSnapshotV2(generatedAt: generatedAt, collection: collection, entries: entries, hostStatus: hostStatus, refreshPolicy: refreshPolicy, exaone: exaone)
+        if exaone != nil, let since = EXAONESinceObserved.parse(object["exaone_since_observed"]),
+           since.observedAt == exaone?.observedAt {
+            exaone?.sinceObserved = since
+        }
+        let exaoneProbe = EXAONEProbeState.parse(object["exaone_probe"])
+        return NASSnapshotV2(generatedAt: generatedAt, collection: collection, entries: entries, hostStatus: hostStatus, refreshPolicy: refreshPolicy, exaone: exaone, exaoneProbe: exaoneProbe)
     }
 }
 
@@ -2442,6 +2495,7 @@ struct NASFourServiceState: Equatable {
     private(set) var hostStatusIsStale = true
     /// Last EXAONE quota object carried inside the NAS snapshot itself.
     private(set) var nasExaone: EXAONEQuotaSnapshot?
+    private(set) var nasExaoneProbe: EXAONEProbeState?
 
     func slot(_ id: NASServiceID) -> NASServiceSlot {
         slots[id] ?? NASServiceSlot()
@@ -2450,12 +2504,17 @@ struct NASFourServiceState: Equatable {
     mutating func apply(_ snapshot: NASSnapshotV2, now: Date = Date()) {
         hostStatus = snapshot.hostStatus
         hostStatusIsStale = false
+        nasExaoneProbe = snapshot.exaoneProbe
         if let exaone = snapshot.exaone {
-            if let existing = nasExaone, exaone.observedAt < existing.observedAt {
+            if let existing = nasExaone,
+               !existing.isPreviousDay(at: now),
+               exaone.observedAt < existing.observedAt {
                 // Keep last validated EXAONE on older response.
             } else {
                 nasExaone = exaone
             }
+        } else if let existing = nasExaone, existing.isPreviousDay(at: now) {
+            nasExaone = nil
         }
         for id in NASServiceID.allCases {
             if id == .gemini3, !snapshot.entries.contains(where: { $0.id == .gemini3 }) {
@@ -2583,7 +2642,7 @@ struct NASFourServiceState: Equatable {
 
     /// Restores cached entries through the same strict per-service parser.
     /// Restored values are always shown as stale until a new NAS read lands.
-    static func decodeCache(_ data: Data) -> NASFourServiceState? {
+    static func decodeCache(_ data: Data, now: Date = Date()) -> NASFourServiceState? {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               NASJSON.integer(root["version"]) == cacheVersion,
               root["source"] as? String == "nas",
@@ -2605,7 +2664,11 @@ struct NASFourServiceState: Equatable {
                 autoSwitchEnabled: rawHostStatus["auto_switch_enabled"]
             )
         }
-        state.nasExaone = EXAONEQuotaCore.parse(root["exaone"], source: .nas)
+        if let cachedExaone = EXAONEQuotaCore.parse(root["exaone"], source: .nas),
+           !cachedExaone.isExpired(at: now),
+           !cachedExaone.isPreviousDay(at: now) {
+            state.nasExaone = cachedExaone
+        }
         return state
     }
 }
@@ -3059,7 +3122,9 @@ enum NASHistoryV3Core {
 /// dropped instead of overwriting the other source's values.
 enum DataSourceGate {
     static func allowsLocalCollection(_ source: DataCollectionSource) -> Bool {
-        source == .localMac
+        // 한툴은 놀이터(NAS) 스냅샷만 표시한다. Mac 직접 수집은 어떤 설정에서도 열지 않는다.
+        _ = source
+        return false
     }
 
     static func accepts(

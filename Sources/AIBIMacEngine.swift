@@ -103,8 +103,7 @@ enum AIBIRegistry {
         configuration.mediaTypesRequiringUserActionForPlayback = .all
         configuration.allowsAirPlayForMediaPlayback = false
         // 기본 WKWebView 사용자 에이전트에는 Safari 버전 표기가 없어 일부 공식 로그인 화면이 지원하지 않는 브라우저로 판단한다.
-        let major = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
-        configuration.applicationNameForUserAgent = "Version/\(major >= 26 ? major : major + 3).0 Safari/605.1.15"
+        configuration.applicationNameForUserAgent = SystemSafariVersion.applicationName
         ScrollGestureWeb.prepare(configuration)
         return configuration
     }

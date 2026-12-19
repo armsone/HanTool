@@ -94,8 +94,7 @@ public final class AILoginStatusStore: ObservableObject {
         config.websiteDataStore = store
         config.defaultWebpagePreferences.allowsContentJavaScript = true
         config.preferences.javaScriptCanOpenWindowsAutomatically = true
-        let major = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
-        config.applicationNameForUserAgent = "Version/\(major >= 26 ? major : major + 3).0 Safari/605.1.15"
+        config.applicationNameForUserAgent = SystemSafariVersion.applicationName
 
         PageAudioController.shared.prepareConfiguration(config)
         ScrollGestureWeb.prepare(config)
@@ -237,8 +236,7 @@ final class AILoginProbeSession: NSObject, WKNavigationDelegate {
         config.websiteDataStore = store
         config.defaultWebpagePreferences.allowsContentJavaScript = true
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
-        let major = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
-        config.applicationNameForUserAgent = "Version/\(major >= 26 ? major : major + 3).0 Safari/605.1.15"
+        config.applicationNameForUserAgent = SystemSafariVersion.applicationName
 
         PageAudioController.shared.prepareConfiguration(config)
         let wv = AIProbeHiddenWebView(frame: NSRect(origin: .zero, size: AILoginProbeHiddenSurface.probeViewport), configuration: config)

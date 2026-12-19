@@ -2,6 +2,7 @@ import SwiftUI
 import AppKit
 import HTTHTDCore
 import HTTThemeCore
+import ServiceManagement
 
 // 왼쪽 사이드바는 이동만 맡는다. 아래 세 본문(캡처·녹화, 받아쓰기, 앱 설정)이 선택·상세·실행을 모두 담는다.
 // 동작과 상태는 상단 상태 메뉴(NSMenu)와 같은 원본을 쓴다: 호스트 명령 묶음(HTDHostCommandSection)과
@@ -10,15 +11,25 @@ import HTTThemeCore
 // MARK: - 공통 바탕
 
 private struct HostPaneScaffold<Content: View>: View {
+    /// 지정하면 본문을 이 폭까지만 쓰고 창 가운데에 둔다. nil이면 기존처럼 전체 폭.
+    var maxContentWidth: CGFloat? = nil
     @ViewBuilder var content: Content
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                content
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    content
+                }
+                .padding(24)
+                .frame(maxWidth: maxContentWidth ?? .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: maxContentWidth == nil ? .leading : .center)
             }
-            .padding(24)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            // 진단 링크 등에서 같은 화면의 설정 행으로 스크롤만 한다(값은 바꾸지 않음).
+            .onReceive(NotificationCenter.default.publisher(for: .httScrollToSettingsRow)) { note in
+                guard let rowID = note.object as? String else { return }
+                withAnimation { proxy.scrollTo(rowID, anchor: .top) }
+            }
         }
     }
 }
@@ -487,6 +498,10 @@ struct DictationToolPane: View {
 
 // MARK: - 앱 설정·진단
 
+extension Notification.Name {
+    static let httScrollToSettingsRow = Notification.Name("HTTScrollToSettingsRow")
+}
+
 private struct DiagnosticsWidthPreferenceKey: PreferenceKey {
     static let defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
@@ -536,6 +551,17 @@ private struct DiagnosticRowEntry: Identifiable {
     let actionTitle: String?
     let actionEnabled: Bool
     let performAction: (() -> Void)?
+    /// 짧은 경로 안내(예: 한툴 안의 켜는 위치). 없으면 숨김.
+    var hint: String? = nil
+    /// 설정 화면으로 이동만 하는 링크(권한·설정 값을 바꾸지 않음).
+    var links: [DiagnosticLink] = []
+}
+
+private struct DiagnosticLink: Identifiable {
+    let title: String
+    let systemImage: String
+    let perform: () -> Void
+    var id: String { title }
 }
 
 private struct DiagnosticStatusBadge: View {
@@ -608,16 +634,33 @@ private struct SquareIconControlButton: View {
     }
 }
 
-private struct WarmSettingsCard<Content: View>: View {
+private struct WarmSettingsCard<Content: View, Accessory: View>: View {
     let title: String
     let systemImage: String
+    @ViewBuilder var accessory: Accessory
     @ViewBuilder var content: Content
+
+    init(
+        title: String,
+        systemImage: String,
+        @ViewBuilder accessory: () -> Accessory,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.title = title
+        self.systemImage = systemImage
+        self.accessory = accessory()
+        self.content = content()
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Label(title, systemImage: systemImage)
-                .font(.headline)
-                .foregroundStyle(HTTStyle(.ink))
+            HStack(spacing: 10) {
+                Label(title, systemImage: systemImage)
+                    .font(.headline)
+                    .foregroundStyle(HTTStyle(.ink))
+                accessory
+                Spacer(minLength: 0)
+            }
 
             VStack(alignment: .leading, spacing: 0) {
                 content
@@ -632,6 +675,12 @@ private struct WarmSettingsCard<Content: View>: View {
                     .strokeBorder(HTTStyle(.line), lineWidth: 1)
             )
         }
+    }
+}
+
+private extension WarmSettingsCard where Accessory == EmptyView {
+    init(title: String, systemImage: String, @ViewBuilder content: () -> Content) {
+        self.init(title: title, systemImage: systemImage, accessory: { EmptyView() }, content: content)
     }
 }
 
@@ -696,6 +745,8 @@ struct AppSettingsToolPane: View {
 
     private var diagnosticEntries: [DiagnosticRowEntry] {
         let loginAction = diagnosticsChildren.first { $0.id == "diag.loginItemSettings" }
+            ?? diagnosticsChildren.first { $0.id == "diag.loginItemEnable" }
+        let macManagementAction = diagnosticsChildren.first { $0.id == "diag.macManagementEnable" }
         let accessibilityAction = diagnosticsChildren.first { $0.id == "diag.accessibilitySettings" }
 
         return diagnosticsChildren.compactMap { item -> DiagnosticRowEntry? in
@@ -733,19 +784,23 @@ struct AppSettingsToolPane: View {
                     detail: detail,
                     actionTitle: needsFallbackPermission ? "손쉬운 사용 권한 열기" : nil,
                     actionEnabled: needsFallbackPermission,
-                    performAction: needsFallbackPermission ? { shortcuts.openAccessibilitySettings() } : nil
+                    performAction: needsFallbackPermission ? { shortcuts.openAccessibilitySettings() } : nil,
+                    hint: status.isAvailable ? nil : "앱 설정 > 캡처·녹화에서 확인",
+                    links: [toolLink("캡처·녹화 열기", "capture", "camera.viewfinder")]
                 )
             }
 
             let attachedAction: HTDHostCommandItem? = {
                 switch item.id {
                 case "diag.loginItem": return loginAction
+                case "diag.macManagement": return macManagementAction
                 case "diag.inputMate": return accessibilityAction
                 default: return nil
                 }
             }()
 
-            let badgeInfo = diagnosticBadge(for: item, hasAttachedAction: attachedAction != nil)
+            let badgeInfo = diagnosticBadge(for: item, hasAttachedAction: attachedAction != nil && !(attachedAction?.id.hasSuffix("Enable") ?? false))
+            let guide = diagnosticGuide(for: item, badge: badgeInfo.badge)
 
             return DiagnosticRowEntry(
                 id: item.id,
@@ -760,8 +815,49 @@ struct AppSettingsToolPane: View {
                         perform()
                         hostExport.refreshHostCommands()
                     }
-                }
+                },
+                hint: guide.hint,
+                links: guide.links
             )
+        }
+    }
+
+    /// 사이드바 이동만 한다(설정값·권한은 바꾸지 않음). 기존 사이드바 항목 ID를 그대로 쓴다.
+    private func toolLink(_ title: String, _ toolID: String, _ symbol: String) -> DiagnosticLink {
+        DiagnosticLink(title: title, systemImage: symbol) {
+            hostExport.selectToolFromSidebar(toolID)
+        }
+    }
+
+    /// 진단 항목별 실제 설정 화면 링크와 짧은 경로 안내.
+    private func diagnosticGuide(for item: HTDHostCommandItem, badge: String) -> (hint: String?, links: [DiagnosticLink]) {
+        let isIssue = item.isWarning || !item.isChecked
+        switch item.id {
+        case "diag.hotKey":
+            return (isIssue ? "앱 설정 > 화면 번역에서 확인" : nil,
+                    [toolLink("화면 번역 열기", "screen", "rectangle.dashed")])
+        case "diag.mailHotKey":
+            return (isIssue ? "앱 설정 > 메일 번역에서 확인" : nil,
+                    [toolLink("메일 번역 열기", "mail", "envelope")])
+        case "diag.browserHotKey":
+            return (isIssue ? "앱 설정 > 번역 확장에서 확인" : nil,
+                    [toolLink("번역 확장 열기", "browser", "globe")])
+        case "diag.loginItem":
+            // 켜기·다시 시도·승인 열기는 카드의 버튼이 직접 처리한다. 다른 화면 안내 문구는 두지 않는다.
+            return (nil, [])
+        case "diag.inputMate":
+            return (badge == "꺼짐" ? "꺼짐 · 한툴 > 입력 도우미에서 켜기"
+                    : (isIssue ? "한툴 > 입력 도우미에서 확인" : nil),
+                    [toolLink("입력 도우미 열기", "input.general", "keyboard")])
+        case "diag.macManagement":
+            return (nil, [toolLink("Mac 관리 열기", "macManagement", "macwindow")])
+        case "diag.updater":
+            let update = DiagnosticLink(title: "업데이트 항목 보기", systemImage: "arrow.down.circle") {
+                NotificationCenter.default.post(name: .httScrollToSettingsRow, object: "settings.update")
+            }
+            return (isIssue ? "업데이트를 쓸 수 없음 · 앱을 /Applications에 설치했는지 확인" : nil, [update])
+        default:
+            return (nil, [])
         }
     }
 
@@ -769,6 +865,8 @@ struct AppSettingsToolPane: View {
         let handledIDs: Set<String> = [
             "diag.autoUpdate",
             "diag.loginItemSettings",
+            "diag.loginItemEnable",
+            "diag.macManagementEnable",
             "diag.accessibilitySettings"
         ]
         return diagnosticsChildren.filter { item in
@@ -780,7 +878,14 @@ struct AppSettingsToolPane: View {
     }
 
     var body: some View {
-        HostPaneScaffold {
+        HostPaneScaffold(maxContentWidth: 680) {
+            // 0. 놀이터·하나 로그인과 비서 설정을 최상단에 바로 노출
+            PlaygroundLoginSettingsCard()
+
+            ProfileSyncSettingsCard(appModel: hostExport.appModel)
+
+            LoginCenterView(appModel: hostExport.appModel)
+
             // 1. 일반
             WarmSettingsCard(title: "일반", systemImage: "gearshape") {
                 actionRow(
@@ -809,6 +914,7 @@ struct AppSettingsToolPane: View {
                     helpText: checkUpdatesItem?.toolTip ?? "새 업데이트가 있는지 확인합니다",
                     item: checkUpdatesItem
                 )
+                .id("settings.update")
                 rowDivider
                 autoUpdateRow
             }
@@ -874,46 +980,30 @@ struct AppSettingsToolPane: View {
                 }
             }
 
-            PlaygroundLoginSettingsCard()
-
-
             // 3. 앱 실행
             WarmSettingsCard(title: "앱 실행", systemImage: "power") {
-                HStack(spacing: 12) {
-                    Text("종료")
-                        .font(.body)
-                        .foregroundStyle(palette.text)
-                    Spacer(minLength: 12)
-                    SquareIconControlButton(
-                        accessibilityName: "종료",
-                        systemImage: quitItem?.systemImage ?? "power",
-                        helpText: "한툴 종료",
-                        isEnabled: (quitItem?.isEnabled ?? false) && quitItem?.perform != nil
-                    ) {
+                HStack(spacing: 10) {
+                    Button {
                         confirmQuit = true
+                    } label: {
+                        Label("종료", systemImage: quitItem?.systemImage ?? "power")
                     }
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
+                    .buttonStyle(.bordered)
+                    .disabled(!((quitItem?.isEnabled ?? false) && quitItem?.perform != nil))
+                    .help("한툴 종료")
 
-                rowDivider
-
-                HStack(spacing: 12) {
-                    Text("다시 시작")
-                        .font(.body)
-                        .foregroundStyle(palette.text)
-                    Spacer(minLength: 12)
-                    SquareIconControlButton(
-                        accessibilityName: "다시 시작",
-                        systemImage: restartItem?.systemImage ?? "arrow.clockwise",
-                        helpText: "한툴 다시 시작",
-                        isEnabled: (restartItem?.isEnabled ?? false) && restartItem?.perform != nil
-                    ) {
+                    Button {
                         confirmRestart = true
+                    } label: {
+                        Label("다시 시작", systemImage: restartItem?.systemImage ?? "arrow.clockwise")
                     }
+                    .buttonStyle(.bordered)
+                    .disabled(!((restartItem?.isEnabled ?? false) && restartItem?.perform != nil))
+                    .help("한툴 다시 시작")
+
+                    Spacer(minLength: 0)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
+                .padding(12)
             }
             .confirmationDialog("한툴을 종료할까요?", isPresented: $confirmQuit, titleVisibility: .visible) {
                 Button("종료", role: .destructive) { quitItem?.perform?() }
@@ -949,12 +1039,7 @@ struct AppSettingsToolPane: View {
             Label(title, systemImage: systemImage)
                 .font(.body)
                 .foregroundStyle(palette.text)
-            Spacer(minLength: 12)
-            if let hint = shortcutHint, !hint.isEmpty {
-                Text(hint)
-                    .font(.caption)
-                    .foregroundStyle(secondary)
-            }
+                .frame(width: 150, alignment: .leading)
             Button(buttonTitle) {
                 item?.perform?()
                 hostExport.refreshHostCommands()
@@ -962,6 +1047,12 @@ struct AppSettingsToolPane: View {
             .buttonStyle(.bordered)
             .controlSize(.small)
             .disabled(!enabled)
+            if let hint = shortcutHint, !hint.isEmpty {
+                Text(hint)
+                    .font(.caption)
+                    .foregroundStyle(secondary)
+            }
+            Spacer(minLength: 0)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
@@ -975,12 +1066,7 @@ struct AppSettingsToolPane: View {
             Label("자동 업데이트", systemImage: "arrow.triangle.2.circlepath")
                 .font(.body)
                 .foregroundStyle(palette.text)
-            if item?.isEnabled == false {
-                Text("사용 불가")
-                    .font(.caption)
-                    .foregroundStyle(secondary)
-            }
-            Spacer(minLength: 12)
+                .frame(width: 150, alignment: .leading)
             Toggle("자동 업데이트", isOn: Binding(
                 get: { item?.isChecked ?? false },
                 set: { _ in
@@ -993,6 +1079,12 @@ struct AppSettingsToolPane: View {
             .controlSize(.small)
             .disabled(!enabled)
             .accessibilityLabel("자동 업데이트")
+            if item?.isEnabled == false {
+                Text("사용 불가")
+                    .font(.caption)
+                    .foregroundStyle(secondary)
+            }
+            Spacer(minLength: 0)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
@@ -1003,6 +1095,7 @@ struct AppSettingsToolPane: View {
         let captureBanner = shortcuts.statusSummaryBanner.flatMap { $0.isEmpty ? nil : $0 }
         let hasDiagnosticWarnings = diagnosticEntries.contains { $0.tone == .warning }
         let hasWarnings = !warningItems.isEmpty || captureBanner != nil || hasDiagnosticWarnings
+        let hasTurnOnItems = diagnosticEntries.contains { $0.badge == "꺼짐" && $0.actionTitle != nil }
 
         return VStack(alignment: .leading, spacing: 8) {
             if hasWarnings {
@@ -1046,9 +1139,9 @@ struct AppSettingsToolPane: View {
                 }
             } else {
                 HStack(spacing: 8) {
-                    Image(systemName: "checkmark.circle")
+                    Image(systemName: hasTurnOnItems ? "power" : "checkmark.circle")
                         .foregroundStyle(HTTStyle(.accent))
-                    Text("조치 필요한 항목이 없습니다.")
+                    Text(hasTurnOnItems ? "꺼져 있는 항목은 아래 진단 카드에서 바로 켤 수 있습니다." : "조치 필요한 항목이 없습니다.")
                         .font(.callout)
                         .foregroundStyle(secondary)
                     Spacer(minLength: 0)
@@ -1066,8 +1159,7 @@ struct AppSettingsToolPane: View {
                 Text(entry.label)
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(palette.text)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 6)
                 DiagnosticStatusBadge(text: entry.badge, tone: entry.tone)
             }
@@ -1084,6 +1176,27 @@ struct AppSettingsToolPane: View {
                     .controlSize(.small)
                     .disabled(!entry.actionEnabled)
                     .padding(.top, 2)
+            }
+
+            if let hint = entry.hint {
+                Text(hint)
+                    .font(.caption2)
+                    .foregroundStyle(entry.tone == .warning ? palette.warn : secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            if !entry.links.isEmpty {
+                HStack(spacing: 6) {
+                    ForEach(entry.links) { link in
+                        Button(action: link.perform) {
+                            Label(link.title, systemImage: link.systemImage)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.top, 2)
             }
         }
         .padding(.horizontal, 10)
@@ -1168,46 +1281,79 @@ private struct PlaygroundLoginSettingsCard: View {
     @ObservedObject private var appearance = HTTAppearanceStore.shared
     @State private var address = ""
     @State private var validationMessage: String?
+    @State private var showDetails = false
     @Environment(\.httPalette) private var envPalette
 
     private var palette: HTTThemePalette {
         HostPaneTheme.settingsPalette(envPalette: envPalette)
     }
 
-    private var status: String {
-        if playground.isConnected { return "연결됨" }
-        return playground.isChecking ? "확인 중" : "연결 안 됨"
+    /// 실제 연결 확인 결과에서만 상태를 만든다.
+    private var status: AILoginStatus {
+        if playground.isChecking { return .checking }
+        return playground.isConnected ? .loggedIn : .notLoggedIn
     }
 
     var body: some View {
         let canSignIn = !address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        WarmSettingsCard(title: "놀이터 연결", systemImage: "square.3.layers.3d") {
-            VStack(alignment: .leading, spacing: 8) {
-                Text(status)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(palette.text2)
+        WarmSettingsCard(title: "놀이터·하나", systemImage: "square.3.layers.3d", accessory: {
+            LoginStatusBadge(status: status, font: .callout.weight(.semibold))
+        }) {
+            VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 10) {
-                    TextField("서버 주소 입력", text: $address)
-                        .textFieldStyle(.roundedBorder)
-                        .accessibilityLabel("놀이터 서버 주소")
-                        .autocorrectionDisabled()
-                        .onSubmit(signIn)
-                        .onChange(of: address) { _, _ in validationMessage = nil }
-                    Button(action: signIn) {
-                        Text(playground.isConnected ? "다시 로그인" : "하나 로그인")
-                            .foregroundStyle(canSignIn ? palette.onAccent : palette.muted)
+                    if playground.isConnected {
+                        Button("하나 열기") {
+                            HTDHostExport.shared.showHanaInBrowser()
+                        }
+                        .buttonStyle(.bordered)
+                        Button("놀이터 열기") {
+                            HTDHostExport.shared.openPlaygroundWeb()
+                        }
+                        .buttonStyle(.bordered)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!canSignIn)
+                    Button("비서 설정 열기") {
+                        HTDHostExport.shared.openAssistantSettings()
+                    }
+                    .buttonStyle(.bordered)
+                    Spacer(minLength: 0)
                 }
-                if let validationMessage {
-                    Label(validationMessage, systemImage: "exclamationmark.triangle")
-                        .font(.callout)
-                        .foregroundStyle(HTTStyle(.warn))
+
+                if playground.isConnected {
+                    DisclosureGroup("서버 주소·다시 로그인", isExpanded: $showDetails) {
+                        addressForm(canSignIn: canSignIn)
+                            .padding(.top, 6)
+                    }
+                    .font(.callout)
+                } else {
+                    addressForm(canSignIn: canSignIn)
                 }
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func addressForm(canSignIn: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                TextField("서버 주소 입력", text: $address)
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityLabel("놀이터 서버 주소")
+                    .autocorrectionDisabled()
+                    .onSubmit(signIn)
+                    .onChange(of: address) { _, _ in validationMessage = nil }
+                Button(action: signIn) {
+                    Text(playground.isConnected ? "다시 로그인" : "하나 로그인")
+                        .foregroundStyle(canSignIn ? palette.onAccent : palette.muted)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!canSignIn)
+            }
+            if let validationMessage {
+                Label(validationMessage, systemImage: "exclamationmark.triangle")
+                    .font(.callout)
+                    .foregroundStyle(HTTStyle(.warn))
+            }
         }
     }
 
@@ -1216,6 +1362,22 @@ private struct PlaygroundLoginSettingsCard: View {
         case .empty: validationMessage = "서버 주소를 입력해 주세요."
         case .invalid(let message): validationMessage = message
         case .valid: validationMessage = nil
+        }
+    }
+}
+
+/// 놀이터·하나 바로 아래의 하나 계정 자동 동기화. 하나에 로그인되어 있을 때만 보인다.
+private struct ProfileSyncSettingsCard: View {
+    let appModel: HTTHTDCore.AppModel
+    @ObservedObject private var playground = HanstreePlaygroundStore.shared
+
+    var body: some View {
+        if playground.isConnected {
+            WarmSettingsCard(title: "하나 계정 자동 동기화", systemImage: "arrow.triangle.2.circlepath") {
+                ProfileSyncAppSettingsContent(appModel: appModel)
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
     }
 }

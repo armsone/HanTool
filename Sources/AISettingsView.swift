@@ -341,7 +341,7 @@ struct AISettingsView: View {
     private func refreshLoginStatus() {
         loginEnabled = loginItem.status == .enabled || loginItem.status == .requiresApproval
         loginNeedsApproval = loginItem.status == .requiresApproval
-        loginStatus = loginItem.lastError ?? loginItem.statusDescription
+        loginStatus = loginItem.userFailureReason ?? loginItem.statusDescription
     }
 
     private func refreshWakeStatus() {

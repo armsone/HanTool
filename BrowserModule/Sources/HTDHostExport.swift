@@ -229,6 +229,29 @@ public final class HTDHostExport: ObservableObject {
         return true
     }
 
+    /// 기본 AI/사용자 설정은 바꾸지 않고, 이번에만 하나 대화 패널을 연다. 놀이터 미연결이면 false.
+    @discardableResult
+    public func showHanaInBrowser() -> Bool {
+        guard HanstreePlaygroundStore.shared.isConnected else { return false }
+        appModel.temporaryShowHanaPanel = true
+        if appModel.isAIPanelOpen {
+            // 이미 다른 서비스로 열려 있으면 패널 호스트만 하나로 전환한다.
+            appModel.setAIPanelOpen(true)
+        }
+        return showAssistantInBrowser()
+    }
+
+    /// 놀이터(Hanstree-AI) 웹 화면(고정 신뢰 주소의 첫 화면)을 한툴 로그인 세션을 쓰는 내장 브라우저의 새 탭으로 엽니다.
+    /// 기존 탭은 그대로 두고, 하나 대화·API·로그인 창은 열지 않습니다. 놀이터 미연결이면 false.
+    @discardableResult
+    public func openPlaygroundWeb() -> Bool {
+        let playground = HanstreePlaygroundStore.shared
+        guard playground.isConnected else { return false }
+        // 기존 저장소를 쓰는 표준 내장 브라우저 새 탭으로만 연다. 쿠키·세션은 조회/복사/덮어쓰기하지 않는다.
+        showBrowser(urls: [HanstreePlaygroundStore.canonicalOrigin])
+        return true
+    }
+
     /// 브라우저 창에서 비서(Hana/AI 패널)를 열고 포커스합니다.
     @discardableResult
     public func showAssistantInBrowser(additionalWindow: NSWindow? = nil) -> Bool {
@@ -468,6 +491,27 @@ public final class HTDHostExport: ObservableObject {
         UnifiedNavigationModel.shared.navigateTo(
             destination: .appSettings,
             appModel: appModel,
+            selectTool: { [weak self] id in self?.selectToolFromSidebar(id) },
+            clearTool: { [weak self] in self?.clearHostedTool() }
+        )
+    }
+
+    /// Mac 관리 설정(‘시작 > 로그인 시 자동 시작’ 토글이 있는 화면; 사이드바 Mac 관리 설정과 같은 경로)을 엽니다. 값은 바꾸지 않습니다.
+    public func openMacManagementSettings() {
+        UnifiedNavigationModel.shared.openFeatureSettings(
+            for: .macManagement,
+            appModel: appModel,
+            currentToolID: hostedToolID,
+            selectTool: { [weak self] id in self?.selectToolFromSidebar(id) },
+            clearTool: { [weak self] in self?.clearHostedTool() }
+        )
+    }
+
+    /// 기존 비서 설정(설정 > 비서; 툴바 ‘비서’ 메뉴 > ‘설정’과 같은 화면)을 엽니다. 열린 탭은 건드리지 않습니다.
+    public func openAssistantSettings() {
+        UnifiedNavigationModel.shared.openAISettings(
+            appModel: appModel,
+            currentToolID: hostedToolID,
             selectTool: { [weak self] id in self?.selectToolFromSidebar(id) },
             clearTool: { [weak self] in self?.clearHostedTool() }
         )

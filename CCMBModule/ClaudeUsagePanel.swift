@@ -5306,7 +5306,9 @@ private struct InlineExaoneCard: View {
         }()
         let timestampText: String = {
             guard let snapshot else { return "미수집" }
-            return "업데이트 \(Self.relativeFormatter.localizedString(for: snapshot.observedAt, relativeTo: now))"
+            let base = "업데이트 \(Self.relativeFormatter.localizedString(for: snapshot.observedAt, relativeTo: now))"
+            guard let extra = CompactExaoneCardView.sinceObservedText(snapshot.sinceObserved) else { return base }
+            return "\(base) · \(extra)"
         }()
 
         VStack(alignment: .leading, spacing: 10) {

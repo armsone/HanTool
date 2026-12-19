@@ -583,40 +583,64 @@ final class UsageTrendPlotView: NSView {
             .font: Self.missingFont,
             .foregroundColor: BKStyleTokens.mutedInk
         ]
-        let rowHeight: CGFloat = 12
+        // Series that stopped reporting over the same stretch (e.g. Claude
+        // weekly and Fable, both from one NAS reading) share ONE band and ONE
+        // label row, so a single outage is not stacked per series over the
+        // plot. Spans are merged only when both edges agree within a minute.
+        struct Group { var from: Date; var to: Date; var series: [Int] }
+        var groups: [Group] = []
         for (index, spans) in data.missing.enumerated() where index < strip.series.count {
-            let color = CCMBColors.series(strip.series[index].color)
             for span in spans {
-                let left = x(for: span.to, now: data.now, in: rect)
-                let right = x(for: span.from, now: data.now, in: rect)
-                let band = NSRect(x: left, y: rect.minY, width: right - left, height: rect.height)
-                guard band.width >= 2 else { continue }
-                context.saveGState()
-                context.clip(to: rect)
-                color.withAlphaComponent(0.075).setFill()
-                context.fill(band)
-                color.withAlphaComponent(0.35).setStroke()
-                let edges = NSBezierPath()
-                edges.lineWidth = 0.5
-                edges.setLineDash([2, 2], count: 2, phase: 0)
-                for edgeX in [band.minX, band.maxX] where edgeX > rect.minX + 0.5 && edgeX < rect.maxX - 0.5 {
-                    edges.move(to: NSPoint(x: edgeX, y: rect.minY))
-                    edges.line(to: NSPoint(x: edgeX, y: rect.maxY))
+                if let at = groups.firstIndex(where: {
+                    abs($0.from.timeIntervalSince(span.from)) <= 60 && abs($0.to.timeIntervalSince(span.to)) <= 60
+                }) {
+                    groups[at].series.append(index)
+                } else {
+                    groups.append(Group(from: span.from, to: span.to, series: [index]))
                 }
-                edges.stroke()
-                context.restoreGState()
+            }
+        }
+        let rowHeight: CGFloat = 12
+        var nextRow: [Int: Int] = [:]
+        for group in groups {
+            let left = x(for: group.to, now: data.now, in: rect)
+            let right = x(for: group.from, now: data.now, in: rect)
+            let band = NSRect(x: left, y: rect.minY, width: right - left, height: rect.height)
+            guard band.width >= 2 else { continue }
+            let first = group.series[0]
+            let color = CCMBColors.series(strip.series[first].color)
+            context.saveGState()
+            context.clip(to: rect)
+            color.withAlphaComponent(group.series.count > 1 ? 0.06 : 0.075).setFill()
+            context.fill(band)
+            color.withAlphaComponent(0.35).setStroke()
+            let edges = NSBezierPath()
+            edges.lineWidth = 0.5
+            edges.setLineDash([2, 2], count: 2, phase: 0)
+            for edgeX in [band.minX, band.maxX] where edgeX > rect.minX + 0.5 && edgeX < rect.maxX - 0.5 {
+                edges.move(to: NSPoint(x: edgeX, y: rect.minY))
+                edges.line(to: NSPoint(x: edgeX, y: rect.maxY))
+            }
+            edges.stroke()
+            context.restoreGState()
 
-                let rowY = rect.minY + 2 + CGFloat(index) * rowHeight
-                guard rowY + rowHeight <= rect.maxY else { continue }
-                for title in [missingTitle(of: index), "수집 누락"] {
-                    let size = (title as NSString).size(withAttributes: labelAttributes)
-                    if size.width + 6 <= band.width {
-                        (title as NSString).draw(
-                            at: NSPoint(x: band.minX + 3, y: rowY),
-                            withAttributes: labelAttributes
-                        )
-                        break
-                    }
+            let row = nextRow[first, default: 0]
+            nextRow[first] = row + 1
+            let rowY = rect.minY + 2 + CGFloat(first + row) * rowHeight
+            guard rowY + rowHeight <= rect.maxY else { continue }
+            let names = group.series.compactMap { i -> String? in
+                let label = strip.series[i].label
+                return label.isEmpty ? nil : label
+            }
+            let joined = names.isEmpty ? "" : names.joined(separator: "·") + " "
+            for title in ["\(joined)수집 누락", missingTitle(of: first), "수집 누락"] {
+                let size = (title as NSString).size(withAttributes: labelAttributes)
+                if size.width + 6 <= band.width {
+                    (title as NSString).draw(
+                        at: NSPoint(x: band.minX + 3, y: rowY),
+                        withAttributes: labelAttributes
+                    )
+                    break
                 }
             }
         }

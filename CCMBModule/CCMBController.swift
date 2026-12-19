@@ -1358,7 +1358,7 @@ final class AppDelegate: NSObject, NSMenuDelegate {
     private let claudeIntervalItem = NSMenuItem(title: "Claude · 10분", action: nil, keyEquivalent: "")
     private let geminiIntervalItem = NSMenuItem(title: "Gemini · 5분", action: nil, keyEquivalent: "")
     private let dataSourceItem = NSMenuItem(title: "수집 소스", action: nil, keyEquivalent: "")
-    private lazy var dataCollectionSourceItems: [NSMenuItem] = [DataCollectionSource.nas, .localMac].map { source in
+    private lazy var dataCollectionSourceItems: [NSMenuItem] = [DataCollectionSource.nas].map { source in
         let item = NSMenuItem(
             title: source.title,
             action: #selector(AppDelegate.setDataCollectionSource(_:)),
@@ -2520,7 +2520,7 @@ final class AppDelegate: NSObject, NSMenuDelegate {
         // listed while the provider is hidden from the visible UI.
         intervalItem.submenu = intervalMenu
         menu.addItem(accountItem)
-        menu.addItem(codexLoginItem)
+        // Codex 로컬 로그인 항목은 놀이터 전용 표시에서 쓰지 않는다.
         menu.addItem(accountSeparatorItem)
 
         configureShareMenu()
@@ -4187,14 +4187,15 @@ final class AppDelegate: NSObject, NSMenuDelegate {
                 ClaudeUsageCore.remainingPercent(from: nasState.claudeSnapshot?.fiveHourUsedPercent),
                 Self.geminiRemainingValue(cli: nasState.geminiSnapshot),
                 Self.geminiRemainingValue(cli: nasState.gemini2Snapshot),
-                Self.exaoneRemainingValue(from: exaone).map(Double.init)
+                Self.exaoneRemainingValue(from: exaone, probeState: nasState.nasExaoneProbe).map(Double.init)
             ])
             let parts = Self.statusTitleParts(
                 from: nasState.codexSnapshot,
                 claude: nasState.claudeSnapshot,
                 gemini: nasState.geminiSnapshot,
                 gemini2: nasState.gemini2Snapshot,
-                exaone: exaone
+                exaone: exaone,
+                exaoneProbe: nasState.nasExaoneProbe
             )
             if parts.isEmpty {
                 setStatusTitle("NAS")
@@ -4206,7 +4207,8 @@ final class AppDelegate: NSObject, NSMenuDelegate {
                 claude: nasState.claudeSnapshot,
                 gemini: nasState.geminiSnapshot,
                 gemini2: nasState.gemini2Snapshot,
-                exaone: exaone
+                exaone: exaone,
+                exaoneProbe: nasState.nasExaoneProbe
             )
             statusItem.button?.setAccessibilityValue(summary)
             statusItem.button?.toolTip = "\(Self.baseStatusToolTip)\n\(summary)"
@@ -4270,11 +4272,16 @@ final class AppDelegate: NSObject, NSMenuDelegate {
         let connectionState = currentNASConnectionDisplayState()
         let exaone = resolvedExaoneSnapshot()
         let exaoneSamples = ExaoneHistory.samples(recording: exaone)
+        let exaoneProbe = isNASMode ? nasState.nasExaoneProbe : nil
         lastNASDisplayedConnectionState = connectionState
-        lastExaoneDisplayedExpired = exaone?.isExpired() ?? false
+        lastExaoneDisplayedExpired = (exaone?.isExpired() ?? false)
+            || (exaone?.isStale() ?? false)
+            || (exaone?.isPreviousDay() ?? false)
+            || (exaoneProbe == .failed)
         CCMBNASDashboardOverlayStore.current = CCMBNASDashboardOverlayStore.State(
             isNASMode: isNASMode,
             exaone: exaone,
+            exaoneProbe: exaoneProbe,
             connectionState: connectionState
         )
         updateHistoryChart()
@@ -5617,7 +5624,8 @@ final class AppDelegate: NSObject, NSMenuDelegate {
         applyDataCollectionSource(source)
     }
 
-    func applyDataCollectionSource(_ source: DataCollectionSource) {
+    func applyDataCollectionSource(_ requested: DataCollectionSource) {
+        let source = DataCollectionSource.nas // 놀이터 전용: localMac 요청도 NAS로 처리
         guard source != dataCollectionSourcePreference else {
             updateDataCollectionSourceMenu()
             return
@@ -6069,7 +6077,8 @@ final class AppDelegate: NSObject, NSMenuDelegate {
         claude: ClaudeUsageSnapshot?,
         gemini: GeminiUsageSnapshot?,
         gemini2: GeminiUsageSnapshot?,
-        exaone: EXAONEQuotaSnapshot?
+        exaone: EXAONEQuotaSnapshot?,
+        exaoneProbe: EXAONEProbeState? = nil
     ) -> [(text: String, color: NSColor)] {
         var parts: [(text: String, color: NSColor)] = []
 
@@ -6090,9 +6099,12 @@ final class AppDelegate: NSObject, NSMenuDelegate {
             parts.append((geminiRemainingValue(cli: gemini2).map(percentTitle(from:)) ?? "—", UsageBrandColors.geminiSecondAccount))
         }
 
-        if !parts.isEmpty || exaone != nil {
-            let exaoneText = exaoneRemainingValue(from: exaone).map { "\($0)%" } ?? "—"
-            parts.append((exaoneText, UsageBrandColors.exaone))
+        if !parts.isEmpty || exaone != nil || exaoneProbe == .failed {
+            if let current = exaoneRemainingValue(from: exaone, probeState: exaoneProbe) {
+                parts.append(("\(current)%", UsageBrandColors.exaone))
+            } else {
+                parts.append(("—", UsageBrandColors.exaone))
+            }
         }
 
         return parts
@@ -6107,7 +6119,8 @@ final class AppDelegate: NSObject, NSMenuDelegate {
         claude: ClaudeUsageSnapshot?,
         gemini: GeminiUsageSnapshot?,
         gemini2: GeminiUsageSnapshot?,
-        exaone: EXAONEQuotaSnapshot?
+        exaone: EXAONEQuotaSnapshot?,
+        exaoneProbe: EXAONEProbeState? = nil
     ) -> String {
         var parts: [String] = []
         if let usedPercent = snapshot?.usedPercent {
@@ -6123,11 +6136,16 @@ final class AppDelegate: NSObject, NSMenuDelegate {
                 parts.append("남은 Gemini \(label) 세션 사용량 \(value)")
             }
         }
-        if !parts.isEmpty || exaone != nil {
-            if let exaoneValue = exaoneRemainingValue(from: exaone) {
-                parts.append("남은 EXAONE 일일 사용량 \(exaoneValue)%")
-            } else if let exaone, exaone.isExpired() {
+        if !parts.isEmpty || exaone != nil || exaoneProbe == .failed {
+            if let exaone, let exaoneValue = exaoneRemainingValue(from: exaone, probeState: exaoneProbe) {
+                let time = exaoneObservedTimeFormatter.string(from: exaone.observedAt)
+                parts.append("남은 EXAONE 일일 사용량 \(exaoneValue)% (\(time) 확인)")
+            } else if exaoneProbe == .failed {
+                parts.append("남은 EXAONE 일일 사용량 조회 실패")
+            } else if let exaone, exaone.isExpired() || exaone.isPreviousDay() {
                 parts.append("남은 EXAONE 일일 사용량 만료됨")
+            } else if let exaone, exaone.isStale() {
+                parts.append("남은 EXAONE 일일 사용량 오래됨 (600초 초과)")
             } else {
                 parts.append("남은 EXAONE 일일 사용량 미수집")
             }
@@ -6143,11 +6161,25 @@ final class AppDelegate: NSObject, NSMenuDelegate {
 
     private static func exaoneRemainingValue(
         from snapshot: EXAONEQuotaSnapshot?,
+        probeState: EXAONEProbeState? = nil,
         now: Date = Date()
     ) -> Int? {
-        guard let snapshot, !snapshot.isExpired(at: now) else { return nil }
+        guard let snapshot,
+              probeState != .failed,
+              !snapshot.isExpired(at: now),
+              !snapshot.isStale(at: now),
+              !snapshot.isPreviousDay(at: now)
+        else { return nil }
         return snapshot.remainingPercentInt()
     }
+
+    private static let exaoneObservedTimeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "ko_KR")
+        formatter.timeZone = .autoupdatingCurrent
+        formatter.dateFormat = "M/d HH:mm"
+        return formatter
+    }()
 
     private static func percentTitle(from percent: Double) -> String {
         "\(UsageCore.flooredRemainingPercentInt(fromRemaining: percent))%"
@@ -6272,8 +6304,12 @@ final class AppDelegate: NSObject, NSMenuDelegate {
     /// NAS는 기본, 이 Mac 직접 조회는 명시적으로 선택하는 보조 옵션이다. 알 수
     /// 없는/손상된 저장값은 기본값(NAS)으로 취급한다.
     private static func savedDataCollectionSource() -> DataCollectionSource {
-        guard let raw = CCMBPreferences.shared.defaults.string(forKey: dataCollectionSourceDefaultsKey) else { return .nas }
-        return DataCollectionSource(rawValue: raw) ?? .nas
+        // 놀이터(NAS) 전용. 예전 localMac 저장값은 NAS로 되돌려 저장한다.
+        let defaults = CCMBPreferences.shared.defaults
+        if defaults.string(forKey: dataCollectionSourceDefaultsKey) != DataCollectionSource.nas.rawValue {
+            defaults.set(DataCollectionSource.nas.rawValue, forKey: dataCollectionSourceDefaultsKey)
+        }
+        return .nas
     }
 
     private static func savedGrokRefreshInterval() -> TimeInterval {

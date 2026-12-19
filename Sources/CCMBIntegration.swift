@@ -81,7 +81,11 @@ public final class CCMBIntegration: ObservableObject {
         let savedEnabled = defaults.bool(forKey: Self.enabledKey)
         let savedShowMenuBar = defaults.bool(forKey: Self.showMenuBarKey)
         let savedTarget = defaults.string(forKey: Self.serverTargetKey) ?? ""
-        let savedSource = defaults.string(forKey: Self.dataSourceKey) ?? Self.sourceNAS
+        // 놀이터(NAS)가 유일한 기준이다. 예전에 저장된 localMac 값은 NAS로 되돌린다.
+        let savedSource = Self.sourceNAS
+        if defaults.string(forKey: Self.dataSourceKey) != Self.sourceNAS {
+            defaults.set(Self.sourceNAS, forKey: Self.dataSourceKey)
+        }
 
         self.isEnabled = savedEnabled
         self.showMenuBar = savedShowMenuBar
@@ -119,7 +123,7 @@ public final class CCMBIntegration: ObservableObject {
 
     public var effectiveDataSource: String {
         // 사용자가 설정한 소스만 사용한다. 놀이터 미연결이어도 로컬로 자동 전환하지 않는다.
-        return dataSource
+        return Self.sourceNAS
     }
 
     private func syncModuleTargetWithPlayground() {
@@ -186,10 +190,14 @@ public final class CCMBIntegration: ObservableObject {
 
     /// 데이터 소스 전환 ("nas" 또는 "localMac")
     public func setDataSource(_ source: String) {
-        guard source == Self.sourceNAS || source == Self.sourceLocalMac else { return }
+        // 한툴은 놀이터 스냅샷만 가져온다. 어떤 값이 와도 NAS로 고정한다.
+        guard dataSource != Self.sourceNAS else {
+            HTTCCMBRuntime.setDataSource(Self.sourceNAS)
+            return
+        }
         invalidateAsyncWork(closeLogin: true)
-        dataSource = source
-        UserDefaults.standard.set(source, forKey: Self.dataSourceKey)
+        dataSource = Self.sourceNAS
+        UserDefaults.standard.set(Self.sourceNAS, forKey: Self.dataSourceKey)
         HTTCCMBRuntime.setDataSource(effectiveDataSource)
     }
 

@@ -826,6 +826,7 @@ enum CCMBNASDashboardOverlayStore {
     struct State: Equatable {
         var isNASMode: Bool = false
         var exaone: EXAONEQuotaSnapshot? = nil
+        var exaoneProbe: EXAONEProbeState? = nil
         var connectionState: NASConnectionDisplayState = .normal
     }
 
@@ -940,6 +941,17 @@ final class CompactExaoneCardView: CompactAccountCardBaseView {
     private let divider = NSView()
     private let quotaBar = CompactQuotaFillBar()
     private var currentIsExpired = false
+    /// "이후 N건 기록 …" on its own wrapped lines under the observation time,
+    /// so the 440pt card shows it in full instead of truncating one line.
+    private let sinceLabel: NSTextField = {
+        let field = NSTextField(wrappingLabelWithString: "")
+        field.font = .systemFont(ofSize: 10)
+        field.textColor = CCMBDashPalette.muted
+        field.maximumNumberOfLines = 3
+        field.lineBreakMode = .byWordWrapping
+        field.isHidden = true
+        return field
+    }()
 
     private static let todayFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -973,7 +985,7 @@ final class CompactExaoneCardView: CompactAccountCardBaseView {
         // keep the pre-sample area as ordinary empty grid.
         plotView.pastEmptyStateMessage = nil
         plotView.centersPastEmptyStateMessage = false
-        [dailyColumn, divider, remainingColumn, quotaBar].forEach(addSubview)
+        [dailyColumn, divider, remainingColumn, quotaBar, sinceLabel].forEach(addSubview)
     }
 
     required init?(coder: NSCoder) {
@@ -995,6 +1007,15 @@ final class CompactExaoneCardView: CompactAccountCardBaseView {
         return otherDayFormatter.string(from: date)
     }
 
+    /// Separate from the observed quota: never subtracted, boundary/incomplete never summed.
+    static func sinceObservedText(_ since: EXAONESinceObserved?) -> String? {
+        guard let since else { return nil }
+        var text = "이후 \(since.requests)건 기록"
+        if since.boundaryRequests > 0 { text += " · 경계구간 \(since.boundaryRequests)건 별도" }
+        if !since.windowComplete { text += " · 기록 불완전" }
+        return text
+    }
+
     func apply(snapshot: EXAONEQuotaSnapshot?, now: Date = Date()) {
         let samples = ExaoneHistory.samples(recording: snapshot, now: now)
         plotView.emptyStateMessage = snapshot == nil
@@ -1011,6 +1032,8 @@ final class CompactExaoneCardView: CompactAccountCardBaseView {
         guard let snapshot else {
             currentIsExpired = false
             accountLabel.stringValue = "미수집"
+            sinceLabel.stringValue = ""
+            sinceLabel.isHidden = true
             dailyColumn.apply(label: "일일", value: "—", color: CCMBDashPalette.muted, reset: "", barPercent: nil, showsBar: true)
             remainingColumn.apply(label: "남은 요청", value: "—", color: CCMBDashPalette.muted, reset: "", showsBar: false)
             quotaBar.isHidden = true
@@ -1022,23 +1045,32 @@ final class CompactExaoneCardView: CompactAccountCardBaseView {
         }
 
         let expired = snapshot.isExpired(at: now)
-        currentIsExpired = expired
+        let stale = snapshot.isStale(at: now)
+        let previousDay = snapshot.isPreviousDay(at: now)
+        let probeState = CCMBNASDashboardOverlayStore.current.exaoneProbe
+        let probeFailed = probeState == .failed
+        let isUnavailable = expired || stale || previousDay || probeFailed
+        currentIsExpired = isUnavailable
         let obsText = Self.formatTimestamp(snapshot.observedAt, relativeTo: now)
+        let sinceText = Self.sinceObservedText(snapshot.sinceObserved)
         accountLabel.stringValue = "\(obsText) 확인"
+        sinceLabel.stringValue = sinceText ?? ""
+        sinceLabel.isHidden = sinceText == nil
+        toolTip = sinceText.map { "\(obsText) 확인 · \($0)" }
 
-        let percent: Double? = (!expired && snapshot.total > 0)
+        let percent: Double? = (!isUnavailable && snapshot.total > 0)
             ? min(max(Double(snapshot.left) / Double(snapshot.total) * 100.0, 0), 100)
             : nil
-        let percentText = expired ? "—" : (snapshot.remainingPercentInt().map { "\($0)%" } ?? "—")
-        let leftText = expired ? "—" : CompactDashboardView.formatGroupedInteger(Double(snapshot.left))
+        let percentText = isUnavailable ? "—" : (snapshot.remainingPercentInt().map { "\($0)%" } ?? "—")
+        let leftText = isUnavailable ? "—" : CompactDashboardView.formatGroupedInteger(Double(snapshot.left))
         let totalText = CompactDashboardView.formatGroupedInteger(Double(snapshot.total))
-        let valueColor = expired ? CCMBDashPalette.muted : CCMBDashPalette.exaone
+        let valueColor = isUnavailable ? CCMBDashPalette.muted : CCMBDashPalette.exaone
 
         dailyColumn.apply(
             label: "일일",
             value: percentText,
             color: valueColor,
-            reset: expired ? "" : "내일 00:00",
+            reset: isUnavailable ? "" : "내일 00:00",
             barPercent: percent,
             showsBar: true
         )
@@ -1046,13 +1078,17 @@ final class CompactExaoneCardView: CompactAccountCardBaseView {
             label: "남은 요청",
             value: leftText,
             color: valueColor,
-            reset: expired ? "" : "/ \(totalText)회",
+            reset: isUnavailable ? "" : "/ \(totalText)회",
             showsBar: false
         )
 
         quotaBar.isHidden = true
 
-        if expired {
+        if probeFailed {
+            noticeLabel.stringValue = "조회 실패"
+            noticeLabel.textColor = CCMBColors.danger
+            noticeLabel.isHidden = false
+        } else if expired || previousDay {
             if let validUntil = snapshot.validUntil {
                 noticeLabel.stringValue = "만료됨 · \(Self.formatTimestamp(validUntil, relativeTo: now))"
             } else {
@@ -1060,12 +1096,24 @@ final class CompactExaoneCardView: CompactAccountCardBaseView {
             }
             noticeLabel.textColor = CCMBColors.warn
             noticeLabel.isHidden = false
+        } else if stale {
+            noticeLabel.stringValue = "오래된 정보 (600초 초과)"
+            noticeLabel.textColor = CCMBColors.warn
+            noticeLabel.isHidden = false
+        } else if probeState == .running || probeState == .busy {
+            noticeLabel.stringValue = "갱신 중…"
+            noticeLabel.textColor = CCMBDashPalette.muted
+            noticeLabel.isHidden = false
         } else {
             noticeLabel.isHidden = true
         }
 
-        if expired {
+        if probeFailed {
+            setAccessibilityLabel("EXAONE 일일 남음 —, 남은 요청 —, \(obsText) 확인, 조회 실패")
+        } else if expired || previousDay {
             setAccessibilityLabel("EXAONE 일일 남음 —, 남은 요청 —, \(obsText) 확인, 만료됨")
+        } else if stale {
+            setAccessibilityLabel("EXAONE 일일 남음 —, 남은 요청 —, \(obsText) 확인, 오래됨")
         } else {
             setAccessibilityLabel("EXAONE 일일 남음 \(percentText), 남은 요청 \(leftText) / \(totalText)회, \(obsText) 확인")
         }
@@ -1086,6 +1134,7 @@ final class CompactExaoneCardView: CompactAccountCardBaseView {
         let headerTextW = max(80, blockX - (pad + 40) - 8)
         titleLabel.frame = NSRect(x: pad + 40, y: 7, width: headerTextW, height: 20)
         accountLabel.frame = NSRect(x: pad + 40, y: 27, width: headerTextW, height: 15)
+        sinceLabel.frame = NSRect(x: pad + 40, y: 43, width: headerTextW, height: 32)
 
         dailyColumn.frame = NSRect(x: blockX + colW + 1, y: 5, width: colW, height: 70)
         divider.frame = NSRect(x: blockX + colW * 2 + 1, y: 8, width: 1, height: 48)

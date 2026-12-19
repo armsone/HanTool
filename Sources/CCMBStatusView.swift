@@ -100,7 +100,7 @@ public struct CCMBStatusView: View {
                     Image(systemName: "lock.trianglebadge.exclamationmark.fill")
                         .foregroundStyle(.httWarn)
                     Text(integration.hasCustomTarget
-                         ? "인증이 필요합니다. 아래 옵션에서 NAS 로그인을 확인하세요."
+                         ? "인증이 필요합니다. 사용자 지정 NAS 주소의 로그인 상태를 확인하세요."
                          : "인증이 필요합니다. 앱 설정의 ‘놀이터’에서 로그인하세요.")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.httWarn)
@@ -172,7 +172,7 @@ public struct CCMBStatusView: View {
                 Image(systemName: "network.slash")
                     .font(.system(size: 28))
                     .foregroundStyle(.httMuted)
-                Text("놀이터에 로그인하지 않았습니다. 앱 설정의 ‘놀이터’에서 로그인하거나, 아래에서 별도 NAS 주소를 지정하세요.")
+                Text("놀이터에 로그인하지 않았습니다. 앱 설정의 ‘놀이터’에서 로그인하세요.")
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(.httMuted)
                 Button("놀이터 설정 열기") {

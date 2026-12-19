@@ -119,7 +119,7 @@ final class GeminiOnlineWebController: NSObject, WKNavigationDelegate, NSWindowD
         configuration.websiteDataStore = .default()
         // Match Safari's full user-agent shape; Google commonly refuses
         // embedded sign-in from web views that omit the Safari suffix.
-        configuration.applicationNameForUserAgent = "Version/17.6 Safari/605.1.15"
+        configuration.applicationNameForUserAgent = SystemSafariVersion.applicationName
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = self
         return webView
