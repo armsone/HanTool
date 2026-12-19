@@ -1253,6 +1253,30 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         if added.count < targets.count { first.notice = full }
     }
 
+    /// 비밀번호 관리자 등에서 전달된 HTTP(S) 주소들을 기존 탭을 보존한 채 현재 탭 뒤에 새 탭으로 열고 첫 탭을 보인다.
+    func openSitesInNewTabs(_ urls: [URL]) {
+        let validURLs = urls.filter {
+            let scheme = $0.scheme?.lowercased()
+            return scheme == "http" || scheme == "https"
+        }
+        guard !validURLs.isEmpty else { return }
+        restoreBrowserSessionIfNeeded()
+        let added = validURLs.map { url -> LoginBrowserModel in
+            let tab = LoginBrowserModel()
+            tab.appModel = self
+            tab.restoreDeferred(url, title: url.host ?? url.absoluteString)
+            return tab
+        }
+        guard let first = added.first else { return }
+        let backing = isBackingOnly ? tabs[0] : nil
+        let index = tabs.firstIndex { $0.tabID == selectedTabID }.map { $0 + 1 } ?? tabs.count
+        tabs.insert(contentsOf: added, at: index)
+        for tab in added { extensionLifecycle?.tabOpened(tab) }
+        selectTab(first.tabID)
+        if let backing { discardBackingTab(backing) }
+        presentWebBrowsing()
+    }
+
     /// 라이브위젯에서 사용자가 연 결과(새 창·양식 결과)를 담은 탭 하나를 지금 탭 뒤에 열어 보인다.
     /// `adopt` 가 웹뷰를 넘겨받지 못하거나 탭 자리가 없으면 아무것도 열지 않는다. 닫으면 보던 곳으로 돌아간다.
     func openWidgetTab(_ adopt: (LoginBrowserModel) -> Bool) -> LoginBrowserModel? {
@@ -1480,7 +1504,9 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             let tab = LoginBrowserModel()
             tab.appModel = self
             if let raw = entry.url, let url = URL(string: raw) {
-                tab.restoreDeferred(url, title: entry.title ?? "")
+                let backURLs = (entry.backURLs ?? []).compactMap { URL(string: $0) }
+                let forwardURLs = (entry.forwardURLs ?? []).compactMap { URL(string: $0) }
+                tab.restoreDeferred(url, title: entry.title ?? "", backURLs: backURLs, forwardURLs: forwardURLs)
                 tab.previewsInOverview = true
             } else {
                 tab.skipStartPage = true

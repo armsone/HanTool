@@ -59,6 +59,7 @@ public enum SettingsHubTab: String, CaseIterable, Identifiable {
 /// Child screens under the sidebar "브라우저" item. `general` is the remaining browser settings (브라우저 설정).
 public enum BrowserSettingsPane: String, CaseIterable, Identifiable {
     case history
+    case credentials
     case general
     case address
     case gestures

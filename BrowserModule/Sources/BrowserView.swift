@@ -151,7 +151,6 @@ struct BrowserPane: View {
     @ObservedObject var preferences: BrowserPreferences
     @ObservedObject var addressStore: AddressSearchStore
     @StateObject private var addressFlow = AddressRouteFlow()
-    @State private var showSiteCredentialSheet = false
     @State private var isShorteningLink = false
     @State private var shortLinkGeneration = 0
     @State private var shortLinkFeedback: ShortLinkFeedback?
@@ -711,10 +710,6 @@ struct BrowserPane: View {
                 showingHomeSettings = false
             }
             .byungkiThemed(palette)
-        }
-        .sheet(isPresented: $showSiteCredentialSheet) {
-            SiteCredentialManagementSheet(model: model)
-                .byungkiThemed(palette)
         }
     }
 
@@ -2127,14 +2122,6 @@ struct BrowserPane: View {
             } label: {
                 let name = appModel.aiServices.selectedService.name
                 Label(appModel.isAIPanelOpen ? "AI (\(name)) 대화창 닫기" : "AI (\(name)) 대화창 열기", systemImage: "sparkles")
-            }
-
-            Divider()
-
-            Button {
-                showSiteCredentialSheet = true
-            } label: {
-                Label("사이트별 로그인 계정 관리…", systemImage: "person.badge.key")
             }
 
             Divider()

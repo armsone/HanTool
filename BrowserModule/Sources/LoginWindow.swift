@@ -75,6 +75,13 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
     var locationRequestedGeneration: Int?
     var geolocationPermissionsPolicyDeniedURL: URL?
     lazy var geolocationCoordinator = BrowserGeolocationCoordinator(model: self)
+    lazy var commentSuggestions = CommentSuggestions(model: self)
+
+    func receiveCommentSuggestionMessage(_ message: WKScriptMessage, sessionToken: Int) {
+        guard sessionToken == self.sessionToken, let wv = webView, message.webView === wv else { return }
+        commentSuggestions.attach(webView: wv)
+        commentSuggestions.handleMessage(message)
+    }
 
     deinit {
         if let observer = locationDecisionObserver {
@@ -365,7 +372,9 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
     private(set) var previewPageReady = false
     /// True once this tab has ever been explicitly opened or activated for the user.
     private(set) var hasBeenPresented = false
-    private var previewSource: (url: URL, title: String, route: BrowsingRoute?, restores: Bool)?
+    private var previewSource: (url: URL, title: String, route: BrowsingRoute?, restores: Bool, backURLs: [URL], forwardURLs: [URL])?
+    private var restoredBackURLs: [URL] = []
+    private var restoredForwardURLs: [URL] = []
     var previewSourceURL: URL? { previewSource?.url }
 
     private static func isSafePreviewSourceURL(_ url: URL) -> Bool {
@@ -876,7 +885,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
     func loadForOverviewPreview() {
         guard previewsInOverview, !hasStartedUp, webView == nil, let url = pendingURL else { return }
         previewsInOverview = false
-        previewSource = (url, pageTitle, pendingRoute, restoresOnActivate)
+        previewSource = (url, pageTitle, pendingRoute, restoresOnActivate, restoredBackURLs, restoredForwardURLs)
         isUnseenPreview = true
         previewState = .loading
         startUp()
@@ -899,7 +908,12 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         guard let source = previewSource else { return }
         teardown()
         isUnseenPreview = false
-        restoreDeferred(source.url, title: titleOverride ?? source.title)
+        restoreDeferred(
+            source.url,
+            title: titleOverride ?? source.title,
+            backURLs: source.backURLs,
+            forwardURLs: source.forwardURLs
+        )
         // 연결 방식 변경 뒤의 탭은 물려받은 경로와 선택 시 여는 방식을 그대로 돌려놓는다.
         restoresOnActivate = source.restores
         pendingRoute = source.route
@@ -925,7 +939,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
                 isShowingHome = false
                 if restoresOnActivate {
                     restoresOnActivate = false
-                    open(pending.absoluteString)
+                    open(pending.absoluteString, clearingRestoredForward: false)
                 } else {
                     prepare()
                 }
@@ -950,12 +964,15 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
     }
 
     /// Remembers a saved page without creating a view or loading anything (see `activate`).
-    func restoreDeferred(_ url: URL, title: String) {
+    func restoreDeferred(_ url: URL, title: String, backURLs: [URL] = [], forwardURLs: [URL] = []) {
         pendingURL = url
+        restoredBackURLs = backURLs
+        restoredForwardURLs = forwardURLs
         address = url.absoluteString
         pageTitle = title
         isShowingHome = false
         restoresOnActivate = true
+        syncHistoryState()
     }
 
     private static func isNaverMapPCWithLocationQuery(_ url: URL) -> Bool {
@@ -981,10 +998,24 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         // `address` covers the moment between handing a URL to a new view and the view reporting it.
         guard currentMainFrameMethod == "GET",
               let url = currentURL ?? pendingURL ?? lastMainFrameURL ?? URL(string: address) else { return nil }
+        let backURLs: [String]
+        let forwardURLs: [String]
+        if let wv = webView {
+            if wv.configuration.websiteDataStore.isPersistent {
+                backURLs = restoredBackURLs.map(\.absoluteString) + wv.backForwardList.backList.map(\.url.absoluteString)
+                forwardURLs = wv.backForwardList.forwardList.map(\.url.absoluteString) + restoredForwardURLs.map(\.absoluteString)
+            } else {
+                backURLs = []
+                forwardURLs = []
+            }
+        } else {
+            backURLs = restoredBackURLs.map(\.absoluteString)
+            forwardURLs = restoredForwardURLs.map(\.absoluteString)
+        }
         if Self.isNaverMapPCWithLocationQuery(url) {
             return BrowserSessionStore.safeTab("https://map.naver.com/p", title: "")
         }
-        return BrowserSessionStore.safeTab(url.absoluteString, title: pageTitle)
+        return BrowserSessionStore.safeTab(url.absoluteString, title: pageTitle, backURLs: backURLs, forwardURLs: forwardURLs)
     }
 
     /// Builds the WebView only once the session store exists with the current connection policy applied.
@@ -1086,6 +1117,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             installLinkMenuCapture(into: ucc)
             AutoShorts.install(into: ucc, model: self)
             BrowserGeolocationCoordinator.install(into: ucc, model: self, sessionToken: sessionToken)
+            CommentSuggestions.install(into: ucc, model: self, sessionToken: sessionToken)
             config.userContentController = ucc
             ownedUCC = ucc
             discoveryProblem = nil
@@ -1095,6 +1127,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             installLinkMenuCapture(into: ucc)
             AutoShorts.install(into: ucc, model: self)
             BrowserGeolocationCoordinator.install(into: ucc, model: self, sessionToken: sessionToken)
+            CommentSuggestions.install(into: ucc, model: self, sessionToken: sessionToken)
             config.userContentController = ucc
             discoveryProblem = "영상 찾기 기능을 불러오지 못했습니다. '현재 페이지 분석'은 그대로 쓸 수 있습니다."
         }
@@ -1399,7 +1432,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
                 return
             }
             self.pageStartedAt = Date()
-            startLoad(URLRequest(url: url), in: wv, asDownload: asDownload)
+            self.startLoad(URLRequest(url: url), in: wv, asDownload: asDownload)
         }
     }
 
@@ -1532,27 +1565,71 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
     /// published flags are only a mirror, so the live view decides (they can lag behind SPA/pushState changes).
     @discardableResult
     func goBack() -> Bool {
-        guard let wv = webView, wv.canGoBack else { syncHistoryState(); return false }
-        pendingAutoLogin = nil
-        startNewLogicalAttempt()
-        recoveryEnabled = true
-        wv.goBack()
+        if let wv = webView, wv.canGoBack {
+            pendingAutoLogin = nil
+            startNewLogicalAttempt()
+            recoveryEnabled = true
+            wv.goBack()
+            return true
+        }
+        guard !restoredBackURLs.isEmpty else {
+            syncHistoryState()
+            return false
+        }
+        let wvForwardURLs = webView?.backForwardList.forwardList.map(\.url) ?? []
+        let target = restoredBackURLs.removeLast()
+        var prepended: [URL] = []
+        if let current = currentURL ?? pendingURL {
+            prepended.append(current)
+        }
+        prepended.append(contentsOf: wvForwardURLs)
+        if !prepended.isEmpty {
+            restoredForwardURLs.insert(contentsOf: prepended, at: 0)
+        }
+        openRestoredHistoryURL(target)
+        syncHistoryState()
         return true
     }
 
     @discardableResult
     func goForward() -> Bool {
-        guard let wv = webView, wv.canGoForward else { syncHistoryState(); return false }
-        pendingAutoLogin = nil
-        startNewLogicalAttempt()
-        recoveryEnabled = true
-        wv.goForward()
+        if let wv = webView, wv.canGoForward {
+            pendingAutoLogin = nil
+            startNewLogicalAttempt()
+            recoveryEnabled = true
+            wv.goForward()
+            return true
+        }
+        guard !restoredForwardURLs.isEmpty else {
+            syncHistoryState()
+            return false
+        }
+        let wvBackURLs = webView?.backForwardList.backList.map(\.url) ?? []
+        let target = restoredForwardURLs.removeFirst()
+        restoredBackURLs.append(contentsOf: wvBackURLs)
+        if let current = currentURL ?? pendingURL {
+            restoredBackURLs.append(current)
+        }
+        openRestoredHistoryURL(target)
+        syncHistoryState()
         return true
     }
 
+    private func openRestoredHistoryURL(_ url: URL) {
+        pendingAutoLogin = nil
+        startNewLogicalAttempt()
+        recoveryEnabled = true
+        authorizedPlannerReportURL = nil
+        authorizedExternalHTMLURL = nil
+        if !isUnseenPreview { hasBeenPresented = true }
+        let route = routeForAddressEntry(url)
+        let routeChanged = webView != nil && route != viewRoute
+        rebuildView(route: route, url: url, preservingRestoredHistory: true, showRouteNotice: routeChanged)
+    }
+
     private func syncHistoryState() {
-        canGoBack = webView?.canGoBack ?? false
-        canGoForward = webView?.canGoForward ?? false
+        canGoBack = (webView?.canGoBack ?? false) || !restoredBackURLs.isEmpty
+        canGoForward = (webView?.canGoForward ?? false) || !restoredForwardURLs.isEmpty
     }
 
     /// Hosts this page itself validated natively: its main document, embedded frames and media candidates.
@@ -1768,8 +1845,8 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             wv.observe(\.isLoading) { v, _ in let l = v.isLoading; Self.hop(ref) { if !$0.isShowingHome { $0.isLoading = l; $0.appModel?.extensions.tabChanged($0, .loading) } } },
             wv.observe(\.title) { v, _ in let t = v.title ?? ""; Self.hop(ref) { if !$0.isShowingHome { $0.pageTitle = t; $0.appModel?.extensions.tabChanged($0, .title) } } },
             // Only the model's current view may update the mirrored flags (a replaced view must not leak its state).
-            wv.observe(\.canGoBack) { v, _ in let vid = ObjectIdentifier(v); Self.hop(ref) { if let c = $0.webView, ObjectIdentifier(c) == vid { $0.canGoBack = c.canGoBack } } },
-            wv.observe(\.canGoForward) { v, _ in let vid = ObjectIdentifier(v); Self.hop(ref) { if let c = $0.webView, ObjectIdentifier(c) == vid { $0.canGoForward = c.canGoForward } } },
+            wv.observe(\.canGoBack) { v, _ in let vid = ObjectIdentifier(v); Self.hop(ref) { if let c = $0.webView, ObjectIdentifier(c) == vid { $0.syncHistoryState() } } },
+            wv.observe(\.canGoForward) { v, _ in let vid = ObjectIdentifier(v); Self.hop(ref) { if let c = $0.webView, ObjectIdentifier(c) == vid { $0.syncHistoryState() } } },
             wv.observe(\.hasOnlySecureContent) { v, _ in let s = v.hasOnlySecureContent; Self.hop(ref) { $0.secureContent = s } },
             wv.observe(\.url) { v, _ in
                 let u = v.url
@@ -1879,7 +1956,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         return true
     }
 
-    func open(_ raw: String) {
+    func open(_ raw: String, clearingRestoredForward: Bool = true) {
         pendingAutoLogin = nil
         startNewLogicalAttempt()
         recoveryEnabled = true
@@ -1900,6 +1977,10 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         }
         authorizedPlannerReportURL = nil
         authorizedExternalHTMLURL = nil
+        if clearingRestoredForward {
+            restoredForwardURLs = []
+            syncHistoryState()
+        }
         guard appModel?.beginFavoritesNavigation(self) != false else { return }
         if !isUnseenPreview { hasBeenPresented = true }
         let route = routeForAddressEntry(url)
@@ -1977,8 +2058,15 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
     /// Replaces only this tab's WebView so `url` opens on `route` (the other store / connection path). Other tabs,
     /// the shared stores and running downloads are untouched. History of the replaced view does not carry over.
     /// Callers have already checked that the navigation is a plain GET that can be replayed.
-    private func rebuildView(route: BrowsingRoute, url: URL, fallbackHost: String? = nil, asDownload: Bool = false) {
-        teardown()
+    private func rebuildView(
+        route: BrowsingRoute,
+        url: URL,
+        fallbackHost: String? = nil,
+        asDownload: Bool = false,
+        preservingRestoredHistory: Bool = false,
+        showRouteNotice: Bool = true
+    ) {
+        teardown(preservingRestoredHistory: preservingRestoredHistory)
         startNewLogicalAttempt()
         recoveryEnabled = true
         if let fallbackHost {
@@ -1989,7 +2077,9 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         }
         // A rebuilt view (route switch for a link / redirect, or the fallback itself) is never a fresh user-entered address.
         openResolved(url, route: route, build: true, userEntered: false, asDownload: asDownload)
-        modeNotice = "이 사이트는 \(route.label)(으)로 열도록 설정되어 있어 탭을 새 연결로 다시 열었습니다. 연결마다 로그인 저장소가 따로이고, 이전 이동 기록은 이어지지 않습니다."
+        if showRouteNotice {
+            modeNotice = "이 사이트는 \(route.label)(으)로 열도록 설정되어 있어 탭을 새 연결로 다시 열었습니다. 연결마다 로그인 저장소가 따로이고, 이전 이동 기록은 이어지지 않습니다."
+        }
     }
 
     /// A request may move to another store only if it is a plain GET without a body: nothing else is ever resent.
@@ -2184,7 +2274,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
 
     /// Closing the tab (or a global reset): stops only this tab's own loading, callbacks and observations and
     /// invalidates its session token. The shared cookie store and the other tabs are not touched.
-    func teardown() {
+    func teardown(preservingRestoredHistory: Bool = false) {
         cancelPendingLocationPermissionSheet()
         geolocationCoordinator.cancelAll(reasonCode: 3, message: "Location request cancelled.")
         if let observer = locationDecisionObserver {
@@ -2224,6 +2314,10 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         geolocationPermissionsPolicyDeniedURL = nil
         pendingURL = nil
         restoresOnActivate = false
+        if !preservingRestoredHistory {
+            restoredBackURLs = []
+            restoredForwardURLs = []
+        }
         pendingAsDownload = false
         policyTicket += 1
         recoveryInProgress = false
@@ -3107,6 +3201,10 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             } else if navigationAction.navigationType == .linkActivated
                         || navigationAction.navigationType == .backForward
                         || navigationAction.navigationType == .reload {
+                if navigationAction.navigationType == .linkActivated, !restoredForwardURLs.isEmpty {
+                    restoredForwardURLs = []
+                    syncHistoryState()
+                }
                 startNewLogicalAttempt()
                 recoveryEnabled = true
                 isExplicitUserNav = true
@@ -4680,6 +4778,10 @@ class LinkMenuWebView: WKWebView {
         for old in menu.items where old.identifier == Self.captureFullItemID { menu.removeItem(old) }
         for old in menu.items where old.identifier == AutoShorts.menuItemID { menu.removeItem(old) }
 
+        if let model = owner, model.webView === self {
+            model.commentSuggestions.willOpenMenu(menu, with: event, in: self)
+        }
+
         if let model = owner, let app = model.appModel, app.selectedTab == .browser,
            app.browser === model, model.webView === self {
             let translateItem = NSMenuItem(title: "번역", action: #selector(translateCurrentPage(_:)), keyEquivalent: "")
@@ -4789,6 +4891,7 @@ class LinkMenuWebView: WKWebView {
         clickGeneration += 1
         pendingItem = nil
         capture = nil
+        owner?.commentSuggestions.didCloseMenu()
     }
 
     @objc func sendLinkToDownloads(_ sender: Any?) {
@@ -4810,6 +4913,11 @@ class LinkMenuWebView: WKWebView {
     @objc private func fillSavedAccount() {
         guard let owner, owner.webView === self else { return }
         SiteCredentialCapture.triggerManualFill(model: owner)
+    }
+
+    @objc func requestCommentSuggestions(_ sender: Any?) {
+        guard let model = owner, model.webView === self else { return }
+        model.commentSuggestions.triggerFromContextMenu()
     }
 
     @objc private func translateCurrentPage(_ sender: Any?) {

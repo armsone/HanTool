@@ -6,6 +6,9 @@ struct BrowserSession: Codable, Equatable {
         /// nil = 기본 시작 화면 탭.
         var url: String?
         var title: String?
+        /// 검증된 뒤로/앞으로 방문 주소 목록(민감정보·폼 데이터 제외).
+        var backURLs: [String]?
+        var forwardURLs: [String]?
     }
     var version = BrowserSession.currentVersion
     var tabs: [Tab]
@@ -39,6 +42,7 @@ struct BrowserSession: Codable, Equatable {
 final class BrowserSessionStore {
     static let fileName = "browser-session.json"
     private static let maxFileBytes = 8 * 1024 * 1024
+    static let maxHistoryURLsPerDirection = 50
     private static let maxTitleLength = 200
 
     let fileURL: URL
@@ -66,7 +70,17 @@ final class BrowserSessionStore {
         do {
             try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true,
                                                     attributes: [.posixPermissions: 0o700])
-            let data = try JSONEncoder().encode(session)
+            var data = try JSONEncoder().encode(session)
+            if data.count > Self.maxFileBytes {
+                var trimmed = session
+                trimmed.tabs = session.tabs.map { tab in
+                    var copy = tab
+                    copy.backURLs = nil
+                    copy.forwardURLs = nil
+                    return copy
+                }
+                data = try JSONEncoder().encode(trimmed)
+            }
             guard data.count <= Self.maxFileBytes else { throw POSIXError(.EFBIG) }
             let descriptor = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
             guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
@@ -138,7 +152,7 @@ final class BrowserSessionStore {
               !stored.tabs.isEmpty, stored.tabs.count <= maxTabs else { return nil }
         let entries: [BrowserSession.Tab?] = stored.tabs.map { tab in
             guard let raw = tab.url else { return BrowserSession.Tab() }
-            return Self.safeTab(raw, title: tab.title)
+            return Self.safeTab(raw, title: tab.title, backURLs: tab.backURLs, forwardURLs: tab.forwardURLs)
         }
         // 창 구분을 유지한 채 다시 걸러 낸다(걸러진 탭만 빠지고 창별 순서는 그대로).
         var offset = 0
@@ -204,11 +218,31 @@ final class BrowserSessionStore {
         return BrowserSession(tabs: kept, activeIndex: max(0, keptThroughSelected - 1))
     }
 
-    /// 웹 탭 하나의 저장 형태. 주소에서 무언가를 덜어냈으면 그 페이지의 제목도 남기지 않는다.
-    static func safeTab(_ raw: String, title: String?) -> BrowserSession.Tab? {
+    /// 웹 탭 하나의 저장 형태. 주소에서 무언가를 덜어냈으면 그 페이지의 제목과 방문 기록도 남기지 않는다.
+    static func safeTab(_ raw: String, title: String?, backURLs: [String]? = nil, forwardURLs: [String]? = nil) -> BrowserSession.Tab? {
         guard let safe = safeURL(raw) else { return nil }
         let unchanged = safe == BrowserPreferences.validateWebURL(raw)
-        return BrowserSession.Tab(url: safe, title: unchanged ? safeTitle(title) : nil)
+        let safeBack = unchanged ? safeHistoryURLs(backURLs, keepLatest: true) : nil
+        let safeForward = unchanged ? safeHistoryURLs(forwardURLs, keepLatest: false) : nil
+        return BrowserSession.Tab(
+            url: safe,
+            title: unchanged ? safeTitle(title) : nil,
+            backURLs: safeBack,
+            forwardURLs: safeForward
+        )
+    }
+
+    private static func safeHistoryURLs(_ rawList: [String]?, keepLatest: Bool) -> [String]? {
+        guard let rawList, !rawList.isEmpty else { return nil }
+        let filtered = rawList.compactMap { item -> String? in
+            guard let safe = safeURL(item), safe == BrowserPreferences.validateWebURL(item) else { return nil }
+            return safe
+        }
+        guard !filtered.isEmpty else { return nil }
+        if filtered.count <= maxHistoryURLsPerDirection { return filtered }
+        return keepLatest
+            ? Array(filtered.suffix(maxHistoryURLsPerDirection))
+            : Array(filtered.prefix(maxHistoryURLsPerDirection))
     }
 
     private static func safeTitle(_ raw: String?) -> String? {

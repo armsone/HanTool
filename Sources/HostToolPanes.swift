@@ -542,6 +542,55 @@ private enum DiagnosticBadgeTone {
     }
 }
 
+/// 항목별 실제 진단 결과. 색만으로 구분하지 않도록 기호와 짧은 한국어 문구를 함께 쓴다.
+private enum DiagnosticState {
+    case ok, off, warning, failure, unknown
+
+    var symbol: String {
+        switch self {
+        case .ok: return "checkmark.circle.fill"
+        case .off: return "minus.circle"
+        case .warning: return "exclamationmark.triangle.fill"
+        case .failure: return "xmark.octagon.fill"
+        case .unknown: return "questionmark.circle"
+        }
+    }
+
+    func color(in tokens: HTTPaletteTokens) -> Color {
+        // 테마 강조색(갈색 계열)으로 치환되지 않도록 상태 의미색을 직접 지정한다.
+        let dark = tokens.isDark
+        switch self {
+        case .ok: return Color(red: dark ? 0.29 : 0.10, green: dark ? 0.87 : 0.50, blue: dark ? 0.50 : 0.23)
+        case .warning: return Color(red: dark ? 1.00 : 0.78, green: dark ? 0.66 : 0.37, blue: dark ? 0.29 : 0.00)
+        case .failure: return Color(red: dark ? 1.00 : 0.78, green: dark ? 0.42 : 0.10, blue: dark ? 0.42 : 0.10)
+        case .off, .unknown: return .htt(tokens.ink2)
+        }
+    }
+}
+
+private struct DiagnosticStateLabel: View {
+    let state: DiagnosticState
+    let text: String
+    @Environment(\.httPalette) private var envPalette
+
+    var body: some View {
+        let color = state.color(in: HostPaneTheme.settingsTokens(envPalette: envPalette))
+        HStack(spacing: 4) {
+            Image(systemName: state.symbol)
+                .font(.system(size: 12, weight: .semibold))
+                .accessibilityHidden(true)
+            Text(text)
+                .font(.callout.weight(.medium))
+                .lineLimit(1)
+        }
+        .foregroundStyle(color)
+        .fixedSize(horizontal: true, vertical: false)
+        .frame(width: 92, alignment: .leading)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("상태: \(text)")
+    }
+}
+
 private struct DiagnosticRowEntry: Identifiable {
     let id: String
     let label: String
@@ -555,6 +604,42 @@ private struct DiagnosticRowEntry: Identifiable {
     var hint: String? = nil
     /// 설정 화면으로 이동만 하는 링크(권한·설정 값을 바꾸지 않음).
     var links: [DiagnosticLink] = []
+    /// 있으면 배지 대신 네이티브 스위치를 보여준다(사용자 클릭 때만 perform).
+    var toggle: DiagnosticToggle? = nil
+    /// 단축키 값처럼 이름 옆에 보조색으로 보여줄 짧은 값.
+    var value: String? = nil
+    /// 실제 진단 결과에서 정한 상태. 값을 못 얻으면 미확인.
+    var state: DiagnosticState = .unknown
+    var stateText: String = "미확인"
+}
+
+private struct DiagnosticToggle {
+    let isOn: Bool
+    let isEnabled: Bool
+    let perform: () -> Void
+}
+
+private struct DiagnosticSwitchRow: View {
+    let label: String
+    let toggle: DiagnosticToggle
+    @State private var busy = false
+
+    var body: some View {
+        Toggle(label, isOn: Binding(
+            get: { toggle.isOn },
+            set: { _ in
+                guard !busy else { return }
+                busy = true
+                toggle.perform()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { busy = false }
+            }
+        ))
+        .labelsHidden()
+        .toggleStyle(.switch)
+        .controlSize(.small)
+        .disabled(!toggle.isEnabled || busy)
+        .accessibilityLabel(label)
+    }
 }
 
 private struct DiagnosticLink: Identifiable {
@@ -745,7 +830,7 @@ struct AppSettingsToolPane: View {
 
     private var diagnosticEntries: [DiagnosticRowEntry] {
         let loginAction = diagnosticsChildren.first { $0.id == "diag.loginItemSettings" }
-            ?? diagnosticsChildren.first { $0.id == "diag.loginItemEnable" }
+        let loginToggle = diagnosticsChildren.first { $0.id == "diag.loginItemToggle" }
         let macManagementAction = diagnosticsChildren.first { $0.id == "diag.macManagementEnable" }
         let accessibilityAction = diagnosticsChildren.first { $0.id == "diag.accessibilitySettings" }
 
@@ -762,17 +847,25 @@ struct AppSettingsToolPane: View {
                 let badge: String
                 let tone: DiagnosticBadgeTone
                 let detail: String
+                let state: DiagnosticState
+                let stateText: String
                 switch status.method {
                 case .carbonExclusive, .hidHeadTap, .sessionHeadTap:
                     badge = "등록됨"
+                    state = .ok
+                    stateText = "등록됨"
                     tone = .positive
                     detail = "\(status.action.keyDisplay) 등록됨 · \(status.userStatusDescription)"
                 case .unregistered:
                     badge = status.shortBadge
+                    state = .unknown
+                    stateText = "등록 대기"
                     tone = .neutral
                     detail = "\(status.action.keyDisplay) · \(status.userStatusDescription)"
                 case .unavailable:
                     badge = status.shortBadge
+                    state = needsFallbackPermission ? .warning : .failure
+                    stateText = needsFallbackPermission ? "권한 필요" : "등록 실패"
                     tone = .warning
                     detail = "\(status.action.keyDisplay) · \(status.userStatusDescription)"
                 }
@@ -786,21 +879,57 @@ struct AppSettingsToolPane: View {
                     actionEnabled: needsFallbackPermission,
                     performAction: needsFallbackPermission ? { shortcuts.openAccessibilitySettings() } : nil,
                     hint: status.isAvailable ? nil : "앱 설정 > 캡처·녹화에서 확인",
-                    links: [toolLink("캡처·녹화 열기", "capture", "camera.viewfinder")]
+                    links: [toolLink("캡처·녹화 열기", "capture", "camera.viewfinder")],
+                    value: status.action.keyDisplay,
+                    state: state,
+                    stateText: stateText
+                )
+            }
+
+            if item.id == "diag.loginItem", let loginToggle {
+                // 정상: 제목 + 스위치만. 실패/승인 필요/설치 위치 문제일 때만 사유와 버튼을 덧붙인다.
+                let isError = item.isWarning && loginAction == nil
+                let needsApproval = loginAction != nil
+                let notInstalled = !loginToggle.isEnabled
+                let showDetail = isError || needsApproval || notInstalled
+                return DiagnosticRowEntry(
+                    id: item.id,
+                    label: "로그인 항목",
+                    badge: "",
+                    tone: (isError || needsApproval) ? .warning : .neutral,
+                    detail: showDetail ? parsed.detail : "",
+                    actionTitle: needsApproval ? loginAction?.title : (isError ? "다시 시도" : nil),
+                    actionEnabled: true,
+                    performAction: needsApproval
+                        ? loginAction?.perform.map { perform in { perform() } }
+                        : (isError ? loginToggle.perform.map { perform in { perform(); hostExport.refreshHostCommands() } } : nil),
+                    toggle: DiagnosticToggle(
+                        isOn: loginToggle.isChecked,
+                        isEnabled: loginToggle.isEnabled,
+                        perform: { loginToggle.perform?(); hostExport.refreshHostCommands() }
+                    ),
+                    state: needsApproval ? .warning
+                        : (isError ? .failure
+                        : (loginToggle.isChecked ? .ok
+                        : (item.shortcutHint == "꺼짐" ? .off : .unknown))),
+                    stateText: needsApproval ? "승인 필요"
+                        : (isError ? "오류"
+                        : (loginToggle.isChecked ? "켜짐"
+                        : (item.shortcutHint == "꺼짐" ? "꺼짐" : "미확인")))
                 )
             }
 
             let attachedAction: HTDHostCommandItem? = {
                 switch item.id {
-                case "diag.loginItem": return loginAction
                 case "diag.macManagement": return macManagementAction
                 case "diag.inputMate": return accessibilityAction
                 default: return nil
                 }
             }()
 
-            let badgeInfo = diagnosticBadge(for: item, hasAttachedAction: attachedAction != nil && !(attachedAction?.id.hasSuffix("Enable") ?? false))
+            let badgeInfo = diagnosticBadge(for: item, hasAttachedAction: attachedAction != nil && !(attachedAction?.id.hasSuffix("Enable") ?? false) && attachedAction?.id != "diag.loginItemManage")
             let guide = diagnosticGuide(for: item, badge: badgeInfo.badge)
+            let stateInfo = diagnosticState(for: item, badge: badgeInfo.badge, tone: badgeInfo.tone)
 
             return DiagnosticRowEntry(
                 id: item.id,
@@ -817,7 +946,19 @@ struct AppSettingsToolPane: View {
                     }
                 },
                 hint: guide.hint,
-                links: guide.links
+                links: guide.links,
+                value: {
+                    let keys: [String: String] = [
+                        "diag.hotKey": GlobalHotKey.displayString,
+                        "diag.mailHotKey": GlobalHotKey.mailDisplayString,
+                        "diag.browserHotKey": GlobalHotKey.browserDisplayString
+                    ]
+                    // title은 "이름: <단축키> 사용 중" 형태 → 실제 조합만 표시(상태 문구에 키가 없으면 비움)
+                    guard let key = keys[item.id], item.title.contains(key) else { return nil }
+                    return key
+                }(),
+                state: stateInfo.state,
+                stateText: stateInfo.text
             )
         }
     }
@@ -846,7 +987,7 @@ struct AppSettingsToolPane: View {
             // 켜기·다시 시도·승인 열기는 카드의 버튼이 직접 처리한다. 다른 화면 안내 문구는 두지 않는다.
             return (nil, [])
         case "diag.inputMate":
-            return (badge == "꺼짐" ? "꺼짐 · 한툴 > 입력 도우미에서 켜기"
+            return (badge == "꺼짐" ? "한툴 > 입력 도우미에서 켜기"
                     : (isIssue ? "한툴 > 입력 도우미에서 확인" : nil),
                     [toolLink("입력 도우미 열기", "input.general", "keyboard")])
         case "diag.macManagement":
@@ -865,7 +1006,7 @@ struct AppSettingsToolPane: View {
         let handledIDs: Set<String> = [
             "diag.autoUpdate",
             "diag.loginItemSettings",
-            "diag.loginItemEnable",
+            "diag.loginItemToggle",
             "diag.macManagementEnable",
             "diag.accessibilitySettings"
         ]
@@ -923,60 +1064,36 @@ struct AppSettingsToolPane: View {
             WarmSettingsCard(title: "권한·연결", systemImage: "checkmark.shield") {
                 warningSummarySection
 
-                rowDivider
-
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("진단 상세")
-                        .font(.subheadline.weight(.semibold))
+                if diagnosticEntries.isEmpty {
+                    Text("진단 정보를 불러오는 중입니다.")
+                        .font(.callout)
                         .foregroundStyle(secondary)
-
-                    if diagnosticEntries.isEmpty {
-                        Text("진단 정보를 불러오는 중입니다.")
-                            .font(.callout)
-                            .foregroundStyle(secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    } else {
-                        let columns = diagnosticsWidth >= 500
-                            ? [
-                                GridItem(.flexible(), spacing: 8, alignment: .top),
-                                GridItem(.flexible(), spacing: 8, alignment: .top)
-                              ]
-                            : [
-                                GridItem(.flexible(), spacing: 8, alignment: .top)
-                              ]
-
-                        LazyVGrid(columns: columns, alignment: .leading, spacing: 8) {
-                            ForEach(diagnosticEntries) { entry in
-                                diagnosticCell(entry)
-                            }
-                        }
-                    }
-
-                    if !extraDiagnosticActions.isEmpty {
-                        HStack(spacing: 8) {
-                            ForEach(extraDiagnosticActions) { action in
-                                Button(cleanActionTitle(action.title)) {
-                                    action.perform?()
-                                    hostExport.refreshHostCommands()
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                                .disabled(!action.isEnabled || action.perform == nil)
-                            }
-                            Spacer(minLength: 0)
-                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                } else {
+                    ForEach(Array(diagnosticEntries.enumerated()), id: \.element.id) { index, entry in
+                        if index > 0 || hasPermissionWarnings { rowDivider }
+                        diagnosticCell(entry)
                     }
                 }
-                .padding(10)
-                .background(
-                    GeometryReader { proxy in
-                        Color.clear.preference(key: DiagnosticsWidthPreferenceKey.self, value: proxy.size.width)
+
+                if !extraDiagnosticActions.isEmpty {
+                    rowDivider
+                    HStack(spacing: 8) {
+                        Spacer(minLength: 0)
+                        ForEach(extraDiagnosticActions) { action in
+                            Button(cleanActionTitle(action.title)) {
+                                action.perform?()
+                                hostExport.refreshHostCommands()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(!action.isEnabled || action.perform == nil)
+                        }
                     }
-                )
-                .onPreferenceChange(DiagnosticsWidthPreferenceKey.self) { width in
-                    if abs(diagnosticsWidth - width) > 1 {
-                        diagnosticsWidth = width
-                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
                 }
             }
 
@@ -1095,7 +1212,6 @@ struct AppSettingsToolPane: View {
         let captureBanner = shortcuts.statusSummaryBanner.flatMap { $0.isEmpty ? nil : $0 }
         let hasDiagnosticWarnings = diagnosticEntries.contains { $0.tone == .warning }
         let hasWarnings = !warningItems.isEmpty || captureBanner != nil || hasDiagnosticWarnings
-        let hasTurnOnItems = diagnosticEntries.contains { $0.badge == "꺼짐" && $0.actionTitle != nil }
 
         return VStack(alignment: .leading, spacing: 8) {
             if hasWarnings {
@@ -1137,83 +1253,80 @@ struct AppSettingsToolPane: View {
                         .font(.callout)
                         .foregroundStyle(HTTStyle(.warn))
                 }
-            } else {
-                HStack(spacing: 8) {
-                    Image(systemName: hasTurnOnItems ? "power" : "checkmark.circle")
-                        .foregroundStyle(HTTStyle(.accent))
-                    Text(hasTurnOnItems ? "꺼져 있는 항목은 아래 진단 카드에서 바로 켤 수 있습니다." : "조치 필요한 항목이 없습니다.")
+            }
+        }
+        .padding(.horizontal, hasWarnings ? 12 : 0)
+        .padding(.vertical, hasWarnings ? 9 : 0)
+    }
+
+    private var hasPermissionWarnings: Bool {
+        !warningItems.isEmpty
+            || shortcuts.statusSummaryBanner.flatMap { $0.isEmpty ? nil : $0 } != nil
+            || diagnosticEntries.contains { $0.tone == .warning }
+    }
+
+    private func diagnosticCell(_ entry: DiagnosticRowEntry) -> some View {
+        let isWarning = entry.tone == .warning
+        let isNormal = entry.tone == .positive
+        let showDetail = !entry.detail.isEmpty && !isNormal && entry.toggle == nil || (entry.toggle != nil && !entry.detail.isEmpty)
+        let detailColor = isWarning ? palette.warn : secondary
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(entry.label)
+                    .font(.body)
+                    .foregroundStyle(palette.text)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let value = entry.value, !value.isEmpty {
+                    Text(value)
                         .font(.callout)
                         .foregroundStyle(secondary)
-                    Spacer(minLength: 0)
                 }
+                Spacer(minLength: 8)
+                if let actionTitle = entry.actionTitle, let performAction = entry.performAction {
+                    Button(actionTitle, action: performAction)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(!entry.actionEnabled)
+                }
+                // 상태 열: 오른쪽 버튼/스위치 바로 왼쪽, 모든 행에서 같은 폭
+                DiagnosticStateLabel(state: entry.state, text: entry.stateText)
+                HStack(spacing: 6) {
+                    Spacer(minLength: 0)
+                    ForEach(entry.links) { link in
+                        Button(link.title.hasSuffix("보기") ? "보기" : "열기", action: link.perform)
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .accessibilityLabel(link.title)
+                            .help(link.title)
+                    }
+                    if let toggle = entry.toggle {
+                        DiagnosticSwitchRow(label: entry.label, toggle: toggle)
+                    }
+                }
+                .frame(width: 56, alignment: .trailing)
+            }
+
+            if showDetail {
+                Text(entry.detail)
+                    .font(.caption)
+                    .foregroundStyle(detailColor)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let hint = entry.hint, !isNormal {
+                Text(hint)
+                    .font(.caption)
+                    .foregroundStyle(detailColor)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-    }
-
-    private func diagnosticCell(_ entry: DiagnosticRowEntry) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .center, spacing: 8) {
-                Text(entry.label)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(palette.text)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 6)
-                DiagnosticStatusBadge(text: entry.badge, tone: entry.tone)
-            }
-
-            Text(entry.detail)
-                .font(.caption)
-                .foregroundStyle(entry.tone == .warning ? palette.warn : secondary)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-            if let actionTitle = entry.actionTitle, let performAction = entry.performAction {
-                Button(actionTitle, action: performAction)
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(!entry.actionEnabled)
-                    .padding(.top, 2)
-            }
-
-            if let hint = entry.hint {
-                Text(hint)
-                    .font(.caption2)
-                    .foregroundStyle(entry.tone == .warning ? palette.warn : secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-
-            if !entry.links.isEmpty {
-                HStack(spacing: 6) {
-                    ForEach(entry.links) { link in
-                        Button(action: link.perform) {
-                            Label(link.title, systemImage: link.systemImage)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .padding(.top, 2)
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(HTTStyle(.surface))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(HTTStyle(.line), lineWidth: 0.75)
-        )
-        .help(entry.detail)
+        .padding(.vertical, 8)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel(entry.label)
-        .accessibilityValue("\(entry.badge), \(entry.detail)")
     }
 
     private func cleanActionTitle(_ title: String) -> String {
@@ -1227,6 +1340,40 @@ struct AppSettingsToolPane: View {
         let label = String(title[..<colon]).trimmingCharacters(in: .whitespacesAndNewlines)
         let detail = String(title[title.index(after: colon)...]).trimmingCharacters(in: .whitespacesAndNewlines)
         return (label.isEmpty ? title : label, detail.isEmpty ? title : detail)
+    }
+
+    /// AppDelegate가 만든 진단 항목(isChecked/isWarning/shortcutHint)에서만 상태를 정한다. 추정 정상은 없다.
+    private func diagnosticState(
+        for item: HTDHostCommandItem,
+        badge: String,
+        tone: DiagnosticBadgeTone
+    ) -> (state: DiagnosticState, text: String) {
+        switch item.id {
+        case "diag.hotKey", "diag.mailHotKey", "diag.browserHotKey":
+            if item.isWarning { return (.failure, "등록 실패") }
+            if item.isChecked { return (.ok, "등록됨") }
+            return (.unknown, "등록 대기")
+        case "diag.inputMate":
+            switch badge {
+            case "준비됨": return (.ok, "준비됨")
+            case "꺼짐": return (.off, "꺼짐")
+            case "권한 필요": return (.warning, "권한 필요")
+            case "사용 불가": return (.failure, "사용 불가")
+            default: return (.unknown, "미확인")
+            }
+        case "diag.macManagement":
+            if item.isWarning { return (.failure, "오류") }
+            if item.isChecked { return (.ok, "실행 중") }
+            if badge.hasPrefix("꺼짐") { return (.off, "꺼짐") }
+            if badge.hasPrefix("일시 중지") { return (.warning, "일시 중지") }
+            if badge.hasPrefix("중지") { return (.warning, "중지됨") }
+            return (.unknown, "미확인")
+        case "diag.updater":
+            return item.isChecked ? (.ok, "사용 가능") : (.warning, "사용 불가")
+        default:
+            if item.isWarning { return (.warning, "확인 필요") }
+            return (.unknown, "미확인")
+        }
     }
 
     private func diagnosticBadge(

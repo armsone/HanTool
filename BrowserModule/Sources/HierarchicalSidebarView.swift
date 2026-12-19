@@ -669,6 +669,9 @@ struct HierarchicalSidebarView: View {
             ) {
                 openBrowserPane(.history)
             }
+            childLeafRow(label: "아이디·비밀번호", icon: "key", isSelected: isBrowserPaneSelected(.credentials), help: "아이디·비밀번호: 사이트별 로그인 계정 관리") {
+                openBrowserPane(.credentials)
+            }
             childLeafRow(label: "제스쳐", icon: "hand.draw", isSelected: isBrowserPaneSelected(.gestures), help: "제스쳐: 마우스 제스쳐와 단축키") {
                 openBrowserPane(.gestures)
             }

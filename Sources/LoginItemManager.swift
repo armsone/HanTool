@@ -79,6 +79,16 @@ final class LoginItemManager {
         }
     }
 
+    /// 사용자가 스위치를 꺼서 해제할 때만 호출한다. 기존 setEnabled(false) 경로를 쓰고 실제 상태를 다시 읽는다.
+    func disableByUserClick() {
+        setEnabled(false)
+        applyReadStatus(service.status)
+        if lastError == nil, menuStatus == .enabled {
+            lastError = "still-on"
+            userFailureReason = "자동 시작을 끄려 했지만 macOS가 켜짐으로 유지했습니다. 구체적인 원인은 확인되지 않았습니다."
+        }
+    }
+
     private func statusDescription(for status: SMAppService.Status) -> String {
         if !isInstalledInApplications {
             return "한툴을 응용 프로그램 폴더로 옮겨 주세요"

@@ -806,7 +806,7 @@ final class SiteCustomizationSync: ObservableObject {
                     // 이름만 바꾼다. 앱 경로·입력 단계는 이 Mac 의 것을 그대로 둔다.
                     if shortcut.alias == app.alias
                         || store.updateAppShortcut(id: shortcut.id, alias: app.alias,
-                                                   appURL: URL(fileURLWithPath: shortcut.appPath), steps: shortcut.steps) == nil {
+                                                   appURL: URL(fileURLWithPath: shortcut.appPath, isDirectory: true), steps: shortcut.steps) == nil {
                         applied.insert(key)
                     } else {
                         deferred += 1
@@ -831,7 +831,7 @@ final class SiteCustomizationSync: ObservableObject {
                     if let existing {
                         // 별명과 경로를 맞춘다. 폴더가 지금 없어도(미연결 NAS) 바로가기는 유지하고 연결 후 열린다.
                         let sameNames = existing.alias == folder.alias && existing.aliases == folder.aliases
-                        let currentURL = URL(fileURLWithPath: existing.folderPath)
+                        let currentURL = URL(fileURLWithPath: existing.folderPath, isDirectory: true)
                         let nextURL = (targetIsDirectory ? target : nil) ?? currentURL
                         let samePath = currentURL.standardizedFileURL.path == nextURL.standardizedFileURL.path
                         if (sameNames && samePath)
@@ -846,7 +846,7 @@ final class SiteCustomizationSync: ObservableObject {
                         let targetPath = target.standardizedFileURL.path
                         let linked = Set(links.values)
                         if let sameFolder = store.folderShortcuts.first(where: {
-                            !linked.contains($0.id) && URL(fileURLWithPath: $0.folderPath).standardizedFileURL.path == targetPath
+                            !linked.contains($0.id) && URL(fileURLWithPath: $0.folderPath, isDirectory: true).standardizedFileURL.path == targetPath
                         }) {
                             // 같은 폴더를 이미 따로 등록했으면 새로 만들지 않고 연결만 한다(별명은 이 Mac 것을 유지).
                             links[atomID] = sameFolder.id
@@ -854,7 +854,7 @@ final class SiteCustomizationSync: ObservableObject {
                         } else if store.addFolderShortcut(alias: folder.alias, aliasesText: folder.aliases.joined(separator: ","),
                                                           folderURL: target, allowMissing: true) == nil,
                                   let created = store.folderShortcuts.first(where: {
-                                      URL(fileURLWithPath: $0.folderPath).standardizedFileURL.path == targetPath
+                                      URL(fileURLWithPath: $0.folderPath, isDirectory: true).standardizedFileURL.path == targetPath
                                           && AddressText.fold($0.alias) == AddressText.fold(folder.alias)
                                   }) {
                             links[atomID] = created.id
@@ -955,8 +955,8 @@ final class SiteCustomizationSync: ObservableObject {
         let name = app.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, !name.contains("/") else { return nil }
         let home = FileManager.default.homeDirectoryForCurrentUser
-        let roots = [URL(fileURLWithPath: "/Applications"), URL(fileURLWithPath: "/System/Applications"),
-                     URL(fileURLWithPath: "/Applications/Utilities"), home.appendingPathComponent("Applications")]
+        let roots = [URL(fileURLWithPath: "/Applications", isDirectory: true), URL(fileURLWithPath: "/System/Applications", isDirectory: true),
+                     URL(fileURLWithPath: "/Applications/Utilities", isDirectory: true), home.appendingPathComponent("Applications")]
         for root in roots {
             let candidate = root.appendingPathComponent(name + ".app")
             if matches(candidate) { return candidate }
@@ -976,7 +976,7 @@ final class SiteCustomizationSync: ObservableObject {
     /// 이 Mac 의 절대경로를 홈 기준 상대경로로 바꾼다. 홈 밖이면 nil.
     static func homeRelativePath(_ absolute: String) -> String? {
         let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
-        let path = URL(fileURLWithPath: absolute).standardizedFileURL.path
+        let path = URL(fileURLWithPath: absolute, isDirectory: true).standardizedFileURL.path
         if path == home { return "" }
         guard path.hasPrefix(home + "/") else { return nil }
         let relative = String(path.dropFirst(home.count + 1))
@@ -996,7 +996,7 @@ final class SiteCustomizationSync: ObservableObject {
     static func resolveFolderPath(_ path: String) -> URL? {
         if path.hasPrefix("/") {
             guard isValidAbsolutePath(path) else { return nil }
-            return URL(fileURLWithPath: path).standardizedFileURL
+            return URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
         }
         return resolveHomeRelative(path)
     }
@@ -1005,7 +1005,7 @@ final class SiteCustomizationSync: ObservableObject {
     static func syncFolderPath(_ absolute: String) -> String? {
         if let relative = homeRelativePath(absolute) { return relative }
         guard absolute.hasPrefix("/") else { return nil }
-        let path = URL(fileURLWithPath: absolute).standardizedFileURL.path
+        let path = URL(fileURLWithPath: absolute, isDirectory: true).standardizedFileURL.path
         return isValidAbsolutePath(path) ? path : nil
     }
 

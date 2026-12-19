@@ -6,6 +6,7 @@ import Darwin
 import AppKit
 import CryptoKit
 import CommonCrypto
+import LocalAuthentication
 
 /// Site-specific credential storage reusing GoogleAutofill patterns.
 ///
@@ -189,6 +190,11 @@ public enum SiteCredentialStore {
     public static func savedOrigins() -> [String] {
         migrateLegacyGoogleCredentialIfNeeded()
         return Array(index.keys).sorted()
+    }
+
+    public static func accountsIndexSnapshot() -> [String: [String]] {
+        migrateLegacyGoogleCredentialIfNeeded()
+        return index
     }
 
     public static func hasSavedCredential(forOrigin origin: String) -> Bool {
@@ -706,6 +712,730 @@ public enum SiteCredentialStore {
         )
         syncStateLock.unlock()
         return errSecSuccess
+    }
+
+    // MARK: - Whale browser CSV import
+
+    /// Returns whether an existing Keychain item is present without reading its secret value.
+    private static func keychainItemExists(origin: String, username: String) -> Bool {
+        let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanUser.isEmpty else { return false }
+        var q = query(origin: origin, username: cleanUser)
+        q[kSecReturnAttributes as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        var out: CFTypeRef?
+        return SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess
+    }
+
+    private static func currentAccountsSnapshot() -> [String: [String]] {
+        syncStateLock.lock()
+        defer { syncStateLock.unlock() }
+        return index
+    }
+
+    /// Splits CSV text into rows of fields. Handles quoted commas, escaped quotes (`""`), and
+    /// newlines inside quoted fields; a leading UTF-8 BOM is removed before parsing.
+    private static func parseWhaleCSVRows(_ text: String) -> [[String]] {
+        var source = text
+        if source.hasPrefix("\u{FEFF}") {
+            source.removeFirst()
+        }
+        let characters = Array(source)
+        var rows: [[String]] = []
+        var row: [String] = []
+        var field = ""
+        var fieldHasContent = false
+        var fieldWasQuoted = false
+        var inQuotes = false
+        var index = 0
+
+        while index < characters.count {
+            let character = characters[index]
+            if inQuotes {
+                if character == "\"" {
+                    if index + 1 < characters.count, characters[index + 1] == "\"" {
+                        field.append("\"")
+                        fieldHasContent = true
+                        index += 2
+                    } else {
+                        inQuotes = false
+                        fieldWasQuoted = true
+                        index += 1
+                    }
+                } else {
+                    field.append(character)
+                    fieldHasContent = true
+                    index += 1
+                }
+                continue
+            }
+
+            if character == "\"" {
+                // A quote starts a quoted field only at the beginning of a field. A stray quote
+                // elsewhere is kept literally rather than discarding the rest of the field.
+                if fieldHasContent {
+                    field.append(character)
+                    index += 1
+                } else {
+                    inQuotes = true
+                    fieldWasQuoted = true
+                    index += 1
+                }
+            } else if character == "," {
+                row.append(field)
+                field = ""
+                fieldHasContent = false
+                fieldWasQuoted = false
+                index += 1
+            } else if character.isNewline {
+                row.append(field)
+                field = ""
+                fieldHasContent = false
+                fieldWasQuoted = false
+                rows.append(row)
+                row = []
+                index += 1
+            } else {
+                field.append(character)
+                fieldHasContent = true
+                index += 1
+            }
+        }
+
+        if fieldHasContent || fieldWasQuoted || !field.isEmpty || !row.isEmpty {
+            row.append(field)
+            rows.append(row)
+        }
+        return rows
+    }
+
+    private static func canonicalWhaleHeader(_ raw: String) -> String? {
+        let normalized = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "\u{FEFF}"))
+            .lowercased()
+        switch normalized {
+        case "name", "site", "site name", "sitename", "title", "이름", "사이트", "사이트 이름", "제목":
+            return "name"
+        case "url", "site url", "siteurl", "website", "origin", "login url", "address", "주소", "사이트 주소", "웹 주소", "웹사이트", "홈페이지":
+            return "url"
+        case "username", "user name", "user", "login", "account", "id", "email", "아이디", "사용자 이름", "사용자이름", "사용자명", "계정", "이메일":
+            return "username"
+        case "password", "passwd", "pass", "pw", "비밀번호", "암호":
+            return "password"
+        case "note", "notes", "memo", "comment", "comments", "비고", "메모":
+            return "note"
+        default:
+            return nil
+        }
+    }
+
+    /// Parses a browser export CSV without reading or writing local Keychain items.
+    public static func parseWhaleCSV(_ text: String) -> WhaleCSVParseResult {
+        let detailed = parseWhaleCSVDetailed(text)
+        guard detailed.headerFound else {
+            return WhaleCSVParseResult(accounts: [], invalidRowCount: 0, dataRowCount: 0)
+        }
+        return WhaleCSVParseResult(
+            accounts: detailed.accounts,
+            invalidRowCount: detailed.failures.count,
+            dataRowCount: detailed.dataRowCount
+        )
+    }
+
+    public static func parseWhaleCSV(_ data: Data) -> WhaleCSVParseResult {
+        guard let text = String(data: data, encoding: .utf8) else {
+            return WhaleCSVParseResult(accounts: [], invalidRowCount: 0, dataRowCount: 0)
+        }
+        return parseWhaleCSV(text)
+    }
+
+    /// Read-only preview used to explain what an import will add, exclude, or reject before it
+    /// touches the Keychain. Existing accounts are never overwritten by a CSV import.
+    public static func previewWhaleCSV(_ text: String) -> WhaleCSVImportPreview {
+        let parsed = parseWhaleCSV(text)
+        let currentAccounts = currentAccountsSnapshot()
+        var seen = Set<String>()
+        var newAccounts: [WhaleCSVAccount] = []
+        var duplicateExistingCount = 0
+        var duplicateInFileCount = 0
+
+        for account in parsed.accounts {
+            let key = accountKey(origin: account.origin, username: account.username)
+            guard seen.insert(key).inserted else {
+                duplicateInFileCount += 1
+                continue
+            }
+            if (currentAccounts[account.origin] ?? []).contains(account.username) {
+                duplicateExistingCount += 1
+                continue
+            }
+            newAccounts.append(account)
+        }
+        return WhaleCSVImportPreview(
+            totalRowCount: parsed.dataRowCount,
+            uniqueAccountCount: seen.count,
+            duplicateExistingCount: duplicateExistingCount,
+            duplicateInFileCount: duplicateInFileCount,
+            invalidRowCount: parsed.invalidRowCount,
+            newAccounts: newAccounts
+        )
+    }
+
+    public static func previewWhaleCSV(_ data: Data) -> WhaleCSVImportPreview {
+        guard let text = String(data: data, encoding: .utf8) else {
+            return WhaleCSVImportPreview(
+                totalRowCount: 0,
+                uniqueAccountCount: 0,
+                duplicateExistingCount: 0,
+                duplicateInFileCount: 0,
+                invalidRowCount: 0,
+                newAccounts: []
+            )
+        }
+        return previewWhaleCSV(text)
+    }
+
+    /// Imports unique CSV accounts through the existing secure save path. Existing accounts are
+    /// skipped (never overwritten); duplicate rows inside the CSV are skipped after the first.
+    @discardableResult
+    public static func importWhaleCSV(_ text: String) -> WhaleCSVImportSummary {
+        let parsed = parseWhaleCSV(text)
+        var currentAccounts = currentAccountsSnapshot()
+        var seen = Set<String>()
+        var successCount = 0
+        var duplicateExistingCount = 0
+        var duplicateInFileCount = 0
+        var storageFailureCount = 0
+
+        for account in parsed.accounts {
+            let key = accountKey(origin: account.origin, username: account.username)
+            guard seen.insert(key).inserted else {
+                duplicateInFileCount += 1
+                continue
+            }
+            if (currentAccounts[account.origin] ?? []).contains(account.username) {
+                duplicateExistingCount += 1
+                continue
+            }
+            if save(origin: account.origin, username: account.username, password: account.password, replacing: false) {
+                successCount += 1
+                currentAccounts[account.origin, default: []].append(account.username)
+            } else if keychainItemExists(origin: account.origin, username: account.username) {
+                // The index was stale but the Keychain item already existed; do not overwrite it.
+                duplicateExistingCount += 1
+            } else {
+                storageFailureCount += 1
+            }
+        }
+
+        return WhaleCSVImportSummary(
+            totalRowCount: parsed.dataRowCount,
+            successCount: successCount,
+            duplicateExistingCount: duplicateExistingCount,
+            duplicateInFileCount: duplicateInFileCount,
+            invalidRowCount: parsed.invalidRowCount,
+            storageFailureCount: storageFailureCount
+        )
+    }
+
+    @discardableResult
+    public static func importWhaleCSV(_ data: Data) -> WhaleCSVImportSummary {
+        guard let text = String(data: data, encoding: .utf8) else {
+            return WhaleCSVImportSummary(
+                totalRowCount: 0,
+                successCount: 0,
+                duplicateExistingCount: 0,
+                duplicateInFileCount: 0,
+                invalidRowCount: 0,
+                storageFailureCount: 0
+            )
+        }
+        return importWhaleCSV(text)
+    }
+
+    /// Read-only CSV inspection without touching Keychain or UserDefaults.
+    public static func inspectWhaleCSV(_ data: Data) -> WhaleCSVReport {
+        guard let text = String(data: data, encoding: .utf8) else {
+            return WhaleCSVReport(
+                isReadOnlyInspection: true,
+                totalRowCount: 0,
+                successOrNewCount: 0,
+                duplicateExistingCount: 0,
+                duplicateInFileCount: 0,
+                failures: [WhaleCSVFailureItem(rowNumber: 0, category: .invalidEncoding)]
+            )
+        }
+        return inspectWhaleCSV(text)
+    }
+
+    /// Read-only CSV inspection without touching Keychain or UserDefaults.
+    public static func inspectWhaleCSV(_ text: String) -> WhaleCSVReport {
+        let detailed = parseWhaleCSVDetailed(text)
+        guard detailed.headerFound else {
+            var failures = detailed.failures
+            if failures.isEmpty {
+                failures.append(WhaleCSVFailureItem(rowNumber: 0, category: .missingHeader))
+            }
+            return WhaleCSVReport(
+                isReadOnlyInspection: true,
+                totalRowCount: 0,
+                successOrNewCount: 0,
+                duplicateExistingCount: 0,
+                duplicateInFileCount: 0,
+                failures: failures
+            )
+        }
+
+        let currentAccounts = currentAccountsSnapshot()
+        var seen = Set<String>()
+        var newCount = 0
+        var duplicateExistingCount = 0
+        var duplicateInFileCount = 0
+
+        for account in detailed.accounts {
+            let key = accountKey(origin: account.origin, username: account.username)
+            guard seen.insert(key).inserted else {
+                duplicateInFileCount += 1
+                continue
+            }
+            if (currentAccounts[account.origin] ?? []).contains(account.username) {
+                duplicateExistingCount += 1
+                continue
+            }
+            newCount += 1
+        }
+
+        return WhaleCSVReport(
+            isReadOnlyInspection: true,
+            totalRowCount: detailed.dataRowCount,
+            successOrNewCount: newCount,
+            duplicateExistingCount: duplicateExistingCount,
+            duplicateInFileCount: duplicateInFileCount,
+            failures: detailed.failures
+        )
+    }
+
+    /// Imports unique CSV accounts and returns both the summary and a non-sensitive failure report.
+    @discardableResult
+    public static func importWhaleCSVWithReport(_ data: Data) -> (summary: WhaleCSVImportSummary, report: WhaleCSVReport) {
+        guard let text = String(data: data, encoding: .utf8) else {
+            let summary = WhaleCSVImportSummary(
+                totalRowCount: 0,
+                successCount: 0,
+                duplicateExistingCount: 0,
+                duplicateInFileCount: 0,
+                invalidRowCount: 0,
+                storageFailureCount: 0
+            )
+            let report = WhaleCSVReport(
+                isReadOnlyInspection: false,
+                totalRowCount: 0,
+                successOrNewCount: 0,
+                duplicateExistingCount: 0,
+                duplicateInFileCount: 0,
+                failures: [WhaleCSVFailureItem(rowNumber: 0, category: .invalidEncoding)]
+            )
+            return (summary, report)
+        }
+
+        let detailed = parseWhaleCSVDetailed(text)
+        guard detailed.headerFound else {
+            var failures = detailed.failures
+            if failures.isEmpty {
+                failures.append(WhaleCSVFailureItem(rowNumber: 0, category: .missingHeader))
+            }
+            let summary = WhaleCSVImportSummary(
+                totalRowCount: 0,
+                successCount: 0,
+                duplicateExistingCount: 0,
+                duplicateInFileCount: 0,
+                invalidRowCount: failures.count,
+                storageFailureCount: 0
+            )
+            let report = WhaleCSVReport(
+                isReadOnlyInspection: false,
+                totalRowCount: 0,
+                successOrNewCount: 0,
+                duplicateExistingCount: 0,
+                duplicateInFileCount: 0,
+                failures: failures
+            )
+            return (summary, report)
+        }
+
+        var currentAccounts = currentAccountsSnapshot()
+        var seen = Set<String>()
+        var successCount = 0
+        var duplicateExistingCount = 0
+        var duplicateInFileCount = 0
+        var storageFailureCount = 0
+        var failures = detailed.failures
+
+        for entry in detailed.numberedAccounts {
+            let account = entry.account
+            let key = accountKey(origin: account.origin, username: account.username)
+            guard seen.insert(key).inserted else {
+                duplicateInFileCount += 1
+                continue
+            }
+            if (currentAccounts[account.origin] ?? []).contains(account.username) {
+                duplicateExistingCount += 1
+                continue
+            }
+            if save(origin: account.origin, username: account.username, password: account.password, replacing: false) {
+                successCount += 1
+                currentAccounts[account.origin, default: []].append(account.username)
+            } else if keychainItemExists(origin: account.origin, username: account.username) {
+                duplicateExistingCount += 1
+            } else {
+                storageFailureCount += 1
+                failures.append(WhaleCSVFailureItem(rowNumber: entry.rowNumber, category: .keychainSaveFailed))
+            }
+        }
+
+        let summary = WhaleCSVImportSummary(
+            totalRowCount: detailed.dataRowCount,
+            successCount: successCount,
+            duplicateExistingCount: duplicateExistingCount,
+            duplicateInFileCount: duplicateInFileCount,
+            invalidRowCount: detailed.failures.count,
+            storageFailureCount: storageFailureCount
+        )
+        let report = WhaleCSVReport(
+            isReadOnlyInspection: false,
+            totalRowCount: detailed.dataRowCount,
+            successOrNewCount: successCount,
+            duplicateExistingCount: duplicateExistingCount,
+            duplicateInFileCount: duplicateInFileCount,
+            failures: failures.sorted { $0.rowNumber < $1.rowNumber }
+        )
+        return (summary, report)
+    }
+
+    private struct DetailedCSVParseResult {
+        var headerFound: Bool
+        var dataRowCount: Int
+        var accounts: [WhaleCSVAccount]
+        var numberedAccounts: [(rowNumber: Int, account: WhaleCSVAccount)]
+        var failures: [WhaleCSVFailureItem]
+    }
+
+    private static func parseWhaleCSVDetailed(_ text: String) -> DetailedCSVParseResult {
+        var rows = parseWhaleCSVRows(text)
+        if let firstCell = rows.first?.first, firstCell.hasPrefix("\u{FEFF}") {
+            rows[0][0] = String(firstCell.dropFirst())
+        }
+
+        // Check for unclosed quotes in raw text as a CSV syntax indicator.
+        var inQuotes = false
+        let chars = Array(text)
+        var i = 0
+        while i < chars.count {
+            if chars[i] == "\"" {
+                if inQuotes, i + 1 < chars.count, chars[i + 1] == "\"" {
+                    i += 2
+                    continue
+                }
+                inQuotes.toggle()
+            }
+            i += 1
+        }
+        var syntaxFailures: [WhaleCSVFailureItem] = []
+        if inQuotes {
+            syntaxFailures.append(WhaleCSVFailureItem(rowNumber: rows.count, category: .malformedCSV))
+        }
+
+        var columns: [String: Int] = [:]
+        var headerRowIndex = -1
+        for rowIndex in 0..<min(rows.count, 16) {
+            var candidate: [String: Int] = [:]
+            var hasDuplicateRequiredHeader = false
+            for (fieldIndex, cell) in rows[rowIndex].enumerated() {
+                guard let header = canonicalWhaleHeader(cell) else { continue }
+                if candidate[header] != nil {
+                    if header == "url" || header == "username" || header == "password" {
+                        hasDuplicateRequiredHeader = true
+                        break
+                    }
+                    continue
+                }
+                candidate[header] = fieldIndex
+            }
+            if !hasDuplicateRequiredHeader,
+               candidate["url"] != nil,
+               candidate["username"] != nil,
+               candidate["password"] != nil {
+                columns = candidate
+                headerRowIndex = rowIndex
+                break
+            }
+        }
+        guard headerRowIndex >= 0 else {
+            return DetailedCSVParseResult(
+                headerFound: false,
+                dataRowCount: 0,
+                accounts: [],
+                numberedAccounts: [],
+                failures: syntaxFailures + [WhaleCSVFailureItem(rowNumber: 0, category: .missingHeader)]
+            )
+        }
+
+        let firstDataRow = max(0, headerRowIndex + 1)
+        let requiredMaxCol = max(columns["url"] ?? 0, max(columns["username"] ?? 0, columns["password"] ?? 0))
+        var accounts: [WhaleCSVAccount] = []
+        var numberedAccounts: [(rowNumber: Int, account: WhaleCSVAccount)] = []
+        var failures: [WhaleCSVFailureItem] = syntaxFailures
+        var dataRowCount = 0
+
+        for rowIndex in firstDataRow..<rows.count {
+            let row = rows[rowIndex]
+            guard row.contains(where: { !$0.isEmpty }) else { continue }
+            dataRowCount += 1
+            let csvRowNumber = rowIndex + 1
+
+            if row.count <= requiredMaxCol {
+                failures.append(WhaleCSVFailureItem(rowNumber: csvRowNumber, category: .insufficientColumns))
+                continue
+            }
+
+            func field(_ key: String) -> String {
+                guard let column = columns[key], column < row.count else { return "" }
+                return row[column]
+            }
+
+            let rawURL = field("url").trimmingCharacters(in: .whitespacesAndNewlines)
+            let username = field("username").trimmingCharacters(in: .whitespacesAndNewlines)
+            let password = field("password")
+
+            if rawURL.isEmpty {
+                failures.append(WhaleCSVFailureItem(rowNumber: csvRowNumber, category: .missingURL))
+                continue
+            }
+            guard let url = URL(string: rawURL), let origin = canonicalOrigin(for: url) else {
+                failures.append(WhaleCSVFailureItem(rowNumber: csvRowNumber, category: .unsupportedURL))
+                continue
+            }
+            if username.isEmpty {
+                failures.append(WhaleCSVFailureItem(rowNumber: csvRowNumber, category: .missingUsername))
+                continue
+            }
+            if password.isEmpty {
+                failures.append(WhaleCSVFailureItem(rowNumber: csvRowNumber, category: .missingPassword))
+                continue
+            }
+
+            let acct = WhaleCSVAccount(
+                name: field("name"),
+                origin: origin,
+                username: username,
+                password: password,
+                note: field("note")
+            )
+            accounts.append(acct)
+            numberedAccounts.append((rowNumber: csvRowNumber, account: acct))
+        }
+
+        return DetailedCSVParseResult(
+            headerFound: true,
+            dataRowCount: dataRowCount,
+            accounts: accounts,
+            numberedAccounts: numberedAccounts,
+            failures: failures
+        )
+    }
+}
+
+/// A single account parsed from a Whale browser export CSV.
+public struct WhaleCSVAccount: Codable, Equatable, Sendable {
+    public var name: String
+    public var origin: String
+    public var username: String
+    /// Plaintext secret. It stays in memory only for the import flow and must never be logged.
+    public var password: String
+    public var note: String
+
+    public init(name: String, origin: String, username: String, password: String, note: String) {
+        self.name = name
+        self.origin = origin
+        self.username = username
+        self.password = password
+        self.note = note
+    }
+}
+
+/// Non-destructive parse result for a Whale browser export CSV.
+public struct WhaleCSVParseResult: Equatable, Sendable {
+    public var accounts: [WhaleCSVAccount]
+    public var invalidRowCount: Int
+    public var dataRowCount: Int
+
+    public init(accounts: [WhaleCSVAccount], invalidRowCount: Int, dataRowCount: Int) {
+        self.accounts = accounts
+        self.invalidRowCount = invalidRowCount
+        self.dataRowCount = dataRowCount
+    }
+}
+
+/// Read-only description of what a CSV import would do.
+public struct WhaleCSVImportPreview: Equatable, Sendable {
+    public var totalRowCount: Int
+    public var uniqueAccountCount: Int
+    public var duplicateExistingCount: Int
+    public var duplicateInFileCount: Int
+    public var invalidRowCount: Int
+    /// Accounts that are not already stored locally; these are the rows an import would add.
+    public var newAccounts: [WhaleCSVAccount]
+
+    public init(
+        totalRowCount: Int,
+        uniqueAccountCount: Int,
+        duplicateExistingCount: Int,
+        duplicateInFileCount: Int,
+        invalidRowCount: Int,
+        newAccounts: [WhaleCSVAccount]
+    ) {
+        self.totalRowCount = totalRowCount
+        self.uniqueAccountCount = uniqueAccountCount
+        self.duplicateExistingCount = duplicateExistingCount
+        self.duplicateInFileCount = duplicateInFileCount
+        self.invalidRowCount = invalidRowCount
+        self.newAccounts = newAccounts
+    }
+
+    public var newAccountCount: Int { newAccounts.count }
+    public var excludedCount: Int { duplicateExistingCount + duplicateInFileCount }
+    public var skippedCount: Int { excludedCount }
+    public var failedCount: Int { invalidRowCount }
+}
+
+/// Counts produced by a completed CSV import.
+public struct WhaleCSVImportSummary: Equatable, Sendable {
+    public var totalRowCount: Int
+    public var successCount: Int
+    public var duplicateExistingCount: Int
+    public var duplicateInFileCount: Int
+    public var invalidRowCount: Int
+    public var storageFailureCount: Int
+
+    public init(
+        totalRowCount: Int,
+        successCount: Int,
+        duplicateExistingCount: Int,
+        duplicateInFileCount: Int,
+        invalidRowCount: Int,
+        storageFailureCount: Int
+    ) {
+        self.totalRowCount = totalRowCount
+        self.successCount = successCount
+        self.duplicateExistingCount = duplicateExistingCount
+        self.duplicateInFileCount = duplicateInFileCount
+        self.invalidRowCount = invalidRowCount
+        self.storageFailureCount = storageFailureCount
+    }
+
+    public var excludedCount: Int { duplicateExistingCount + duplicateInFileCount }
+    public var skippedCount: Int { excludedCount }
+    public var failedCount: Int { invalidRowCount + storageFailureCount }
+}
+
+/// Non-sensitive CSV failure categories (never stores URLs, usernames, passwords, or raw rows).
+public enum WhaleCSVFailureCategory: String, CaseIterable, Identifiable, Sendable {
+    case missingURL
+    case unsupportedURL
+    case missingUsername
+    case missingPassword
+    case insufficientColumns
+    case malformedCSV
+    case missingHeader
+    case invalidEncoding
+    case keychainSaveFailed
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .missingURL: return "주소 누락"
+        case .unsupportedURL: return "지원하지 않는 주소 형식"
+        case .missingUsername: return "아이디 없음"
+        case .missingPassword: return "비밀번호 없음"
+        case .insufficientColumns: return "열 개수 부족"
+        case .malformedCSV: return "CSV 구문 오류"
+        case .missingHeader: return "필수 헤더 없음"
+        case .invalidEncoding: return "파일 인코딩 오류"
+        case .keychainSaveFailed: return "키체인 저장 실패"
+        }
+    }
+
+    public var resolution: String {
+        switch self {
+        case .missingURL:
+            return "해당 행의 url 열에 https:// 또는 http://로 시작하는 사이트 주소를 입력하세요."
+        case .unsupportedURL:
+            return "http:// 또는 https:// 웹 주소만 지원됩니다. 앱 전용 주소(android:// 등)나 잘못된 주소를 확인하세요."
+        case .missingUsername:
+            return "해당 행의 username(아이디) 열이 비어 있습니다. 아이디를 입력하거나 불필요한 행이면 제외하세요."
+        case .missingPassword:
+            return "해당 행의 password(비밀번호) 열이 비어 있습니다. 비밀번호가 없는 행은 저장되지 않습니다."
+        case .insufficientColumns:
+            return "해당 행의 쉼표(,)로 구분된 열 개수가 헤더보다 적습니다. CSV 형식을 확인하세요."
+        case .malformedCSV:
+            return "닫히지 않은 따옴표(\") 등 CSV 구문 오류가 있습니다. 텍스트 편집기나 스프레드시트에서 다시 저장하세요."
+        case .missingHeader:
+            return "상단 16행 안에서 사이트 주소(url/URL), 아이디(username/Username), 비밀번호(password/Password) 필수 헤더를 찾지 못했습니다. 브라우저에서 내보낸 CSV인지 확인하세요."
+        case .invalidEncoding:
+            return "UTF-8로 읽을 수 없는 파일입니다. CSV 파일을 UTF-8 인코딩으로 다시 저장해 주세요."
+        case .keychainSaveFailed:
+            return "macOS 키체인에 저장하지 못했습니다. 키체인 잠금 상태를 확인한 뒤 다시 시도하세요."
+        }
+    }
+}
+
+public struct WhaleCSVFailureItem: Equatable, Identifiable, Sendable {
+    public var rowNumber: Int
+    public var category: WhaleCSVFailureCategory
+
+    public var id: String { "\(rowNumber)-\(category.rawValue)" }
+
+    public init(rowNumber: Int, category: WhaleCSVFailureCategory) {
+        self.rowNumber = rowNumber
+        self.category = category
+    }
+}
+
+public struct WhaleCSVReport: Equatable, Sendable {
+    public var isReadOnlyInspection: Bool
+    public var totalRowCount: Int
+    public var successOrNewCount: Int
+    public var duplicateExistingCount: Int
+    public var duplicateInFileCount: Int
+    public var failures: [WhaleCSVFailureItem]
+
+    public init(
+        isReadOnlyInspection: Bool,
+        totalRowCount: Int,
+        successOrNewCount: Int,
+        duplicateExistingCount: Int,
+        duplicateInFileCount: Int,
+        failures: [WhaleCSVFailureItem]
+    ) {
+        self.isReadOnlyInspection = isReadOnlyInspection
+        self.totalRowCount = totalRowCount
+        self.successOrNewCount = successOrNewCount
+        self.duplicateExistingCount = duplicateExistingCount
+        self.duplicateInFileCount = duplicateInFileCount
+        self.failures = failures
+    }
+
+    public var failuresByCategory: [(category: WhaleCSVFailureCategory, rowNumbers: [Int])] {
+        var grouped: [WhaleCSVFailureCategory: [Int]] = [:]
+        for item in failures {
+            grouped[item.category, default: []].append(item.rowNumber)
+        }
+        return WhaleCSVFailureCategory.allCases.compactMap { cat in
+            guard let rows = grouped[cat], !rows.isEmpty else { return nil }
+            return (category: cat, rowNumbers: rows.sorted())
+        }
     }
 }
 
@@ -1617,11 +2347,192 @@ public final class SiteAutofill {
     }
 }
 
-/// Settings and management sheet for site-specific credentials.
-struct SiteCredentialManagementSheet: View {
+@MainActor
+private final class WindowAuthRegistry {
+    static let shared = WindowAuthRegistry()
+
+    final class Entry {
+        var isAuthenticated: Bool = false
+        var generation: Int = 0
+        weak var activeContext: LAContext?
+        var willCloseObserver: NSObjectProtocol?
+    }
+
+    private let entries = NSMapTable<NSWindow, Entry>.weakToStrongObjects()
+    private var willTerminateObserver: NSObjectProtocol?
+
+    private init() {
+        willTerminateObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.invalidateAll()
+            }
+        }
+    }
+
+    func entry(for window: NSWindow) -> Entry {
+        if let existing = entries.object(forKey: window) {
+            return existing
+        }
+        let created = Entry()
+        created.willCloseObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: window,
+            queue: .main
+        ) { [weak self, weak window] _ in
+            MainActor.assumeIsolated {
+                guard let self, let window else { return }
+                self.invalidate(window: window)
+            }
+        }
+        entries.setObject(created, forKey: window)
+        return created
+    }
+
+    func isAuthenticated(window: NSWindow?) -> Bool {
+        guard let window, window.isVisible else { return false }
+        return entries.object(forKey: window)?.isAuthenticated == true
+    }
+
+    func currentGeneration(for window: NSWindow) -> Int {
+        entry(for: window).generation
+    }
+
+    func markAuthenticated(window: NSWindow, expectedGeneration: Int) -> Bool {
+        guard window.isVisible,
+              let entry = entries.object(forKey: window),
+              entry.generation == expectedGeneration else {
+            return false
+        }
+        entry.isAuthenticated = true
+        return true
+    }
+
+    func invalidate(window: NSWindow) {
+        guard let entry = entries.object(forKey: window) else { return }
+        entry.isAuthenticated = false
+        entry.generation &+= 1
+        entry.activeContext?.invalidate()
+        entry.activeContext = nil
+        if let observer = entry.willCloseObserver {
+            NotificationCenter.default.removeObserver(observer)
+            entry.willCloseObserver = nil
+        }
+        entries.removeObject(forKey: window)
+    }
+
+    func invalidateAll() {
+        let windows = entries.keyEnumerator().allObjects.compactMap { $0 as? NSWindow }
+        for window in windows {
+            invalidate(window: window)
+        }
+    }
+}
+
+@MainActor
+private final class WindowCredentialAuthSession: ObservableObject {
+    @Published private(set) var isUnlocked: Bool = false
+    private(set) weak var attachedWindow: NSWindow?
+
+    func attach(window: NSWindow?) {
+        let targetWindow = window ?? attachedWindow
+        if let window, attachedWindow !== window {
+            attachedWindow = window
+        } else if window == nil, let current = attachedWindow, !current.isVisible {
+            attachedWindow = nil
+        }
+        let nextUnlocked = WindowAuthRegistry.shared.isAuthenticated(window: targetWindow)
+        if isUnlocked != nextUnlocked {
+            isUnlocked = nextUnlocked
+        }
+    }
+
+    func refreshStatus() {
+        let nextUnlocked = WindowAuthRegistry.shared.isAuthenticated(window: attachedWindow)
+        if isUnlocked != nextUnlocked {
+            isUnlocked = nextUnlocked
+        }
+    }
+
+    func lock() {
+        if let window = attachedWindow {
+            WindowAuthRegistry.shared.invalidate(window: window)
+        }
+        if isUnlocked {
+            isUnlocked = false
+        }
+    }
+}
+
+private struct WindowAuthAnchorView: NSViewRepresentable {
+    let onWindowChange: (NSWindow?) -> Void
+
+    final class AnchorNSView: NSView {
+        var onWindowChange: (NSWindow?) -> Void
+        weak var lastReportedWindow: NSWindow?
+
+        init(onWindowChange: @escaping (NSWindow?) -> Void) {
+            self.onWindowChange = onWindowChange
+            super.init(frame: .zero)
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            let currentWindow = window
+            guard currentWindow !== lastReportedWindow else { return }
+            lastReportedWindow = currentWindow
+            DispatchQueue.main.async { [weak self, weak currentWindow] in
+                self?.onWindowChange(currentWindow)
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> AnchorNSView {
+        AnchorNSView(onWindowChange: onWindowChange)
+    }
+
+    func updateNSView(_ nsView: AnchorNSView, context: Context) {
+        nsView.onWindowChange = onWindowChange
+        let currentWindow = nsView.window
+        guard currentWindow !== nsView.lastReportedWindow else { return }
+        nsView.lastReportedWindow = currentWindow
+        DispatchQueue.main.async { [weak nsView, weak currentWindow] in
+            nsView?.onWindowChange(currentWindow)
+        }
+    }
+}
+
+/// Dedicated management view for site-specific credentials.
+struct SiteCredentialManagementView: View {
+    private enum ManagementTab: String, CaseIterable {
+        case passwords = "비밀번호"
+        case settings = "설정"
+    }
+
+    private struct SiteDeleteTarget: Equatable {
+        let origin: String
+        let usernames: [String]
+    }
+
     @ObservedObject var model: LoginBrowserModel
-    @Environment(\.dismiss) private var dismiss
     @Environment(\.bkPalette) private var palette
+    @StateObject private var authSession = WindowCredentialAuthSession()
+
+    @State private var selectedTab: ManagementTab = .passwords
+    @State private var selectedSiteOrigin: String? = nil
+    @State private var isAddingAccount: Bool = false
+    @State private var newOriginInput: String = ""
+    @State private var newUsernameInput: String = ""
+    @State private var newPasswordInput: String = ""
+    @State private var isAuthenticating: Bool = false
 
     @State private var currentOrigin: String = ""
     @State private var selectedUsername: String = ""
@@ -1629,16 +2540,38 @@ struct SiteCredentialManagementSheet: View {
     @State private var passwordInput: String = ""
     @State private var noticeMessage: String = ""
     @State private var savedOrigins: [String] = []
+    @State private var accountsByOrigin: [String: [String]] = [:]
+
+    // Whale CSV import state. The pending data is kept only until the confirmation alert is
+    // answered; it contains plaintext secrets and must not be logged or persisted.
+    @State private var accountSearchText: String = ""
+    @State private var pendingImportData: Data? = nil
+    @State private var pendingImportPreview: WhaleCSVImportPreview? = nil
+    @State private var isImportingCSV: Bool = false
+    @State private var showImportConfirmation: Bool = false
+    @State private var csvReport: WhaleCSVReport? = nil
+    @State private var isCSVReportExpanded: Bool = false
+    @State private var showCSVHelpPopover: Bool = false
 
     @State private var showOverwriteAlert: Bool = false
     @State private var showDeleteAlert: Bool = false
     @State private var showRenameAlert: Bool = false
     @State private var targetOriginToDelete: String = ""
     @State private var targetUserToDelete: String = ""
+    @State private var selectedOriginsForBulkDelete: Set<String> = []
+    @State private var pendingSiteDeleteTargets: [SiteDeleteTarget] = []
+    @State private var showSiteDeleteAlert: Bool = false
+    @State private var siteDeleteAlertTitle: String = ""
+    @State private var siteDeleteAlertMessage: String = ""
+    @State private var pendingOriginsToOpen: [URL] = []
+    @State private var showBulkOpenAlert: Bool = false
 
     // Dedicated account edit state
+    @State private var editSessionID: UUID? = nil
     @State private var editingOrigin: String? = nil
     @State private var editingOriginalUser: String = ""
+    @State private var authGeneration: Int = 0
+    @State private var activeAuthContext: LAContext? = nil
 
     // Password reveal state (per-item transient reveal with auto-hide and cancellation guards)
     @State private var revealedAccountKey: String? = nil
@@ -1668,13 +2601,194 @@ struct SiteCredentialManagementSheet: View {
     }
 
     private func refreshData() {
-        savedOrigins = SiteCredentialStore.savedOrigins()
+        let snapshot = SiteCredentialStore.accountsIndexSnapshot()
+        accountsByOrigin = snapshot
+        savedOrigins = Array(snapshot.keys).sorted()
+        let validOrigins = Set(savedOrigins)
+        selectedOriginsForBulkDelete = selectedOriginsForBulkDelete.intersection(validOrigins)
         if !currentOrigin.isEmpty {
-            let accts = SiteCredentialStore.accounts(forOrigin: currentOrigin)
+            let accts = snapshot[currentOrigin] ?? []
             if !accts.contains(selectedUsername) {
                 selectedUsername = accts.first ?? ""
             }
         }
+    }
+
+    private func validatedWebURL(for origin: String) -> URL? {
+        let trimmed = origin.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let canonical = SiteCredentialStore.canonicalOrigin(for: url) else {
+            return nil
+        }
+        return URL(string: canonical)
+    }
+
+    private func requestOpenSites(origins: [String]) {
+        var seen = Set<String>()
+        var urls: [URL] = []
+        for origin in origins {
+            guard let url = validatedWebURL(for: origin),
+                  seen.insert(url.absoluteString).inserted else { continue }
+            urls.append(url)
+        }
+        guard !urls.isEmpty else {
+            noticeMessage = "열 수 있는 올바른 HTTP 또는 HTTPS 사이트 주소가 없습니다."
+            return
+        }
+        if urls.count > 1 {
+            pendingOriginsToOpen = urls
+            showBulkOpenAlert = true
+        } else {
+            openSitesInternally(urls)
+        }
+    }
+
+    private func openSitesInternally(_ urls: [URL]) {
+        guard !urls.isEmpty, let appModel = model.appModel else { return }
+        appModel.openSitesInNewTabs(urls)
+    }
+
+    /// Site and username filtering stays read-only; it never mutates the saved list or the
+    /// deletion target captured when the user taps an account's trash button.
+    private var filteredSavedOrigins: [String] {
+        let query = accountSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return savedOrigins }
+        return savedOrigins.filter { origin in
+            if origin.range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) != nil {
+                return true
+            }
+            return (accountsByOrigin[origin] ?? []).contains {
+                $0.range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+            }
+        }
+    }
+
+    private func chooseWhaleCSVFile() {
+        guard !isImportingCSV else { return }
+        let panel = NSOpenPanel()
+        panel.title = "브라우저 비밀번호 CSV 선택"
+        panel.message = "Chrome, 웨일, Edge, Firefox, Safari(암호 앱) 등에서 내보낸 비밀번호 CSV 파일을 선택하세요."
+        panel.prompt = "선택"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowsOtherFileTypes = false
+        panel.isExtensionHidden = false
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            Task { @MainActor in
+                await importWhaleCSVFile(from: url)
+            }
+        }
+    }
+
+    private func importWhaleCSVFile(from url: URL) async {
+        guard !isImportingCSV else { return }
+        isImportingCSV = true
+        defer { isImportingCSV = false }
+        do {
+            let data = try Data(contentsOf: url)
+            let preview = SiteCredentialStore.previewWhaleCSV(data)
+            guard preview.totalRowCount > 0 else {
+                noticeMessage = "CSV에 가져올 데이터 행이 없습니다."
+                return
+            }
+            pendingImportData = data
+            pendingImportPreview = preview
+            showImportConfirmation = true
+        } catch {
+            noticeMessage = "CSV 파일을 읽지 못했습니다. 파일이 이동되었거나 접근할 수 없는지 확인해 주세요."
+        }
+    }
+
+    private func confirmWhaleCSVImport() {
+        showImportConfirmation = false
+        guard let preview = pendingImportPreview,
+              let data = pendingImportData,
+              preview.newAccountCount > 0 else {
+            pendingImportData = nil
+            pendingImportPreview = nil
+            return
+        }
+        let result = SiteCredentialStore.importWhaleCSVWithReport(data)
+        noticeMessage = whaleCSVImportSummaryMessage(result.summary)
+        csvReport = result.report
+        isCSVReportExpanded = false
+        pendingImportData = nil
+        pendingImportPreview = nil
+        refreshData()
+    }
+
+    private func chooseWhaleCSVForInspection() {
+        guard !isImportingCSV else { return }
+        let panel = NSOpenPanel()
+        panel.title = "CSV 실패 원인 확인 (저장 안 함)"
+        panel.message = "원인만 확인할 브라우저 비밀번호 CSV 파일을 선택하세요. 계정은 저장되거나 변경되지 않습니다."
+        panel.prompt = "검사"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowsOtherFileTypes = false
+        panel.isExtensionHidden = false
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            Task { @MainActor in
+                await inspectWhaleCSVFile(from: url)
+            }
+        }
+    }
+
+    private func inspectWhaleCSVFile(from url: URL) async {
+        guard !isImportingCSV else { return }
+        isImportingCSV = true
+        defer { isImportingCSV = false }
+        do {
+            let data = try Data(contentsOf: url)
+            let report = SiteCredentialStore.inspectWhaleCSV(data)
+            csvReport = report
+            isCSVReportExpanded = !report.failures.isEmpty
+            noticeMessage = ""
+        } catch {
+            noticeMessage = "CSV 파일을 읽지 못했습니다. 파일이 이동되었거나 접근할 수 없는지 확인해 주세요."
+        }
+    }
+
+    private func whaleCSVConfirmationMessage(_ preview: WhaleCSVImportPreview) -> String {
+        var lines = [
+            "CSV 데이터 행 \(preview.totalRowCount)개 중 새 계정 \(preview.newAccountCount)개를 macOS 키체인에 추가합니다."
+        ]
+        if preview.duplicateExistingCount > 0 {
+            lines.append("이미 저장된 계정과 겹치는 \(preview.duplicateExistingCount)개 행은 비밀번호를 덮어쓰지 않고 제외합니다.")
+        }
+        if preview.duplicateInFileCount > 0 {
+            lines.append("CSV 안에서 중복되는 \(preview.duplicateInFileCount)개 행도 첫 항목만 남기고 제외합니다.")
+        }
+        if preview.invalidRowCount > 0 {
+            lines.append("웹 URL이 아니거나 아이디·비밀번호가 비어 있는 \(preview.invalidRowCount)개 행은 실패로 집계합니다.")
+        }
+        lines.append("사이트 주소·아이디·비밀번호만 키체인에 가져오며, 메모(Notes)·인증코드(OTPAuth) 등 부가 정보는 제외됩니다.")
+        lines.append("기존 계정, 자동 로그인 설정, 비밀번호는 기존 값 그대로 유지됩니다. 하나 계정 사이트 계정 동기화가 켜져 있다면 새로 가져온 계정은 다음 동기화에 포함될 수 있습니다.")
+        lines.append("가져온 뒤에도 원본 CSV 파일은 그대로 유지됩니다. 보안상 확인 후 직접 안전하게 삭제하시길 권고합니다.")
+        return lines.joined(separator: "\n")
+    }
+
+    private func whaleCSVImportSummaryMessage(_ summary: WhaleCSVImportSummary) -> String {
+        var parts = ["전체 \(summary.totalRowCount)개 행"]
+        parts.append("성공 \(summary.successCount)개")
+        if summary.duplicateExistingCount > 0 {
+            parts.append("기존 계정 중복 제외 \(summary.duplicateExistingCount)개")
+        }
+        if summary.duplicateInFileCount > 0 {
+            parts.append("CSV 내 중복 제외 \(summary.duplicateInFileCount)개")
+        }
+        if summary.failedCount > 0 {
+            parts.append("실패 \(summary.failedCount)개")
+        }
+        let counts = parts.joined(separator: " · ")
+        if summary.successCount == 0 {
+            return "가져오기 결과: \(counts). 새로 추가된 계정이 없습니다. 원본 CSV 파일은 그대로 유지됩니다."
+        }
+        return "가져오기 결과: \(counts). 원본 CSV 파일은 그대로 유지됩니다. 보안상 확인 후 직접 안전하게 삭제하시길 권고합니다."
     }
 
     private func loadSelectedCredential() {
@@ -1690,277 +2804,71 @@ struct SiteCredentialManagementSheet: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("사이트별 로그인 계정 관리 (키체인 보관)")
-                .font(.headline)
-                .foregroundColor(palette.textColor)
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 12) {
+                Picker("", selection: $selectedTab) {
+                    ForEach(ManagementTab.allCases, id: \.self) { tab in
+                        Text(tab.rawValue).tag(tab)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 180)
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text("• HTTP·HTTPS 사이트 주소(포트 포함)별로 계정을 macOS 키체인에 안전하게 저장합니다.")
-                Text("• 지원되는 양식에서 사용자가 로그인/제출한 후 저장을 제안할 수 있으며, 사용자 동의 없이 임의로 저장하지 않습니다.")
-                Text("• 자동 로그인은 기본적으로 꺼져 있으며, 켠 계정만 일반 브라우저 탭에서 2차 인증·보안문자가 없는 로그인 화면일 때 자동으로 채우고 제출합니다.")
-                Text("• 현재 Mac 관리자는 선택한 계정의 비밀번호를 바로 확인하고 복사할 수 있으며, 10초 후 또는 화면 전환 시 자동 숨김 처리됩니다. 복사된 비밀번호는 60초 후 클립보드에서 자동으로 지워집니다.")
+                Spacer(minLength: 8)
+
+                if authSession.isUnlocked {
+                    Button {
+                        lockCurrentWindowSession()
+                    } label: {
+                        Label("다시 잠금", systemImage: "lock.fill")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .accessibilityLabel("현재 창 비밀번호 인증 다시 잠금")
+                }
             }
-            .font(.caption)
-            .foregroundStyle(.secondary)
 
-            Divider()
-
-            if let targetOrigin = editingOrigin {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("계정 수정").font(.subheadline.bold())
-
-                    HStack {
-                        Text("사이트 주소:").font(.caption.bold())
-                        Text(targetOrigin).font(.caption).foregroundStyle(.secondary)
-                    }
-
-                    HStack {
-                        Text("기존 아이디:").font(.caption.bold())
-                        Text(editingOriginalUser).font(.caption).foregroundStyle(.secondary)
-                    }
-
-                    HStack(spacing: 8) {
-                        TextField("아이디 또는 이메일", text: $usernameInput)
-                            .textFieldStyle(.roundedBorder)
-                        SecureField("비밀번호 (비워두면 기존 유지)", text: $passwordInput)
-                            .textFieldStyle(.roundedBorder)
-
-                        Button("저장") {
-                            performEditSave()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(usernameInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                        Button("취소") {
-                            cancelEditing()
-                        }
+            searchFieldView
+                .onSubmit {
+                    if selectedTab == .settings,
+                       !accountSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        selectedTab = .passwords
                     }
                 }
-                .padding(10)
-                .background(palette.surfaceColor)
-                .cornerRadius(8)
-            } else if !currentOrigin.isEmpty {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("현재 사이트: \(currentOrigin)").font(.subheadline.bold())
-
-                    let currentAccounts = SiteCredentialStore.accounts(forOrigin: currentOrigin)
-                    if !currentAccounts.isEmpty {
-                        HStack {
-                            Text("계정 선택:").font(.caption.bold())
-                            Picker("계정 선택", selection: $selectedUsername) {
-                                ForEach(currentAccounts, id: \.self) { acct in
-                                    Text(acct).tag(acct)
-                                }
-                            }
-                            .pickerStyle(.menu)
-                            .onChange(of: selectedUsername) { _ in
-                                loadSelectedCredential()
-                            }
-                        }
-                    }
-
-                    HStack(spacing: 8) {
-                        TextField("아이디 또는 이메일", text: $usernameInput)
-                            .textFieldStyle(.roundedBorder)
-                        SecureField("비밀번호 (변경 시 입력)", text: $passwordInput)
-                            .textFieldStyle(.roundedBorder)
-
-                        Button("저장/변경") {
-                            let cleanUser = usernameInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                            let existing = SiteCredentialStore.accounts(forOrigin: currentOrigin)
-                            if existing.contains(cleanUser) && cleanUser == selectedUsername {
-                                showOverwriteAlert = true
-                            } else if existing.contains(cleanUser) {
-                                showOverwriteAlert = true
-                            } else {
-                                performSave(replacing: false)
-                            }
-                        }
-                        .disabled(usernameInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (passwordInput.isEmpty && !SiteCredentialStore.accounts(forOrigin: currentOrigin).contains(usernameInput.trimmingCharacters(in: .whitespacesAndNewlines))))
-
-                        let cleanNewName = usernameInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let accountsForOrigin = SiteCredentialStore.accounts(forOrigin: currentOrigin)
-                        Button("아이디 변경") {
-                            showRenameAlert = true
-                        }
-                        .disabled(cleanNewName.isEmpty || selectedUsername.isEmpty || cleanNewName == selectedUsername || !accountsForOrigin.contains(selectedUsername) || accountsForOrigin.contains(cleanNewName))
-                    }
-
-                    if !currentAccounts.isEmpty {
-                        if !selectedUsername.isEmpty && currentAccounts.contains(selectedUsername) {
-                            Toggle("자동 로그인 (페이지 열릴 때 자동 제출)", isOn: autoLoginBinding(origin: currentOrigin, username: selectedUsername))
-                                .font(.caption)
-                                .toggleStyle(.checkbox)
-                        }
-                        HStack {
-                            Button("현재 페이지에 지금 채우기") {
-                                performAutofill(origin: currentOrigin, username: selectedUsername.isEmpty ? usernameInput : selectedUsername)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(selectedUsername.isEmpty && usernameInput.isEmpty)
-
-                            Button("계정 삭제", role: .destructive) {
-                                let userDel = selectedUsername.isEmpty ? usernameInput : selectedUsername
-                                guard !userDel.isEmpty else { return }
-                                targetOriginToDelete = currentOrigin
-                                targetUserToDelete = userDel
-                                showDeleteAlert = true
-                            }
-                        }
-                    } else if let firstOffered = SiteCredentialStore.offeredAccounts(forPageOrigin: currentOrigin).first {
-                        HStack {
-                            Button("현재 페이지에 지금 채우기 (\(firstOffered.username))") {
-                                performAutofill(origin: firstOffered.storageOrigin, username: firstOffered.username)
-                            }
-                            .buttonStyle(.borderedProminent)
-                        }
-                    }
+                .onChange(of: accountSearchText) { _ in
+                    let visibleSet = Set(filteredSavedOrigins)
+                    selectedOriginsForBulkDelete = selectedOriginsForBulkDelete.intersection(visibleSet)
                 }
-                .padding(10)
-                .background(palette.surfaceColor)
-                .cornerRadius(8)
+
+            if selectedTab == .passwords {
+                passwordsTabContent
             } else {
-                Text("HTTP·HTTPS 페이지가 열려 있을 때 현재 사이트 계정을 저장할 수 있습니다.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            if !noticeMessage.isEmpty {
-                Text(noticeMessage)
-                    .font(.caption)
-                    .foregroundColor(palette.accentColor)
-            }
-
-            Divider()
-
-            Text("저장된 사이트 계정 목록 (\(savedOrigins.count)개 사이트)")
-                .font(.subheadline.bold())
-
-            if savedOrigins.isEmpty {
-                Text("저장된 계정이 없습니다.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(12)
-                Spacer()
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(savedOrigins, id: \.self) { origin in
-                            let accts = SiteCredentialStore.accounts(forOrigin: origin)
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(origin).font(.caption.bold())
-                                ForEach(accts, id: \.self) { acct in
-                                    let rowKey = "\(origin)\0\(acct)"
-                                    let isRevealed = (revealedAccountKey == rowKey && revealedPasswordText != nil)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        HStack {
-                                            Text("• \(acct)")
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
-                                            Spacer()
-
-                                            Toggle("자동 로그인", isOn: autoLoginBinding(origin: origin, username: acct))
-                                                .font(.caption2)
-                                                .toggleStyle(.checkbox)
-                                                .accessibilityLabel("\(origin)의 \(acct) 자동 로그인")
-
-                                            Button {
-                                                if isRevealed {
-                                                    clearRevealedPassword()
-                                                } else {
-                                                    requestRevealPassword(origin: origin, account: acct)
-                                                }
-                                            } label: {
-                                                HStack(spacing: 3) {
-                                                    Image(systemName: isRevealed ? "eye.slash" : "eye")
-                                                        .font(.caption2)
-                                                    Text(isRevealed ? "숨기기" : "보기")
-                                                        .font(.caption2)
-                                                }
-                                            }
-                                            .buttonStyle(.bordered)
-                                            .controlSize(.small)
-                                            .accessibilityLabel(isRevealed ? "\(origin)의 \(acct) 비밀번호 숨기기" : "\(origin)의 \(acct) 비밀번호 보기")
-
-                                            Button("수정") {
-                                                clearRevealedPassword()
-                                                startEditing(origin: origin, account: acct)
-                                            }
-                                            .buttonStyle(.bordered)
-                                            .controlSize(.small)
-
-                                            Button(role: .destructive) {
-                                                clearRevealedPassword()
-                                                targetOriginToDelete = origin
-                                                targetUserToDelete = acct
-                                                showDeleteAlert = true
-                                            } label: {
-                                                Image(systemName: "trash").font(.caption2)
-                                            }
-                                            .buttonStyle(.bordered)
-                                            .controlSize(.small)
-                                            .accessibilityLabel("\(origin)의 \(acct) 삭제")
-                                        }
-
-                                        if isRevealed, let revealed = revealedPasswordText {
-                                            HStack(spacing: 6) {
-                                                Image(systemName: "key.fill")
-                                                    .font(.caption2)
-                                                    .foregroundColor(palette.accentColor)
-                                                Text(revealed)
-                                                    .font(.system(.caption2, design: .monospaced))
-                                                    .foregroundColor(palette.textColor)
-                                                    .textSelection(.disabled)
-                                                Spacer()
-                                                Button {
-                                                    copyPasswordToPasteboard(revealed)
-                                                } label: {
-                                                    HStack(spacing: 3) {
-                                                        Image(systemName: "doc.on.doc")
-                                                            .font(.caption2)
-                                                        Text("복사")
-                                                            .font(.caption2)
-                                                    }
-                                                }
-                                                .buttonStyle(.bordered)
-                                                .controlSize(.mini)
-                                                .accessibilityLabel("\(origin)의 \(acct) 비밀번호 복사")
-
-                                                Text("10초 후 자동 숨김")
-                                                    .font(.caption2)
-                                                    .foregroundStyle(.tertiary)
-                                            }
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 3)
-                                            .background(palette.surfaceColor)
-                                            .cornerRadius(4)
-                                        }
-                                    }
-                                }
-                            }
-                            .padding(6)
-                            .background(palette.surface2Color)
-                            .cornerRadius(6)
-                        }
-                    }
-                }
-                .frame(minHeight: 150, maxHeight: .infinity)
-            }
-
-            HStack {
-                Spacer()
-                Button("닫기") {
-                    clearRevealedPassword()
-                    passwordInput = ""
-                    cancelEditing()
-                    dismiss()
-                }
+                settingsTabContent
             }
         }
         .padding(18)
-        .frame(minWidth: 520, idealWidth: 680, maxWidth: .infinity, minHeight: 520, idealHeight: 620, maxHeight: .infinity)
+        .frame(maxWidth: 1080, maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(
+            WindowAuthAnchorView { window in
+                authSession.attach(window: window)
+            }
+            .frame(width: 0, height: 0)
+        )
+        .onChange(of: selectedTab) { _ in
+            invalidatePendingAuthentication()
+            clearRevealedPassword()
+            cancelEditing()
+            isAddingAccount = false
+        }
+        .onChange(of: selectedSiteOrigin) { _ in
+            invalidatePendingAuthentication()
+            clearRevealedPassword()
+            cancelEditing()
+            isAddingAccount = false
+        }
         .onAppear {
             let initialURL = model.popupCommittedURL ?? model.currentURL
             if let canon = SiteCredentialStore.canonicalOrigin(for: initialURL) {
@@ -1972,9 +2880,22 @@ struct SiteCredentialManagementSheet: View {
             refreshData()
         }
         .onDisappear {
+            invalidatePendingAuthentication()
             clearRevealedPassword()
-            passwordInput = ""
             cancelEditing()
+            isAddingAccount = false
+            newOriginInput = ""
+            newUsernameInput = ""
+            newPasswordInput = ""
+            usernameInput = ""
+            passwordInput = ""
+            showImportConfirmation = false
+            pendingImportData = nil
+            pendingImportPreview = nil
+            isImportingCSV = false
+            csvReport = nil
+            isCSVReportExpanded = false
+            noticeMessage = ""
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willResignActiveNotification)) { _ in
             dismissRevealedSecret()
@@ -2004,6 +2925,30 @@ struct SiteCredentialManagementSheet: View {
         } message: {
             Text("\(targetOriginToDelete) 사이트의 계정 '\(targetUserToDelete)'을(를) 삭제하시겠습니까?")
         }
+        .alert(siteDeleteAlertTitle, isPresented: $showSiteDeleteAlert) {
+            Button("삭제", role: .destructive) {
+                let snapshot = pendingSiteDeleteTargets
+                pendingSiteDeleteTargets = []
+                authenticateAndPerformSiteDelete(targets: snapshot)
+            }
+            Button("취소", role: .cancel) {
+                pendingSiteDeleteTargets = []
+            }
+        } message: {
+            Text(siteDeleteAlertMessage)
+        }
+        .alert("선택한 사이트 열기", isPresented: $showBulkOpenAlert) {
+            Button("열기") {
+                let urls = pendingOriginsToOpen
+                pendingOriginsToOpen = []
+                openSitesInternally(urls)
+            }
+            Button("취소", role: .cancel) {
+                pendingOriginsToOpen = []
+            }
+        } message: {
+            Text("선택한 \(pendingOriginsToOpen.count)개 사이트를 한툴 새 탭으로 여시겠습니까?")
+        }
         .alert("계정 아이디 변경 확인", isPresented: $showRenameAlert) {
             Button("변경", role: .destructive) {
                 performRename()
@@ -2013,9 +2958,924 @@ struct SiteCredentialManagementSheet: View {
             let cleanNew = usernameInput.trimmingCharacters(in: .whitespacesAndNewlines)
             Text("기존 아이디 '\(selectedUsername)'을(를) 새 아이디 '\(cleanNew)'(으)로 변경하시겠습니까?")
         }
+        .alert("브라우저 비밀번호 가져오기", isPresented: $showImportConfirmation) {
+            Button("가져오기") {
+                confirmWhaleCSVImport()
+            }
+            .disabled(pendingImportPreview?.newAccountCount == 0)
+            Button("취소", role: .cancel) {
+                showImportConfirmation = false
+                pendingImportData = nil
+                pendingImportPreview = nil
+            }
+        } message: {
+            if let preview = pendingImportPreview {
+                Text(whaleCSVConfirmationMessage(preview))
+                    .font(.caption)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var passwordsTabContent: some View {
+        if let siteOrigin = selectedSiteOrigin {
+            siteDetailView(for: siteOrigin)
+        } else {
+            siteListView
+        }
+    }
+
+    private var siteListView: some View {
+        let trimmedQuery = accountSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isSearching = !trimmedQuery.isEmpty
+        let totalCount = savedOrigins.count
+        let filteredList = filteredSavedOrigins
+        let filteredCount = filteredList.count
+        let visibleSelected = filteredList.filter { selectedOriginsForBulkDelete.contains($0) }
+        let allFilteredSelected = !filteredList.isEmpty && visibleSelected.count == filteredCount
+        let partiallySelected = !visibleSelected.isEmpty && visibleSelected.count < filteredCount
+
+        return VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Button("추가") {
+                        openAddAccount(prefillOrigin: "")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .fixedSize(horizontal: true, vertical: false)
+
+                    Button("브라우저 비밀번호 가져오기") {
+                        chooseWhaleCSVFile()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .disabled(isImportingCSV)
+
+                    Button("CSV 실패 원인 확인") {
+                        chooseWhaleCSVForInspection()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .disabled(isImportingCSV)
+
+                    Button {
+                        showCSVHelpPopover.toggle()
+                    } label: {
+                        Image(systemName: "questionmark.circle")
+                            .font(.subheadline)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel("CSV 가져오기 도움말")
+                    .popover(isPresented: $showCSVHelpPopover, arrowEdge: .bottom) {
+                        Text("Chrome·웨일·Edge·Firefox·Safari(암호 앱) 등에서 비밀번호를 CSV로 내보낸 뒤 '브라우저 비밀번호 가져오기'로 선택하세요.")
+                            .font(.caption)
+                            .foregroundColor(palette.textColor)
+                            .padding(12)
+                            .frame(width: 280, alignment: .leading)
+                    }
+
+                    Spacer(minLength: 0)
+                }
+
+                HStack(spacing: 8) {
+                    Button("선택 열기") {
+                        requestOpenSites(origins: visibleSelected)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .disabled(visibleSelected.isEmpty)
+
+                    Button("선택 삭제", role: .destructive) {
+                        requestBulkSiteDelete(origins: visibleSelected)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .disabled(visibleSelected.isEmpty)
+
+                    Button("선택 해제") {
+                        selectedOriginsForBulkDelete.removeAll()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .disabled(visibleSelected.isEmpty)
+
+                    Spacer(minLength: 0)
+                }
+            }
+
+            if isAddingAccount {
+                addAccountCardView(lockedOrigin: nil)
+            }
+
+            if let report = csvReport {
+                csvReportBannerView(report)
+            }
+
+            if !noticeMessage.isEmpty {
+                Text(noticeMessage)
+                    .font(.caption)
+                    .foregroundColor(palette.accentColor)
+            }
+
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 6) {
+                    Button {
+                        let filteredSet = Set(filteredList)
+                        if allFilteredSelected {
+                            selectedOriginsForBulkDelete.subtract(filteredSet)
+                        } else {
+                            selectedOriginsForBulkDelete.formUnion(filteredSet)
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: allFilteredSelected ? "checkmark.square.fill" : (partiallySelected ? "minus.square.fill" : "square"))
+                                .font(.subheadline)
+                                .foregroundColor((allFilteredSelected || partiallySelected) ? palette.accentColor : .secondary)
+                                .frame(width: 22, height: 22, alignment: .center)
+                            Text(isSearching ? "검색 결과 전체 선택" : "전체 선택")
+                                .font(.caption.bold())
+                                .foregroundColor(filteredList.isEmpty ? .secondary : palette.textColor)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(filteredList.isEmpty)
+                    .accessibilityLabel(isSearching ? "검색 결과 전체 선택" : "전체 선택")
+
+                    Spacer(minLength: 8)
+
+                    if isSearching {
+                        Text("검색 결과 \(filteredCount)개 사이트 (전체 \(totalCount)개) · 선택 \(visibleSelected.count)개")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("저장된 사이트 \(totalCount)개 · 선택 \(visibleSelected.count)개")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(palette.surfaceColor.opacity(0.6))
+
+                Divider()
+
+                if savedOrigins.isEmpty {
+                    Text("저장된 계정이 없습니다.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(20)
+                } else if filteredList.isEmpty {
+                    Text("검색 결과가 없습니다.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(20)
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(filteredList, id: \.self) { origin in
+                                let accountCount = (accountsByOrigin[origin] ?? []).count
+                                let isSelected = selectedOriginsForBulkDelete.contains(origin)
+                                HStack(spacing: 6) {
+                                    Button {
+                                        if isSelected {
+                                            selectedOriginsForBulkDelete.remove(origin)
+                                        } else {
+                                            selectedOriginsForBulkDelete.insert(origin)
+                                        }
+                                    } label: {
+                                        Image(systemName: isSelected ? "checkmark.square.fill" : "square")
+                                            .font(.subheadline)
+                                            .foregroundColor(isSelected ? palette.accentColor : .secondary)
+                                            .frame(width: 22, height: 22, alignment: .center)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel(isSelected ? "\(origin) 선택 해제" : "\(origin) 선택")
+
+                                    Button {
+                                        selectedSiteOrigin = origin
+                                    } label: {
+                                        HStack(spacing: 10) {
+                                            Image(systemName: "globe")
+                                                .font(.subheadline)
+                                                .foregroundColor(palette.accentColor)
+                                                .frame(width: 20, alignment: .center)
+                                            Text(origin)
+                                                .font(.subheadline)
+                                                .foregroundColor(palette.textColor)
+                                                .fixedSize(horizontal: false, vertical: true)
+                                            Spacer(minLength: 8)
+                                            Text("계정 \(accountCount)개")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                            Image(systemName: "chevron.right")
+                                                .font(.caption)
+                                                .foregroundStyle(.tertiary)
+                                        }
+                                        .padding(.vertical, 10)
+                                        .padding(.trailing, 8)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                .padding(.horizontal, 10)
+                                .background(isSelected ? palette.accentColor.opacity(0.10) : Color.clear)
+                                .contextMenu {
+                                    Button("사이트 열기") {
+                                        requestOpenSites(origins: [origin])
+                                    }
+                                    .disabled(validatedWebURL(for: origin) == nil)
+                                    Button("삭제", role: .destructive) {
+                                        requestSingleSiteDelete(origin: origin)
+                                    }
+                                }
+                                Divider()
+                            }
+                        }
+                    }
+                    .frame(minHeight: 180, maxHeight: .infinity)
+                }
+            }
+            .background(palette.surfaceColor)
+            .cornerRadius(8)
+        }
+    }
+
+    private var searchFieldView: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            TextField("사이트 주소 또는 아이디로 검색", text: $accountSearchText)
+                .textFieldStyle(.roundedBorder)
+                .font(.caption)
+                .frame(minWidth: 160, maxWidth: .infinity)
+            if !accountSearchText.isEmpty {
+                Button {
+                    accountSearchText = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("검색어 지우기")
+            }
+        }
+    }
+
+    private func csvReportBannerView(_ report: WhaleCSVReport) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 8) {
+                let prefix = report.isReadOnlyInspection ? "재검사(저장 안 함)" : "가져오기"
+                let successLabel = report.isReadOnlyInspection ? "추가 가능" : "성공"
+                let failLabel = report.isReadOnlyInspection ? "오류" : "실패"
+                Text("\(prefix): 전체 \(report.totalRowCount) · \(successLabel) \(report.successOrNewCount) · 기존 중복 \(report.duplicateExistingCount) · 파일 중복 \(report.duplicateInFileCount) · \(failLabel) \(report.failures.count)")
+                    .font(.caption.bold())
+                    .foregroundColor(palette.textColor)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Spacer(minLength: 4)
+
+                Button {
+                    csvReport = nil
+                    isCSVReportExpanded = false
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption2)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("CSV 결과 닫기")
+            }
+
+            if report.isReadOnlyInspection {
+                Text("저장 없이 파일만 검사했습니다. 과거 키체인 저장 실패는 재검사에서 재현되지 않습니다.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            if !report.failures.isEmpty {
+                DisclosureGroup(
+                    isExpanded: $isCSVReportExpanded,
+                    content: {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(report.failuresByCategory, id: \.category.id) { group in
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        let rowList = group.rowNumbers.filter { $0 > 0 }.map(String.init).joined(separator: ", ")
+                                        Text("\(group.category.title) (\(group.rowNumbers.count)건)\(rowList.isEmpty ? "" : " — 행 \(rowList)")")
+                                            .font(.caption.bold())
+                                            .foregroundColor(palette.textColor)
+                                        Text(group.category.resolution)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .padding(.vertical, 2)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(maxHeight: 150)
+                    },
+                    label: {
+                        Text("실패 원인별 상세 및 해결 방법 (\(report.failures.count)건)")
+                            .font(.caption)
+                            .foregroundColor(palette.accentColor)
+                    }
+                )
+            }
+        }
+        .padding(8)
+        .background(palette.surfaceColor)
+        .cornerRadius(6)
+    }
+
+    private enum AccountTableLayout {
+        static let spacing: CGFloat = 8
+        static let usernameWidth: CGFloat = 260
+        static let copyUsernameWidth: CGFloat = 36
+        static let passwordWidth: CGFloat = 200
+        static let revealWidth: CGFloat = 36
+        static let copyPasswordWidth: CGFloat = 36
+        static let autoLoginWidth: CGFloat = 96
+        static let editWidth: CGFloat = 52
+        static let deleteWidth: CGFloat = 52
+    }
+
+    private func siteDetailView(for origin: String) -> some View {
+        let allAccounts = accountsByOrigin[origin] ?? []
+        let query = accountSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let originMatchesQuery = !query.isEmpty && origin.range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+        let filteredAccounts: [String] = {
+            if query.isEmpty || originMatchesQuery {
+                return allAccounts
+            }
+            return allAccounts.filter {
+                $0.range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+            }
+        }()
+        let otherMatchingCount = query.isEmpty ? 0 : filteredSavedOrigins.filter { $0 != origin }.count
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Button {
+                    selectedSiteOrigin = nil
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.left")
+                            .font(.caption.bold())
+                        Text("뒤로가기")
+                            .font(.caption.bold())
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                if validatedWebURL(for: origin) != nil {
+                    Button {
+                        requestOpenSites(origins: [origin])
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(origin)
+                                .font(.headline)
+                                .foregroundColor(palette.textColor)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Image(systemName: "arrow.up.right.square")
+                                .font(.caption)
+                        }
+                    }
+                    .buttonStyle(.link)
+                } else {
+                    Text(origin)
+                        .font(.headline)
+                        .foregroundColor(palette.textColor)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer()
+
+                if otherMatchingCount > 0 {
+                    Button("다른 사이트 \(otherMatchingCount)개 보기") {
+                        selectedSiteOrigin = nil
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                Button("추가") {
+                    openAddAccount(prefillOrigin: origin)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+
+            if isAddingAccount {
+                addAccountCardView(lockedOrigin: origin)
+            }
+
+            if !noticeMessage.isEmpty {
+                Text(noticeMessage)
+                    .font(.caption)
+                    .foregroundColor(palette.accentColor)
+            }
+
+            Divider()
+
+            if allAccounts.isEmpty {
+                Text("이 사이트에 저장된 계정이 없습니다.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(12)
+                Spacer()
+            } else if filteredAccounts.isEmpty {
+                VStack(spacing: 8) {
+                    Text("'\(query)'에 해당하는 계정이 이 사이트에 없습니다.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Button("전체 사이트 목록에서 '\(query)' 검색") {
+                        selectedSiteOrigin = nil
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(12)
+                Spacer()
+            } else {
+                ScrollView([.horizontal, .vertical]) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        HStack(alignment: .center, spacing: AccountTableLayout.spacing) {
+                            Text("아이디")
+                                .frame(width: AccountTableLayout.usernameWidth, alignment: .leading)
+                            Text("복사")
+                                .frame(width: AccountTableLayout.copyUsernameWidth, alignment: .center)
+                            Text("비밀번호")
+                                .frame(width: AccountTableLayout.passwordWidth, alignment: .leading)
+                            Text("보기")
+                                .frame(width: AccountTableLayout.revealWidth, alignment: .center)
+                            Text("복사")
+                                .frame(width: AccountTableLayout.copyPasswordWidth, alignment: .center)
+                            Text("자동 로그인")
+                                .frame(width: AccountTableLayout.autoLoginWidth, alignment: .center)
+                            Text("수정")
+                                .frame(width: AccountTableLayout.editWidth, alignment: .center)
+                            Text("삭제")
+                                .frame(width: AccountTableLayout.deleteWidth, alignment: .center)
+                        }
+                        .font(.caption.bold())
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(palette.surfaceColor.opacity(0.6))
+
+                        Divider()
+
+                        ForEach(filteredAccounts, id: \.self) { acct in
+                            accountCardView(origin: origin, account: acct)
+                            Divider()
+                        }
+                    }
+                    .background(palette.surfaceColor)
+                    .cornerRadius(8)
+                }
+                .frame(minHeight: 180, maxHeight: .infinity)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func accountCardView(origin: String, account: String) -> some View {
+        let rowKey = "\(origin)\0\(account)"
+        let isRevealed = (revealedAccountKey == rowKey && revealedPasswordText != nil)
+
+        if editingOrigin == origin && editingOriginalUser == account {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("계정 수정").font(.subheadline.bold())
+                HStack(spacing: 8) {
+                    TextField("아이디 또는 이메일", text: $usernameInput)
+                        .textFieldStyle(.roundedBorder)
+                    SecureField("비밀번호 (비워두면 기존 유지)", text: $passwordInput)
+                        .textFieldStyle(.roundedBorder)
+                }
+                HStack {
+                    Spacer()
+                    Button("취소") {
+                        cancelEditing()
+                    }
+                    Button("저장") {
+                        performEditSave()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(usernameInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .padding(12)
+            .background(palette.accentColor.opacity(0.06))
+        } else {
+            HStack(alignment: .center, spacing: AccountTableLayout.spacing) {
+                Text(account)
+                    .font(.subheadline)
+                    .foregroundColor(palette.textColor)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(width: AccountTableLayout.usernameWidth, alignment: .leading)
+
+                Button {
+                    copyUsernameToPasteboard(account)
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .frame(width: AccountTableLayout.copyUsernameWidth, alignment: .center)
+                .accessibilityLabel("\(origin)의 \(account) 아이디 복사")
+
+                VStack(alignment: .leading, spacing: 2) {
+                    if isRevealed, let revealed = revealedPasswordText {
+                        Text(revealed)
+                            .font(.system(.subheadline, design: .monospaced))
+                            .foregroundColor(palette.textColor)
+                            .textSelection(.disabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text("10초 후 자동 숨김")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    } else {
+                        Text("••••••••")
+                            .font(.system(.subheadline, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .frame(width: AccountTableLayout.passwordWidth, alignment: .leading)
+
+                Button {
+                    if isRevealed {
+                        clearRevealedPassword()
+                    } else {
+                        requestRevealPassword(origin: origin, account: account)
+                    }
+                } label: {
+                    Image(systemName: isRevealed ? "eye.slash" : "eye")
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .disabled(isAuthenticating)
+                .frame(width: AccountTableLayout.revealWidth, alignment: .center)
+                .accessibilityLabel(isRevealed ? "\(origin)의 \(account) 비밀번호 숨기기" : "\(origin)의 \(account) 비밀번호 보기")
+
+                Button {
+                    if isRevealed, let revealed = revealedPasswordText {
+                        copyPasswordToPasteboard(revealed)
+                    } else {
+                        authenticateAndCopyPassword(origin: origin, account: account)
+                    }
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .disabled(isAuthenticating)
+                .frame(width: AccountTableLayout.copyPasswordWidth, alignment: .center)
+                .accessibilityLabel("\(origin)의 \(account) 비밀번호 복사")
+
+                Toggle("", isOn: autoLoginBinding(origin: origin, username: account))
+                    .labelsHidden()
+                    .toggleStyle(.checkbox)
+                    .frame(width: AccountTableLayout.autoLoginWidth, alignment: .center)
+                    .accessibilityLabel("\(origin)의 \(account) 자동 로그인")
+
+                Button("수정") {
+                    clearRevealedPassword()
+                    startEditing(origin: origin, account: account)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .frame(width: AccountTableLayout.editWidth, alignment: .center)
+
+                Button("삭제", role: .destructive) {
+                    clearRevealedPassword()
+                    targetOriginToDelete = origin
+                    targetUserToDelete = account
+                    showDeleteAlert = true
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .frame(width: AccountTableLayout.deleteWidth, alignment: .center)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+        }
+    }
+
+    private func accountCardLeftColumn(origin: String, account: String, isRevealed: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text("아이디")
+                    .font(.caption.bold())
+                    .foregroundStyle(.secondary)
+                    .frame(width: 52, alignment: .leading)
+                Text(account)
+                    .font(.subheadline)
+                    .foregroundColor(palette.textColor)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button {
+                    copyUsernameToPasteboard(account)
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .accessibilityLabel("\(origin)의 \(account) 아이디 복사")
+            }
+
+            HStack(spacing: 6) {
+                Text("비밀번호")
+                    .font(.caption.bold())
+                    .foregroundStyle(.secondary)
+                    .frame(width: 52, alignment: .leading)
+                if isRevealed, let revealed = revealedPasswordText {
+                    Text(revealed)
+                        .font(.system(.subheadline, design: .monospaced))
+                        .foregroundColor(palette.textColor)
+                        .textSelection(.disabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("••••••••••••")
+                        .font(.system(.subheadline, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+
+                Button {
+                    if isRevealed {
+                        clearRevealedPassword()
+                    } else {
+                        requestRevealPassword(origin: origin, account: account)
+                    }
+                } label: {
+                    Image(systemName: isRevealed ? "eye.slash" : "eye")
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .disabled(isAuthenticating)
+                .accessibilityLabel(isRevealed ? "\(origin)의 \(account) 비밀번호 숨기기" : "\(origin)의 \(account) 비밀번호 보기")
+
+                Button {
+                    if isRevealed, let revealed = revealedPasswordText {
+                        copyPasswordToPasteboard(revealed)
+                    } else {
+                        authenticateAndCopyPassword(origin: origin, account: account)
+                    }
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .disabled(isAuthenticating)
+                .accessibilityLabel("\(origin)의 \(account) 비밀번호 복사")
+
+                if isRevealed {
+                    Text("10초 후 자동 숨김")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+        }
+    }
+
+    private func accountCardRightColumn(origin: String) -> some View {
+        VStack(alignment: .trailing, spacing: 4) {
+            if let url = URL(string: origin) {
+                Button {
+                    NSWorkspace.shared.open(url)
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(origin)
+                            .font(.caption)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Image(systemName: "arrow.up.right.square")
+                            .font(.caption)
+                    }
+                }
+                .buttonStyle(.link)
+            } else {
+                Text(origin)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func addAccountCardView(lockedOrigin: String?) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("새 계정 추가").font(.subheadline.bold())
+            if let locked = lockedOrigin {
+                HStack {
+                    Text("사이트 주소:").font(.caption.bold())
+                    Text(locked).font(.caption).foregroundStyle(.secondary)
+                }
+            } else {
+                TextField("사이트 주소 (예: https://example.com)", text: $newOriginInput)
+                    .textFieldStyle(.roundedBorder)
+            }
+            HStack(spacing: 8) {
+                TextField("아이디 또는 이메일", text: $newUsernameInput)
+                    .textFieldStyle(.roundedBorder)
+                SecureField("비밀번호", text: $newPasswordInput)
+                    .textFieldStyle(.roundedBorder)
+            }
+            HStack {
+                Spacer()
+                Button("취소") {
+                    isAddingAccount = false
+                    newOriginInput = ""
+                    newUsernameInput = ""
+                    newPasswordInput = ""
+                }
+                Button("저장") {
+                    performNewAccountSave(lockedOrigin: lockedOrigin)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(newUsernameInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || newPasswordInput.isEmpty || ((lockedOrigin ?? newOriginInput).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+            }
+        }
+        .padding(10)
+        .background(palette.surfaceColor)
+        .cornerRadius(8)
+    }
+
+    private var settingsTabContent: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("• HTTP·HTTPS 사이트 주소(포트 포함)별로 계정을 macOS 키체인에 안전하게 저장합니다.")
+                    Text("• 웨일 브라우저의 공식 내보내기 CSV를 선택해 여러 계정을 추가할 수 있습니다. 파일은 외부로 전송되지 않으며 기존에 저장된 계정은 덮어쓰지 않습니다.")
+                    Text("• 지원되는 양식에서 사용자가 로그인/제출한 후 저장을 제안할 수 있으며, 사용자 동의 없이 임의로 저장하지 않습니다.")
+                    Text("• 자동 로그인은 기본적으로 꺼져 있으며, 켠 계정만 일반 브라우저 탭에서 2차 인증·보안문자가 없는 로그인 화면일 때 자동으로 채우고 제출합니다.")
+                    Text("• 비밀번호 보기·복사·수정 시 macOS 본인인증이 필요하며, 10초 후 또는 화면 전환·앱 비활성 시 자동 숨김 처리됩니다. 복사된 비밀번호는 60초 후 클립보드에서 자동으로 지워집니다.")
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+                Divider()
+
+                if !currentOrigin.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("현재 사이트: \(currentOrigin)").font(.subheadline.bold())
+
+                        let currentAccounts = accountsByOrigin[currentOrigin] ?? []
+                        if !currentAccounts.isEmpty {
+                            HStack {
+                                Text("계정 선택:").font(.caption.bold())
+                                Picker("계정 선택", selection: $selectedUsername) {
+                                    ForEach(currentAccounts, id: \.self) { acct in
+                                        Text(acct).tag(acct)
+                                    }
+                                }
+                                .pickerStyle(.menu)
+                                .onChange(of: selectedUsername) { _ in
+                                    loadSelectedCredential()
+                                }
+                            }
+                        }
+
+                        HStack(spacing: 8) {
+                            TextField("아이디 또는 이메일", text: $usernameInput)
+                                .textFieldStyle(.roundedBorder)
+                            SecureField("비밀번호 (변경 시 입력)", text: $passwordInput)
+                                .textFieldStyle(.roundedBorder)
+
+                            Button("저장/변경") {
+                                let cleanUser = usernameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                                let existing = SiteCredentialStore.accounts(forOrigin: currentOrigin)
+                                if existing.contains(cleanUser) {
+                                    showOverwriteAlert = true
+                                } else {
+                                    performSave(replacing: false)
+                                }
+                            }
+                            .disabled(usernameInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (passwordInput.isEmpty && !currentAccounts.contains(usernameInput.trimmingCharacters(in: .whitespacesAndNewlines))))
+
+                            let cleanNewName = usernameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                            Button("아이디 변경") {
+                                showRenameAlert = true
+                            }
+                            .disabled(cleanNewName.isEmpty || selectedUsername.isEmpty || cleanNewName == selectedUsername || !currentAccounts.contains(selectedUsername) || currentAccounts.contains(cleanNewName))
+                        }
+
+                        if !currentAccounts.isEmpty {
+                            if !selectedUsername.isEmpty && currentAccounts.contains(selectedUsername) {
+                                Toggle("자동 로그인 (페이지 열릴 때 자동 제출)", isOn: autoLoginBinding(origin: currentOrigin, username: selectedUsername))
+                                    .font(.caption)
+                                    .toggleStyle(.checkbox)
+                            }
+                            HStack {
+                                Button("현재 페이지에 지금 채우기") {
+                                    performAutofill(origin: currentOrigin, username: selectedUsername.isEmpty ? usernameInput : selectedUsername)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .disabled(selectedUsername.isEmpty && usernameInput.isEmpty)
+
+                                Button("계정 삭제", role: .destructive) {
+                                    let userDel = selectedUsername.isEmpty ? usernameInput : selectedUsername
+                                    guard !userDel.isEmpty else { return }
+                                    targetOriginToDelete = currentOrigin
+                                    targetUserToDelete = userDel
+                                    showDeleteAlert = true
+                                }
+                            }
+                        } else if let firstOffered = SiteCredentialStore.offeredAccounts(forPageOrigin: currentOrigin).first {
+                            HStack {
+                                Button("현재 페이지에 지금 채우기 (\(firstOffered.username))") {
+                                    performAutofill(origin: firstOffered.storageOrigin, username: firstOffered.username)
+                                }
+                                .buttonStyle(.borderedProminent)
+                            }
+                        }
+                    }
+                    .padding(10)
+                    .background(palette.surfaceColor)
+                    .cornerRadius(8)
+                } else {
+                    Text("HTTP·HTTPS 페이지가 열려 있을 때 현재 사이트 계정을 저장할 수 있습니다.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                if !noticeMessage.isEmpty {
+                    Text(noticeMessage)
+                        .font(.caption)
+                        .foregroundColor(palette.accentColor)
+                }
+            }
+        }
+    }
+
+    private func openAddAccount(prefillOrigin: String) {
+        clearRevealedPassword()
+        cancelEditing()
+        newOriginInput = prefillOrigin
+        newUsernameInput = ""
+        newPasswordInput = ""
+        isAddingAccount = true
+    }
+
+    private func performNewAccountSave(lockedOrigin: String?) {
+        let rawOrigin = (lockedOrigin ?? newOriginInput).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: rawOrigin),
+              let canonical = SiteCredentialStore.canonicalOrigin(for: url) else {
+            noticeMessage = "올바른 HTTP 또는 HTTPS 사이트 주소를 입력해 주세요."
+            return
+        }
+        let cleanUser = newUsernameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanUser.isEmpty, !newPasswordInput.isEmpty else {
+            noticeMessage = "아이디와 비밀번호를 모두 입력해 주세요."
+            return
+        }
+        if SiteCredentialStore.accounts(forOrigin: canonical).contains(cleanUser) {
+            noticeMessage = "이미 저장된 계정입니다. 기존 계정은 덮어쓰지 않습니다."
+            return
+        }
+        if SiteCredentialStore.save(origin: canonical, username: cleanUser, password: newPasswordInput, replacing: false) {
+            model.appModel?.autoLoginSettingsRevision &+= 1
+            newOriginInput = ""
+            newUsernameInput = ""
+            newPasswordInput = ""
+            isAddingAccount = false
+            noticeMessage = "새 계정을 키체인에 저장했습니다."
+            refreshData()
+        } else {
+            noticeMessage = "계정 저장에 실패했습니다."
+        }
+    }
+
+    private func copyUsernameToPasteboard(_ username: String) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        if pasteboard.setString(username, forType: .string) {
+            noticeMessage = "아이디를 클립보드에 복사했습니다."
+        } else {
+            noticeMessage = "클립보드 복사에 실패했습니다."
+        }
     }
 
     private func startEditing(origin: String, account: String) {
+        editSessionID = UUID()
         editingOrigin = origin
         editingOriginalUser = account
         usernameInput = account
@@ -2023,6 +3883,7 @@ struct SiteCredentialManagementSheet: View {
     }
 
     private func cancelEditing() {
+        editSessionID = nil
         editingOrigin = nil
         editingOriginalUser = ""
         passwordInput = ""
@@ -2031,7 +3892,7 @@ struct SiteCredentialManagementSheet: View {
 
     private func performEditSave() {
         clearRevealedPassword()
-        guard let origin = editingOrigin else { return }
+        guard let origin = editingOrigin, let capturedEditSessionID = editSessionID else { return }
         let cleanOld = editingOriginalUser.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanNew = usernameInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanNew.isEmpty else {
@@ -2039,15 +3900,31 @@ struct SiteCredentialManagementSheet: View {
             return
         }
 
-        let existingAccounts = SiteCredentialStore.accounts(forOrigin: origin)
-
-        var passToSave = passwordInput
-        if passToSave.isEmpty {
-            guard let prior = SiteCredentialStore.read(origin: origin, username: cleanOld) else {
-                noticeMessage = "기존 계정 정보를 읽지 못했습니다."
-                return
+        if passwordInput.isEmpty {
+            authenticateWithDeviceOwner(reason: "계정 수정을 위해 기존 비밀번호를 확인합니다.") { success in
+                guard success else { return }
+                guard self.editSessionID == capturedEditSessionID,
+                      self.editingOrigin == origin,
+                      self.editingOriginalUser.trimmingCharacters(in: .whitespacesAndNewlines) == cleanOld else {
+                    return
+                }
+                guard SiteCredentialStore.accounts(forOrigin: origin).contains(cleanOld),
+                      let prior = SiteCredentialStore.read(origin: origin, username: cleanOld) else {
+                    self.noticeMessage = "기존 계정 정보를 읽지 못했습니다."
+                    return
+                }
+                self.commitEditSave(origin: origin, cleanOld: cleanOld, cleanNew: cleanNew, passToSave: prior.password)
             }
-            passToSave = prior.password
+        } else {
+            commitEditSave(origin: origin, cleanOld: cleanOld, cleanNew: cleanNew, passToSave: passwordInput)
+        }
+    }
+
+    private func commitEditSave(origin: String, cleanOld: String, cleanNew: String, passToSave: String) {
+        let existingAccounts = SiteCredentialStore.accounts(forOrigin: origin)
+        guard existingAccounts.contains(cleanOld) else {
+            noticeMessage = "기존 계정 정보를 찾을 수 없습니다."
+            return
         }
         guard !passToSave.isEmpty else {
             noticeMessage = "비밀번호를 확인할 수 없습니다."
@@ -2170,10 +4047,102 @@ struct SiteCredentialManagementSheet: View {
         }
     }
 
+    private func requestSingleSiteDelete(origin: String) {
+        let accounts = SiteCredentialStore.accounts(forOrigin: origin)
+        guard !accounts.isEmpty else {
+            refreshData()
+            return
+        }
+        pendingSiteDeleteTargets = [SiteDeleteTarget(origin: origin, usernames: accounts)]
+        siteDeleteAlertTitle = "사이트 계정 삭제 확인"
+        siteDeleteAlertMessage = "\(origin) 사이트의 계정 \(accounts.count)개를 모두 삭제하시겠습니까? 이 작업은 되돌릴 수 없습니다."
+        showSiteDeleteAlert = true
+    }
+
+    private func requestBulkSiteDelete(origins: [String]) {
+        let targets: [SiteDeleteTarget] = origins.compactMap { origin in
+            let accounts = SiteCredentialStore.accounts(forOrigin: origin)
+            guard !accounts.isEmpty else { return nil }
+            return SiteDeleteTarget(origin: origin, usernames: accounts)
+        }
+        guard !targets.isEmpty else {
+            refreshData()
+            return
+        }
+        let totalAccounts = targets.reduce(0) { $0 + $1.usernames.count }
+        pendingSiteDeleteTargets = targets
+        siteDeleteAlertTitle = "선택한 사이트 계정 삭제 확인"
+        if targets.count == 1, let only = targets.first {
+            siteDeleteAlertMessage = "\(only.origin) 사이트의 계정 \(totalAccounts)개를 모두 삭제하시겠습니까? 이 작업은 되돌릴 수 없습니다."
+        } else {
+            siteDeleteAlertMessage = "선택한 \(targets.count)개 사이트의 계정 총 \(totalAccounts)개를 모두 삭제하시겠습니까? 이 작업은 되돌릴 수 없습니다."
+        }
+        showSiteDeleteAlert = true
+    }
+
+    private func authenticateAndPerformSiteDelete(targets: [SiteDeleteTarget]) {
+        guard !targets.isEmpty else { return }
+        guard checkCurrentConsoleUserIsAdmin() else {
+            noticeMessage = "관리자 권한이 있는 사용자만 계정을 삭제할 수 있습니다."
+            return
+        }
+        authenticateWithDeviceOwner(reason: "선택한 사이트의 계정을 삭제합니다.") { success in
+            guard success else { return }
+            self.performSnapshotSiteDelete(targets: targets)
+        }
+    }
+
+    private func performSnapshotSiteDelete(targets: [SiteDeleteTarget]) {
+        clearRevealedPassword()
+        var deletedCount = 0
+        var failedCount = 0
+        var lastErrorStatus: OSStatus = errSecSuccess
+
+        for target in targets {
+            for username in target.usernames {
+                let status = SiteCredentialStore.delete(origin: target.origin, username: username)
+                if status == errSecSuccess {
+                    deletedCount += 1
+                    model.appModel?.clearAutoLoginFailure(storageOrigin: target.origin, username: username)
+                    model.appModel?.autoLoginSettingsRevision &+= 1
+                    if target.origin == currentOrigin && username == selectedUsername {
+                        usernameInput = ""
+                        passwordInput = ""
+                        selectedUsername = ""
+                    }
+                } else {
+                    failedCount += 1
+                    lastErrorStatus = status
+                }
+            }
+            if SiteCredentialStore.accounts(forOrigin: target.origin).isEmpty {
+                selectedOriginsForBulkDelete.remove(target.origin)
+            }
+        }
+
+        refreshData()
+        if failedCount > 0 {
+            if deletedCount > 0 {
+                noticeMessage = "일부 계정 삭제에 실패했습니다. (성공 \(deletedCount)개, 실패 \(failedCount)개, OSStatus \(lastErrorStatus))"
+            } else {
+                noticeMessage = "계정 삭제에 실패했습니다. (OSStatus \(lastErrorStatus))"
+            }
+        } else if deletedCount > 0 {
+            noticeMessage = "\(deletedCount)개 계정을 삭제했습니다."
+        }
+    }
+
+    private func lockCurrentWindowSession() {
+        invalidatePendingAuthentication()
+        authSession.lock()
+        clearRevealedPassword()
+        noticeMessage = "현재 창의 비밀번호 인증을 다시 잠갔습니다."
+    }
+
     private func performAutofill(origin: String, username: String) {
         guard let wv = model.webView else {
             model.notice = "웹뷰를 찾을 수 없습니다."
-            dismiss()
+            model.appModel?.selectedTab = .browser
             return
         }
 
@@ -2196,7 +4165,7 @@ struct SiteCredentialManagementSheet: View {
         ) { msg in
             model.notice = msg
         }
-        dismiss()
+        model.appModel?.selectedTab = .browser
     }
 
     private func dismissRevealedSecret() {
@@ -2234,6 +4203,67 @@ struct SiteCredentialManagementSheet: View {
         return false
     }
 
+    private func invalidatePendingAuthentication() {
+        authGeneration &+= 1
+        activeAuthContext?.invalidate()
+        activeAuthContext = nil
+        isAuthenticating = false
+    }
+
+    private func authenticateWithDeviceOwner(reason: String, completion: @escaping (Bool) -> Void) {
+        guard !isAuthenticating else { return }
+        if let window = authSession.attachedWindow,
+           WindowAuthRegistry.shared.isAuthenticated(window: window) {
+            authSession.refreshStatus()
+            completion(true)
+            return
+        }
+        guard let window = authSession.attachedWindow, window.isVisible else {
+            noticeMessage = "창 상태를 확인할 수 없어 본인인증을 진행할 수 없습니다."
+            completion(false)
+            return
+        }
+        let context = LAContext()
+        var authError: NSError?
+        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &authError) else {
+            noticeMessage = "macOS 본인인증을 사용할 수 없습니다."
+            completion(false)
+            return
+        }
+        let capturedAuthGen = authGeneration
+        let capturedWindowGen = WindowAuthRegistry.shared.currentGeneration(for: window)
+        WindowAuthRegistry.shared.entry(for: window).activeContext = context
+        activeAuthContext = context
+        isAuthenticating = true
+        context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { success, _ in
+            DispatchQueue.main.async { [weak window] in
+                guard self.authGeneration == capturedAuthGen else { return }
+                self.activeAuthContext = nil
+                self.isAuthenticating = false
+                guard let window, window.isVisible else {
+                    completion(false)
+                    return
+                }
+                if success {
+                    let marked = WindowAuthRegistry.shared.markAuthenticated(
+                        window: window,
+                        expectedGeneration: capturedWindowGen
+                    )
+                    self.authSession.refreshStatus()
+                    if !marked {
+                        completion(false)
+                        return
+                    }
+                    completion(true)
+                } else {
+                    self.authSession.refreshStatus()
+                    self.noticeMessage = "본인인증이 취소되었거나 실패했습니다."
+                    completion(false)
+                }
+            }
+        }
+    }
+
     private func requestRevealPassword(origin: String, account: String) {
         clearRevealedPassword()
 
@@ -2242,24 +4272,47 @@ struct SiteCredentialManagementSheet: View {
             return
         }
 
-        guard let record = SiteCredentialStore.read(origin: origin, username: account) else {
-            noticeMessage = "키체인에서 비밀번호를 읽지 못했습니다."
+        authenticateWithDeviceOwner(reason: "저장된 비밀번호를 확인합니다.") { success in
+            guard success else { return }
+            guard self.selectedTab == .passwords,
+                  SiteCredentialStore.accounts(forOrigin: origin).contains(account),
+                  let record = SiteCredentialStore.read(origin: origin, username: account) else {
+                self.noticeMessage = "키체인에서 비밀번호를 읽지 못했습니다."
+                return
+            }
+
+            let expectedKey = "\(origin)\0\(account)"
+            self.revealedAccountKey = expectedKey
+            self.revealedPasswordText = record.password
+            self.noticeMessage = ""
+
+            let workItem = DispatchWorkItem { [weak model] in
+                _ = model
+                if self.revealedAccountKey == expectedKey {
+                    self.clearRevealedPassword()
+                }
+            }
+            self.autoHideWorkItem = workItem
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10.0, execute: workItem)
+        }
+    }
+
+    private func authenticateAndCopyPassword(origin: String, account: String) {
+        guard checkCurrentConsoleUserIsAdmin() else {
+            noticeMessage = "관리자 권한이 있는 사용자만 비밀번호를 복사할 수 있습니다."
             return
         }
 
-        let expectedKey = "\(origin)\0\(account)"
-        revealedAccountKey = expectedKey
-        revealedPasswordText = record.password
-        noticeMessage = ""
-
-        let workItem = DispatchWorkItem { [weak model] in
-            _ = model
-            if self.revealedAccountKey == expectedKey {
-                self.clearRevealedPassword()
+        authenticateWithDeviceOwner(reason: "저장된 비밀번호를 복사합니다.") { success in
+            guard success else { return }
+            guard self.selectedTab == .passwords,
+                  SiteCredentialStore.accounts(forOrigin: origin).contains(account),
+                  let record = SiteCredentialStore.read(origin: origin, username: account) else {
+                self.noticeMessage = "키체인에서 비밀번호를 읽지 못했습니다."
+                return
             }
+            self.copyPasswordToPasteboard(record.password)
         }
-        autoHideWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + 10.0, execute: workItem)
     }
 
     private func copyPasswordToPasteboard(_ secret: String) {

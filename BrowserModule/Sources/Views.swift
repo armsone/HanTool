@@ -667,6 +667,8 @@ public struct MainView: View {
                         let headerTitle: String = {
                             if navModel.settingsOwner == .browser && navModel.browserSettingsPane == .gestures {
                                 return "제스쳐"
+                            } else if navModel.settingsOwner == .browser && navModel.browserSettingsPane == .credentials {
+                                return "아이디·비밀번호"
                             } else if navModel.settingsOwner == .browser {
                                 return "브라우저 및 주소창 설정"
                             } else if navModel.settingsOwner == .server {
@@ -902,6 +904,8 @@ public struct MainView: View {
                                 VisitHistoryView(appModel: appModel, navModel: navModel, store: appModel.visitHistory)
                             } else if navModel.browserSettingsPane == .gestures {
                                 GestureCenterView(appModel: appModel)
+                            } else if isWebSettingsActive && navModel.browserSettingsPane == .credentials {
+                                SiteCredentialManagementView(model: appModel.displayedBrowser)
                             } else {
                                 SettingsView(appModel: appModel, owner: .browser, browserPane: navModel.browserSettingsPane)
                             }

@@ -1436,19 +1436,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
             isWarning: loginRequiresApproval || loginHasError,
             kind: .info
         ))
+        // 스위치: 사용자가 누를 때만 기존 등록/해제 경로를 실행한다(화면 진입·상태 갱신으로는 바꾸지 않는다).
+        items.append(HTDHostCommandItem(
+            id: "diag.loginItemToggle",
+            title: "로그인 항목",
+            isEnabled: loginItem.isInstalledInApplications,
+            isToggle: true,
+            isChecked: loginItem.menuStatus == .enabled,
+            perform: { [weak self] in self?.toggleLoginItemByUserClick() }
+        ))
         if loginRequiresApproval {
             items.append(HTDHostCommandItem(
                 id: "diag.loginItemSettings",
-                title: "로그인 항목 열기…",
+                title: "Mac 승인 설정 열기",
                 perform: { [weak self] in self?.openLoginItemsSettings() }
-            ))
-        } else if loginItem.menuStatus != .enabled {
-            // 사용자가 누를 때만 기존 ‘로그인 시 자동 시작’ 등록 경로(setEnabled(true))를 실행한다.
-            items.append(HTDHostCommandItem(
-                id: "diag.loginItemEnable",
-                title: loginHasError ? "다시 시도" : "자동 시작 켜기",
-                isEnabled: loginItem.isInstalledInApplications,
-                perform: { [weak self] in self?.enableLoginItemByUserClick() }
             ))
         }
         items.append(HTDHostCommandItem(id: "diag.sep2", title: "", isEnabled: false, kind: .separator))
@@ -2024,8 +2025,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
         }
     }
 
-    private func enableLoginItemByUserClick() {
-        loginItem.enableByUserClick()
+    private func toggleLoginItemByUserClick() {
+        loginItem.reloadStatusNow()
+        if loginItem.menuStatus == .enabled {
+            loginItem.disableByUserClick()
+        } else {
+            loginItem.enableByUserClick()
+        }
         refreshHostCommandsIfNeeded()
     }
 
