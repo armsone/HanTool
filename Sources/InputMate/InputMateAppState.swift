@@ -15,6 +15,7 @@ final class InputMateAppState: ObservableObject {
 
     @Published private(set) var isLocked = false
     @Published private(set) var serviceStatus: ServiceStatus = .off
+    @Published private(set) var trackpadConnected = true
     @Published var transientMessage: String?
     @Published private(set) var isLegacyInputMateRunning = false
 
@@ -100,6 +101,9 @@ final class InputMateAppState: ObservableObject {
         multitouchMonitor.onFourFingerSwipe = { [weak self] direction in
             self?.performFourFingerSwipe(direction)
         }
+        multitouchMonitor.onConnectionChange = { [weak self] connected in
+            self?.trackpadConnected = connected
+        }
         multitouchMonitor.onActivationTouch = { [weak self] touchUptime in
             guard let self, self.isLocked else { return }
             // Stale guard: verify touch is not older than the latest actual keyDown
@@ -168,7 +172,11 @@ final class InputMateAppState: ObservableObject {
         switch serviceStatus {
         case .off: return "입력 기능 꺼짐"
         case .needsAccessibility: return "손쉬운 사용 권한 필요"
-        case .ready: return isLocked ? "입력 중 · 트랙패드 잠김" : "입력 기능 준비됨"
+        case .ready:
+            if !trackpadConnected, settings.preferences.trackpadProtectionEnabled || settings.preferences.fourFingerSwipeActive {
+                return "트랙패드 연결 미확인 · 복구 중"
+            }
+            return isLocked ? "입력 중 · 트랙패드 잠김" : "입력 기능 준비됨"
         case let .unavailable(message): return message
         }
     }
@@ -261,7 +269,7 @@ final class InputMateAppState: ObservableObject {
         multitouchMonitor.setActivationRegion(preferences.activationRegion)
         multitouchMonitor.setFourFingerSwipeEnabled(preferences.fourFingerSwipeActive)
         if preferences.fourFingerSwipeActive {
-            try? multitouchMonitor.start()
+            do { try multitouchMonitor.start(); trackpadConnected = multitouchMonitor.isConnected } catch { trackpadConnected = false }
         }
         let anyKeyboardFeature = preferences.correctKoreanTypos
             || preferences.manualWordConversionEnabled
@@ -307,12 +315,15 @@ final class InputMateAppState: ObservableObject {
         if preferences.trackpadProtectionEnabled {
             do {
                 try multitouchMonitor.start()
+                trackpadConnected = multitouchMonitor.isConnected
             } catch {
-                multitouchMonitor.stop()
+                // 감시 타이머가 계속 재시도하므로 stop()하지 않고 실제 상태만 표시한다.
+                trackpadConnected = false
                 // 트랙패드가 없는 Mac에서도 키보드 기능은 정상 작동
             }
         } else if !preferences.fourFingerSwipeActive {
             multitouchMonitor.stop()
+            trackpadConnected = true
         }
 
         guard eventTap.start() else {
@@ -378,6 +389,7 @@ final class InputMateAppState: ObservableObject {
             multitouchMonitor.disarm()
         } else {
             multitouchMonitor.stop()
+            trackpadConnected = true
         }
     }
 

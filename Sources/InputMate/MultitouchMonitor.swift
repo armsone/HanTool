@@ -1,5 +1,7 @@
 import Darwin
 import Foundation
+import IOKit
+import AppKit
 
 private struct MTPoint {
     var x: Float
@@ -111,6 +113,18 @@ final class MultitouchMonitor {
 
     var isRunning: Bool { device != nil }
 
+    /// 실제 연결 상태(자기 PID의 AppleMultitouchDeviceUserClient 존재 여부)가 바뀔 때 메인 스레드에서 호출된다.
+    var onConnectionChange: ((Bool) -> Void)?
+    private(set) var isConnected = false
+
+    private var desired = false
+    private var superviseTimer: DispatchSourceTimer?
+    private var wakeObserver: NSObjectProtocol?
+    private var wakeWork: DispatchWorkItem?
+    private var missCount = 0
+    private var pendingRearm: Double?
+    private var lastReconnectUptime: Double = 0
+
     var hasActiveTouches: Bool {
         lock.withLock {
             if !activeFingerIDs.isEmpty { return true }
@@ -121,7 +135,119 @@ final class MultitouchMonitor {
         }
     }
 
+    /// 시작을 요청한다. 첫 연결이 실패해도 감시 타이머가 계속 재시도하므로 호출 측은 중복 호출해도 안전하다.
     func start() throws {
+        desired = true
+        installSupervisor()
+        guard device == nil else { return }
+        do {
+            try connect()
+            restoreArmIfNeeded()
+            updateConnection()
+        } catch {
+            publishConnection(false)
+            throw error
+        }
+    }
+
+    private func installSupervisor() {
+        if superviseTimer == nil {
+            let timer = DispatchSource.makeTimerSource(queue: .main)
+            timer.schedule(deadline: .now() + 15, repeating: 15, leeway: .seconds(5))
+            timer.setEventHandler { [weak self] in self?.superviseTick() }
+            timer.resume()
+            superviseTimer = timer
+        }
+        if wakeObserver == nil {
+            wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                guard let self else { return }
+                self.wakeWork?.cancel()
+                let work = DispatchWorkItem { [weak self] in self?.superviseTick(force: true) }
+                self.wakeWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: work)
+            }
+        }
+    }
+
+    private func superviseTick(force: Bool = false) {
+        guard desired else { return }
+        if device == nil {
+            if (try? connect()) != nil { restoreArmIfNeeded(); updateConnection() } else { publishConnection(false) }
+            return
+        }
+        if hasOwnConnection() {
+            missCount = 0
+            publishConnection(true)
+            return
+        }
+        missCount += 1
+        publishConnection(false)
+        let now = ProcessInfo.processInfo.systemUptime
+        guard force || missCount >= 2, now - lastReconnectUptime >= 30 else { return }
+        lastReconnectUptime = now
+        missCount = 0
+        reconnect()
+    }
+
+    /// 암/해제 상태와 스와이프 설정은 유지한 채 장치 연결만 새로 만든다.
+    private func reconnect() {
+        let saved = lock.withLock { (isArmed, activationEarliestUptime) }
+        if saved.0 { pendingRearm = saved.1 }
+        teardown()
+        guard (try? connect()) != nil else { publishConnection(false); return }
+        restoreArmIfNeeded()
+        updateConnection()
+    }
+
+    private func updateConnection() {
+        publishConnection(hasOwnConnection())
+    }
+
+    private func publishConnection(_ connected: Bool) {
+        guard connected != isConnected else { return }
+        isConnected = connected
+        onConnectionChange?(connected)
+    }
+
+    /// AppleMultitouchDevice 서비스의 직계 자식 중 이 프로세스(PID)가 만든 UserClient가 있는지 확인한다. 조회 실패는 false(미확인)로 취급한다.
+    private func hasOwnConnection() -> Bool {
+        guard let matching = IOServiceMatching("AppleMultitouchDevice") else { return false }
+        var services: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &services) == KERN_SUCCESS else { return false }
+        defer { IOObjectRelease(services) }
+        let prefix = "pid \(getpid()),"
+        while true {
+            let service = IOIteratorNext(services)
+            if service == 0 { break }
+            defer { IOObjectRelease(service) }
+            var children: io_iterator_t = 0
+            guard IORegistryEntryGetChildIterator(service, kIOServicePlane, &children) == KERN_SUCCESS else { continue }
+            defer { IOObjectRelease(children) }
+            while true {
+                let child = IOIteratorNext(children)
+                if child == 0 { break }
+                defer { IOObjectRelease(child) }
+                guard IOObjectConformsTo(child, "AppleMultitouchDeviceUserClient") != 0 else { continue }
+                if let creator = IORegistryEntryCreateCFProperty(child, "IOUserClientCreator" as CFString, kCFAllocatorDefault, 0)?
+                    .takeRetainedValue() as? String, creator.hasPrefix(prefix) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /// 연결 성공 후 재연결 전에 암 상태였다면 복원한다.
+    private func restoreArmIfNeeded() {
+        if let earliest = pendingRearm {
+            pendingRearm = nil
+            arm(earliestActivationUptime: earliest)
+        }
+    }
+
+    private func connect() throws {
         guard device == nil else { return }
         let path = "/System/Library/PrivateFrameworks/MultitouchSupport.framework/MultitouchSupport"
         guard let handle = dlopen(path, RTLD_NOW | RTLD_LOCAL) else {
@@ -162,6 +288,20 @@ final class MultitouchMonitor {
     }
 
     func stop() {
+        desired = false
+        superviseTimer?.cancel()
+        superviseTimer = nil
+        if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
+        wakeObserver = nil
+        wakeWork?.cancel()
+        wakeWork = nil
+        missCount = 0
+        pendingRearm = nil
+        teardown()
+        isConnected = false
+    }
+
+    private func teardown() {
         guard let device else { return }
         lock.withLock {
             isArmed = false
@@ -314,6 +454,7 @@ final class MultitouchMonitor {
     }
 
     func arm(earliestActivationUptime: Double = 0) {
+        pendingRearm = nil
         lock.withLock {
             ignoredFingerIDs = activeFingerIDs
             activationEarliestUptime = earliestActivationUptime
@@ -322,6 +463,7 @@ final class MultitouchMonitor {
     }
 
     func disarm() {
+        pendingRearm = nil
         lock.withLock {
             isArmed = false
             activationEarliestUptime = 0
