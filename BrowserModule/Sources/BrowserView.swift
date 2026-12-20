@@ -3318,9 +3318,21 @@ struct MediaCandidateRow: View {
         return rec.reason
     }
 
-    /// One save button under the video: a click saves the best quality as MP4 (as before); the arrow opens the
-    /// resolution choices and the audio-only choice. Everything ends in the same queue (analysis → verified file).
+    /// Two separate controls under the video: a plain button that saves the best quality as MP4 (as before), and an
+    /// independent "화질·음원" menu (no default action) with the resolution choices and the audio-only choice.
+    /// Everything ends in the same queue (analysis → verified file).
     private var saveMenu: some View {
+        HStack(spacing: 8) {
+            Button("MP4로 저장") { model.saveCandidate(candidate) }
+                .buttonStyle(.bkProminent)
+                .controlSize(.small)
+                .help("누르면 최고 화질 MP4로 저장합니다. 선택한 영상은 다운로드 대기열에 추가됩니다.")
+                .accessibilityLabel("\(candidate.title) 최고 화질 MP4로 저장")
+            qualityMenu
+        }
+    }
+
+    private var qualityMenu: some View {
         let choices = MediaDiscovery.qualityChoices(known: model.knownHeights(for: candidate))
         return Menu {
             Button("최고 화질 · MP4로 저장") { model.saveCandidate(candidate) }
@@ -3333,23 +3345,22 @@ struct MediaCandidateRow: View {
             Button("음원만 저장 (원본 음성 형식 · MP3 변환 아님)") { model.saveCandidate(candidate, audioOnly: true) }
         } label: {
             HStack(spacing: 4) {
-                Text("MP4로 저장")
+                Text("화질·음원")
                 Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
             }
             .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(palette.onAccentColor)
+            .foregroundStyle(palette.accentColor)
             .padding(.horizontal, 8)
             .padding(.vertical, 2)
-            .background(RoundedRectangle(cornerRadius: 5).fill(palette.accentColor))
-        } primaryAction: {
-            model.saveCandidate(candidate)
+            .background(RoundedRectangle(cornerRadius: 5).fill(palette.accentSoftColor))
+            .overlay(RoundedRectangle(cornerRadius: 5).stroke(palette.accentColor, lineWidth: 1))
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
         .id("save|\(candidate.id)|\(choices.heights)|\(choices.isCap)")
-        .help("누르면 최고 화질 MP4로 저장합니다. 화살표를 누르면 화질이나 음원만 저장을 고를 수 있습니다. 선택한 영상은 다운로드 대기열에 추가됩니다.")
-        .accessibilityLabel("\(candidate.title) 저장 방식 선택")
+        .help("화질을 고르거나 음원만 저장합니다. 고르기 전에는 저장되지 않으며, 선택한 영상은 다운로드 대기열에 추가됩니다.")
+        .accessibilityLabel("\(candidate.title) 화질·음원 선택 메뉴")
     }
 
     private var thumbnailImage: NSImage? {
@@ -3449,13 +3460,18 @@ struct MediaCandidateRow: View {
                             StateBadgeView(state: job.state)
                         }
                         Spacer()
-                        if queuedJob == nil {
-                            saveMenu
-                        } else {
+                        if queuedJob != nil {
                             Button("대기열 보기") { appModel.selectedTab = .queue }
                                 .buttonStyle(.bkProminent)
                                 .controlSize(.small)
                                 .accessibilityLabel("대기열에서 진행 상황 보기")
+                        }
+                    }
+                    if queuedJob == nil {
+                        // Own row so the two save controls never share (or overlap) space with the other buttons.
+                        HStack {
+                            Spacer()
+                            saveMenu
                         }
                     }
                 } else {
