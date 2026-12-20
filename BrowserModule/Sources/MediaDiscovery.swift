@@ -45,10 +45,32 @@ struct MediaCandidate: Identifiable, Equatable {
     var matchedElementId: String? = nil
     var matchedImageAlt: String? = nil
     var canHighlightOnPage: Bool = false
+    /// Resolutions (heights, descending) a verified HLS master playlist declares; empty = unknown.
+    var variantHeights: [Int] = []
+    /// Size of a direct video file from a HEAD answer (Content-Length); nil = unknown. Never estimated.
+    var reportedSize: Int64? = nil
 
     var supported: Bool { kind != .blob && url != nil }
 
+    /// Short quality badge such as "1080p" / "4K" from the reported height; nil when unknown.
+    var qualityBadge: String? {
+        guard let h = reportedHeight, (144...8640).contains(h) else { return nil }
+        return h >= 2160 ? "4K" : "\(h)p"
+    }
+
+    /// "1.2 GB" style size, only when the server reported one.
+    var sizeLabel: String? {
+        guard let n = reportedSize, n > 0 else { return nil }
+        return ByteCountFormatter.string(fromByteCount: n, countStyle: .file)
+    }
+
     var typeLabel: String {
+        let base = baseTypeLabel
+        guard let q = qualityBadge, kind != .blob else { return base }
+        return "\(base) · \(q)"
+    }
+
+    private var baseTypeLabel: String {
         switch kind {
         case .file:
             let ext = url?.pathExtension.uppercased() ?? ""
@@ -192,6 +214,7 @@ enum MediaDiscovery {
         if ext == "m3u8" || reportedKind == "hls" || (fromElement && reportedKind == "hls") { kind = .hls }
         else if ext == "mpd" || (fromElement && reportedKind == "dash") { kind = .dash }
         else if fileExtensions.contains(ext) || (fromElement && reportedKind == "file") { kind = .file }
+        else if source == "resource" && reportedKind == "file" { kind = .file }   // extensionless request the browser tagged as video
         else if fromElement { kind = .element }
         else { return nil }   // resource entries and metadata count only with a recognisable media extension
         return (url, kind)
@@ -227,6 +250,68 @@ enum MediaDiscovery {
         }
 
         return raw
+    }
+
+    /// Quality choices shown on the single save button of a candidate. `heights` are the resolutions actually known for
+    /// this video (HLS master declaration or sibling renditions). With none known, common caps are offered instead: the
+    /// choice is applied after the page analysis as "best quality at or below this height".
+    static func qualityChoices(known heights: [Int]) -> (heights: [Int], isCap: Bool) {
+        let clean = Array(Set(heights.filter { (144...8640).contains($0) })).sorted(by: >)
+        if clean.count >= 2 { return (Array(clean.prefix(8)), false) }
+        return ([1080, 720, 480, 360], true)
+    }
+
+    /// Why a candidate is the suggested one, for the small "추천" badge; nil when it is not clearly better.
+    /// A verified HLS master (all renditions inside) wins; otherwise the largest known direct file; otherwise the video
+    /// the page is playing. Needs at least two supported primaries to mean anything.
+    static func recommendation(among primaries: [MediaCandidate]) -> (id: String, reason: String)? {
+        let supported = primaries.filter(\.supported)
+        guard supported.count >= 2 else { return nil }
+        if let master = supported.filter({ $0.kind == .hls && $0.isMasterPlaylist })
+            .max(by: { ($0.variantHeights.first ?? $0.reportedHeight ?? 0) < ($1.variantHeights.first ?? $1.reportedHeight ?? 0) }) {
+            return (master.id, "모든 화질이 들어 있는 HLS 마스터")
+        }
+        let sized = supported.filter { $0.kind == .file && ($0.reportedSize ?? 0) > 0 }
+        if sized.count >= 2, let big = sized.max(by: { ($0.reportedSize ?? 0) < ($1.reportedSize ?? 0) }) {
+            return (big.id, "확인된 파일 중 가장 큼 (\(big.sizeLabel ?? ""))")
+        }
+        if let playing = supported.filter({ $0.observationSource == .element })
+            .max(by: { $0.usabilityScore < $1.usabilityScore }) {
+            return (playing.id, "지금 재생 중인 영상")
+        }
+        return nil
+    }
+
+    /// Picks the formats for a candidate saved with a quality choice. Pure function over the analysed formats.
+    /// - audioOnly: best audio-only track (saved in its own audio format, not converted); with none, (nil, nil, note) = keep the default video choice.
+    /// - maxHeight: best video at or below that height (closest above when nothing is lower); unknown heights keep default.
+    /// Returns nil when no preference applies (caller keeps its default selection).
+    static func pickFormats(_ formats: [MediaFormat], maxHeight: Int?, audioOnly: Bool)
+        -> (video: String?, audio: String?, note: String?)? {
+        let videoOrder: (MediaFormat, MediaFormat) -> Bool = { a, b in
+            if (a.height ?? 0) != (b.height ?? 0) { return (a.height ?? 0) > (b.height ?? 0) }
+            if (a.fps ?? 0) != (b.fps ?? 0) { return (a.fps ?? 0) > (b.fps ?? 0) }
+            return (a.tbr ?? 0) > (b.tbr ?? 0)
+        }
+        let audios = formats.filter { $0.isAudioOnly }.sorted { ($0.tbr ?? 0) > ($1.tbr ?? 0) }
+        if audioOnly {
+            if let a = audios.first { return (nil, a.formatId, nil) }
+            return (nil, nil, "이 영상은 음성만 따로 받을 수 없어 영상으로 받습니다.")
+        }
+        guard let cap = maxHeight else { return nil }
+        let videos = formats.filter { $0.isVideoOnly || $0.isMuxed }.filter { ($0.height ?? 0) > 0 }.sorted(by: videoOrder)
+        guard !videos.isEmpty else { return nil }
+        let within = videos.filter { ($0.height ?? 0) <= cap }
+        let chosen: MediaFormat
+        var note: String? = nil
+        if let best = within.first {
+            chosen = best
+        } else if let lowest = videos.last {
+            chosen = lowest
+            note = "\(cap)p 이하가 없어 가장 낮은 \(lowest.height ?? 0)p로 받습니다."
+        } else { return nil }
+        if chosen.isVideoOnly { return (chosen.formatId, audios.first?.formatId, note) }
+        return (chosen.formatId, nil, note)
     }
 
     /// Referer for the bound media request, like a browser's default policy (strict-origin-when-cross-origin):

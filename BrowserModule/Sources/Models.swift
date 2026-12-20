@@ -433,6 +433,10 @@ public struct JobRecord: Identifiable, Codable {
     public var frameHost: String?
     /// Runtime only: one-shot intent of a newly added link: after analysis, download with the default selection without another click.
     public var autoConfirm: Bool = false
+    /// Runtime only: quality choice made on a browser candidate's save button, applied after analysis on top of the default
+    /// selection. "Best quality at or below this height" / "audio track only (original audio format, not converted)".
+    public var requestedMaxHeight: Int?
+    public var requestedAudioOnly: Bool = false
 
     public var createdAt: Date
     public var updatedAt: Date

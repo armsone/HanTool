@@ -2438,6 +2438,10 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             let matchedElId = (d["matchedElementId"] as? String).flatMap { $0.count < 64 ? $0 : nil }
             let matchedAlt = (d["matchedImageAlt"] as? String).flatMap { $0.count < 256 ? $0 : nil }
             let canHighlight = (d["canHighlightOnPage"] as? Bool) ?? false
+            let variantHeights: [Int] = Array(((d["variantHeights"] as? [Any]) ?? []).prefix(16)
+                .compactMap { ($0 as? NSNumber)?.intValue }.filter { (1...32768).contains($0) })
+            let reportedSize: Int64? = (d["sizeBytes"] as? NSNumber).map { $0.int64Value }
+                .flatMap { (2048...2_199_023_255_552).contains($0) ? $0 : nil }
             let rawMasterURL = d["masterURL"] as? String
             let parsedMasterURL: URL?
             if let rawM = rawMasterURL, let v = MediaDiscovery.validate(rawURL: rawM, reportedKind: "hls", source: source) {
@@ -2457,13 +2461,13 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             }
             if kind == "blob" {
                 if source == "element" {
-                    addCandidate(url: nil, kind: .blob, title: title, isMainFrame: frame.isMainFrame, frameHost: frameHost, page: page, frameURL: frameURL, observationSource: obsSource, thumbnailDataURL: thumb, domElementId: domId, reportedWidth: reportedWidth, reportedHeight: reportedHeight, masterURL: parsedMasterURL, isMasterPlaylist: isMaster, sourceDescription: sourceDesc, matchedElementId: matchedElId, matchedImageAlt: matchedAlt, canHighlightOnPage: canHighlight)
+                    addCandidate(url: nil, kind: .blob, title: title, isMainFrame: frame.isMainFrame, frameHost: frameHost, page: page, frameURL: frameURL, observationSource: obsSource, thumbnailDataURL: thumb, domElementId: domId, reportedWidth: reportedWidth, reportedHeight: reportedHeight, masterURL: parsedMasterURL, isMasterPlaylist: isMaster, sourceDescription: sourceDesc, matchedElementId: matchedElId, matchedImageAlt: matchedAlt, canHighlightOnPage: canHighlight, variantHeights: variantHeights, reportedSize: reportedSize)
                 }
                 continue
             }
             guard let raw = d["url"] as? String,
                   let valid = MediaDiscovery.validate(rawURL: raw, reportedKind: kind, source: source) else { continue }
-            addCandidate(url: valid.0, kind: valid.1, title: title, isMainFrame: frame.isMainFrame, frameHost: frameHost, page: page, frameURL: frameURL, observationSource: obsSource, thumbnailDataURL: thumb, domElementId: domId, reportedWidth: reportedWidth, reportedHeight: reportedHeight, masterURL: parsedMasterURL, isMasterPlaylist: isMaster, sourceDescription: sourceDesc, matchedElementId: matchedElId, matchedImageAlt: matchedAlt, canHighlightOnPage: canHighlight)
+            addCandidate(url: valid.0, kind: valid.1, title: title, isMainFrame: frame.isMainFrame, frameHost: frameHost, page: page, frameURL: frameURL, observationSource: obsSource, thumbnailDataURL: thumb, domElementId: domId, reportedWidth: reportedWidth, reportedHeight: reportedHeight, masterURL: parsedMasterURL, isMasterPlaylist: isMaster, sourceDescription: sourceDesc, matchedElementId: matchedElId, matchedImageAlt: matchedAlt, canHighlightOnPage: canHighlight, variantHeights: variantHeights, reportedSize: reportedSize)
         }
     }
 
@@ -2472,7 +2476,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         return redactPersistedText(String(s.trimmingCharacters(in: .whitespaces).prefix(200)))
     }
 
-    private func addCandidate(url: URL?, kind: MediaCandidate.Kind, title: String, isMainFrame: Bool, frameHost: String, page: URL, frameURL: URL? = nil, observationSource: MediaCandidate.ObservationSource = .navigation, thumbnailDataURL: String? = nil, domElementId: String? = nil, reportedWidth: Int? = nil, reportedHeight: Int? = nil, masterURL: URL? = nil, isMasterPlaylist: Bool = false, sourceDescription: String? = nil, matchedElementId: String? = nil, matchedImageAlt: String? = nil, canHighlightOnPage: Bool = false) {
+    private func addCandidate(url: URL?, kind: MediaCandidate.Kind, title: String, isMainFrame: Bool, frameHost: String, page: URL, frameURL: URL? = nil, observationSource: MediaCandidate.ObservationSource = .navigation, thumbnailDataURL: String? = nil, domElementId: String? = nil, reportedWidth: Int? = nil, reportedHeight: Int? = nil, masterURL: URL? = nil, isMasterPlaylist: Bool = false, sourceDescription: String? = nil, matchedElementId: String? = nil, matchedImageAlt: String? = nil, canHighlightOnPage: Bool = false, variantHeights: [Int] = [], reportedSize: Int64? = nil) {
         let id = url?.absoluteString ?? "blob|\(frameHost)|\(domElementId ?? "")"
         let fallback = url.map { $0.lastPathComponent.isEmpty ? ($0.host ?? "영상") : $0.lastPathComponent } ?? "영상"
         if let idx = candidates.firstIndex(where: { $0.id == id }) {
@@ -2534,6 +2538,8 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             let resolvedMatchedElId = matchedElementId ?? existing.matchedElementId
             let resolvedMatchedAlt = matchedImageAlt ?? existing.matchedImageAlt
             let resolvedCanHighlight = canHighlightOnPage || existing.canHighlightOnPage
+            let resolvedVariantHeights = variantHeights.isEmpty ? existing.variantHeights : variantHeights
+            let resolvedSize = reportedSize ?? existing.reportedSize
 
             // Thumbnail enrichment: never associate thumbnail from different frames when merging.
             // Compare isMainFrame, frameHost, frameURL before copying or retaining previous thumbnail if moving provenance.
@@ -2570,7 +2576,9 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
                 existing.sourceDescription == resolvedSourceDesc &&
                 existing.matchedElementId == resolvedMatchedElId &&
                 existing.matchedImageAlt == resolvedMatchedAlt &&
-                existing.canHighlightOnPage == resolvedCanHighlight {
+                existing.canHighlightOnPage == resolvedCanHighlight &&
+                existing.variantHeights == resolvedVariantHeights &&
+                existing.reportedSize == resolvedSize {
                 return
             }
 
@@ -2595,7 +2603,9 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
                 sourceDescription: resolvedSourceDesc,
                 matchedElementId: resolvedMatchedElId,
                 matchedImageAlt: resolvedMatchedAlt,
-                canHighlightOnPage: resolvedCanHighlight
+                canHighlightOnPage: resolvedCanHighlight,
+                variantHeights: resolvedVariantHeights,
+                reportedSize: resolvedSize
             )
             return
         }
@@ -2618,7 +2628,8 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             isMainFrame: isMainFrame, frameHost: frameHost, frameURL: frameURL, observationSource: observationSource, sessionToken: sessionToken, generation: generation, thumbnailDataURL: thumbnailDataURL,
             domElementId: domElementId, reportedWidth: reportedWidth, reportedHeight: reportedHeight,
             masterURL: masterURL, isMasterPlaylist: isMasterPlaylist,
-            sourceDescription: sourceDescription, matchedElementId: matchedElementId, matchedImageAlt: matchedImageAlt, canHighlightOnPage: canHighlightOnPage))
+            sourceDescription: sourceDescription, matchedElementId: matchedElementId, matchedImageAlt: matchedImageAlt, canHighlightOnPage: canHighlightOnPage,
+            variantHeights: variantHeights, reportedSize: reportedSize))
     }
 
     /// "페이지에서 보기": scrolls to and highlights the matched <video> or <a><img> element on the page
@@ -2663,7 +2674,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
     /// "MP4로 저장": queues the address into the normal extraction → quality → MP4 flow, bound to this page.
     /// Returns the job id, or nil with the reason in `lastError`.
     @discardableResult
-    func saveCandidate(_ c: MediaCandidate) -> String? {
+    func saveCandidate(_ c: MediaCandidate, maxHeight: Int? = nil, audioOnly: Bool = false) -> String? {
         guard c.sessionToken == sessionToken, c.generation == generation, webView != nil,
               let latest = candidates.first(where: { $0.id == c.id }),
               latest.sessionToken == sessionToken, latest.generation == generation,
@@ -2679,10 +2690,11 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             notice = "이미 대기열에 추가한 영상입니다. 진행 상황은 '다운로드 > 진행 중'에서 볼 수 있습니다."
             return existing
         }
-        guard let app = appModel, let jobId = app.addJobFromBrowserMedia(url, pageURL: latest.pageURL, refererURL: latest.frameURL, title: latest.title, route: viewRoute) else { return nil }
+        guard let app = appModel, let jobId = app.addJobFromBrowserMedia(url, pageURL: latest.pageURL, refererURL: latest.frameURL, title: latest.title, route: viewRoute, maxHeight: maxHeight, audioOnly: audioOnly) else { return nil }
         queuedJobs[latest.id] = jobId
         lastError = nil
-        notice = "대기열에 추가했습니다. 진행 상황은 '다운로드 > 진행 중'에서 볼 수 있습니다."
+        let what = audioOnly ? "음원만(원본 음성 형식)" : (maxHeight.map { "\($0)p 이하 화질로" } ?? "")
+        notice = "\(what.isEmpty ? "" : what + " ")대기열에 추가했습니다. 진행 상황은 '다운로드 > 진행 중'에서 볼 수 있습니다."
         return jobId
     }
 
@@ -2707,6 +2719,21 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             if result.count >= 200 { break }
         }
         return result
+    }
+
+    /// The suggested one among the primary candidates (verified HLS master, else largest known file, else the playing
+    /// video) with the reason shown to the user; nil when there is nothing clearly better or only one video.
+    var recommendedCandidate: (id: String, reason: String)? {
+        MediaDiscovery.recommendation(among: primaryCandidates)
+    }
+
+    /// Resolutions actually known for the video behind a candidate: the master playlist's declaration, else the
+    /// renditions of the same video found on the page. Empty when unknown.
+    func knownHeights(for c: MediaCandidate) -> [Int] {
+        if !c.variantHeights.isEmpty { return c.variantHeights }
+        let key = c.distinctVideoKey
+        let hs = candidates.filter { $0.distinctVideoKey == key }.compactMap(\.reportedHeight)
+        return Array(Set(hs)).sorted(by: >)
     }
 
     /// Primary candidates: one primary selectable preview per actual video, picking highest usable rendition

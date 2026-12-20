@@ -43,6 +43,8 @@
   var hlsMasterVariants = {}; // masterUrl -> array of variantUrls
   var hlsVariantToMaster = {}; // variantUrl -> masterUrl
   var hlsMasterFlags = {}; // masterUrl -> boolean
+  var hlsMasterHeights = {}; // masterUrl -> distinct RESOLUTION heights (descending) declared by the master playlist
+  var hlsVariantHeights = {}; // variantUrl -> RESOLUTION height declared by its master playlist
   var attemptedHlsMasters = {}; // masterUrl -> boolean
   var attemptedHlsMasterCount = 0;
   var MAX_HLS_MASTER_REQUESTS = 6;
@@ -90,14 +92,24 @@
     if (text.indexOf('#EXTM3U') === -1) { return null; }
     var isMaster = false;
     var variants = [];
+    var heights = {};   // variantUrl -> RESOLUTION height declared in the master playlist
     var lines = text.split(/\r?\n/);
     var waitingForUri = false;
+    var pendingHeight = 0;
     for (var i = 0; i < lines.length; i++) {
       var line = lines[i].trim();
       if (!line) { continue; }
       if (line.indexOf('#EXT-X-STREAM-INF:') === 0 || line.indexOf('#EXT-X-I-FRAME-STREAM-INF:') === 0) {
         isMaster = true;
         waitingForUri = true;
+        pendingHeight = 0;
+        if (line.indexOf('#EXT-X-STREAM-INF:') === 0) {
+          var resMatch = line.match(/RESOLUTION=(\d{2,5})x(\d{2,5})/i);
+          if (resMatch) {
+            var rh = parseInt(resMatch[2], 10);
+            if (rh >= 1 && rh <= 32768) { pendingHeight = rh; }
+          }
+        }
         // Check for URI attribute in I-FRAME-STREAM-INF
         var uriAttrMatch = line.match(/URI=["']?([^"',\s]+)["']?/);
         if (uriAttrMatch && uriAttrMatch[1]) {
@@ -117,12 +129,19 @@
             var vUrl2 = new URL(line, baseUrl);
             if (vUrl2.protocol === 'http:' || vUrl2.protocol === 'https:') {
               variants.push(vUrl2.href);
+              if (pendingHeight) { heights[vUrl2.href] = Math.max(heights[vUrl2.href] || 0, pendingHeight); }
             }
           } catch (e) {}
         }
       }
     }
-    return isMaster ? variants : null;
+    if (!isMaster) { return null; }
+    var distinct = [];
+    for (var hk in heights) {
+      if (Object.prototype.hasOwnProperty.call(heights, hk) && distinct.indexOf(heights[hk]) < 0) { distinct.push(heights[hk]); }
+    }
+    distinct.sort(function (a, b) { return b - a; });
+    return { variants: variants, heights: heights, distinct: distinct.slice(0, 12) };
   }
 
   function requestHlsMasterFetch(masterUrl) {
@@ -213,12 +232,15 @@
         return;
       }
 
-      var variants = parseHlsMasterManifest(manifestText, masterUrl);
-      if (variants) {
+      var parsed = parseHlsMasterManifest(manifestText, masterUrl);
+      if (parsed) {
+        var variants = parsed.variants;
         hlsMasterFlags[masterUrl] = true;
         hlsMasterVariants[masterUrl] = variants;
+        hlsMasterHeights[masterUrl] = parsed.distinct;
         for (var i = 0; i < variants.length; i++) {
           hlsVariantToMaster[variants[i]] = masterUrl;
+          if (parsed.heights[variants[i]]) { hlsVariantHeights[variants[i]] = parsed.heights[variants[i]]; }
         }
 
         // Update any existing items that match this master or its variants
@@ -230,9 +252,19 @@
               item.isMaster = true;
               updated = true;
             }
+            if (parsed.distinct.length > 0) {
+              item.variantHeights = parsed.distinct;
+              if (!item.reportedHeight || item.reportedHeight < parsed.distinct[0]) { item.reportedHeight = parsed.distinct[0]; }
+              updated = true;
+            }
           } else if (hlsVariantToMaster[item.url] === masterUrl) {
             if (item.masterURL !== masterUrl) {
               item.masterURL = masterUrl;
+              updated = true;
+            }
+            var vh = hlsVariantHeights[item.url];
+            if (vh && !item.reportedHeight) {
+              item.reportedHeight = vh;
               updated = true;
             }
           }
@@ -247,6 +279,64 @@
       delete inFlightHlsMasters[masterUrl];
       inflightHlsCount = Math.max(0, inflightHlsCount - 1);
     });
+  }
+
+  // Best-effort size of a direct video file (HEAD, response header only, nothing is downloaded). It only works when the
+  // server answers this page's origin (same origin or CORS); otherwise the size simply stays unknown. Bounded and finite.
+  var attemptedSizeProbes = {}; // url -> true
+  var sizeProbeQueue = []; // items waiting for a free probe slot
+  var sizeProbeCount = 0;
+  var inflightSizeProbes = 0;
+  var MAX_SIZE_PROBES = 16;
+  var MAX_INFLIGHT_SIZE = 2;
+  function requestFileSize(item) {
+    if (!item || !item.url || item.sizeBytes || attemptedSizeProbes[item.url]) { return; }
+    if (sizeProbeCount >= MAX_SIZE_PROBES) { return; }
+    if (typeof fetch !== 'function') { return; }
+    if (inflightSizeProbes >= MAX_INFLIGHT_SIZE) {
+      // Keep it for later: the next finished probe starts the oldest waiting one.
+      if (sizeProbeQueue.indexOf(item) < 0 && sizeProbeQueue.length < MAX_SIZE_PROBES) { sizeProbeQueue.push(item); }
+      return;
+    }
+    var parsedUrl;
+    try {
+      parsedUrl = new URL(item.url);
+      if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') { return; }
+      if (isPrivateOrLocalHost(parsedUrl.hostname)) { return; }
+    } catch (e) { return; }
+    attemptedSizeProbes[item.url] = true;
+    sizeProbeCount++;
+    inflightSizeProbes++;
+    var currentGen = pageResetGeneration;
+    var currentPageHref = location.href;
+    var controller = null;
+    var timeoutId = null;
+    if (typeof AbortController !== 'undefined') {
+      controller = new AbortController();
+      timeoutId = setTimeout(function () { try { controller.abort(); } catch (e) {} }, 5000);
+    }
+    var done = function () {
+      if (timeoutId) { clearTimeout(timeoutId); }
+      inflightSizeProbes = Math.max(0, inflightSizeProbes - 1);
+      var next = sizeProbeQueue.shift();
+      if (next && items.indexOf(next) >= 0) { requestFileSize(next); }
+    };
+    fetch(item.url, {
+      method: 'HEAD',
+      credentials: 'omit',
+      redirect: 'error',
+      mode: 'cors',
+      signal: controller ? controller.signal : undefined
+    }).then(function (resp) {
+      done();
+      if (!resp.ok || pageResetGeneration !== currentGen || location.href !== currentPageHref) { return; }
+      var n = parseInt(resp.headers.get('content-length') || '', 10);
+      // 2 KB .. 2 TB: smaller answers are error pages / stubs, not a video.
+      if (!(n >= 2048 && n <= 2199023255552)) { return; }
+      item.sizeBytes = n;
+      dirty = true;
+      send(false);
+    }).catch(function () { done(); });
   }
 
   function renderThumbnail(source) {
@@ -555,6 +645,7 @@
           if (kind === 'hls' && !isMaster && !currentMaster) {
             requestHlsMasterFetch(u.href);
           }
+          if (items[k].kind === 'file' && !items[k].sizeBytes) { requestFileSize(items[k]); }
           break;
         }
       }
@@ -596,9 +687,16 @@
       reportedWidth: reportedWidth || null,
       reportedHeight: reportedHeight || null,
       masterURL: currentMaster,
-      isMaster: isMaster
+      isMaster: isMaster,
+      variantHeights: isMaster && hlsMasterHeights[u.href] && hlsMasterHeights[u.href].length ? hlsMasterHeights[u.href] : null,
+      sizeBytes: null
     };
+    if (!newItem.reportedHeight) {
+      if (newItem.variantHeights) { newItem.reportedHeight = newItem.variantHeights[0]; }
+      else if (hlsVariantHeights[u.href]) { newItem.reportedHeight = hlsVariantHeights[u.href]; }
+    }
     items.push(newItem);
+    if (kind === 'file') { requestFileSize(newItem); }
     if (posterUrl && !resolvedThumb && !thumbCache[posterUrl]) {
       requestPosterFetch(posterUrl, newItem);
     }
@@ -634,6 +732,9 @@
     if (m) {
       return parseInt(m[1], 10);
     }
+    // File names such as "clip_1080.mp4" / "movie-720p.webm" (the digits sit between separators the \b rule above skips).
+    var fm = text.match(/[_\-.](2160|1440|1080|720|480|360|240)p?(?=[_\-.\/?&]|$)/i);
+    if (fm) { return parseInt(fm[1], 10); }
     if (/\b(4k|uhd)\b/i.test(text)) { return 2160; }
     if (/\b(2k|qhd)\b/i.test(text)) { return 1440; }
     if (/\b(fhd)\b/i.test(text)) { return 1080; }
@@ -905,7 +1006,10 @@
     var lazyTitle = function () { if (cached === null) { cached = label(null); } return cached; };
     for (var i = 0; i < list.length && i < 500; i++) {
       var e = list[i];
-      if (e && typeof e.name === 'string') { add(e.name, 'resource', lazyTitle, '', null); }
+      if (e && typeof e.name === 'string') {
+        // The browser itself labels extensionless media requests made by a <video> element: treat as a video file hint.
+        add(e.name, 'resource', lazyTitle, e.initiatorType === 'video' ? 'video/*' : '', null);
+      }
     }
   }
 
@@ -957,6 +1061,8 @@
           reportedHeight: it.reportedHeight || null,
           masterURL: it.masterURL || null,
           isMaster: !!it.isMaster,
+          variantHeights: it.variantHeights || null,
+          sizeBytes: it.sizeBytes || null,
           sourceDescription: sourceDesc,
           matchedElementId: matchedElId,
           matchedImageAlt: match ? match.alt : null,
@@ -964,6 +1070,37 @@
         };
       });
       handler.postMessage({ v: 1, type: 'media', top: window === window.top, items: sanitizedItems });
+    } catch (e) {}
+  }
+
+  // Page-level hints beyond <video>: direct links to video files, loose <source>/<link preload> tags and
+  // og:video meta tags. Reported as low-priority 'metadata' hints and only with a recognisable media extension.
+  var pageHintsSeen = {};
+  function scanPageHints() {
+    try {
+      var urls = [];
+      var links = document.getElementsByTagName('a');
+      for (var i = 0; i < links.length && i < 300; i++) {
+        var h = links[i].getAttribute('href');
+        if (h) { urls.push(h); }
+      }
+      var srcs = document.querySelectorAll('source[src], source[data-src], link[rel="preload"][as="video"], link[rel="preload"][as="fetch"], meta[property^="og:video"], meta[name="twitter:player:stream"]');
+      for (var j = 0; j < srcs.length && j < 60; j++) {
+        var n = srcs[j];
+        if (n.tagName === 'SOURCE' && n.parentNode && n.parentNode.tagName === 'AUDIO') { continue; }
+        var v = n.tagName === 'META' ? n.getAttribute('content') : (n.getAttribute('src') || n.getAttribute('data-src') || n.getAttribute('href'));
+        if (v) { urls.push(v); }
+      }
+      for (var k = 0; k < urls.length; k++) {
+        var raw = urls[k];
+        if (typeof raw !== 'string' || pageHintsSeen[raw]) { continue; }
+        pageHintsSeen[raw] = 1;
+        var nu = normalizeUrlForMatch(raw);
+        if (!nu) { continue; }
+        var path = new URL(nu).pathname;
+        if (!(FILE_RE.test(path) || HLS_RE.test(path) || DASH_RE.test(path))) { continue; }
+        add(nu, 'metadata', function () { return label(null); }, '', null, null, null, null, parseQualityFromLabel(nu));
+      }
     } catch (e) {}
   }
 
@@ -977,6 +1114,7 @@
     scanLinkImages();
     scanResources();
     scanMetadata();
+    scanPageHints();
     send(force);
   }
 
@@ -993,6 +1131,12 @@
     hlsMasterVariants = {};
     hlsVariantToMaster = {};
     hlsMasterFlags = {};
+    hlsMasterHeights = {};
+    hlsVariantHeights = {};
+    attemptedSizeProbes = {};
+    sizeProbeQueue = [];
+    sizeProbeCount = 0;
+    inflightSizeProbes = 0;
     attemptedHlsMasters = {};
     attemptedHlsMasterCount = 0;
     inFlightHlsMasters = {};

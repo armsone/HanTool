@@ -3013,7 +3013,21 @@ struct MediaCandidatePanel: View {
 
     private var ordered: [MediaCandidate] {
         let base = model.primaryCandidates
-        return base.filter { $0.supported } + base.filter { !$0.supported }
+        var supported = base.filter { $0.supported }
+        // The suggested video (verified HLS master / largest known file / playing video) goes first; the rest keep their order.
+        if let rec = model.recommendedCandidate?.id, let i = supported.firstIndex(where: { $0.id == rec }), i > 0 {
+            supported.insert(supported.remove(at: i), at: 0)
+        }
+        return supported + base.filter { !$0.supported }
+    }
+
+    private var activeQueueCount: Int {
+        appModel.jobs.filter {
+            switch $0.state {
+            case .queued, .extracting, .awaitingSelection, .downloading, .recording, .processing, .verifying, .publishing: return true
+            default: return false
+            }
+        }.count
     }
 
     private var activePageTitle: String {
@@ -3109,6 +3123,14 @@ struct MediaCandidatePanel: View {
                     .accessibilityLabel("현재 페이지를 분석해 즉시 다운로드 시작")
 
                 Spacer()
+
+                if activeQueueCount > 0 {
+                    Button("대기열 \(activeQueueCount)건") { appModel.selectedTab = .queue }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help("진행 중이거나 대기 중인 다운로드를 봅니다.")
+                        .accessibilityLabel("대기열 \(activeQueueCount)건 보기")
+                }
 
                 Button("전체를 다운로드로 보내기") { model.saveAllCandidates() }
                     .buttonStyle(.bordered)
@@ -3231,7 +3253,7 @@ struct MediaCandidatePanel: View {
             }
 
             Divider()
-            Text("목록은 페이지에서 찾은 영상 주소 '후보'입니다. 실제로 받을 수 있는지는 받은 뒤 파일을 검사해 확인하고, 항상 MP4로 저장합니다. DRM으로 보호된 영상은 받을 수 없습니다.")
+            Text("목록은 페이지에서 찾은 영상 주소 '후보'입니다. 실제로 받을 수 있는지는 받은 뒤 파일을 검사해 확인합니다. 영상은 MP4로, '음원만 저장'은 원본 음성 형식(MP3 변환 아님)으로 저장합니다. 크기와 화질은 서버·플레이어가 알려 준 경우에만 표시합니다. DRM으로 보호된 영상은 받을 수 없습니다.")
                 .font(.caption2).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(10)
@@ -3291,6 +3313,45 @@ struct MediaCandidateRow: View {
         return "주소 미확인"
     }
 
+    private var recommendation: String? {
+        guard let rec = model.recommendedCandidate, rec.id == candidate.id else { return nil }
+        return rec.reason
+    }
+
+    /// One save button under the video: a click saves the best quality as MP4 (as before); the arrow opens the
+    /// resolution choices and the audio-only choice. Everything ends in the same queue (analysis → verified file).
+    private var saveMenu: some View {
+        let choices = MediaDiscovery.qualityChoices(known: model.knownHeights(for: candidate))
+        return Menu {
+            Button("최고 화질 · MP4로 저장") { model.saveCandidate(candidate) }
+            Section(choices.isCap ? "화질 상한 (분석 뒤 그 이하 중 가장 좋은 화질)" : "화질 선택") {
+                ForEach(choices.heights, id: \.self) { h in
+                    Button(choices.isCap ? "최대 \(h)p · MP4" : "\(h)p · MP4") { model.saveCandidate(candidate, maxHeight: h) }
+                }
+            }
+            Divider()
+            Button("음원만 저장 (원본 음성 형식 · MP3 변환 아님)") { model.saveCandidate(candidate, audioOnly: true) }
+        } label: {
+            HStack(spacing: 4) {
+                Text("MP4로 저장")
+                Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
+            }
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(palette.onAccentColor)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 2)
+            .background(RoundedRectangle(cornerRadius: 5).fill(palette.accentColor))
+        } primaryAction: {
+            model.saveCandidate(candidate)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .id("save|\(candidate.id)|\(choices.heights)|\(choices.isCap)")
+        .help("누르면 최고 화질 MP4로 저장합니다. 화살표를 누르면 화질이나 음원만 저장을 고를 수 있습니다. 선택한 영상은 다운로드 대기열에 추가됩니다.")
+        .accessibilityLabel("\(candidate.title) 저장 방식 선택")
+    }
+
     private var thumbnailImage: NSImage? {
         guard let raw = candidate.thumbnailDataURL,
               let commaIndex = raw.firstIndex(of: ",") else { return nil }
@@ -3338,7 +3399,32 @@ struct MediaCandidateRow: View {
                         .padding(.vertical, 2)
                         .background(Capsule().fill(candidate.supported ? palette.accentSoftColor : palette.surface2Color))
                         .foregroundColor(candidate.supported ? palette.accentColor : palette.text2Color)
+                    if let size = candidate.sizeLabel {
+                        Text(size)
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(palette.surface2Color))
+                            .foregroundColor(palette.text2Color)
+                            .help("서버가 알려 준 파일 크기입니다. 추정값이 아닙니다.")
+                    }
+                    if recommendation != nil {
+                        Text("추천")
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(palette.accentColor))
+                            .foregroundColor(palette.onAccentColor)
+                    }
                     Text(candidate.frameLabel).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                }
+                if let reason = recommendation {
+                    Text("추천 이유: \(reason)")
+                        .font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+                }
+                if candidate.supported, candidate.isMasterPlaylist, !candidate.variantHeights.isEmpty {
+                    Text("선언된 화질: " + candidate.variantHeights.map { "\($0)p" }.joined(separator: " · "))
+                        .font(.caption2).foregroundStyle(.secondary).lineLimit(2)
                 }
 
                 // Origin / Provenance information
@@ -3363,12 +3449,14 @@ struct MediaCandidateRow: View {
                             StateBadgeView(state: job.state)
                         }
                         Spacer()
-                        Button(queuedJob == nil ? "MP4로 저장" : "대기열 보기") {
-                            if queuedJob == nil { model.saveCandidate(candidate) } else { appModel.selectedTab = .queue }
+                        if queuedJob == nil {
+                            saveMenu
+                        } else {
+                            Button("대기열 보기") { appModel.selectedTab = .queue }
+                                .buttonStyle(.bkProminent)
+                                .controlSize(.small)
+                                .accessibilityLabel("대기열에서 진행 상황 보기")
                         }
-                        .buttonStyle(.bkProminent)
-                        .controlSize(.small)
-                        .accessibilityLabel(queuedJob == nil ? "\(candidate.title) MP4로 저장" : "대기열에서 진행 상황 보기")
                     }
                 } else {
                     Text(model.discoveryPhase == .searching

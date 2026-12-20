@@ -3425,9 +3425,11 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
     /// browser session is open, cookies of the media address's own site (never the whole session, never a global
     /// Cookie header). Returns the new job id.
     func addJobFromBrowserMedia(_ media: URL, pageURL: URL, refererURL: URL? = nil, title: String,
-                                route sourceRoute: BrowsingRoute? = nil) -> String? {
+                                route sourceRoute: BrowsingRoute? = nil,
+                                maxHeight: Int? = nil, audioOnly: Bool = false) -> String? {
         if let primary = primaryModel {
-            return primary.addJobFromBrowserMedia(media, pageURL: pageURL, refererURL: refererURL, title: title, route: sourceRoute)
+            return primary.addJobFromBrowserMedia(media, pageURL: pageURL, refererURL: refererURL, title: title, route: sourceRoute,
+                                                  maxHeight: maxHeight, audioOnly: audioOnly)
         }
         guard let scheme = media.scheme?.lowercased(), scheme == "http" || scheme == "https",
               let host = media.host, !host.isEmpty else {
@@ -3444,6 +3446,8 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         newJob.sourceRoute = sourceRoute?.rawValue
         newJob.originStoreIsAlternate = sourceRoute.map { !isPrimaryRoute($0) } ?? false
         newJob.autoConfirm = true
+        newJob.requestedMaxHeight = maxHeight.flatMap { (144...8640).contains($0) ? $0 : nil }
+        newJob.requestedAudioOnly = audioOnly
         newJob.pageReferer = MediaDiscovery.referer(page: refererURL ?? pageURL, media: media)
         // Hostnames of the browser's native top page / chosen frame (not page-script values), for diagnostics only.
         newJob.pageHost = DiagSanitize.host(pageURL.host)
@@ -3894,7 +3898,9 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                               helperGeneration: run.helperGeneration, hosts: validated)
     }
 
-    private func applyExtracted(_ payload: [String: Any], to index: Int) {
+    /// Returns a short note when the quality choice made on the candidate could not be met exactly.
+    @discardableResult
+    private func applyExtracted(_ payload: [String: Any], to index: Int) -> String? {
         if let title = payload["title"] as? String { jobs[index].title = title }
         if let extractor = payload["extractor"] as? String { jobs[index].extractor = extractor }
         if let mediaId = payload["mediaId"] as? String { jobs[index].mediaId = mediaId }
@@ -3956,6 +3962,19 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         }
         jobs[index].availableSubtitles = subs
         jobs[index].selectedSubtitleIds = []
+
+        // Quality choice made on the browser candidate (single save button): applied on top of the default selection.
+        var choiceNote: String? = nil
+        if jobs[index].requestedAudioOnly || jobs[index].requestedMaxHeight != nil,
+           let pick = MediaDiscovery.pickFormats(formats, maxHeight: jobs[index].requestedMaxHeight,
+                                                 audioOnly: jobs[index].requestedAudioOnly) {
+            choiceNote = pick.note
+            if pick.video != nil || pick.audio != nil {
+                jobs[index].selectedVideoFormatId = pick.video
+                jobs[index].selectedAudioFormatId = pick.audio
+            }
+        }
+        return choiceNote
     }
 
     // MARK: Download
@@ -4257,7 +4276,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         switch run.kind {
         case .extract:
             if clean, run.terminal == "extractCompleted", let payload = run.extractPayload {
-                applyExtracted(payload, to: index)
+                let choiceNote = applyExtracted(payload, to: index)
                 if let plan = captureDependencyPlan(from: payload, run: run) {
                     dependencyPlans[run.jobId] = plan
                 } else {
@@ -4282,7 +4301,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                         jobs[index].pendingDownload = true
                         jobs[index].runMode = .full
                         jobs[index].state = .queued
-                        jobs[index].stateMessage = "다운로드 대기 중입니다."
+                        jobs[index].stateMessage = "다운로드 대기 중입니다." + (choiceNote.map { " " + $0 } ?? "")
                     } else {
                         jobs[index].stateMessage = "자동으로 받을 수 있는 화질이 없습니다. 화질을 직접 고른 뒤 '다운로드 시작'을 눌러 주세요."
                     }
