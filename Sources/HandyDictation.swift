@@ -3,6 +3,7 @@ import ApplicationServices
 import AVFoundation
 import Carbon.HIToolbox
 import CryptoKit
+import OSLog
 
 /// 시스템 전체 오프라인 받아쓰기 컨트롤러.
 /// - 선택 기능(기본 꺼짐). 켜면 단독 🌐/Fn 키를 두 번 탭(누름·뗌 ×2)해 녹음을 시작하고, 녹음 중 한 번 탭하면 바로 끝내고 받아쓴다. 녹음·변환 중 Esc 는 취소한다.
@@ -114,6 +115,7 @@ final class HandyDictationController: NSObject {
     private var deletingOldModel = false
     private var hud: DictationHUD?
     private var hudHideWork: DispatchWorkItem?
+    private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "com.local.screentranslator", category: "HandyDictation")
 
     private func newToken() -> UInt64 {
         tokenCounter &+= 1
@@ -779,26 +781,32 @@ final class HandyDictationController: NSObject {
 
     private func beginRecording() {
         guard Self.accessibilityReady() else {
+            logger.error("Dictation start failed: stage=permission_denied")
             let opts = ["AXTrustedCheckOptionPrompt" as CFString: true] as CFDictionary
             _ = AXIsProcessTrustedWithOptions(opts)
             flash("손쉬운 사용 권한이 필요합니다. 시스템 설정에서 한툴을 허용해 주세요.", isError: true); return
         }
         if IsSecureEventInputEnabled() {
+            logger.error("Dictation start failed: stage=secure_event_input")
             flash("보안 입력 중에는 받아쓰기를 시작할 수 없습니다.", isError: true); return
         }
         let t = DictationTarget.capture()
         if t.isSecure {
+            logger.error("Dictation start failed: stage=secure_text_field")
             flash("비밀번호 칸에는 받아쓰기를 사용할 수 없습니다.", isError: true); return
         }
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+            logger.error("Dictation start failed: stage=mic_permission_denied")
             flash("마이크 권한이 꺼져 있습니다. 시스템 설정 › 개인정보 보호 및 보안 › 마이크를 확인해 주세요.", isError: true); return
         }
         guard helperURL != nil else {
+            logger.error("Dictation start failed: stage=helper_missing")
             setEnabled(false); removeMonitors(); state = .off
             flash("받아쓰기 도우미를 찾을 수 없습니다. 앱을 다시 설치해 주세요.", isError: true)
             return
         }
         guard modelIsReady(selectedModel) else {
+            logger.error("Dictation start failed: stage=model_missing")
             removeMonitors(); state = .needsModel
             flash("음성 인식 모델이 없습니다. 메뉴의 '받아쓰기 모델 복구'를 눌러 다시 받아 주세요.", isError: true)
             return
@@ -1039,26 +1047,40 @@ final class HandyDictationController: NSObject {
     private func insert(_ text: String, into original: DictationTarget) {
         let copyHint = "메뉴의 '마지막 받아쓰기 복사'로 가져올 수 있습니다."
         if original.isCopyOnly {
+            logger.error("Dictation insert failed: stage=target_copy_only")
             flash("자동 입력할 수 없는 위치입니다. \(copyHint)", isError: false); return
         }
         guard Self.accessibilityReady() else {
+            logger.error("Dictation insert failed: stage=permission_denied")
             flash("손쉬운 사용 권한이 없어 입력하지 못했습니다. \(copyHint)", isError: true); return
         }
         // 전달 시점의 보안 입력 재확인
         if IsSecureEventInputEnabled() {
+            logger.error("Dictation insert failed: stage=secure_event_input")
             flash("보안 입력 중이라 입력하지 않았습니다. \(copyHint)", isError: true); return
         }
         let now = DictationTarget.capture()
-        guard !now.isSecure, now.matches(original) else {
+        guard !now.isSecure else {
+            logger.error("Dictation insert failed: stage=secure_text_field")
+            flash("입력 위치가 바뀌어 입력하지 않았습니다. \(copyHint)", isError: true); return
+        }
+        if now.isCopyOnly {
+            logger.error("Dictation insert failed: stage=focus_unavailable")
+            flash("입력할 곳을 확인하지 못했습니다. \(copyHint)", isError: true); return
+        }
+        guard now.matches(original) else {
+            logger.error("Dictation insert failed: stage=target_changed")
             flash("입력 위치가 바뀌어 입력하지 않았습니다. \(copyHint)", isError: true); return
         }
         // 사용자가 보조키를 누르고 있으면 끼어들지 않는다.
         if !NSEvent.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty {
+            logger.error("Dictation insert failed: stage=modifiers_held")
             flash("키를 누른 상태라 입력하지 않았습니다. 다시 시도해 주세요.", isError: true); return
         }
         if now.deliver(text) {
             flash("입력했습니다.", isError: false)
         } else {
+            logger.error("Dictation insert failed: stage=deliver_failed")
             flash("입력하지 못했습니다. \(copyHint)", isError: true)
         }
     }
@@ -1155,7 +1177,22 @@ private struct DictationTarget {
             AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         }
 
-        let candidates = focusedElements(for: app.processIdentifier, appElement: appElement)
+        let pid = app.processIdentifier
+        var candidates = focusedElements(for: pid, appElement: appElement)
+        // 앱과 시스템이 모두 포커스를 놓친 경우에만 같은 창에서 한 번 더 확인한다.
+        // 다른 입력 칸을 탐색하거나 이전에 읽은 입력 대상을 대신 쓰지 않는다.
+        if candidates.isEmpty, !IsSecureEventInputEnabled(),
+           NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+           let window = focusedWindow(for: pid) {
+            AXUIElementSetMessagingTimeout(appElement, 0.08)
+            let retry = focusedElements(for: pid, appElement: appElement)
+            guard !IsSecureEventInputEnabled(),
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+                  let current = focusedWindow(for: pid), CFEqual(window, current) else {
+                return copyOnly(pid: pid, isSecure: IsSecureEventInputEnabled())
+            }
+            candidates = retry
+        }
         for element in candidates where isSecureElement(element) {
             return copyOnly(pid: app.processIdentifier, isSecure: true)
         }

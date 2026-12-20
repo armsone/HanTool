@@ -703,12 +703,16 @@ final class KoreanTypoCorrector {
             prefetchSelfWKFocusIfNeeded()
             return true
         }
-        guard !focusedElementIsSecureTextField,
-              let sourceID = currentInputSourceID,
-              let element = editableFocusedElement(),
-              belongs(element, to: pid),
-              isMutable(element, pid: pid, sourceID: sourceID),
-              let caret = collapsedCaret(of: element) else { return false }
+        guard let element = checkedCorrectionFocus(), belongs(element, to: pid),
+              let sourceID = currentInputSourceID else { return false }
+        guard isEditableTextElement(element), isMutable(element, pid: pid, sourceID: sourceID) else {
+            logger.error("Manual trigger start failed: stage=not_editable")
+            return false
+        }
+        guard let caret = collapsedCaret(of: element) else {
+            logger.error("Manual trigger start failed: stage=caret_unavailable")
+            return false
+        }
         reset()
         pendingManualQuote = PendingManualQuote(
             element: element, pid: pid, sourceID: sourceID, generation: generation,
@@ -727,12 +731,17 @@ final class KoreanTypoCorrector {
               generation == pending.generation,
               frontmostPID() == pending.pid,
               belongs(pending.element, to: pending.pid),
-              currentInputSourceID == pending.sourceID,
-              !IsSecureEventInputEnabled(),
-              !focusedElementIsSecureTextField,
-              hasSameFocus(as: pending.element),
+              currentInputSourceID == pending.sourceID else {
+            logger.error("Manual trigger second failed: stage=target_changed")
+            return
+        }
+        guard let current = checkedCorrectionFocus() else { return }
+        guard CFEqual(current, pending.element),
               isMutable(pending.element, pid: pending.pid, sourceID: pending.sourceID)
-        else { return }
+        else {
+            logger.error("Manual trigger second failed: stage=focus_or_mutable_failed")
+            return
+        }
 
         manualTask?.cancel()
         manualRequestID &+= 1
@@ -777,7 +786,10 @@ final class KoreanTypoCorrector {
             }
             try? await Task.sleep(nanoseconds: 25_000_000)
         }
-        guard let snapshot else { return }
+        guard let snapshot else {
+            logger.error("Manual conversion failed: stage=snapshot_timeout")
+            return
+        }
 
         guard let tail = precedingText(
             of: element, caret: snapshot.caret, length: snapshot.word.utf16.count + 2
@@ -833,7 +845,10 @@ final class KoreanTypoCorrector {
             }
             try? await Task.sleep(nanoseconds: 25_000_000)
         }
-        guard let snapshot else { return }
+        guard let snapshot else {
+            logger.error("Line conversion failed: stage=snapshot_timeout")
+            return
+        }
 
         switch snapshot.prefix {
         case .tooLong:
@@ -1076,15 +1091,29 @@ final class KoreanTypoCorrector {
         ("a"..."z").contains(character) || ("A"..."Z").contains(character)
     }
 
-    private var isSafeToCorrect: Bool {
+    private func checkedCorrectionFocus() -> AXUIElement? {
         guard !IsSecureEventInputEnabled() else {
-            logger.info("Correction skipped: secure event input")
-            return false
+            logger.error("Correction failed: stage=secure_event_input")
+            return nil
         }
-        guard let element = currentFocusedElement(), !isSecureTextField(element) else {
-            logger.info("Correction skipped: secure text field")
-            return false
+        guard let element = currentFocusedElement() else {
+            logger.error("Correction failed: stage=focus_unavailable")
+            return nil
         }
+        switch focusSecurityState(of: element) {
+        case .normal:
+            return element
+        case .secure:
+            logger.error("Correction failed: stage=secure_text_field")
+            return nil
+        case .unavailable:
+            logger.error("Correction failed: stage=security_check_unavailable")
+            return nil
+        }
+    }
+
+    private var isSafeToCorrect: Bool {
+        guard let element = checkedCorrectionFocus() else { return false }
         let isOwnWK = frontmostPID().map(isOwnWKContext(pid:)) == true
         // 입력기 이름만으로 판단하면 앱 안에서 영문을 입력하는 경우도 막힌다.
         // 한글 입력기 또는 자체 WebKit에서는 커서 앞에 실제로 영문 후보가 있는 경우에만 교정한다.
@@ -1243,17 +1272,31 @@ final class KoreanTypoCorrector {
         return isSecureTextField(element)
     }
 
-    private func isSecureTextField(_ element: AXUIElement) -> Bool {
+    private enum FocusSecurityState {
+        case normal
+        case secure
+        case unavailable
+    }
+
+    private func focusSecurityState(of element: AXUIElement) -> FocusSecurityState {
+        var role: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role) == .success,
+              let roleName = role as? String else { return .unavailable }
+        if roleName == "AXSecureTextField" { return .secure }
         var subrole: CFTypeRef?
         switch AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subrole) {
         case .success:
-            guard let subroleName = subrole as? String else { return true }
-            return subroleName == "AXSecureTextField"
+            guard let subroleName = subrole as? String else { return .unavailable }
+            return subroleName == "AXSecureTextField" ? .secure : .normal
         case .noValue, .attributeUnsupported:
-            return false
+            return .normal
         default:
-            return true
+            return .unavailable
         }
+    }
+
+    private func isSecureTextField(_ element: AXUIElement) -> Bool {
+        focusSecurityState(of: element) != .normal
     }
 
     // MARK: - 교정 적용
@@ -2804,6 +2847,7 @@ extension KoreanTypoCorrector {
     }
 
     // 앱 요소에서 포커스를 묻고 응답 대기 시간을 제한해 이벤트 탭이 오래 멈추지 않게 한다.
+    // 앱 요소 조회가 일시 실패하면 같은 전면 앱(pid) 검증 하에 시스템 전역 포커스로 안전하게 대체 조회한다.
     private func focusedElement(of pid: pid_t, requireSamePID: Bool = true) -> AXUIElement? {
         if isOwnWKContext(pid: pid) {
             guard let element = verifiedSelfWKFocusedElement() else { return nil }
@@ -2812,11 +2856,21 @@ extension KoreanTypoCorrector {
         let application = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(application, Self.liveAXTimeout)
         var focused: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(application, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
-              let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return nil }
-        let element = focused as! AXUIElement
+        if AXUIElementCopyAttributeValue(application, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
+           let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() {
+            let element = focused as! AXUIElement
+            AXUIElementSetMessagingTimeout(element, Self.liveAXTimeout)
+            return !requireSamePID || belongs(element, to: pid) ? element : nil
+        }
+        guard frontmostPID() == pid else { return nil }
+        let systemWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(systemWide, Self.liveAXTimeout)
+        var systemFocused: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &systemFocused) == .success,
+              let systemFocused, CFGetTypeID(systemFocused) == AXUIElementGetTypeID() else { return nil }
+        let element = systemFocused as! AXUIElement
         AXUIElementSetMessagingTimeout(element, Self.liveAXTimeout)
-        return !requireSamePID || belongs(element, to: pid) ? element : nil
+        return belongs(element, to: pid) ? element : nil
     }
 
     private static func isWordBoundary(_ character: Character) -> Bool {

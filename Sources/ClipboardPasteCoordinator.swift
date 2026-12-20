@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import Carbon
 import Combine
+import OSLog
 
 /// 클립보드 패널 열기 직전의 활성 앱·창·입력위치 원본 상태 정보.
 public struct PasteTargetOrigin: Equatable {
@@ -79,6 +80,7 @@ public final class ClipboardPasteCoordinator: ObservableObject {
     private var pendingTarget: PasteTargetOrigin?
     /// 진행 중 붙여넣기 시도의 토큰. 선택 확정은 새 토큰을 발급하고, Escape/바깥 클릭 취소만 토큰을 무효화한다.
     private var pasteGeneration = 0
+    private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "com.local.screentranslator", category: "ClipboardPaste")
 
     private init() {}
 
@@ -103,7 +105,7 @@ public final class ClipboardPasteCoordinator: ObservableObject {
         let appElement = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appElement, 0.25)
         let windowElement = copyAttributeElement(element: appElement, attribute: kAXFocusedWindowAttribute as CFString)
-        let focusedElement = copyAttributeElement(element: appElement, attribute: kAXFocusedUIElementAttribute as CFString)
+        let focusedElement = copyFocusedElement(appElement: appElement, pid: pid)
         let isSecure = checkIsSecure(element: focusedElement)
 
         self.pendingTarget = PasteTargetOrigin(
@@ -244,18 +246,21 @@ public final class ClipboardPasteCoordinator: ObservableObject {
                     self.lastStatus = .pasteCompleted(pid: target.processIdentifier)
                     self.lastStatusMessage = "붙여넣기 완료"
                 case .failed:
+                    self.logger.error("Auto-paste failed: stage=event_post_failed")
                     self.lastStatus = .pasteFailed(reason: .eventPostFailed)
                     self.lastStatusMessage = "붙여넣기 이벤트 전송 실패 (클립보드 복사 완료)"
                 }
             case .skip(let reason):
                 self.setSkipped(reason)
             case .fail(let reason):
+                self.logger.error("Auto-paste failed: stage=target_changed")
                 self.lastStatus = .pasteFailed(reason: reason)
                 self.lastStatusMessage = "붙여넣기를 중단했습니다. (클립보드 복사 완료)"
             case .retry:
                 if attempt + 1 < Self.maxPasteAttempts {
                     self.attemptPaste(target: target, expectedChangeCount: expectedChangeCount, attempt: attempt + 1, restored: didRestore, generation: generation)
                 } else if snap.frontPID != target.processIdentifier || !snap.windowMatches || !snap.elementMatches || !snap.caretMatches {
+                    self.logger.error("Auto-paste failed: stage=target_changed")
                     self.lastStatus = .pasteFailed(reason: .targetAppNotActive(expectedPID: target.processIdentifier, actualPID: snap.frontPID))
                     self.lastStatusMessage = "대상 입력 위치 복원 실패: 붙여넣지 않고 중단했습니다. (클립보드 복사 완료)"
                 } else {
@@ -268,13 +273,27 @@ public final class ClipboardPasteCoordinator: ObservableObject {
     private func setSkipped(_ reason: SkipReason) {
         lastStatus = .copiedOnly(reason: reason)
         switch reason {
-        case .accessibilityPermissionDenied: lastStatusMessage = "손쉬운 사용 권한이 필요합니다. (클립보드 복사 완료)"
-        case .targetTerminated: lastStatusMessage = "대상 앱이 종료되었습니다. (클립보드 복사 완료)"
-        case .secureInputDetected: lastStatusMessage = "보안 입력 필드에서는 자동 붙여넣기가 제한됩니다. (클립보드 복사 완료)"
-        case .noTargetCaptured: lastStatusMessage = "붙여넣을 입력 위치를 확인하지 못했습니다. (클립보드 복사 완료)"
-        case .clipboardChanged: lastStatusMessage = "클립보드가 바뀌어 붙여넣지 않았습니다."
-        case .targetNotEditable: lastStatusMessage = "편집할 수 없는 위치라 붙여넣지 않았습니다. (클립보드 복사 완료)"
-        case .modifiersHeld: lastStatusMessage = "수정키가 눌려 있어 붙여넣지 않았습니다. (클립보드 복사 완료)"
+        case .accessibilityPermissionDenied:
+            logger.error("Auto-paste failed: stage=permission_denied")
+            lastStatusMessage = "손쉬운 사용 권한이 필요합니다. (클립보드 복사 완료)"
+        case .targetTerminated:
+            logger.error("Auto-paste failed: stage=target_terminated")
+            lastStatusMessage = "대상 앱이 종료되었습니다. (클립보드 복사 완료)"
+        case .secureInputDetected:
+            logger.error("Auto-paste failed: stage=secure_input")
+            lastStatusMessage = "보안 입력 필드에서는 자동 붙여넣기가 제한됩니다. (클립보드 복사 완료)"
+        case .noTargetCaptured:
+            logger.error("Auto-paste failed: stage=focus_unavailable")
+            lastStatusMessage = "붙여넣을 입력 위치를 확인하지 못했습니다. (클립보드 복사 완료)"
+        case .clipboardChanged:
+            logger.error("Auto-paste failed: stage=clipboard_changed")
+            lastStatusMessage = "클립보드가 바뀌어 붙여넣지 않았습니다."
+        case .targetNotEditable:
+            logger.error("Auto-paste failed: stage=not_editable")
+            lastStatusMessage = "편집할 수 없는 위치라 붙여넣지 않았습니다. (클립보드 복사 완료)"
+        case .modifiersHeld:
+            logger.error("Auto-paste failed: stage=modifiers_held")
+            lastStatusMessage = "수정키가 눌려 있어 붙여넣지 않았습니다. (클립보드 복사 완료)"
         }
     }
 
@@ -302,7 +321,7 @@ public final class ClipboardPasteCoordinator: ObservableObject {
         let app = AXUIElementCreateApplication(target.processIdentifier)
         AXUIElementSetMessagingTimeout(app, 0.25)
         let win = copyAttributeElement(element: app, attribute: kAXFocusedWindowAttribute as CFString)
-        let focused = copyAttributeElement(element: app, attribute: kAXFocusedUIElementAttribute as CFString)
+        let focused = copyFocusedElement(appElement: app, pid: target.processIdentifier)
         if let win = win, let want = target.windowElement { s.windowMatches = CFEqual(win, want) }
         if let focused = focused, let want = target.focusedElement {
             s.elementMatches = CFEqual(focused, want)
@@ -353,6 +372,21 @@ public final class ClipboardPasteCoordinator: ObservableObject {
         let result = AXUIElementCopyAttributeValue(element, attribute, &valueRef)
         guard result == .success, let val = valueRef else { return nil }
         return val as? String
+    }
+
+    private func copyFocusedElement(appElement: AXUIElement, pid: pid_t) -> AXUIElement? {
+        if let element = copyAttributeElement(element: appElement, attribute: kAXFocusedUIElementAttribute as CFString) {
+            return element
+        }
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return nil }
+        let systemWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(systemWide, 0.25)
+        guard let element = copyAttributeElement(element: systemWide, attribute: kAXFocusedUIElementAttribute as CFString) else {
+            return nil
+        }
+        var elementPID: pid_t = 0
+        guard AXUIElementGetPid(element, &elementPID) == .success, elementPID == pid else { return nil }
+        return element
     }
 
     private func copyAttributeElement(element: AXUIElement, attribute: CFString) -> AXUIElement? {
