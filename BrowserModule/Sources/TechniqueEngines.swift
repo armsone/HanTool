@@ -39,6 +39,16 @@ enum StrategyTraceID: String {
     case integratedSkip = "integrated.skip"
     case integratedDelegate = "integrated.delegate"
     case integratedFallback = "integrated.fallback"
+    // Independent technique executors (htd-tech-*): ordered recovery after the engine procedure gave up
+    case executorChainStart = "executor.chain.start"
+    case executorApplyAddoncrop = "executor.addoncrop.apply"
+    case executorApplyFetchV = "executor.fetchv.apply"
+    case executorApplyFlixmate = "executor.flixmate.apply"
+    case executorApplyMax = "executor.max.apply"
+    case executorApplyDownie = "executor.downie.apply"
+    case executorSwitch = "executor.switch.next"
+    case executorStop = "executor.stop"
+    case executorSuccess = "executor.success"
     // Switching
     case switchAnalysis = "switch.analysis.next"
     case switchTransfer = "switch.transfer.next"

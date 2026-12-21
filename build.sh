@@ -360,6 +360,12 @@ if [ -d "$APP_BUNDLE/Contents/Resources" ]; then
   done
 fi
 
+echo "==> 독립 기법 실행기 5종 빌드 (htd-tech-addoncrop / fetchv / flixmate / max / downie)"
+# 각 실행기는 공통 소스와 자기 폴더만으로 따로 컴파일되는 별도 프로그램이다(서로·앱에 링크하지 않음).
+TECH_DIR="$APP_BUNDLE/Contents/Helpers/TechniqueExecutors"
+mkdir -p "$TECH_DIR"
+"$ROOT_DIR/BrowserModule/TechniqueExecutors/build-executors.sh" "$TECH_DIR" "$SWIFT_TARGET" "$SDK_PATH"
+
 echo "==> 브라우저 확장 파일 준비 (버전 $APP_VERSION)"
 ICON_DIR="$BUILD_DIR/browser-icons"
 rm -rf "$ICON_DIR"
@@ -552,6 +558,12 @@ if [ -d "$OVERLAY_RUNTIME" ]; then
   codesign "${SIGN_ARGS[@]}" --identifier "com.local.screentranslator.volunteer-overlay" "$OVERLAY_RUNTIME/HanToolOverlay"
 fi
 codesign "${SIGN_ARGS[@]}" --identifier "com.local.screentranslator.whisper-cli" "$APP_BUNDLE/Contents/Helpers/whisper-cli"
+# 독립 기법 실행기: 권한 없음(hardened runtime), 각각 자기 식별자로 서명
+for tech_bin in "$APP_BUNDLE/Contents/Helpers/TechniqueExecutors"/htd-tech-*; do
+  [ -f "$tech_bin" ] || continue
+  codesign "${SIGN_ARGS[@]}" --identifier "com.local.screentranslator.$(basename "$tech_bin")" "$tech_bin"
+done
+
 TORRENT_HELPER_ID="com.local.screentranslator.torrent-helper"
 if [ -f "$APP_BUNDLE/Contents/Helpers/HTTTorrentHelper" ]; then
   codesign "${SIGN_ARGS[@]}" --identifier "$TORRENT_HELPER_ID" "$APP_BUNDLE/Contents/Helpers/HTTTorrentHelper"

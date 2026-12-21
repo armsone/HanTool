@@ -94,14 +94,21 @@ def is_embed_identity(extractor, media_id, page_url):
 
 
 def generic_unsupported(exc):
-    """True when yt-dlp's Generic extractor gave up on the address ("Unsupported URL")."""
-    from yt_dlp.utils import UnsupportedError
+    """True when yt-dlp's Generic extractor gave up on the address ("Unsupported URL" or no video formats)."""
+    from yt_dlp.utils import ExtractorError, UnsupportedError
     seen = [exc, (getattr(exc, "exc_info", None) or (None, None, None))[1], getattr(exc, "__context__", None)]
-    return any(isinstance(x, UnsupportedError) for x in seen)
+    return any(
+        isinstance(x, UnsupportedError)
+        or (isinstance(x, ExtractorError) and "no video formats" in str(x).lower())
+        for x in seen
+    )
+
+
+_IMAGE_EXTS = frozenset({"gif", "jpg", "jpeg", "png", "webp", "bmp", "svg", "apng", "avif", "tiff", "ico"})
 
 
 def eligible(info):
-    """Generic result that the app cannot use as is: page media playlist or no formats at all."""
+    """Generic result that the app cannot use as is: page media playlist, image-only previews, or no formats at all."""
     if not isinstance(info, dict) or str(info.get("extractor_key") or "") != "Generic":
         return False
     if info.get("is_live") or info.get("live_status") in ("is_live", "is_upcoming"):
@@ -110,7 +117,18 @@ def eligible(info):
         return True
     if info.get("entries") is not None and not info.get("formats"):
         return True
-    return not info.get("formats") and not info.get("url")
+    fmts = info.get("formats")
+    if fmts:
+        has_media = any(
+            isinstance(f, dict)
+            and str(f.get("ext") or "").lower() not in _IMAGE_EXTS
+            and not (f.get("vcodec") == "none" and f.get("acodec") == "none")
+            for f in fmts
+        )
+        return not has_media
+    if info.get("url") and str(info.get("ext") or "").lower() in _IMAGE_EXTS:
+        return True
+    return not fmts and not info.get("url")
 
 
 # ----------------------------------------------------------------------------

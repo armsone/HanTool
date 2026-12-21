@@ -714,7 +714,7 @@ def run_extract(job_id, generation, url, ctx=None):
     opts = {
         "quiet": True, "no_warnings": True, "logger": logger,
         "extract_flat": False, "noplaylist": True,
-        "socket_timeout": 20, "retries": 0, "extractor_retries": 0, "cachedir": False,
+        "socket_timeout": 20, "retries": 0, "extractor_retries": 3, "cachedir": False,
         "skip_download": True,
     }
     apply_context_opts(opts, ctx)
@@ -1049,9 +1049,13 @@ def verify_media_file(path, expected, root):
 
     # Full decode (not a sample). Timeouts are "unknown", not "ok".
     timeout = min(900, 120 + size // (4 * 1024 * 1024) * 5)
+    is_macos_av1 = sys.platform == "darwin" and any(codec_family(s.get("codec_name")) == "av1" for s in vstreams)
+    decode_cmd = [ffmpeg, "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file"]
+    if is_macos_av1:
+        decode_cmd.extend(["-hwaccel", "videotoolbox"])
+    decode_cmd.extend(["-i", target, "-map", "0:v?", "-map", "0:a?", "-f", "null", "-"])
     try:
-        d = _run([ffmpeg, "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file", "-i", target,
-                  "-map", "0:v?", "-map", "0:a?", "-f", "null", "-"], timeout)
+        d = _run(decode_cmd, timeout)
     except subprocess.TimeoutExpired:
         return {"ok": False, "kind": "incomplete", "reason": "전체 디코딩 검증 시간이 초과되어 검증을 마치지 못했습니다."}
     err = (d.stderr or "").lower()
@@ -1649,8 +1653,8 @@ def run_download(job_id, generation, request):
     ffdir = os.path.dirname(_tool("ffmpeg"))
     opts = {
         "quiet": True, "no_warnings": True, "noprogress": True, "logger": logger,
-        "retries": 0, "fragment_retries": 0, "file_access_retries": 0, "extractor_retries": 0,
-        "skip_unavailable_fragments": False, "continuedl": False, "noplaylist": True, "cachedir": False,
+        "retries": 10, "fragment_retries": 10, "file_access_retries": 0, "extractor_retries": 3,
+        "skip_unavailable_fragments": False, "continuedl": True, "noplaylist": True, "cachedir": False,
         "concurrent_fragment_downloads": pool_capacity, "socket_timeout": 30, "updatetime": False,
         "hls_prefer_native": True, "ffmpeg_location": ffdir,
         "format": spec.get("formatId") or "bestvideo*+bestaudio/best",

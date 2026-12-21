@@ -104,6 +104,9 @@ public final class AppModel: ObservableObject {
     private var jobStrategies: [String: JobStrategyState] = [:]
     /// Jobs whose integrated first path was already started once (memory only): it never runs twice for one job.
     private var integratedAttempted: Set<String> = []
+    /// Per-job state of the independent technique executors (htd-tech-*), memory only. Present only after the existing
+    /// engine procedure gave up on a plain "cannot / not now" failure; one chain per job, each executor at most once.
+    private var executorChains: [String: ExecutorChainState] = [:]
     nonisolated static let recoveryHostLimit = 32
     /// Automatic "추가 서버 허용 후 다시 시도" bounds, per logical user attempt (automatic retries do not reset them).
     nonisolated static let autoRecoveryMaxRounds = 8
@@ -474,6 +477,8 @@ public final class AppModel: ObservableObject {
         /// pre-transfer hand-over to the separated procedure (not a terminal outcome).
         var integrated = false
         var integratedDelegate: String?
+        /// Set when this run is one of the independent technique executors instead of the engine.
+        var executor: TechniqueExecutorID?
         var restoreStateOnStop: JobState?
         /// Proxy client tag of this run ("j<n>"), so the helper's refusals are bound to this run only.
         var proxyClient = ""
@@ -4313,6 +4318,10 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
 
     private func startDownload(job: JobRecord, integrated: Bool = false) {
         guard activeRuns[job.id] == nil else { return }
+        if !integrated, let chain = executorChains[job.id], chain.current != nil {
+            startExecutorRun(job: job, chain: chain)
+            return
+        }
         guard let dir = newWorkDirectory(job: job) else {
             updateJob(job.id) { $0.state = .failed; $0.stateMessage = "작업 폴더를 만들 수 없습니다." }
             persistJobs()
@@ -4461,6 +4470,159 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
     public func setRecordLimit(jobId: String, seconds: Int) {
         guard let index = jobs.firstIndex(where: { $0.id == jobId }), jobs[index].state == .awaitingSelection else { return }
         jobs[index].recordLimitSeconds = max(60, min(seconds, 43200))
+    }
+
+    // MARK: Independent technique executors (htd-tech-*): automatic, ordered recovery
+
+    /// Job-level gate: public, unprotected media only, and only jobs the executors can serve without any account data.
+    /// Pages with their own dedicated handling (FC2 content, av19c, Beeg), login sessions, connection-assist routes,
+    /// live recordings, audio-only choices and known protected services never enter the chain.
+    private func executorAllowed(_ job: JobRecord) -> Bool {
+        guard job.runMode == .full, !job.isLive, !job.requestedAudioOnly, !job.useLoginSession, !job.urlWasRedacted,
+              !isFileDownload(job), !isFC2Job(job), job.publishedMediaPath == nil, !job.pendingPublish,
+              resolvedBeegOrAv19cPageURL(for: job) == nil, resolvedPrimaryVideoPageURL(for: job) == nil,
+              (jobTransportRoutes[job.id] ?? job.sourceRoute.flatMap(BrowsingRoute.init(rawValue:)) ?? defaultRoute) != .assist,
+              let url = URL(string: job.sourceURL), TechniqueExecutorChain.addressAllowed(url) else { return false }
+        for raw in [job.pageReferer, job.browserPageReference, job.retryPageURL, job.pageHost] {
+            if let raw, TechniqueExecutorChain.isProtectedTarget(host: URL(string: raw)?.host ?? raw) { return false }
+        }
+        return true
+    }
+
+    /// The existing engine procedure ended with a plain "cannot / not now" failure: hand over, once per job, to the
+    /// executors in order (simple and universal first). Protection, login, TLS/proxy, cancel and verification outcomes
+    /// never start it; the engine runs and their classification are untouched.
+    private func startExecutorChain(index: Int, run: ActiveRun, result: EngineTaskResult) -> Bool {
+        let job = jobs[index]
+        guard run.executor == nil, executorChains[job.id] == nil, run.restoreStateOnStop == nil,
+              run.terminal == "error", !run.userStopped, !result.cancelled,
+              result.groupClean, result.pipesDrained,
+              executorAllowed(job), let url = URL(string: job.sourceURL) else { return false }
+        let diag = run.terminalPayload["diag"] as? [String: Any]
+        guard TechniqueExecutorChain.mayStart(
+            code: run.terminalPayload["code"] as? String, category: diag?["category"] as? String,
+            message: run.terminalPayload["message"] as? String, detail: run.terminalPayload["detail"] as? String,
+            httpStatus: (diag?["httpStatus"] as? NSNumber)?.intValue) else { return false }
+        let order = TechniqueExecutorChain.plan(for: url, available: TechniqueExecutorChain.availableExecutors())
+        var chain = ExecutorChainState(order: order)
+        guard let first = chain.advance() else { return false }
+        captureFailureDiagnostics(index: index, run: run, result: result)
+        StrategyTrace.emit(.executorChainStart)
+        executorChains[job.id] = chain
+        jobStrategies[job.id] = nil
+        requeueForExecutor(index: index, message: "기본 방식으로 받지 못해 다른 받기 방식으로 자동 전환합니다: \(first.displayName)")
+        return true
+    }
+
+    /// One executor ended: a temporary error or "cannot take it" moves to the next eligible executor; success,
+    /// cancel, protection, login and verification outcomes end the chain (success is handled by the normal verified path).
+    private func advanceExecutorChain(index: Int, run: ActiveRun, result: EngineTaskResult) -> Bool {
+        guard let id = run.executor, var chain = executorChains[run.jobId] else { return false }
+        let decision = TechniqueExecutorChain.decide(terminal: run.terminal, payload: run.terminalPayload,
+                                                     result: result, userStopped: run.userStopped)
+        guard case .next(let why) = decision else {
+            StrategyTrace.emit(.executorStop)
+            executorChains[run.jobId] = nil
+            return false
+        }
+        chain.notes.append("\(id.rawValue):\(why)")
+        captureFailureDiagnostics(index: index, run: run, result: result)
+        guard let next = chain.advance() else {
+            // Every eligible executor was tried: end with an honest summary instead of the last executor's words alone.
+            let tried = chain.tried.map { $0.displayName }.joined(separator: " → ")
+            let last = run.terminalPayload["message"] as? String ?? "받지 못했습니다."
+            run.terminalPayload["message"] = "자동으로 시도한 받기 방식(\(tried))으로도 받지 못했습니다. \(last)"
+            run.terminal = run.terminal ?? "error"
+            StrategyTrace.emit(.executorStop)
+            executorChains[run.jobId] = nil
+            return false
+        }
+        StrategyTrace.emit(.executorSwitch)
+        executorChains[run.jobId] = chain
+        requeueForExecutor(index: index, message: "다음 받기 방식으로 자동 전환합니다: \(next.displayName)")
+        return true
+    }
+
+    private func requeueForExecutor(index: Int, message: String) {
+        removeWorkDirectory(for: jobs[index])   // this attempt's own folder only; nothing from it is kept or published
+        jobs[index].generation += 1
+        jobs[index].workDirectory = nil
+        jobs[index].manifest = nil
+        jobs[index].state = .queued
+        jobs[index].pendingDownload = true
+        jobs[index].autoConfirm = false
+        jobs[index].progressPercent = 0
+        jobs[index].downloadedBytes = 0
+        jobs[index].totalBytes = 0
+        jobs[index].speed = 0
+        jobs[index].eta = 0
+        jobs[index].stateMessage = message
+        jobs[index].updatedAt = Date()
+        persistJobs()
+        processQueue()
+    }
+
+    private func startExecutorRun(job: JobRecord, chain: ExecutorChainState) {
+        guard let id = chain.current, activeRuns[job.id] == nil else { return }
+        guard let dir = newWorkDirectory(job: job) else {
+            executorChains[job.id] = nil
+            updateJob(job.id) { $0.state = .failed; $0.stateMessage = "작업 폴더를 만들 수 없습니다."; $0.pendingDownload = false }
+            persistJobs()
+            processQueue()
+            return
+        }
+        updateJob(job.id) {
+            $0.state = .downloading
+            $0.stateMessage = "자동 전환: \(id.displayName) 방식으로 받는 중입니다..."
+            $0.progressPercent = 0
+            $0.downloadedBytes = 0
+            $0.totalBytes = 0
+            $0.speed = 0
+            $0.eta = 0
+            $0.phase = "downloading"
+            $0.workDirectory = dir.path
+            $0.manifest = nil
+            $0.updatedAt = Date()
+        }
+        let run = ActiveRun(jobId: job.id, generation: job.generation, kind: .download)
+        run.executor = id
+        activeRuns[job.id] = run
+        StrategyTrace.emit(id.applyTrace)
+        persistJobs()
+
+        guard let exe = TechniqueExecutorChain.executablePath(id) else {
+            // The executable vanished between planning and start: this executor is simply unavailable (next one may run).
+            var r = EngineTaskResult()
+            r.spawnError = "받기 도구를 찾을 수 없습니다."
+            r.groupClean = true
+            r.pipesDrained = true
+            DispatchQueue.main.async { [weak self] in MainActor.assumeIsolated { self?.handleExit(run: run, result: r) } }
+            return
+        }
+        let resources = Bundle.main.resourceURL
+        let toolsDir = resources.map { $0.appendingPathComponent("EngineRuntime/_internal/tools").path }
+            .flatMap { FileManager.default.fileExists(atPath: $0) ? $0 : nil }
+        let engineDir = resources.map { $0.appendingPathComponent("EngineRuntime").path }
+            .flatMap { FileManager.default.fileExists(atPath: $0) ? $0 : nil }
+        let args = TechniqueExecutorChain.arguments(
+            for: id, url: job.sourceURL, outDir: dir.path, jobId: job.id, generation: job.generation,
+            maxHeight: job.requestedMaxHeight, referer: job.pageReferer, toolsDir: toolsDir, engineDir: engineDir)
+        let jobId = job.id, generation = job.generation
+        run.handle = EngineBridge.shared.launch(
+            jobId: jobId, generation: generation, executable: exe, arguments: args,
+            workingDirectory: dir.path,
+            onLine: { [weak self] line in
+                guard let data = line.data(using: .utf8),
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      (json["jobID"] as? String) == jobId,
+                      (json["generation"] as? NSNumber)?.intValue == generation else { return }
+                let event = json["event"] as? String ?? ""
+                let payload = json["payload"] as? [String: Any] ?? [:]
+                DispatchQueue.main.async { MainActor.assumeIsolated { _ = self?.handleEngineEvent(run: run, event: event, payload: payload) } }
+            },
+            onExit: { [weak self] result in
+                MainActor.assumeIsolated { self?.handleExit(run: run, result: result) }
+            })
     }
 
     // MARK: Engine events (live display + remembering the terminal event only)
@@ -4635,6 +4797,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                     processQueue()
                     return
                 }
+                if startExecutorChain(index: index, run: run, result: result) { return }
                 if !isAutoSwitchAllowed(run: run, result: result) { StrategyTrace.emit(.stopBlocked) }
                 jobStrategies[run.jobId] = nil
                 failJob(index, run: run, result: result, defaultMessage: "영상 정보를 분석하지 못했습니다.")
@@ -4645,6 +4808,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             case ("verified", true):
                 let verified = acceptVerified(index: index, payload: run.terminalPayload)
                 if verified { StrategyTrace.emit(.flixmateFinalizeDone) }
+                if verified, run.executor != nil { StrategyTrace.emit(.executorSuccess) }
                 if verified, run.kind == .download && jobs[index].runMode == .full,
                    let strat = jobStrategies[run.jobId] {
                     let hostKey = initialPageHostOrURL(for: jobs[index])
@@ -4655,6 +4819,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                     StrategyTrace.emit(.successMemoryRecorded)
                 }
                 jobStrategies[run.jobId] = nil
+                executorChains[run.jobId] = nil
                 if verified {
                     persistJobs()
                     beginPublish(jobId: run.jobId)
@@ -4678,6 +4843,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                 jobs[index].state = .failed
                 jobs[index].stateMessage = redactPersistedText(run.terminalPayload["reason"] as? String ?? "손상되었거나 영상이 아닌 파일이라 저장하지 않았습니다.")
             default:
+                if run.executor != nil, advanceExecutorChain(index: index, run: run, result: result) { return }
                 if startFC2ResetRetry(index: index, run: run, result: result) { return }
                 if run.kind == .download && jobs[index].runMode == .full,
                    isAutoSwitchAllowed(run: run, result: result),
@@ -4699,8 +4865,10 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                     processQueue()
                     return
                 }
+                if run.kind == .download, run.executor == nil, startExecutorChain(index: index, run: run, result: result) { return }
                 if run.kind == .download && !isAutoSwitchAllowed(run: run, result: result) { StrategyTrace.emit(.stopBlocked) }
                 jobStrategies[run.jobId] = nil
+                executorChains[run.jobId] = nil
                 failJob(index, run: run, result: result,
                         defaultMessage: run.kind == .record ? "녹화에 실패했습니다." : "다운로드에 실패했습니다.")
             }
@@ -5239,7 +5407,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
 
     private func startDirectFallbackRetry(index: Int, run: ActiveRun, result: EngineTaskResult) -> Bool {
         let job = jobs[index]
-        guard run.kind != .publish, run.restoreStateOnStop == nil,
+        guard run.kind != .publish, run.restoreStateOnStop == nil, run.executor == nil,
               !run.userStopped, !job.urlWasRedacted,
               (!result.cancelled || result.timedOut),
               result.terminatedBySignal == nil,
@@ -5456,6 +5624,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             run.handle?.cancel()
         }
         autoRecoveryWaiting[jobId] = nil
+        executorChains[jobId] = nil
         jobs[index].state = .paused
         jobs[index].stateMessage = "사용자에 의해 일시 정지되었습니다. 재개하면 처음부터 다시 받습니다."
         jobs[index].updatedAt = Date()
@@ -5485,6 +5654,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
 
     public func cancelJob(jobId: String) {
         dependencyPlans[jobId] = nil
+        executorChains[jobId] = nil
         guard let index = jobs.firstIndex(where: { $0.id == jobId }) else { return }
 
         if isFileDownload(jobs[index]) {
@@ -5540,6 +5710,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         guard let index = jobs.firstIndex(where: { $0.id == jobId }), !isFileDownload(jobs[index]) else { return }
         connectionRecoveries[jobId] = nil
         jobStrategies[jobId] = nil
+        executorChains[jobId] = nil
         integratedAttempted.remove(jobId)
         resetAutoRecovery(jobId)   // a user retry (also '허용 후 다시 시도') is a new logical attempt
 
@@ -5744,6 +5915,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
 
     public func deleteJob(jobId: String, removeFile: Bool, suppressAlert: Bool = false) {
         dependencyPlans[jobId] = nil
+        executorChains[jobId] = nil
         guard let index = jobs.firstIndex(where: { $0.id == jobId }) else { return }
         let job = jobs[index]
         if isFileDownload(job), holdFilePartRecord(index: index, suppressAlert: suppressAlert) { return }

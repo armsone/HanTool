@@ -98,6 +98,10 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
     private var authorizedExternalHTMLURL: URL?
     /// The committed main-frame URL of this tab's webView, reset at view install/teardown/home.
     @Published public private(set) var popupCommittedURL: URL?
+    /// App URLs can arrive through both the click bridge and WebKit's navigation path (or be repeated by page script).
+    /// One launch is claimed at a time; the claim is released when NSWorkspace finishes.
+    private var externalAppLaunchInFlight = Set<String>()
+    private var lastExternalAppLaunch: (url: String, at: Date)?
     /// The last URL recorded into visit history for this tab, preventing duplicate records on commit+finish or KVO.
     private var currentHistoryID: UUID?
     private var historyPreviewTask: Task<Void, Never>?
@@ -1193,6 +1197,91 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
                 name: LinkMenuCapture.handlerName)
     }
 
+    /// Schemes that belong to the page/browser payload rather than an installed app's own protocol. Magnet links keep
+    /// their dedicated download path and are deliberately not forwarded to a generic app launcher.
+    private static let nonAppURLSchemes: Set<String> = [
+        "http", "https", "ws", "wss", "ftp", "ftps", "file", "data", "blob", "javascript", "about", "magnet"
+    ]
+
+    /// True when the URL names an installed application's own protocol (`kakaoopen://`, `slack://`, ...). This is
+    /// deliberately a protocol check, not a site or app allow-list.
+    private static func isExternalAppURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(),
+              scheme.range(of: "^[a-z][a-z0-9+.-]*$", options: .regularExpression) != nil,
+              url.user == nil, url.password == nil,
+              !nonAppURLSchemes.contains(scheme) else { return false }
+        return true
+    }
+
+    /// Claims the single launch for one app URL. A click that WebKit also reports as a navigation (and repeated
+    /// `location.href` writes before a redirect settles) must not open the same app twice.
+    private func claimExternalAppLaunch(_ url: URL) -> Bool {
+        let key = url.absoluteString
+        guard !externalAppLaunchInFlight.contains(key) else { return false }
+        if let last = lastExternalAppLaunch, last.url == key,
+           Date().timeIntervalSince(last.at) < 1 {
+            return false
+        }
+        externalAppLaunchInFlight.insert(key)
+        lastExternalAppLaunch = (url: key, at: Date())
+        return true
+    }
+
+    private func finishExternalAppLaunch(_ url: URL) {
+        externalAppLaunchInFlight.remove(url.absoluteString)
+    }
+
+    /// The shared entry point for every app-specific URL a page can start: an anchor click (LinkMenuCapture),
+    /// `location.href = "scheme://..."`, a redirect, a new-window request or a sub-frame navigation. Returns true when
+    /// the request was consumed (launched, rejected as an internal app URL, or reported as unavailable); false means
+    /// the URL is not an app URL and the caller keeps its existing scheme handling.
+    private func openExternalAppURL(_ url: URL, page: URL?, committed: URL?) -> Bool {
+        guard let scheme = url.scheme?.lowercased(),
+              scheme.range(of: "^[a-z][a-z0-9+.-]*$", options: .regularExpression) != nil,
+              url.absoluteString.count <= 4096 else { return false }
+        guard let page, (page.scheme?.lowercased() == "http" || page.scheme?.lowercased() == "https"),
+              let committed, (committed.scheme?.lowercased() == "http" || committed.scheme?.lowercased() == "https") else {
+            // A custom scheme must not escape through a page that is no longer a regular web document.
+            return true
+        }
+        guard sawProjectID == nil,
+              let app = appModel, app.browser === self, app.selectedTab == .browser,
+              let window = webView?.window, window.isVisible else {
+            // A background tab, a project tab or a hidden view must not launch an app on the user's behalf.
+            return true
+        }
+        if let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+           components.scheme?.lowercased() == "claude",
+           components.host?.lowercased() == "login",
+           components.path == "/google-auth" || components.path == "/google-auth/" {
+            return true
+        }
+        guard let applicationURL = NSWorkspace.shared.urlForApplication(toOpen: url) else {
+            lastError = "이 Mac에 ‘\(scheme)’ 주소를 열 앱이 설치되어 있지 않아 실행하지 못했습니다."
+            return true
+        }
+        let standardizedAppURL = applicationURL.standardizedFileURL
+        let myBundleURL = Bundle.main.bundleURL.standardizedFileURL
+        if standardizedAppURL == myBundleURL { return true }
+        let targetBundleID = Bundle(url: standardizedAppURL)?.bundleIdentifier
+        if targetBundleID == Bundle.main.bundleIdentifier { return true }
+        guard claimExternalAppLaunch(url) else { return true }
+
+        lastError = nil
+        let token = sessionToken
+        let capturedGen = self.generation
+        let config = NSWorkspace.OpenConfiguration()
+        NSWorkspace.shared.open([url], withApplicationAt: standardizedAppURL, configuration: config) { [weak self] _, error in
+            DispatchQueue.main.async {
+                self?.finishExternalAppLaunch(url)
+                guard let self = self, error != nil else { return }
+                guard self.sessionToken == token, self.generation == capturedGen else { return }
+                self.lastError = "요청한 외부 앱을 실행하는 중 오류가 발생했습니다."
+            }
+        }
+        return true
+    }
+
     /// Only the isolated link-menu world of the current view of this tab may report; the payload is re-validated.
     func receiveLinkMenuMessage(_ message: WKScriptMessage, sessionToken token: Int) {
         guard token == sessionToken, let wv = webView as? LinkMenuWebView, message.webView === wv,
@@ -1266,7 +1355,6 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
                   let page = wv.url,
                   let raw = body["link"] as? String, raw.count <= 4096,
                   let targetURL = URL(string: raw),
-                  let scheme = targetURL.scheme?.lowercased(),
                   targetURL.user == nil, targetURL.password == nil else { return }
 
             if let components = URLComponents(url: targetURL, resolvingAgainstBaseURL: false) {
@@ -1293,33 +1381,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
                   committedScheme == origin.protocol,
                   committedHost == origin.host.lowercased() else { return }
 
-            let deniedSchemes: Set<String> = [
-                "http", "https", "ws", "wss", "ftp", "ftps", "file", "data", "blob", "javascript", "about"
-            ]
-            guard !deniedSchemes.contains(scheme),
-                  scheme.range(of: "^[a-z][a-z0-9+.-]*$", options: .regularExpression) != nil else { return }
-
-            guard let appURL = NSWorkspace.shared.urlForApplication(toOpen: targetURL) else { return }
-            let standardizedAppURL = appURL.standardizedFileURL
-            let myBundleURL = Bundle.main.bundleURL.standardizedFileURL
-            if standardizedAppURL == myBundleURL { return }
-            let targetBundleID = Bundle(url: standardizedAppURL)?.bundleIdentifier
-            if targetBundleID == Bundle.main.bundleIdentifier { return }
-
-            lastError = nil
-            let capturedGen = self.generation
-            let config = NSWorkspace.OpenConfiguration()
-            NSWorkspace.shared.open([targetURL], withApplicationAt: standardizedAppURL, configuration: config) { [weak self] _, error in
-                if error != nil {
-                    DispatchQueue.main.async { [weak self] in
-                        guard let self = self,
-                              self.sessionToken == token,
-                              self.generation == capturedGen else { return }
-                        self.lastError = "요청한 외부 앱을 실행하는 중 오류가 발생했습니다."
-                    }
-                }
-            }
-            return
+            guard openExternalAppURL(targetURL, page: page, committed: committed) else { return }
         }
         var link: String? = nil
         if let raw = body["link"] as? String, raw.count <= 4096 { link = raw }
@@ -3141,6 +3203,12 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             lastError = "자동으로 열렸거나 확인할 수 없는 마그넷 요청은 받지 않았습니다. 받으려면 마그넷 링크를 직접 눌러 주세요."
             return .cancel
         }
+        if Self.isExternalAppURL(url) {
+            // One common path for anchor clicks, location.href assignments, redirects, new-window requests and
+            // sub-frame navigations; the dedicated handlers above keep magnet and Claude-specific behavior.
+            _ = openExternalAppURL(url, page: webView.url, committed: popupCommittedURL)
+            return .cancel
+        }
         if url.scheme?.lowercased() == "file" {
             if navigationAction.targetFrame?.isMainFrame == true {
                 if let authURL = authorizedPlannerReportURL,
@@ -3331,6 +3399,11 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse) async -> WKNavigationResponsePolicy {
         guard webView === self.webView else { return .cancel }
+        if let url = navigationResponse.response.url, Self.isExternalAppURL(url) {
+            // A redirect/response that lands on an app protocol follows the same common launch path.
+            _ = openExternalAppURL(url, page: webView.url, committed: popupCommittedURL)
+            return .cancel
+        }
         if navigationResponse.isForMainFrame {
             if let httpResponse = navigationResponse.response as? HTTPURLResponse,
                let policyHeader = httpResponse.value(forHTTPHeaderField: "Permissions-Policy"),
@@ -4289,13 +4362,20 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
     }
 
     /// Pop-up / target=_blank requests open in a NEW tab of this browser (http/https or an about:blank placeholder
-    /// only). WebKit performs the original request (method and body included) in the returned view.
+    /// only); a request for an app protocol is launched instead. WebKit performs the original web request (method
+    /// and body included) in the returned view.
     /// The checks below add the app-level limits.
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         guard !isUnseenPreview else { return nil }
         if let url = navigationAction.request.url,
            handleClaudeGoogleAuthHandoffIfNeeded(webView, navigationAction, url: url) {
+            return nil
+        }
+        if let url = navigationAction.request.url, Self.isExternalAppURL(url) {
+            guard webView === self.webView else { return nil }
+            // A new-window request for an app protocol is consumed here; it must not become a blank browser tab.
+            _ = openExternalAppURL(url, page: webView.url, committed: popupCommittedURL)
             return nil
         }
         // Routed popup handling for SAW project tab pools (H3)
