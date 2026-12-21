@@ -1000,6 +1000,98 @@
     } catch (e) {}
   }
 
+  function inspectFrameHtmlHlsResource(rawUrl, lazyTitle) {
+    if (location.protocol !== 'https:' || location.hostname.toLowerCase() !== 'p.nnvivi.site') { return; }
+    var u;
+    try {
+      u = new URL(rawUrl);
+      if (u.protocol !== 'https:' || u.hostname.toLowerCase() !== 'k.vdnext.com') { return; }
+      if (u.port || u.username || u.password) { return; }
+      if (!/\.html$/i.test(u.pathname)) { return; }
+    } catch (e) {
+      return;
+    }
+
+    var targetUrl = u.href;
+    if (inflightHlsCount >= MAX_INFLIGHT_HLS || inFlightHlsMasters[targetUrl]) { return; }
+    if (attemptedHlsMasters[targetUrl] || attemptedHlsMasterCount >= MAX_HLS_MASTER_REQUESTS) { return; }
+
+    attemptedHlsMasters[targetUrl] = true;
+    attemptedHlsMasterCount++;
+
+    var currentGen = pageResetGeneration;
+    var currentPageHref = location.href;
+    inFlightHlsMasters[targetUrl] = true;
+    inflightHlsCount++;
+
+    var controller = null;
+    var timeoutId = null;
+    if (typeof AbortController !== 'undefined') {
+      controller = new AbortController();
+      timeoutId = setTimeout(function () {
+        try { controller.abort(); } catch (e) {}
+      }, 5000);
+    }
+
+    var fetchOpt = {
+      credentials: 'omit',
+      referrerPolicy: 'no-referrer',
+      redirect: 'error',
+      mode: 'cors',
+      signal: controller ? controller.signal : undefined
+    };
+
+    fetch(targetUrl, fetchOpt).then(function (resp) {
+      if (!resp.ok) { throw new Error('Not ok'); }
+      var ctype = (resp.headers.get('content-type') || '').toLowerCase();
+      if (ctype.indexOf('application/vnd.apple.mpegurl') === -1 && ctype.indexOf('application/x-mpegurl') === -1) {
+        throw new Error('Not HLS MIME');
+      }
+      var clenStr = resp.headers.get('content-length');
+      if (clenStr) {
+        var clen = parseInt(clenStr, 10);
+        if (clen > 262144) { throw new Error('Playlist too large'); }
+      }
+      if (!resp.body || typeof resp.body.getReader !== 'function') {
+        return resp.text().then(function (txt) {
+          if (txt.length > 262144) { throw new Error('Text too large'); }
+          return txt;
+        });
+      }
+      var reader = resp.body.getReader();
+      var receivedBytes = 0;
+      var decoder = new TextDecoder();
+      var resultText = '';
+      function readChunk() {
+        return reader.read().then(function (res) {
+          if (res.done) { return resultText; }
+          var val = res.value;
+          receivedBytes += val.length;
+          if (receivedBytes > 262144) {
+            try { reader.cancel(); } catch (e) {}
+            throw new Error('Bytes exceeded 262144');
+          }
+          resultText += decoder.decode(val, { stream: true });
+          return readChunk();
+        });
+      }
+      return readChunk();
+    }).then(function (manifestText) {
+      if (timeoutId) { clearTimeout(timeoutId); }
+      delete inFlightHlsMasters[targetUrl];
+      inflightHlsCount = Math.max(0, inflightHlsCount - 1);
+      if (pageResetGeneration !== currentGen || location.href !== currentPageHref) { return; }
+      if (typeof manifestText === 'string' && manifestText.replace(/^\uFEFF/, '').trimStart().indexOf('#EXTM3U') === 0) {
+        add(targetUrl, 'resource', lazyTitle, 'application/vnd.apple.mpegurl', null);
+        send(false);
+      }
+    }).catch(function () {
+      if (timeoutId) { clearTimeout(timeoutId); }
+      delete inFlightHlsMasters[targetUrl];
+      inflightHlsCount = Math.max(0, inflightHlsCount - 1);
+    });
+  }
+
   function addEntries(list) {
     // The page title is read at most once per batch, and only when an entry actually becomes a candidate.
     var cached = null;
@@ -1009,6 +1101,7 @@
       if (e && typeof e.name === 'string') {
         // The browser itself labels extensionless media requests made by a <video> element: treat as a video file hint.
         add(e.name, 'resource', lazyTitle, e.initiatorType === 'video' ? 'video/*' : '', null);
+        inspectFrameHtmlHlsResource(e.name, lazyTitle);
       }
     }
   }

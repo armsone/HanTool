@@ -60,7 +60,13 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
     /// A pop-up tab's first navigation waits (in the policy decision, without a second request) for the helper.
     private var awaitsHelperPolicyForFirstNavigation = false
     @Published var address = ""
-    @Published var currentURL: URL?
+    @Published var currentURL: URL? {
+        didSet {
+            MainActor.assumeIsolated {
+                PageRefreshCoordinator.coordinator(for: self).currentURLDidChange(currentURL)
+            }
+        }
+    }
     /// Bumped whenever a site-specific location decision changes, so the toolbar's location menu redraws.
     @Published private(set) var locationRevision = 0
     /// A shared notification lets every tab's menu follow a decision made in another tab of the same origin.

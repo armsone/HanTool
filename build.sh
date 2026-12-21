@@ -85,6 +85,54 @@ if [ "$HTD_ENGINE_TEAM" != "$BROWSER_EXPECTED_TEAM" ]; then
   exit 1
 fi
 
+# 독립 안정판 브라우저 엔진 런타임(StableEngineRuntime, 1.71.10) 사전 검증
+# 현재 소스와의 비교(verify_artifact)는 제외하고, 기존 코드서명·팀·아키텍처·고정 SHA256만 검증한다.
+STABLE_EXPECTED_SHA256="cf3523800bdd5b61b6f3b5ab5d60573f8726084cd3eb3694b2e879b5f054b802"
+if [ -n "${STABLE_BROWSER_RUNTIME_SOURCE:-}" ]; then
+  if [ ! -d "$STABLE_BROWSER_RUNTIME_SOURCE" ]; then
+    echo "오류: 지정된 안정판 브라우저 엔진 런타임(STABLE_BROWSER_RUNTIME_SOURCE)을 찾을 수 없습니다: $STABLE_BROWSER_RUNTIME_SOURCE" >&2
+    exit 1
+  fi
+elif [ -d "$ROOT_DIR/BrowserModule/.build/portable-engine/StableEngineRuntime" ]; then
+  STABLE_BROWSER_RUNTIME_SOURCE="$ROOT_DIR/BrowserModule/.build/portable-engine/StableEngineRuntime"
+elif [ -d "/Applications/HanTool.app/Contents/Resources/StableEngineRuntime" ]; then
+  STABLE_BROWSER_RUNTIME_SOURCE="/Applications/HanTool.app/Contents/Resources/StableEngineRuntime"
+elif [ -d "/Applications/HanTool.app/Contents/Resources/EngineRuntime" ]; then
+  STABLE_BROWSER_RUNTIME_SOURCE="/Applications/HanTool.app/Contents/Resources/EngineRuntime"
+else
+  echo "오류: 안정판 브라우저 엔진 런타임(StableEngineRuntime 1.71.10)을 찾을 수 없습니다. BrowserModule/.build/portable-engine/StableEngineRuntime 또는 /Applications/HanTool.app/Contents/Resources/(Stable)EngineRuntime이 필요합니다." >&2
+  exit 1
+fi
+
+STABLE_HTD_ENGINE_BIN="$STABLE_BROWSER_RUNTIME_SOURCE/htd-engine"
+if [ ! -x "$STABLE_HTD_ENGINE_BIN" ]; then
+  echo "오류: StableEngineRuntime 실행 파일(htd-engine)이 없거나 실행 권한이 없습니다: $STABLE_HTD_ENGINE_BIN" >&2
+  exit 1
+fi
+if ! lipo -archs "$STABLE_HTD_ENGINE_BIN" | tr ' ' '\n' | grep -x "$(uname -m)" >/dev/null; then
+  echo "오류: StableEngineRuntime htd-engine 아키텍처가 현재 시스템($(uname -m))과 일치하지 않습니다." >&2
+  exit 1
+fi
+if ! codesign --verify --strict "$STABLE_HTD_ENGINE_BIN" 2>/dev/null; then
+  echo "오류: StableEngineRuntime htd-engine 코드 서명이 올바르지 않습니다." >&2
+  exit 1
+fi
+STABLE_HTD_ENGINE_TEAM="$(codesign -dv "$STABLE_HTD_ENGINE_BIN" 2>&1 | awk -F'=' '/^TeamIdentifier=/ {print $2}')"
+if [ -z "$STABLE_HTD_ENGINE_TEAM" ]; then
+  echo "오류: StableEngineRuntime htd-engine 코드 서명에서 TeamIdentifier를 확인할 수 없습니다." >&2
+  exit 1
+fi
+if [ "$STABLE_HTD_ENGINE_TEAM" != "$BROWSER_EXPECTED_TEAM" ]; then
+  echo "오류: StableEngineRuntime htd-engine TeamIdentifier 불일치 (기대값: $BROWSER_EXPECTED_TEAM, 실제값: $STABLE_HTD_ENGINE_TEAM)" >&2
+  exit 1
+fi
+STABLE_HTD_ENGINE_SHA256="$(shasum -a 256 "$STABLE_HTD_ENGINE_BIN" | awk '{print $1}')"
+if [ "$STABLE_HTD_ENGINE_SHA256" != "$STABLE_EXPECTED_SHA256" ]; then
+  echo "오류: StableEngineRuntime htd-engine SHA256 불일치 (기대값: $STABLE_EXPECTED_SHA256, 실제값: $STABLE_HTD_ENGINE_SHA256)" >&2
+  exit 1
+fi
+echo "==> StableEngineRuntime 사전 검증 성공 ($STABLE_BROWSER_RUNTIME_SOURCE)"
+
 echo "==> 빌드 디렉터리 정리"
 rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources" "$APP_BUNDLE/Contents/Frameworks"
@@ -436,6 +484,8 @@ ditto "$SPARKLE_DIR/Sparkle.framework" "$APP_BUNDLE/Contents/Frameworks/Sparkle.
 # 사전 검증된 EngineRuntime을 서명 상태 유지하며 루트 Resources로 복사
 echo "==> 검증된 브라우저 엔진 런타임(EngineRuntime) 복사"
 ditto "$BROWSER_RUNTIME_SOURCE" "$APP_BUNDLE/Contents/Resources/EngineRuntime"
+echo "==> 검증된 안정판 브라우저 엔진 런타임(StableEngineRuntime) 복사"
+ditto "$STABLE_BROWSER_RUNTIME_SOURCE" "$APP_BUNDLE/Contents/Resources/StableEngineRuntime"
 
 # BrowserModule/Engine의 모든 *.py 및 *.mjs 복사 (폴백 및 진단용)
 if [ -d "$ROOT_DIR/BrowserModule/Engine" ]; then

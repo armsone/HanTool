@@ -643,9 +643,9 @@ public final class EngineBridge {
 
     /// Decides once per call which engine this app runs. Every path is derived from the app's own Resources
     /// directory (never from job or user context) and must be a real, non-symlink entry that stays inside it.
-    public func runtimeResolution() -> (mode: RuntimeMode, executable: String?) {
+    private func runtimeResolution(directoryName: String) -> (mode: RuntimeMode, executable: String?) {
         guard let resources = Bundle.main.resourceURL?.path else { return (.development, nil) }
-        let runtime = resources + "/EngineRuntime"
+        let runtime = resources + "/" + directoryName
         var st = stat()
         if lstat(runtime, &st) != 0 {
             return errno == ENOENT ? (.development, nil) : (.invalid, nil)
@@ -659,8 +659,16 @@ public final class EngineBridge {
         }
         let realResources = URL(fileURLWithPath: resources).resolvingSymlinksInPath().path
         let realExecutable = URL(fileURLWithPath: executable).resolvingSymlinksInPath().path
-        guard realExecutable.hasPrefix(realResources + "/EngineRuntime/") else { return (.invalid, nil) }
+        guard realExecutable.hasPrefix(realResources + "/" + directoryName + "/") else { return (.invalid, nil) }
         return (.bundled, executable)
+    }
+
+    public func runtimeResolution() -> (mode: RuntimeMode, executable: String?) {
+        runtimeResolution(directoryName: "EngineRuntime")
+    }
+
+    public func stableRuntimeResolution() -> (mode: RuntimeMode, executable: String?) {
+        runtimeResolution(directoryName: "StableEngineRuntime")
     }
 
     /// "bundled" | "development" | "invalid" (diagnostics: a fixed vocabulary).
@@ -668,8 +676,22 @@ public final class EngineBridge {
 
     /// Executable + full argument list for one engine command: the bundled engine first, the development
     /// Python + script only when the app carries no EngineRuntime at all, and an honest failure otherwise.
-    func engineInvocation(_ arguments: [String]) -> Result<(executable: String, arguments: [String]), EngineLaunchError> {
-        let resolved = runtimeResolution()
+    func engineInvocation(_ arguments: [String], useStableRuntime: Bool = false) -> Result<(executable: String, arguments: [String]), EngineLaunchError> {
+        let resolved: (mode: RuntimeMode, executable: String?)
+        if useStableRuntime {
+            let stable = stableRuntimeResolution()
+            switch stable.mode {
+            case .bundled:
+                resolved = stable
+            case .invalid:
+                resolved = stable
+            case .development:
+                return .failure(EngineLaunchError(
+                    message: "안정본 엔진(StableEngineRuntime)을 찾을 수 없습니다."))
+            }
+        } else {
+            resolved = runtimeResolution()
+        }
         switch resolved.mode {
         case .bundled:
             return .success((resolved.executable ?? "", arguments))
@@ -828,11 +850,13 @@ public final class EngineBridge {
         generation: Int,
         url: String,
         context: [String: Any] = [:],
+        useStableRuntime: Bool = false,
         onEvent: @escaping (String, [String: Any]) -> Void,
         onExit: @escaping (EngineTaskResult) -> Void
     ) -> EngineTaskHandle {
         return runEngine(command: "extract", jobId: jobId, generation: generation,
-                         request: ["url": url, "context": context], onEvent: onEvent, onExit: onExit)
+                         request: ["url": url, "context": context],
+                         useStableRuntime: useStableRuntime, onEvent: onEvent, onExit: onExit)
     }
 
     public func startDownload(
@@ -841,11 +865,13 @@ public final class EngineBridge {
         url: String,
         spec: [String: Any],
         context: [String: Any] = [:],
+        useStableRuntime: Bool = false,
         onEvent: @escaping (String, [String: Any]) -> Void,
         onExit: @escaping (EngineTaskResult) -> Void
     ) -> EngineTaskHandle {
         return runEngine(command: "download", jobId: jobId, generation: generation,
-                         request: ["url": url, "spec": spec, "context": context], onEvent: onEvent, onExit: onExit)
+                         request: ["url": url, "spec": spec, "context": context],
+                         useStableRuntime: useStableRuntime, onEvent: onEvent, onExit: onExit)
     }
 
     /// Live recording. Hard timeout = chosen bound + margin, so a stuck stream can never run forever.
@@ -893,10 +919,12 @@ public final class EngineBridge {
         request: [String: Any],
         timeout: TimeInterval? = nil,
         keepStdinOpen: Bool = false,
+        useStableRuntime: Bool = false,
         onEvent: @escaping (String, [String: Any]) -> Void,
         onExit: @escaping (EngineTaskResult) -> Void
     ) -> EngineTaskHandle {
-        let plan = engineInvocation([command, "--job-id", jobId, "--generation", "\(generation)"])
+        let plan = engineInvocation([command, "--job-id", jobId, "--generation", "\(generation)"],
+                                    useStableRuntime: useStableRuntime)
         guard case .success(let invocation) = plan,
               let body = try? JSONSerialization.data(withJSONObject: request) else {
             let handle = EngineTaskHandle(jobId: jobId, generation: generation)

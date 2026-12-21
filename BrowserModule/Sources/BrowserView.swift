@@ -719,6 +719,8 @@ struct BrowserPane: View {
         if wv.appearance?.name != name { wv.appearance = NSAppearance(named: name) }
     }
 
+    @State private var isRefreshPopoverPresented = false
+
     private var toolbar: some View {
         HStack(spacing: 8) {
             navigationGroup
@@ -759,17 +761,27 @@ struct BrowserPane: View {
             .help("앞으로")
             .accessibilityLabel("앞으로 가기")
 
-            Button {
+            PageRefreshButton(
+                model: model,
+                isEnabled: !model.isShowingHome && model.webView != nil,
+                onLongPress: {
+                    isRefreshPopoverPresented = true
+                }
+            ) {
                 if plannerSession == nil { appModel.dismissPageOverlays(for: model) }
                 if model.isLoading { model.stopLoading() } else { model.reload() }
-            } label: {
-                Image(systemName: model.isLoading ? "xmark" : "arrow.clockwise")
-                    .frame(width: 22, height: 22)
             }
-            .buttonStyle(.plain)
-            .disabled(model.isShowingHome || model.webView == nil)
-            .help(model.isLoading ? "불러오기 중지" : "새로 고침")
-            .accessibilityLabel(model.isLoading ? "불러오기 중지" : "새로 고침")
+            .frame(width: 22, height: 22)
+            .popover(isPresented: $isRefreshPopoverPresented, arrowEdge: .bottom) {
+                PageRefreshPopoverView(
+                    coordinator: PageRefreshCoordinator.coordinator(for: model)
+                ) {
+                    isRefreshPopoverPresented = false
+                }
+            }
+            .onChange(of: model.tabID) { _, _ in
+                isRefreshPopoverPresented = false
+            }
 
             Button {
                 if plannerSession == nil, appModel.supportsFavoritesHome {
@@ -2289,14 +2301,24 @@ struct BrowserPane: View {
                 }
             }
 
-            let _ = siteLoginPolicyRevision
-            Toggle(isOn: Binding(
-                get: {
-                    guard isSiteLoginEligible, let siteURL else { return false }
+            let revisionBinding = $siteLoginPolicyRevision
+            let _ = PageRefreshMenuMarker.configure(
+                tabID: model.tabID,
+                coordinator: PageRefreshCoordinator.coordinator(for: model),
+                isLoginEnabled: { [weak model] in
+                    guard let model, isSiteLoginEligible, let siteURL else { return false }
+                    let currentURL = model.webView?.url ?? model.currentURL
+                    guard let currentURL,
+                          currentURL.scheme?.lowercased() == siteURL.scheme?.lowercased(),
+                          currentURL.host?.lowercased() == siteURL.host?.lowercased(),
+                          currentURL.port == siteURL.port else {
+                        return false
+                    }
                     return SiteLoginPolicy.isEnabled(siteURL)
                 },
-                set: { newValue in
-                    guard isSiteLoginEligible, let siteURL else { return }
+                isLoginEligible: { isSiteLoginEligible },
+                toggleLogin: { [weak model, weak appModel] in
+                    guard let model, let appModel, isSiteLoginEligible, let siteURL else { return }
                     let currentURL = model.webView?.url ?? model.currentURL
                     guard let currentURL,
                           currentURL.scheme?.lowercased() == siteURL.scheme?.lowercased(),
@@ -2304,14 +2326,16 @@ struct BrowserPane: View {
                           currentURL.port == siteURL.port else {
                         return
                     }
-                    appModel.setSiteLoginKeepEnabled(newValue, for: model)
-                    siteLoginPolicyRevision &+= 1
+                    appModel.setSiteLoginKeepEnabled(!SiteLoginPolicy.isEnabled(siteURL), for: model)
+                    revisionBinding.wrappedValue &+= 1
                 }
-            )) {
-                Label("탭을 열어 둔 동안 로그인 유지", systemImage: "person.crop.circle.badge.checkmark")
+            )
+
+            Button {
+            } label: {
+                Text(PageRefreshMenuMarker.markerTitle(for: model.tabID))
             }
-            .disabled(!isSiteLoginEligible)
-            .help("이 사이트를 사용하지 않아도 로그인을 연장합니다. 사이트에 따라 연장되지 않을 수 있습니다.")
+            .help("반복 새로고침 간격 설정")
             if let siteLoginDisabledReason {
                 Text(siteLoginDisabledReason)
             }

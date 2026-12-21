@@ -50,6 +50,24 @@ def _setup_streams():
     os.dup2(2, 1)
 
 
+_TRACE_IDS = frozenset({
+    "fetchv.hls.master", "fetchv.hls.none", "flixmate.finalize.apply",
+    "verify.fc2.apply", "verify.fc2.skip",
+    "integrated.engine.enter", "integrated.engine.confirmed", "integrated.engine.delegate",
+})
+
+
+def _trace(stage_id):
+    """HTD_STRATEGY_TRACE=1 only: one fixed identifier per line on stderr (never an address, title or key)."""
+    if os.environ.get("HTD_STRATEGY_TRACE") != "1" or stage_id not in _TRACE_IDS:
+        return
+    try:
+        sys.stderr.write("HTD_STRATEGY_TRACE " + stage_id + "\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
 def _start_parent_watchdog():
     """If the app dies without cleaning up (crash/SIGKILL), do not linger as an orphan."""
     ppid = os.getppid()
@@ -828,6 +846,8 @@ def run_extract(job_id, generation, url, ctx=None):
             "protocolName": f.get("protocol"),
         })
 
+    _trace("fetchv.hls.master" if any(str(f.get("protocolName") or "").startswith("m3u8") for f in formats)
+           else "fetchv.hls.none")
     if not formats:
         if drm_skipped:
             emit_error(job_id, generation, "drm", "DRM(저작권 보호 암호화)이 적용된 영상이라 저장할 수 없습니다.")
@@ -1053,6 +1073,94 @@ def verify_media_file(path, expected, root):
     }
 
 
+def _verify_fc2_freeze_silence(media_path, expected, v):
+    """
+    Detect FC2 VODs that freeze + go silent from mid-stream through the end.
+    Returns {"ok": True} or {"ok": False, "kind": "incomplete", "reason": str}.
+    """
+    is_fc2 = str((expected or {}).get("extractor") or "").lower() == "fc2" \
+        or (expected or {}).get("fc2Verify") is True   # FC2 page resolved to its HLS address in the app browser
+    if not is_fc2:
+        _trace("verify.fc2.skip")
+        return {"ok": True}
+    _trace("verify.fc2.apply")
+    if not (v.get("hasVideo") and v.get("hasAudio")) or (expected or {}).get("intent") == "audio":
+        return {"ok": True}
+
+    dur = v.get("duration")
+    if dur is None or dur <= 0:
+        return {"ok": False, "kind": "incomplete", "reason": "영상 길이를 확인할 수 없어 화면 정지 및 무음 여부를 검증하지 못했습니다."}
+    if dur < 60.0:
+        return {"ok": True}
+
+    ffmpeg = _tool("ffmpeg")
+    if not os.path.isfile(ffmpeg):
+        return {"ok": False, "kind": "incomplete", "reason": "FFmpeg를 찾을 수 없어 화면 정지 및 무음 여부를 검증하지 못했습니다."}
+
+    timeout = min(900, 120 + int(v.get("size") or 0) // (4 * 1024 * 1024) * 5)
+    target = "file:" + media_path
+    try:
+        p = _run([
+            ffmpeg, "-nostdin", "-nostats", "-v", "info", "-protocol_whitelist", "file",
+            "-i", target,
+            "-vf", "scale=128:72,freezedetect=n=-50dB:d=5",
+            "-af", "silencedetect=n=-55dB:d=5",
+            "-f", "null", "-",
+        ], timeout)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "kind": "incomplete", "reason": "화면 정지 및 무음 검사 시간이 초과되어 검증을 마치지 못했습니다."}
+    if p.returncode != 0:
+        return {"ok": False, "kind": "incomplete", "reason": "화면 정지 및 무음 검사를 완료하지 못해 전체 영상으로 저장하지 않았습니다."}
+
+    output = (p.stderr or "") + "\n" + (p.stdout or "")
+    freeze_open = None
+    last_freeze = None
+    silence_open = None
+    last_silence = None
+
+    for line in output.splitlines():
+        m = re.search(r"freeze_start:\s*([0-9]+(?:\.[0-9]+)?)", line)
+        if m:
+            freeze_open = float(m.group(1))
+            continue
+        m = re.search(r"freeze_end:\s*([0-9]+(?:\.[0-9]+)?)", line)
+        if m:
+            if freeze_open is not None:
+                last_freeze = (freeze_open, float(m.group(1)))
+                freeze_open = None
+            continue
+        m = re.search(r"silence_start:\s*([0-9]+(?:\.[0-9]+)?)", line)
+        if m:
+            silence_open = float(m.group(1))
+            continue
+        m = re.search(r"silence_end:\s*([0-9]+(?:\.[0-9]+)?)", line)
+        if m:
+            if silence_open is not None:
+                last_silence = (silence_open, float(m.group(1)))
+                silence_open = None
+            continue
+
+    trailing_freeze_start = freeze_open if freeze_open is not None else (
+        last_freeze[0] if last_freeze is not None and last_freeze[1] >= dur - 2.0 else None
+    )
+    trailing_silence_start = silence_open if silence_open is not None else (
+        last_silence[0] if last_silence is not None and last_silence[1] >= dur - 2.0 else None
+    )
+
+    if trailing_freeze_start is not None and trailing_silence_start is not None:
+        common_start = max(trailing_freeze_start, trailing_silence_start)
+        common_dur = dur - common_start
+        if common_dur >= 60.0 and common_dur >= dur * 0.5:
+            n = int(round(common_start))
+            return {
+                "ok": False,
+                "kind": "incomplete",
+                "reason": f"약 {n}초부터 화면과 소리가 멈춰 전체 영상으로 저장하지 않았습니다. 원본 페이지에서 전체 재생이 가능한지 확인해 주세요.",
+            }
+
+    return {"ok": True}
+
+
 def assess_completeness(evidence, hls_seen, expected_ids, dash_seen=None):
     """
     Transfer completeness from observed downloader facts only.
@@ -1214,6 +1322,77 @@ def _install_dash_probe(dash_seen):
     dash.DashSegmentsFD._append_fragment = patched_append
 
 
+_INTEGRATED_PROTOCOLS = frozenset({"http", "https", "m3u8_native"})
+
+
+def _integrated_url_ok(url):
+    """Integrated (analysis + transfer in one process) only for a plain direct .mp4 / .m3u8 address."""
+    try:
+        parts = urlsplit(url)
+        return (parts.scheme in ("http", "https") and not parts.username and not parts.password
+                and parts.path.lower().endswith((".mp4", ".m3u8")))
+    except ValueError:
+        return False
+
+
+def _integrated_verdict(info):
+    """
+    Judged on the very extraction that is about to transfer (before any media GET). None = exactly one single public
+    VOD format is confirmed. "drm" = stop (never delegated); any other fixed code = hand over to the separated procedure.
+    """
+    if info.get("_type") not in (None, "video") or info.get("entries") is not None \
+            or info.get("playlist_index") is not None or info.get("playlist_id"):
+        return "playlist"
+    if info.get("is_live") or str(info.get("live_status") or "") not in ("", "not_live", "was_live"):
+        return "live"
+    if str(info.get("extractor_key") or "") != "Generic":
+        return "extractor"
+    comps = info.get("requested_formats") or ([info] if info.get("format_id") else [])
+    if len(comps) != 1:
+        return "format"
+    comp = comps[0]
+    if info.get("has_drm") or comp.get("has_drm"):
+        return "drm"
+    if not comp.get("format_id") or str(comp.get("protocol") or "") not in _INTEGRATED_PROTOCOLS:
+        return "format"
+    return None
+
+
+def _integrated_component(comp):
+    """Expected component taken from the confirmed format itself (same fields the app sends for a chosen format)."""
+    out = {"formatId": str(comp.get("format_id"))}
+    for key in ("height", "width", "vcodec", "acodec", "protocol"):
+        val = comp.get(key)
+        if val is not None:
+            out[key] = _norm_codec(val) if key in ("vcodec", "acodec") else val
+    return out
+
+
+def _integrated_payload(info, comp):
+    """Same shape as the extract command's formatsExtracted payload, for the one confirmed format."""
+    fs = comp.get("filesize") or comp.get("filesize_approx")
+    duration = info.get("duration")
+    live_status = str(info.get("live_status") or "")
+    return {
+        "title": redact(info.get("title") or "알 수 없는 제목", 160),
+        "extractor": safe_token(info.get("extractor_key") or info.get("extractor") or "", 40),
+        "mediaId": str(info.get("id") or "")[:120],
+        "duration": float(duration) if duration else None,
+        "formats": [{
+            "formatId": str(comp.get("format_id")),
+            "ext": str(comp.get("ext") or "mp4"),
+            "vcodec": _norm_codec(comp.get("vcodec")), "acodec": _norm_codec(comp.get("acodec")),
+            "width": comp.get("width"), "height": comp.get("height"),
+            "fps": float(comp["fps"]) if comp.get("fps") else None,
+            "filesize": int(fs) if fs else None,
+            "tbr": float(comp["tbr"]) if comp.get("tbr") else None,
+            "formatNote": redact(comp.get("format_note"), 60) or None,
+            "protocolName": comp.get("protocol"),
+        }],
+        "subtitles": [], "isLive": False, "liveStatus": safe_token(live_status, 20) or None,
+    }
+
+
 def run_download(job_id, generation, request):
     job_terminal = threading.Event()   # a terminal outcome was (or is being) reported
     download_done = threading.Event()  # media download ended; only silences native downloader hooks
@@ -1222,7 +1401,8 @@ def run_download(job_id, generation, request):
         with _EMIT_LOCK:
             if event == "progress" and job_terminal.is_set():
                 return
-            if event in ("verified", "verificationFailed", "verificationIncomplete", "selectionChanged", "error"):
+            if event in ("verified", "verificationFailed", "verificationIncomplete", "selectionChanged", "error",
+                         "integratedDelegate"):
                 job_terminal.set()
             emit_event(job_id, generation, event, payload)
 
@@ -1265,6 +1445,18 @@ def run_download(job_id, generation, request):
         emit_job_error(*problem)
         return 1
 
+    # Integrated first path: analysis -> single-format confirmation -> transfer -> the usual verification, one process.
+    # Anything outside a plain public direct address (session/proxy/referer, an app-chosen format, subtitles) is
+    # handed back to the separated procedure before any transfer.
+    integrated = (spec.get("mode") or "full") == "full" and spec.get("integrated") is True
+    if integrated:
+        _trace("integrated.engine.enter")
+        if (not _integrated_url_ok(url) or any(ctx.get(k) for k in ("proxy", "session", "referer", "pageURL"))
+                or spec.get("formatId") or spec.get("subtitles") or (spec.get("expected") or {}).get("components")):
+            _trace("integrated.engine.delegate")
+            emit_job_event("integratedDelegate", {"reason": "context"})
+            return 0
+
     try:
         import yt_dlp
         from yt_dlp.postprocessor.common import PostProcessor
@@ -1278,7 +1470,7 @@ def run_download(job_id, generation, request):
     exp_extractor, exp_media_id = expected.get("extractor"), expected.get("mediaId")
     requested_subs = [s for s in (spec.get("subtitles") or []) if safe_token(s.get("lang"))]
 
-    state = {"rejection": None}
+    state = {"rejection": None, "integrated": None}
     evidence, hls_seen, dash_seen = {}, {}, {}
     cap = {"filepath": None, "subs": {}}
     logger = QuietLogger()
@@ -1328,6 +1520,24 @@ def run_download(job_id, generation, request):
         hdrs = _extract_format_headers(info_dict)
         if hdrs is not None:
             selected_format_headers[0] = hdrs
+        if integrated:
+            code = _integrated_verdict(info_dict)
+            if code:
+                state["integrated"] = code
+                return "integrated path not applicable"   # string => skipped before any media GET
+            comp = (info_dict.get("requested_formats") or [info_dict])[0]
+            component = _integrated_component(comp)
+            vc, ac = comp.get("vcodec"), comp.get("acodec")
+            exp_components.clear()
+            exp_components[component["formatId"]] = component
+            expected.update({
+                "components": [component],
+                "intent": "video" if vc not in (None, "none") else ("audio" if vc == "none" and ac not in (None, "none") else "media"),
+                "extractor": str(info_dict.get("extractor_key") or ""), "mediaId": str(info_dict.get("id") or ""),
+            })
+            _trace("integrated.engine.confirmed")
+            emit_job_event("formatsExtracted", _integrated_payload(info_dict, comp))
+            return None
         reason = check_selection(info_dict)
         if reason:
             state["rejection"] = reason
@@ -1425,8 +1635,11 @@ def run_download(job_id, generation, request):
     # Deprecated spec values (maxConcurrentFragments / concurrentFragmentDownloads / concurrent_fragment_downloads)
     # are ignored. yt-dlp's native pool capacity comes from the OS resource budget (fragments.native_pool_capacity);
     # the measured gate below decides how many receives actually run, starting at 1.
+    transfer_mode = str(spec.get("transferMode") or "adaptive").lower()
+    sequential_mode = transfer_mode == "sequential"
+
     import fragments
-    pool_capacity, fuse_reached = fragments.native_pool_capacity()
+    pool_capacity, fuse_reached = (1, False) if sequential_mode else fragments.native_pool_capacity()
 
     # Always present (even with pool 1) so the actual in-flight fragment receives of all streams stay within the limit.
     frag_controller = fragments.AdaptiveFragmentController(
@@ -1521,9 +1734,18 @@ def run_download(job_id, generation, request):
         })
         return 0
 
+    def report_integrated_gate():
+        """The confirmation said no (before any transfer): DRM stops, everything else goes back to the separated path."""
+        if state["integrated"] == "drm":
+            emit_job_error("drm", "DRM(저작권 보호 암호화)이 적용된 영상이라 저장할 수 없습니다.")
+            return 1
+        _trace("integrated.engine.delegate")
+        emit_job_event("integratedDelegate", {"reason": state["integrated"] or "format"})
+        return 0
+
     import discovery
     # A selection made from the embedded-player fallback (Generic + query-stable page identity) is resolved afresh.
-    embed_job = discovery.is_embed_identity(exp_extractor, exp_media_id, url)
+    embed_job = False if integrated else discovery.is_embed_identity(exp_extractor, exp_media_id, url)
     proxied = discovery.trusted_helper_proxy(ctx.get("proxy"))
 
     # In-memory only: the key adapter of this fresh fallback attempt (see keys.py) and its static Korean failure reason.
@@ -1564,11 +1786,12 @@ def run_download(job_id, generation, request):
     info_out = None
     import progressive
     hook = fragments.ScopedAdaptiveHook(frag_controller)
-    prog_hook = progressive.ScopedProgressiveHook(frag_controller)
+    prog_hook = None if sequential_mode else progressive.ScopedProgressiveHook(frag_controller)
 
     try:
         hook.__enter__()
-        prog_hook.__enter__()
+        if prog_hook is not None:
+            prog_hook.__enter__()
         with yt_dlp.YoutubeDL(opts) as ydl:
             try:
                 apply_context_cookies(ydl, ctx, url)
@@ -1646,6 +1869,8 @@ def run_download(job_id, generation, request):
                     logger.last_diag = None
                     info_out = ydl.process_ie_result(built, download=True)
     except Exception as e:
+        if state["integrated"]:
+            return report_integrated_gate()
         with _EMIT_LOCK:
             job_terminal.set()
         if state["rejection"]:
@@ -1661,20 +1886,31 @@ def run_download(job_id, generation, request):
                            type(e).__name__, exc=e)
             return 1
         text = (logger.last_error or str(e)).lower()
+        if integrated and "requested format is not available" in text:
+            # No format could be confirmed (nothing was chosen by anyone, nothing was transferred): separated path.
+            _trace("integrated.engine.delegate")
+            emit_job_event("integratedDelegate", {"reason": "format"})
+            return 0
         if "requested format is not available" in text:
             # The chosen format ids vanished; never fall back to another format.
             emit_job_event("selectionChanged", {"reason": "선택한 형식이 서버 응답에서 사라졌습니다. 다시 선택해 주세요."})
             return 0
+        if "incorrect aes key length" in text:
+            emit_job_error("download_failed", "영상 서버의 암호화 키 응답이 올바르지 않아 다운로드를 중단했습니다. 사이트에서 제공하는 공식 저장 기능을 이용해 주세요.", exc=e)
+            return 1
         emit_job_error("download_failed", "다운로드 중 오류가 발생했습니다.", logger.last_error or str(e), exc=e)
         return 1
     finally:
         with _EMIT_LOCK:
             download_done.set()
         try:
-            prog_hook.__exit__(None, None, None)
+            if prog_hook is not None:
+                prog_hook.__exit__(None, None, None)
         finally:
             hook.__exit__(None, None, None)
 
+    if state["integrated"]:
+        return report_integrated_gate()
     if state["rejection"]:
         emit_job_event("selectionChanged", {"reason": state["rejection"]})
         return 0
@@ -1701,6 +1937,10 @@ def run_download(job_id, generation, request):
             emit_job_event("verificationIncomplete" if v.get("kind") == "incomplete" else "verificationFailed",
                            {"reason": v.get("reason")})
             return 0
+        fc2_check = _verify_fc2_freeze_silence(media_path, expected, v)
+        if not fc2_check.get("ok"):
+            emit_job_event("verificationIncomplete", {"reason": fc2_check.get("reason")})
+            return 0
         complete, basis = assess_completeness(evidence, hls_seen, list(exp_components), dash_seen)
         if not complete:
             emit_job_event("verificationIncomplete", {"reason": basis})
@@ -1708,6 +1948,7 @@ def run_download(job_id, generation, request):
         if v.get("hasVideo") and expected.get("intent") != "audio":
             # Video is always saved as a real MP4, only after the source passed every check above (see mp4.py).
             import mp4
+            _trace("flixmate.finalize.apply")
             r = mp4.finalize(sys.modules[__name__], media_path, expected, output_dir,
                              conversion_reporter(job_id, generation, job_terminal))
             if not r["ok"]:

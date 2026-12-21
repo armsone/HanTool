@@ -100,6 +100,10 @@ public final class AppModel: ObservableObject {
     @Published public var jobs: [JobRecord] = []
     /// Job id → refusals seen by that job's last failed run (see ConnectionRecovery).
     @Published public private(set) var connectionRecoveries: [String: ConnectionRecovery] = [:]
+    /// Per-job multi-engine strategy state (memory only).
+    private var jobStrategies: [String: JobStrategyState] = [:]
+    /// Jobs whose integrated first path was already started once (memory only): it never runs twice for one job.
+    private var integratedAttempted: Set<String> = []
     nonisolated static let recoveryHostLimit = 32
     /// Automatic "추가 서버 허용 후 다시 시도" bounds, per logical user attempt (automatic retries do not reset them).
     nonisolated static let autoRecoveryMaxRounds = 8
@@ -466,6 +470,10 @@ public final class AppModel: ObservableObject {
         var terminal: String?
         var terminalPayload: [String: Any] = [:]
         var extractPayload: [String: Any]?
+        /// Integrated first path (analysis + transfer in one engine process); `integratedDelegate` = the engine's own
+        /// pre-transfer hand-over to the separated procedure (not a terminal outcome).
+        var integrated = false
+        var integratedDelegate: String?
         var restoreStateOnStop: JobState?
         /// Proxy client tag of this run ("j<n>"), so the helper's refusals are bound to this run only.
         var proxyClient = ""
@@ -505,6 +513,12 @@ public final class AppModel: ObservableObject {
     private var jobTransportRoutes: [String: BrowsingRoute] = [:]
     private var jobStoreIsAlternate: [String: Bool] = [:]
     private var jobDirectRetried: [String: Bool] = [:]
+    /// FC2 content page only: delayed retries already used per job and stage ("<jobId>:extract" / "<jobId>:download").
+    /// Bounded by `fc2ResetRetryDelays`; cleared by a genuinely new user attempt (`resetAutoRecovery`).
+    private var fc2ResetRetryCounts: [String: Int] = [:]
+    /// Verification probe only: called when a delayed FC2 retry is scheduled (stage, 1-based retry number, delay).
+    var debugFC2ResetRetryScheduled: ((String, Int, TimeInterval) -> Void)?
+    nonisolated static let fc2ResetRetryDelays: [TimeInterval] = [2, 3, 4, 5, 6, 8, 10, 10, 10, 10, 10, 10]
     /// Job id → generation of an automatic retry that waits for the helper's `policyApplied` (kept out of the queue
     /// until then; removed by cancel/pause/delete/retry/quit, so a late acknowledgement starts nothing).
     private var autoRecoveryWaiting: [String: Int] = [:]
@@ -1749,6 +1763,8 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         autoRecoveryBudgets[jobId] = nil
         autoRecoveryWaiting[jobId] = nil
         jobDirectRetried[jobId] = nil
+        fc2ResetRetryCounts["\(jobId):extract"] = nil
+        fc2ResetRetryCounts["\(jobId):download"] = nil
     }
 
     // MARK: - Speed test (user-started, bounded, on the current connection path)
@@ -3175,8 +3191,37 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         return (validated, url)
     }
 
+    func validateAv19cKoreaDetailURL(_ rawURL: String) -> (validated: String, url: URL)? {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let validated = BrowserPreferences.validateWebURL(trimmed),
+              let url = URL(string: validated),
+              let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              comps.user == nil, comps.password == nil,
+              let scheme = comps.scheme?.lowercased(), (scheme == "http" || scheme == "https"),
+              (comps.port == nil || (scheme == "http" ? comps.port == 80 : comps.port == 443)),
+              let host = comps.host?.lowercased(), (host == "av19c.com" || host == "www.av19c.com"),
+              comps.percentEncodedPath.range(of: "^/korea/[0-9]+/?$", options: .regularExpression) != nil else {
+            return nil
+        }
+        return (validated, url)
+    }
+
+    func validateFC2ContentURL(_ rawURL: String) -> (validated: String, url: URL)? {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let validated = BrowserPreferences.validateWebURL(trimmed),
+              let url = URL(string: validated),
+              LinkMediaResolver.fc2ContentID(from: url) != nil else {
+            return nil
+        }
+        return (validated, url)
+    }
+
+    private func validateBrowserMediaCandidateURL(_ rawURL: String) -> (validated: String, url: URL)? {
+        validateBeegWebURL(rawURL)
+    }
+
     private func routeBeegURLToBrowser(_ rawURL: String) -> (matched: Bool, handled: Bool) {
-        guard let (validated, url) = validateBeegWebURL(rawURL) else {
+        guard let (validated, url) = validateBrowserMediaCandidateURL(rawURL) else {
             return (false, false)
         }
 
@@ -3253,7 +3298,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         var seenBeegURLs = Set<URL>()
 
         for raw in urlStrings {
-            if !bypassBrowserRouting, let parsed = validateBeegWebURL(raw) {
+            if !bypassBrowserRouting, let parsed = validateBrowserMediaCandidateURL(raw) {
                 if !seenBeegURLs.contains(parsed.url) {
                     seenBeegURLs.insert(parsed.url)
                     beegURLs.append(parsed)
@@ -3484,35 +3529,31 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         defer { isProcessingQueue = false }
 
         // A speed measurement holds the queue: jobs wait (they are not lost) and start once it ended.
-        guard speedRun == nil, queueBlockedReason == nil else { return }
         // Wait for the helper instead of starting on a half-configured path (status change re-enters here).
-        if connection.enabled && connection.isStarting { return }
+        let flixmate = FlixmatePipelineEngine.shared
+        guard flixmate.mayRun(speedRunActive: speedRun != nil, blocked: queueBlockedReason != nil,
+                              helperStarting: connection.enabled && connection.isStarting) else { return }
 
         var seenInCycle = Set<String>()
-        while activeRuns.count < maxConcurrentJobs {
+        while flixmate.hasFreeSlot(activeCount: activeRuns.count, limit: maxConcurrentJobs) {
             // Automatic retries start only after the helper confirmed the extra hosts (finishAutoRecovery re-enters).
-            let queued = jobs.filter {
-                $0.state == .queued &&
-                autoRecoveryWaiting[$0.id] == nil &&
-                activeRuns[$0.id] == nil &&
-                !seenInCycle.contains($0.id)
-            }.sorted { $0.createdAt < $1.createdAt }
-
-            guard let job = queued.first else { break }
+            guard let job = flixmate.nextJob(in: jobs, recoveryWaiting: Set(autoRecoveryWaiting.keys),
+                                             running: Set(activeRuns.keys), seenInCycle: seenInCycle) else { break }
             seenInCycle.insert(job.id)
 
-            if job.pendingPublish {
+            switch flixmate.action(for: job) {
+            case .publish:
                 beginPublish(jobId: job.id)
-            } else if job.urlWasRedacted {
+            case .interruptRedacted:
                 updateJob(job.id) {
                     $0.state = .interrupted
                     $0.pendingDownload = false
                     $0.stateMessage = "보안을 위해 주소의 일부가 저장되지 않아 자동으로 다시 시작할 수 없습니다. 주소를 다시 입력해 주세요."
                 }
                 persistJobs()
-            } else if job.pendingDownload {
+            case .download:
                 startDownload(job: job)
-            } else {
+            case .extract:
                 startExtracting(job: job)
             }
         }
@@ -3534,9 +3575,138 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
 
     // MARK: Extraction
 
+    private var isStableRuntimeAvailable: Bool {
+        EngineBridge.shared.stableRuntimeResolution().mode == .bundled
+    }
+
+    private func resolvedBeegOrAv19cPageURL(for job: JobRecord) -> URL? {
+        validateBeegWebURL(job.sourceURL)?.url
+            ?? validateAv19cKoreaDetailURL(job.sourceURL)?.url
+            ?? (!job.fromBrowser ? (job.browserPageReference.flatMap { validateBeegWebURL($0)?.url ?? validateAv19cKoreaDetailURL($0)?.url }
+                ?? job.retryPageURL.flatMap { validateBeegWebURL($0)?.url ?? validateAv19cKoreaDetailURL($0)?.url }) : nil)
+    }
+
+    /// The av19c / FC2 content page of a job (also from the remembered page once the address became a media address).
+    private func resolvedPrimaryVideoPageURL(for job: JobRecord) -> URL? {
+        func page(_ raw: String?) -> URL? {
+            guard let raw = raw else { return nil }
+            return validateAv19cKoreaDetailURL(raw)?.url ?? validateFC2ContentURL(raw)?.url
+        }
+        return page(job.sourceURL)
+            ?? (!job.fromBrowser ? (page(job.browserPageReference) ?? page(job.retryPageURL)) : nil)
+    }
+
+    private func analysisCapabilities(for job: JobRecord) -> AnalysisCapabilities {
+        AnalysisCapabilities(dedicatedBrowser: resolvedBeegOrAv19cPageURL(for: job) != nil,
+                             primaryVideo: resolvedPrimaryVideoPageURL(for: job) != nil)
+    }
+
+    /// FC2 content jobs keep the FC2 freeze+silence verification and the stable-transfer ban even after the address
+    /// was resolved from the page (the extractor then reports a generic HLS address).
+    func isFC2Job(_ job: JobRecord) -> Bool {
+        if (job.extractor ?? "").lowercased() == "fc2" { return true }
+        if (job.pageHost ?? "").lowercased() == "video.fc2.com" { return true }
+        for raw in [job.sourceURL, job.browserPageReference, job.retryPageURL] {
+            if let raw = raw, validateFC2ContentURL(raw) != nil { return true }
+        }
+        return false
+    }
+
+    private func initialPageHostOrURL(for job: JobRecord) -> String {
+        job.pageHost ?? job.browserPageReference ?? job.retryPageURL ?? job.sourceURL
+    }
+
+    private func isAutoSwitchAllowed(run: ActiveRun, result: EngineTaskResult) -> Bool {
+        guard run.terminal == "error",
+              !result.cancelled, !run.userStopped,
+              result.groupClean, result.pipesDrained else {
+            return false
+        }
+        let diag = run.terminalPayload["diag"] as? [String: Any]
+        return DownloadStrategyRegistry.isAutoSwitchAllowed(
+            errorCode: run.terminalPayload["code"] as? String,
+            category: diag?["category"] as? String,
+            message: run.terminalPayload["message"] as? String,
+            detail: run.terminalPayload["detail"] as? String,
+            httpStatus: (diag?["httpStatus"] as? NSNumber)?.intValue
+        )
+    }
+
+    /// First path for a plain public single video: a direct .mp4 / .m3u8 address that was just entered (auto-confirm),
+    /// no login session, referer, browser choice, quality choice, connection assist or special page. Everything else
+    /// (and any job whose integrated attempt already happened) uses the separated analysis -> transfer procedure.
+    private func isIntegratedEligible(_ job: JobRecord) -> Bool {
+        guard job.autoConfirm, job.runMode == .full, !integratedAttempted.contains(job.id),
+              !job.fromBrowser, !job.useLoginSession, !job.urlWasRedacted, !job.isLive, !job.pendingDownload,
+              job.pageReferer == nil, job.browserPageReference == nil,
+              job.requestedMaxHeight == nil, !job.requestedAudioOnly,
+              dependencyPlans[job.id] == nil,
+              resolvedBeegOrAv19cPageURL(for: job) == nil, resolvedPrimaryVideoPageURL(for: job) == nil,
+              !isFC2Job(job), !isFileDownload(job),
+              (jobTransportRoutes[job.id] ?? job.sourceRoute.flatMap(BrowsingRoute.init(rawValue:)) ?? defaultRoute) != .assist,
+              let url = URL(string: job.sourceURL), let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https", url.host?.isEmpty == false,
+              url.user == nil, url.password == nil,
+              ["mp4", "m3u8"].contains(url.pathExtension.lowercased()) else { return false }
+        return true
+    }
+
     private func startExtracting(job: JobRecord) {
         guard activeRuns[job.id] == nil else { return }
         dependencyPlans[job.id] = nil
+        if isIntegratedEligible(job) {
+            StrategyTrace.emit(.integratedApply)
+            integratedAttempted.insert(job.id)
+            startDownload(job: job, integrated: true)
+            return
+        }
+        StrategyTrace.emit(.integratedSkip)
+        let resolvedPageURL = resolvedBeegOrAv19cPageURL(for: job)
+        let primaryPageURL = resolvedPrimaryVideoPageURL(for: job)
+        let supportsBrowserDiscovery = (resolvedPageURL != nil)
+        let supportsPrimaryVideo = (primaryPageURL != nil)
+        let stableAvailable = isStableRuntimeAvailable
+        let hostKey = initialPageHostOrURL(for: job)
+        var strategyState = jobStrategies[job.id] ?? JobStrategyState(
+            initialAnalysis: DownloadStrategyRegistry.shared.preferredAnalysisStrategy(
+                for: hostKey, usesUserDefaults: config.usesUserDefaults,
+                supportsBrowserDiscovery: supportsBrowserDiscovery, stableAvailable: stableAvailable,
+                supportsPrimaryVideo: supportsPrimaryVideo),
+            initialTransfer: DownloadStrategyRegistry.shared.preferredTransferStrategy(
+                for: hostKey, usesUserDefaults: config.usesUserDefaults,
+                stableAvailable: stableAvailable))
+        if strategyState.triedAnalysis.isEmpty {
+            let pref = DownloadStrategyRegistry.shared.preferredAnalysisStrategy(
+                for: hostKey, usesUserDefaults: config.usesUserDefaults,
+                supportsBrowserDiscovery: supportsBrowserDiscovery, stableAvailable: stableAvailable,
+                supportsPrimaryVideo: supportsPrimaryVideo)
+            strategyState.currentAnalysis = pref
+            strategyState.triedAnalysis = [pref]
+        }
+        jobStrategies[job.id] = strategyState
+        var analysisStrategy = strategyState.currentAnalysis
+        // A remembered/stale strategy that cannot run for this job (no matching page) falls back to the generic one.
+        if (analysisStrategy == .browserDiscovery && resolvedPageURL == nil)
+            || (analysisStrategy == .browserPrimaryVideo && primaryPageURL == nil) {
+            analysisStrategy = .ytdlpDefault
+        }
+
+        // Sequential technique stages, observable only with HTD_STRATEGY_TRACE=1 (fixed identifiers).
+        if AddoncropYouTubeEngine.shared.normalizedAddress(URL(string: job.sourceURL) ?? URL(fileURLWithPath: "/")) != nil {
+            StrategyTrace.emit(.addoncropApply)
+        } else {
+            StrategyTrace.emit(.addoncropSkip)
+        }
+        let extractionPath = DownieExtractionEngine.shared.path(for: analysisStrategy)
+        if let extractionPath = extractionPath { DownieExtractionEngine.shared.traceApply(extractionPath) }
+        switch analysisStrategy {
+        case .ytdlpDefault, .ytdlpStable: break
+        case .browserDiscovery: StrategyTrace.emit(.maxDedicatedApply)
+        case .browserPrimaryVideo: StrategyTrace.emit(.maxPrimaryApply)
+        }
+        if analysisStrategy != .browserDiscovery && !supportsBrowserDiscovery { StrategyTrace.emit(.maxDedicatedSkip) }
+        if analysisStrategy != .browserPrimaryVideo && !supportsPrimaryVideo { StrategyTrace.emit(.maxPrimarySkip) }
+
         updateJob(job.id) {
             $0.state = .extracting
             $0.stateMessage = "영상 정보 및 화질 목록을 확인하는 중입니다..."
@@ -3546,11 +3716,14 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         activeRuns[job.id] = run
         persistJobs()
 
-        let beegPageURL: URL? = validateBeegWebURL(job.sourceURL)?.url
-            ?? (!job.fromBrowser ? (job.browserPageReference.flatMap { validateBeegWebURL($0)?.url }
-                ?? job.retryPageURL.flatMap { validateBeegWebURL($0)?.url }) : nil)
-
-        if let pageURL = beegPageURL {
+        var browserPage: (url: URL, mode: LinkMediaResolver.Mode)?
+        if analysisStrategy == .browserDiscovery, let url = resolvedPageURL {
+            browserPage = (url: url, mode: LinkMediaResolver.Mode.dedicated)
+        } else if analysisStrategy == .browserPrimaryVideo, let url = primaryPageURL {
+            browserPage = (url: url, mode: LinkMediaResolver.Mode.primaryPlaying)
+        }
+        if let browserPage = browserPage {
+            let pageURL = browserPage.url
             let route = jobTransportRoutes[job.id]
                 ?? (job.sourceRoute.flatMap(BrowsingRoute.init(rawValue:))
                     ?? self.route(forHost: pageURL.host))
@@ -3586,7 +3759,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                     }
                     store = self.session.ensureAlternateStore(proxy: proxy, generation: expectedGeneration)
                 }
-                let resolver = LinkMediaResolver(pageURL: pageURL)
+                let resolver = LinkMediaResolver(pageURL: pageURL, mode: browserPage.mode)
                 run.onCancel = { resolver.cancel() }
                 resolver.start(dataStore: store) { [weak self] result in
                     guard let self = self, self.activeRuns[job.id] === run else { return }
@@ -3599,6 +3772,46 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                     }
                     switch result {
                     case .failure(let error):
+                        let isKnownRetryableResolverError: Bool
+                        if let resolverError = error as? LinkMediaResolver.ResolverError {
+                            switch resolverError {
+                            case .timedOut, .noMediaFound:
+                                isKnownRetryableResolverError = true
+                            case .scriptUnavailable, .cancelled, .navigationFailed, .pageChanged:
+                                isKnownRetryableResolverError = false
+                            }
+                        } else {
+                            isKnownRetryableResolverError = false
+                        }
+                        if isKnownRetryableResolverError,
+                           !DownloadStrategyRegistry.hasBlockedFailureSignals(
+                               errorCode: nil, message: error.localizedDescription, detail: nil, httpStatus: nil),
+                           var state = self.jobStrategies[job.id],
+                           let index = self.jobs.firstIndex(where: { $0.id == job.id && $0.generation == run.generation }),
+                           let next = DownloadStrategyRegistry.shared.nextAnalysisStrategy(
+                               after: state.triedAnalysis,
+                               supportsBrowserDiscovery: supportsBrowserDiscovery,
+                               stableAvailable: self.isStableRuntimeAvailable,
+                               supportsPrimaryVideo: supportsPrimaryVideo) {
+                            StrategyTrace.emit(.switchAnalysis)
+                            self.activeRuns.removeValue(forKey: job.id)
+                            state.triedAnalysis.append(next)
+                            state.currentAnalysis = next
+                            self.jobStrategies[job.id] = state
+                            self.jobs[index].generation += 1
+                            self.jobs[index].state = .queued
+                            self.jobs[index].pendingDownload = false
+                            self.jobs[index].stateMessage = "분석 방식 전환 중: \(next.displayName)..."
+                            self.jobs[index].updatedAt = Date()
+                            self.persistJobs()
+                            self.processQueue()
+                            return
+                        }
+                        if !isKnownRetryableResolverError || DownloadStrategyRegistry.hasBlockedFailureSignals(
+                            errorCode: nil, message: error.localizedDescription, detail: nil, httpStatus: nil) {
+                            StrategyTrace.emit(.stopBlocked)
+                        }
+                        self.jobStrategies[job.id] = nil
                         self.abortRun(run, message: error.localizedDescription)
                     case .success(let resolved):
                         guard let index = self.jobs.firstIndex(where: { $0.id == job.id && $0.generation == run.generation }) else {
@@ -3606,6 +3819,22 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                             self.persistJobs()
                             self.processQueue()
                             return
+                        }
+                        if self.jobs[index].useLoginSession {
+                            guard let originalSite = self.jobs[index].loginSite,
+                                  let mediaHost = resolved.mediaURL.host,
+                                  let mediaSite = siteDomain(forHost: mediaHost) else {
+                                self.abortRun(run, message: "이 영상 주소에는 로그인 사이트를 확인할 수 없어 시작하지 않았습니다.")
+                                return
+                            }
+                            let pageSite = resolved.pageURL.host.flatMap { siteDomain(forHost: $0) }
+                            if originalSite == pageSite,
+                               mediaSite != originalSite,
+                               resolved.mediaURL.scheme?.lowercased() == "https" {
+                                self.jobs[index].useLoginSession = false
+                                self.jobs[index].loginSite = nil
+                                self.jobs[index].stateMessage = "외부 미디어 주소는 페이지 로그인 정보 없이 받습니다."
+                            }
                         }
                         self.jobs[index].sourceURL = resolved.mediaURL.absoluteString
                         self.jobs[index].fromBrowser = true
@@ -3672,8 +3901,10 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
 
         prepareContext(for: job, run: run) { [weak self] context in
             guard let self = self, self.activeRuns[job.id] === run else { return }
-            run.handle = EngineBridge.shared.extractInfo(
-                jobId: job.id, generation: job.generation, url: job.sourceURL, context: context,
+            // Browser strategies returned above, so the path exists; fall back to the generic one defensively.
+            let path = extractionPath ?? DownieGenericPath()
+            run.handle = DownieExtractionEngine.shared.execute(
+                path, jobId: job.id, generation: job.generation, sourceURL: job.sourceURL, context: context,
                 onEvent: { [weak self] event, payload in
                     MainActor.assumeIsolated { self?.handleEngineEvent(run: run, event: event, payload: payload) }
                 },
@@ -3920,6 +4151,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                 protocolName: f["protocolName"] as? String))
         }
         jobs[index].availableFormats = formats
+        StrategyTrace.emit(FetchVHLSEngine.shared.applies(to: formats) ? .fetchvHLSApply : .fetchvHLSSkip)
 
         let videoOnly = formats.filter { $0.isVideoOnly }.sorted {
             if ($0.height ?? 0) != ($1.height ?? 0) {
@@ -3966,8 +4198,8 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         // Quality choice made on the browser candidate (single save button): applied on top of the default selection.
         var choiceNote: String? = nil
         if jobs[index].requestedAudioOnly || jobs[index].requestedMaxHeight != nil,
-           let pick = MediaDiscovery.pickFormats(formats, maxHeight: jobs[index].requestedMaxHeight,
-                                                 audioOnly: jobs[index].requestedAudioOnly) {
+           let pick = FetchVHLSEngine.shared.pick(formats, maxHeight: jobs[index].requestedMaxHeight,
+                                                  audioOnly: jobs[index].requestedAudioOnly) {
             choiceNote = pick.note
             if pick.video != nil || pick.audio != nil {
                 jobs[index].selectedVideoFormatId = pick.video
@@ -4019,6 +4251,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         var expected: [String: Any] = ["components": components, "intent": intent]
         if let e = job.extractor, !e.isEmpty { expected["extractor"] = e }
         if let m = job.mediaId, !m.isEmpty { expected["mediaId"] = m }
+        if isFC2Job(job) { expected["fc2Verify"] = true }
 
         let ids = comps.map { $0.formatId }
         let spec: [String: Any] = [
@@ -4078,7 +4311,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         }
     }
 
-    private func startDownload(job: JobRecord) {
+    private func startDownload(job: JobRecord, integrated: Bool = false) {
         guard activeRuns[job.id] == nil else { return }
         guard let dir = newWorkDirectory(job: job) else {
             updateJob(job.id) { $0.state = .failed; $0.stateMessage = "작업 폴더를 만들 수 없습니다." }
@@ -4087,7 +4320,11 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             return
         }
         var spec: [String: Any]
-        if job.runMode == .subtitlesOnly {
+        if integrated {
+            // No chosen format, no expectation, no subtitles: the engine confirms the single format itself and derives
+            // the expectation from that same extraction before transferring.
+            spec = ["mode": RunMode.full.rawValue, "outputDir": dir.path, "integrated": true]
+        } else if job.runMode == .subtitlesOnly {
             var expected: [String: Any] = [:]
             if let e = job.extractor, !e.isEmpty { expected["extractor"] = e }
             if let m = job.mediaId, !m.isEmpty { expected["mediaId"] = m }
@@ -4102,18 +4339,75 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             return
         }
         spec["outputDir"] = dir.path
-        let recording = job.isLive && job.runMode == .full
+        let recording = !integrated && job.isLive && job.runMode == .full
         let limit = max(60, min(job.recordLimitSeconds, 43200))
         if recording { spec["limitSeconds"] = limit }
+        var transferStrategy: TransferStrategy = .adaptive
+        if !recording && job.runMode == .full {
+            let hostKey = initialPageHostOrURL(for: job)
+            let caps = analysisCapabilities(for: job)
+            let supportsBrowser = caps.dedicatedBrowser
+            let stableAvailable = isStableRuntimeAvailable
+            let isFC2 = isFC2Job(job)
+            let transferStableAvailable = isFC2 ? false : stableAvailable
+            var state = jobStrategies[job.id] ?? JobStrategyState(
+                initialAnalysis: DownloadStrategyRegistry.shared.preferredAnalysisStrategy(
+                    for: hostKey, usesUserDefaults: config.usesUserDefaults,
+                    supportsBrowserDiscovery: supportsBrowser, stableAvailable: stableAvailable,
+                    supportsPrimaryVideo: caps.primaryVideo),
+                initialTransfer: DownloadStrategyRegistry.shared.preferredTransferStrategy(
+                    for: hostKey, usesUserDefaults: config.usesUserDefaults,
+                    stableAvailable: transferStableAvailable))
+            if state.triedTransfer.isEmpty {
+                let pref = DownloadStrategyRegistry.shared.preferredTransferStrategy(
+                    for: hostKey, usesUserDefaults: config.usesUserDefaults,
+                    stableAvailable: transferStableAvailable)
+                state.currentTransfer = pref
+                state.triedTransfer = [pref]
+            }
+            if isFC2 && state.currentTransfer == .stableAdaptive {
+                StrategyTrace.emit(.stableTransferBannedFC2)
+                state.currentTransfer = .adaptive
+                if state.triedTransfer.isEmpty {
+                    state.triedTransfer = [.adaptive]
+                } else {
+                    state.triedTransfer = state.triedTransfer.map { $0 == .stableAdaptive ? .adaptive : $0 }
+                }
+            }
+            if integrated {
+                // The integrated path always runs on the enhanced engine with adaptive transfer (what it records on success).
+                state.currentAnalysis = .ytdlpDefault
+                state.triedAnalysis = [.ytdlpDefault]
+                state.currentTransfer = .adaptive
+                state.triedTransfer = [.adaptive]
+            }
+            transferStrategy = state.currentTransfer
+            jobStrategies[job.id] = state
+            spec["transferMode"] = transferStrategy.engineTransferMode
+            switch transferStrategy {
+            case .adaptive: StrategyTrace.emit(.fetchvTransferAdaptive)
+            case .sequential: StrategyTrace.emit(.fetchvTransferSequential)
+            case .stableAdaptive: StrategyTrace.emit(.fetchvTransferStable)
+            }
+            StrategyTrace.emit(.flixmateQueueApply)
+            if !integrated {
+                let chosen = job.availableFormats.filter {
+                    $0.formatId == job.selectedVideoFormatId || $0.formatId == job.selectedAudioFormatId }
+                FlixmatePipelineEngine.shared.trace(FlixmatePipelineEngine.shared.plan(components: chosen))
+            }
+            StrategyTrace.emit(isFC2 ? .verifyFC2Apply : .verifyFC2Skip)
+        }
 
         updateJob(job.id) {
             $0.state = recording ? .recording : .downloading
             $0.stateMessage = recording ? "녹화를 준비하는 중입니다..."
-                : ($0.runMode == .subtitlesOnly ? "자막만 다시 받는 중입니다..." : "다운로드를 시작합니다...")
+                : ($0.runMode == .subtitlesOnly ? "자막만 다시 받는 중입니다..."
+                   : (integrated ? "영상을 확인하고 바로 받는 중입니다..." : "다운로드를 시작합니다..."))
             $0.progressPercent = 0
             $0.downloadedBytes = 0
             $0.totalBytes = 0
             $0.speed = 0
+            $0.eta = 0
             $0.recordedSeconds = 0
             $0.phase = recording ? "recording" : "downloading"
             $0.workDirectory = dir.path
@@ -4121,6 +4415,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             $0.updatedAt = Date()
         }
         let run = ActiveRun(jobId: job.id, generation: job.generation, kind: recording ? .record : .download)
+        run.integrated = integrated
         if job.runMode == .subtitlesOnly { run.restoreStateOnStop = .completedWithSubtitleFailure }
         activeRuns[job.id] = run
         persistJobs()
@@ -4143,7 +4438,8 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             } else {
                 run.handle = EngineBridge.shared.startDownload(
                     jobId: job.id, generation: job.generation, url: job.sourceURL, spec: finalSpec,
-                    context: context, onEvent: onEvent, onExit: onExit)
+                    context: context, useStableRuntime: transferStrategy.usesStableRuntime,
+                    onEvent: onEvent, onExit: onExit)
             }
         }
     }
@@ -4224,6 +4520,12 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
 
         case "formatsExtracted":
             run.extractPayload = payload
+            // Integrated run: the engine confirmed one single format before transferring; show it like an analysis result.
+            if run.integrated && run.kind == .download { applyExtracted(payload, to: index) }
+
+        case "integratedDelegate":
+            // Not a terminal outcome: only the engine's hand-over before any transfer (decided at exit).
+            if run.integrated && run.kind == .download { run.integratedDelegate = payload["reason"] as? String ?? "format" }
 
         case "extractCompleted", "selectionChanged", "verificationIncomplete", "verificationFailed", "error", "verified":
             run.terminal = event
@@ -4262,7 +4564,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             processQueue()
             return
         }
-        captureExitDiagnostics(run: run, index: index, result: result)
+        if run.integratedDelegate == nil { captureExitDiagnostics(run: run, index: index, result: result) }
 
         if run.userStopped || (result.cancelled && !result.timedOut) {
             // pause/cancel already set the visible state; nothing may be promoted to success.
@@ -4273,6 +4575,10 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
 
         // A timeout is never success (the killed group cannot pass `clean`); it falls through to failJob below.
         let clean = !result.cancelled && result.exitCode == 0 && result.readyHandshake && result.groupClean && result.pipesDrained
+        if run.kind == .download && run.integrated {
+            if fallBackFromIntegrated(index: index, run: run, result: result, clean: clean) { return }
+            jobs[index].autoConfirm = false   // one-shot, like the analysis completion that normally consumes it
+        }
         switch run.kind {
         case .extract:
             if clean, run.terminal == "extractCompleted", let payload = run.extractPayload {
@@ -4308,13 +4614,48 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                 }
             } else {
                 dependencyPlans[run.jobId] = nil
+                if startFC2ResetRetry(index: index, run: run, result: result) { return }
+                if isAutoSwitchAllowed(run: run, result: result),
+                   var state = jobStrategies[run.jobId],
+                   let next = DownloadStrategyRegistry.shared.nextAnalysisStrategy(
+                       after: state.triedAnalysis,
+                       supportsBrowserDiscovery: analysisCapabilities(for: jobs[index]).dedicatedBrowser,
+                       stableAvailable: isStableRuntimeAvailable,
+                       supportsPrimaryVideo: analysisCapabilities(for: jobs[index]).primaryVideo) {
+                    StrategyTrace.emit(.switchAnalysis)
+                    state.triedAnalysis.append(next)
+                    state.currentAnalysis = next
+                    jobStrategies[run.jobId] = state
+                    jobs[index].generation += 1
+                    jobs[index].state = .queued
+                    jobs[index].pendingDownload = false
+                    jobs[index].stateMessage = "분석 방식 전환 중: \(next.displayName)..."
+                    jobs[index].updatedAt = Date()
+                    persistJobs()
+                    processQueue()
+                    return
+                }
+                if !isAutoSwitchAllowed(run: run, result: result) { StrategyTrace.emit(.stopBlocked) }
+                jobStrategies[run.jobId] = nil
                 failJob(index, run: run, result: result, defaultMessage: "영상 정보를 분석하지 못했습니다.")
             }
 
         case .download, .record:
             switch (run.terminal, clean) {
             case ("verified", true):
-                if acceptVerified(index: index, payload: run.terminalPayload) {
+                let verified = acceptVerified(index: index, payload: run.terminalPayload)
+                if verified { StrategyTrace.emit(.flixmateFinalizeDone) }
+                if verified, run.kind == .download && jobs[index].runMode == .full,
+                   let strat = jobStrategies[run.jobId] {
+                    let hostKey = initialPageHostOrURL(for: jobs[index])
+                    DownloadStrategyRegistry.shared.recordAnalysisSuccess(
+                        strat.currentAnalysis, for: hostKey, usesUserDefaults: config.usesUserDefaults)
+                    DownloadStrategyRegistry.shared.recordTransferSuccess(
+                        strat.currentTransfer, for: hostKey, usesUserDefaults: config.usesUserDefaults)
+                    StrategyTrace.emit(.successMemoryRecorded)
+                }
+                jobStrategies[run.jobId] = nil
+                if verified {
                     persistJobs()
                     beginPublish(jobId: run.jobId)
                     return
@@ -4337,6 +4678,29 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                 jobs[index].state = .failed
                 jobs[index].stateMessage = redactPersistedText(run.terminalPayload["reason"] as? String ?? "손상되었거나 영상이 아닌 파일이라 저장하지 않았습니다.")
             default:
+                if startFC2ResetRetry(index: index, run: run, result: result) { return }
+                if run.kind == .download && jobs[index].runMode == .full,
+                   isAutoSwitchAllowed(run: run, result: result),
+                   var state = jobStrategies[run.jobId],
+                   let next = DownloadStrategyRegistry.shared.nextTransferStrategy(
+                       after: state.triedTransfer,
+                       stableAvailable: isFC2Job(jobs[index]) ? false : isStableRuntimeAvailable) {
+                    StrategyTrace.emit(.switchTransfer)
+                    state.triedTransfer.append(next)
+                    state.currentTransfer = next
+                    jobStrategies[run.jobId] = state
+                    jobs[index].generation += 1
+                    jobs[index].workDirectory = nil
+                    jobs[index].state = .queued
+                    jobs[index].pendingDownload = true
+                    jobs[index].stateMessage = "전송 방식 전환 중: \(next.displayName)..."
+                    jobs[index].updatedAt = Date()
+                    persistJobs()
+                    processQueue()
+                    return
+                }
+                if run.kind == .download && !isAutoSwitchAllowed(run: run, result: result) { StrategyTrace.emit(.stopBlocked) }
+                jobStrategies[run.jobId] = nil
                 failJob(index, run: run, result: result,
                         defaultMessage: run.kind == .record ? "녹화에 실패했습니다." : "다운로드에 실패했습니다.")
             }
@@ -4354,6 +4718,119 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         jobs[index].updatedAt = Date()
         persistJobs()
         processQueue()
+    }
+
+    /// A plain "the server closed the connection" failure (connection reset) of the engine: typed network category,
+    /// no HTTP status, no protection/login/TLS/proxy/cancel signal, and the engine's own words name a reset.
+    /// Timeouts, refusals, DNS and everything else are NOT a plain reset. Pure: also checked in isolation.
+    nonisolated static func isPlainConnectionReset(errorCode: String?, category: String?, httpStatus: Int?,
+                                                   message: String?, detail: String?) -> Bool {
+        guard ["extract_failed", "download_failed"].contains((errorCode ?? "").lowercased()),
+              (category ?? "").lowercased() == "network", httpStatus == nil,
+              !DownloadStrategyRegistry.hasBlockedFailureSignals(errorCode: errorCode, message: message,
+                                                                 detail: detail, httpStatus: httpStatus) else { return false }
+        let text = ((message ?? "") + " " + (detail ?? "")).lowercased()
+        guard ["connection reset", "reset by peer", "econnreset"].contains(where: { text.contains($0) }) else { return false }
+        let notPlain = ["timed out", "timeout", "refused", "unreachable", "name resolution", "nodename",
+                        "certificate", "ssl", "tls", "proxy", "http error"]
+        return !notPlain.contains(where: { text.contains($0) })
+    }
+
+    /// FC2 content web page only. A plain connection reset (FC2's edge drops some fresh connections) is retried a
+    /// few times with growing delays on the SAME stage and strategy: the separated analysis -> transfer procedure,
+    /// the user's selection, session/login settings and the strategy chain stay exactly as they were. Bounded per
+    /// job and stage; cancel/pause/delete/user retry drop a waiting retry; a verified result is never retried.
+    private func startFC2ResetRetry(index: Int, run: ActiveRun, result: EngineTaskResult) -> Bool {
+        let job = jobs[index]
+        guard run.kind == .extract || run.kind == .download, run.restoreStateOnStop == nil,
+              run.terminal == "error", !run.userStopped, !result.cancelled, !result.timedOut,
+              result.terminatedBySignal == nil, result.spawnError == nil, result.readyHandshake,
+              result.groupClean, result.pipesDrained,
+              job.runMode == .full, !job.urlWasRedacted, !job.isLive, !job.fromBrowser,
+              job.state != .cancelled, job.state != .paused, job.publishedMediaPath == nil, !job.pendingPublish,
+              validateFC2ContentURL(job.sourceURL) != nil else { return false }
+        // Connecting stage only: nothing was transferred yet (a mid-transfer failure keeps its normal handling).
+        guard job.downloadedBytes == 0 else { return false }
+        let diag = run.terminalPayload["diag"] as? [String: Any]
+        guard Self.isPlainConnectionReset(
+            errorCode: run.terminalPayload["code"] as? String,
+            category: diag?["category"] as? String,
+            httpStatus: (diag?["httpStatus"] as? NSNumber)?.intValue,
+            message: run.terminalPayload["message"] as? String,
+            detail: run.terminalPayload["detail"] as? String) else { return false }
+        let stage = run.kind == .download ? "download" : "extract"
+        let key = "\(job.id):\(stage)"
+        let used = fc2ResetRetryCounts[key] ?? 0
+        guard used < Self.fc2ResetRetryDelays.count else { return false }
+        let delay = Self.fc2ResetRetryDelays[used]
+        fc2ResetRetryCounts[key] = used + 1
+        captureFailureDiagnostics(index: index, run: run, result: result)
+        removeWorkDirectory(for: jobs[index])   // this attempt's own folder only (nothing was transferred)
+        jobs[index].generation += 1
+        jobs[index].workDirectory = nil
+        jobs[index].state = .queued
+        jobs[index].pendingDownload = (run.kind == .download)   // same stage again; selection fields untouched
+        jobs[index].progressPercent = 0
+        jobs[index].downloadedBytes = 0
+        jobs[index].totalBytes = 0
+        jobs[index].speed = 0
+        jobs[index].eta = 0
+        jobs[index].stateMessage = "FC2 서버가 연결을 끊어 \(Int(delay))초 뒤 자동으로 다시 시도합니다. "
+            + "(\(run.kind == .download ? "전송" : "분석") 재시도 \(used + 1)/\(Self.fc2ResetRetryDelays.count))"
+        jobs[index].updatedAt = Date()
+        let generation = jobs[index].generation
+        autoRecoveryWaiting[job.id] = generation
+        persistJobs()
+        debugFC2ResetRetryScheduled?(stage, used + 1, delay)
+        let jobId = job.id
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            MainActor.assumeIsolated { self?.finishFC2ResetWait(jobId: jobId, generation: generation) }
+        }
+        return true
+    }
+
+    /// The delay passed: release the requeued job unless it was cancelled, paused, deleted, retried by the user or
+    /// changed meanwhile (all of those drop `autoRecoveryWaiting` or the generation/state).
+    private func finishFC2ResetWait(jobId: String, generation: Int) {
+        guard autoRecoveryWaiting[jobId] == generation else { return }
+        autoRecoveryWaiting[jobId] = nil
+        guard let i = jobs.firstIndex(where: { $0.id == jobId }), jobs[i].generation == generation,
+              jobs[i].state == .queued else { return }
+        jobs[i].stateMessage = jobs[i].pendingDownload ? "다운로드 대기 중입니다." : "분석 대기 중입니다."
+        jobs[i].updatedAt = Date()
+        persistJobs()
+        processQueue()
+    }
+
+    /// The integrated first path ended without a verified result. Only (a) the engine's own hand-over before any
+    /// transfer, or (b) an ordinary transient error (same strict classification as every other auto-switch) moves on —
+    /// once — to the separated analysis -> transfer procedure. Protection, auth, verification, cancel, selection and
+    /// key/encryption outcomes never reach here as switchable: they stay terminal exactly as before.
+    private func fallBackFromIntegrated(index: Int, run: ActiveRun, result: EngineTaskResult, clean: Bool) -> Bool {
+        let delegated = clean && run.terminal == nil && run.integratedDelegate != nil && !result.timedOut
+        guard delegated || isAutoSwitchAllowed(run: run, result: result) else { return false }
+        StrategyTrace.emit(delegated ? .integratedDelegate : .integratedFallback)
+        removeWorkDirectory(for: jobs[index])   // this attempt's own folder only; nothing from it is kept or reused
+        jobStrategies[run.jobId] = nil           // the separated path rebuilds its own strategy state
+        jobs[index].generation += 1
+        jobs[index].workDirectory = nil
+        jobs[index].availableFormats = []
+        jobs[index].availableSubtitles = []
+        jobs[index].selectedVideoFormatId = nil
+        jobs[index].selectedAudioFormatId = nil
+        jobs[index].state = .queued
+        jobs[index].pendingDownload = false
+        jobs[index].progressPercent = 0
+        // A new attempt (e.g. integrated -> separated) must not show the previous attempt's numbers.
+        jobs[index].downloadedBytes = 0
+        jobs[index].totalBytes = 0
+        jobs[index].speed = 0
+        jobs[index].eta = 0
+        jobs[index].stateMessage = "분석과 전송을 나누어 진행하는 방식으로 전환 중..."
+        jobs[index].updatedAt = Date()
+        persistJobs()
+        processQueue()
+        return true
     }
 
     // MARK: Diagnostic trace capture (whitelist fields only; see Diagnostics.swift)
@@ -4778,6 +5255,14 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         let isReset = resetMarkers.contains(where: { combined.contains($0) })
         guard isTimeout || isReset else { return false }
 
+        let diag = run.terminalPayload["diag"] as? [String: Any]
+        if DownloadStrategyRegistry.hasBlockedFailureSignals(
+            errorCode: run.terminalPayload["code"] as? String,
+            message: run.terminalPayload["message"] as? String,
+            detail: run.terminalPayload["detail"] as? String,
+            httpStatus: (diag?["httpStatus"] as? NSNumber)?.intValue) {
+            return false
+        }
         let authMarkers = ["http error 401", "http error 403", "http error 407", "login", "log in", "sign in", "sign-in", "cookie", "authenticat", "password", "private video", "members-only", "premium"]
         if authMarkers.contains(where: { combined.contains($0) }) { return false }
 
@@ -4893,6 +5378,15 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             capturePublishPhase(run: run, index: index, phase: "published")
             let subtitleOnly = jobs[index].runMode == .subtitlesOnly
             if let media = result.publishedMediaPath { jobs[index].publishedMediaPath = media }
+            // The saved file is the authority for the final size: only a verified, non-subtitle-only publish with a
+            // real published path and a positive manifest size replaces the last engine progress numbers.
+            if !subtitleOnly, result.publishedMediaPath != nil,
+               let savedSize = jobs[index].manifest?.primarySize, savedSize > 0 {
+                jobs[index].downloadedBytes = savedSize
+                jobs[index].totalBytes = savedSize
+                jobs[index].speed = 0
+                jobs[index].eta = 0
+            }
             jobs[index].publishedSubtitlePaths = (subtitleOnly ? jobs[index].publishedSubtitlePaths : []) + result.publishedSubtitlePaths
             jobs[index].progressPercent = 100
             jobs[index].pendingDownload = false
@@ -5045,6 +5539,8 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         guard activeRuns[jobId] == nil else { return }
         guard let index = jobs.firstIndex(where: { $0.id == jobId }), !isFileDownload(jobs[index]) else { return }
         connectionRecoveries[jobId] = nil
+        jobStrategies[jobId] = nil
+        integratedAttempted.remove(jobId)
         resetAutoRecovery(jobId)   // a user retry (also '허용 후 다시 시도') is a new logical attempt
 
         // A verified output still waiting in the work folder is re-published, not downloaded again.
@@ -5283,6 +5779,8 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         jobs.remove(at: index)
         JobThumbnailCache.remove(jobId: jobId, directory: thumbnailDirectory)
         connectionRecoveries[jobId] = nil
+        jobStrategies[jobId] = nil
+        integratedAttempted.remove(jobId)
         resetAutoRecovery(jobId)
         if selectedJobId == jobId { selectedJobId = nil }
         persistJobs()

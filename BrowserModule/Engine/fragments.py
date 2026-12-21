@@ -102,15 +102,23 @@ def _transient(exc):
         from yt_dlp.utils import ContentTooShortError, DownloadError, UnsupportedError
     except Exception:
         return False
+    import http.client
     import socket
     net_ok = (TimeoutError, ConnectionResetError, ConnectionAbortedError, BrokenPipeError)
+    incomplete_types = [IncompleteRead, ContentTooShortError, http.client.IncompleteRead]
+    try:
+        from urllib3.exceptions import IncompleteRead as Urllib3IncompleteRead
+        incomplete_types.append(Urllib3IncompleteRead)
+    except Exception:
+        pass
+    incomplete_ok = tuple(incomplete_types)
     # Fail closed: these anywhere in the chain (even as an old __context__) forbid the retry. Every OSError other
     # than the plain network ones (permission, filesystem, DNS/gaierror, ssl, ...) is rejected as well.
     for e in _chain(exc):
         if isinstance(e, (SSLError, ProxyError, UnsupportedRequest, UnsupportedError, socket.gaierror,
                           socket.herror)):
             return False
-        if isinstance(e, OSError) and not isinstance(e, net_ok):
+        if isinstance(e, OSError) and not isinstance(e, net_ok + incomplete_ok):
             return False
         if isinstance(e, HTTPError) and e.status not in _TRANSIENT_HTTP:
             return False
@@ -121,16 +129,17 @@ def _transient(exc):
         if type(e) is not DownloadError:
             break
         info = getattr(e, "exc_info", None)
-        nxt = info[1] if isinstance(info, tuple) and len(info) > 1 else e.__cause__
+        nxt = (info[1] if isinstance(info, tuple) and len(info) > 1 and isinstance(info[1], BaseException)
+               else (e.__cause__ or e.__context__))
         if not isinstance(nxt, BaseException):
             return False
         e = nxt
     if isinstance(e, HTTPError):
         return e.status in _TRANSIENT_HTTP
-    if isinstance(e, (IncompleteRead, ContentTooShortError)):
+    if isinstance(e, incomplete_ok):
         return True
     if type(e) is TransportError:
-        return any(isinstance(c, net_ok) for c in _chain(e)[1:])
+        return any(isinstance(c, net_ok + incomplete_ok) for c in _chain(e)[1:])
     return False
 
 
@@ -371,13 +380,26 @@ class ScopedAdaptiveHook:
         self.controller = controller
         self._fragment = None
         self._orig = None
+        self._hqd_cls = None
+        self._had_hqd_report_retry = False
+        self._orig_hqd_in_dict = None
 
     def __enter__(self):
         try:
             from yt_dlp.downloader import dash, fragment, hls
             orig = fragment.FragmentFD.__dict__["_download_fragment"]
+            hqd_cls = fragment.HttpQuietDownloader
+            had_hqd_report_retry = "report_retry" in hqd_cls.__dict__
+            orig_hqd_in_dict = hqd_cls.__dict__.get("report_retry")
+            orig_hqd_report_retry = hqd_cls.report_retry
             controller = self.controller
             native_types = (hls.HlsFD, dash.DashSegmentsFD)
+            tls = threading.local()
+
+            def wrapped_report_retry(dl_self, err, count, retries, *args, **kwargs):
+                if getattr(tls, "capture_active", False) and isinstance(err, BaseException) and _transient(err):
+                    tls.last_transient_err = err
+                return orig_hqd_report_retry(dl_self, err, count, retries, *args, **kwargs)
 
             def gated(fd_self, ctx, frag_url, info_dict, headers=None, request_data=None):
                 try:
@@ -388,9 +410,17 @@ class ScopedAdaptiveHook:
                     return orig(fd_self, ctx, frag_url, info_dict, headers, request_data)
                 while True:
                     controller.acquire()
+                    tls.capture_active = True
+                    tls.last_transient_err = None
                     try:
                         result = orig(fd_self, ctx, frag_url, info_dict, headers, request_data)
                     except BaseException as exc:
+                        captured = getattr(tls, "last_transient_err", None)
+                        if captured is not None and exc.__cause__ is None and exc.__context__ is None:
+                            try:
+                                exc.__cause__ = captured
+                            except Exception:
+                                pass
                         try:
                             # continuedl is False: a retry restarts this same fragment from byte 0 (no partial reuse)
                             can_retry = not ctx["dl"].params.get("continuedl", True)
@@ -399,13 +429,20 @@ class ScopedAdaptiveHook:
                         if controller.fail(exc, can_retry):
                             continue
                         raise
+                    finally:
+                        tls.capture_active = False
+                        tls.last_transient_err = None
                     ok = bool(result)
                     controller.release(ok, _received_size(ctx) if ok else 0,
                                        None if ok else RuntimeError("조각 다운로드에 실패했습니다."))
                     return result
 
+            hqd_cls.report_retry = wrapped_report_retry
             fragment.FragmentFD._download_fragment = gated
             self._fragment, self._orig = fragment, orig
+            self._hqd_cls = hqd_cls
+            self._had_hqd_report_retry = had_hqd_report_retry
+            self._orig_hqd_in_dict = orig_hqd_in_dict
         except Exception as exc:
             self.controller.close()
             raise RuntimeError(f"적응형 다운로드 훅 설치 실패: {type(exc).__name__}") from exc
@@ -415,6 +452,14 @@ class ScopedAdaptiveHook:
         try:
             if self._fragment is not None:
                 self._fragment.FragmentFD._download_fragment = self._orig
+            if self._hqd_cls is not None:
+                if self._had_hqd_report_retry:
+                    self._hqd_cls.report_retry = self._orig_hqd_in_dict
+                elif "report_retry" in self._hqd_cls.__dict__:
+                    delattr(self._hqd_cls, "report_retry")
         finally:
             self._fragment = self._orig = None
+            self._hqd_cls = None
+            self._had_hqd_report_retry = False
+            self._orig_hqd_in_dict = None
             self.controller.close()
