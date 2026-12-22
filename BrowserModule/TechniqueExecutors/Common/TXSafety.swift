@@ -56,7 +56,7 @@ enum TXSafety {
     /// HLS: any key line that is not METHOD=NONE, SAMPLE-AES, or DRM key formats mark an encrypted stream.
     /// Returns a reason when the playlist is protected. Nothing is fetched or decoded.
     static func hlsProtection(_ playlist: String) -> String? {
-        for rawLine in playlist.split(whereSeparator: { $0 == "\n" || $0 == "\r" }) {
+        for rawLine in playlist.split(whereSeparator: \.isNewline) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
             let up = line.uppercased()
             if up.hasPrefix("#EXT-X-KEY") || up.hasPrefix("#EXT-X-SESSION-KEY") {

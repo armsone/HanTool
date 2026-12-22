@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds the five independent technique executables (htd-tech-*). Each one is compiled on its own from the shared
+# Builds the six independent technique executables (htd-tech-*). Each one is compiled on its own from the shared
 # Common/ sources plus its own directory; none links against another executable or against the app.
 # Usage: build-executors.sh <output-dir> [swift-target] [sdk-path]
 set -euo pipefail
@@ -28,3 +28,4 @@ build_one FetchV    htd-tech-fetchv
 build_one Flixmate  htd-tech-flixmate
 build_one Max       htd-tech-max -framework AppKit -framework WebKit
 build_one Downie    htd-tech-downie
+build_one HanTool   htd-tech-hantool

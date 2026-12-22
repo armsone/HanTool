@@ -3,14 +3,14 @@ import Darwin
 
 // MARK: - Independent technique executors (htd-tech-*)
 
-/// The five independent executables that each carry one reference technique. Each is its own signed program in
+/// The independent executables that each carry one technique (five reference techniques + HanTool Engine). Each is its own signed program in
 /// `Contents/Helpers/TechniqueExecutors/`: it starts on its own, can be tested alone, can be replaced alone, and works
 /// when the other four are missing. They speak the same line protocol as the engine (`ready`, `progress`, `verified`,
 /// `error`), so a result is accepted through the app's existing verification and publish path.
 public enum TechniqueExecutorID: String, CaseIterable, Codable {
     /// Address normalisation + static page metadata → format table → chunked range transfer.
     case addoncrop
-    /// HLS playlist → variant choice → parallel adaptive fragment transfer → ordered join.
+    /// HLS playlist or finished DASH manifest → variant choice → parallel adaptive fragment transfer → ordered join.
     case fetchv
     /// FFmpeg-driven pipeline: plan (merge / convert / passthrough), FFmpeg network input.
     case flixmate
@@ -18,6 +18,9 @@ public enum TechniqueExecutorID: String, CaseIterable, Codable {
     case max
     /// Site extractor (yt-dlp family) through the existing engine runtime.
     case downie
+    /// HanTool Engine: ledger transfer recovery (verified ranges / fragments, same-source pinning, adaptive parallelism)
+    /// and the common inspection of every finished result (`--inspect-file`).
+    case hantool
 
     public var executableName: String { "htd-tech-" + rawValue }
 
@@ -28,16 +31,18 @@ public enum TechniqueExecutorID: String, CaseIterable, Codable {
         case .flixmate: return .executorApplyFlixmate
         case .max: return .executorApplyMax
         case .downie: return .executorApplyDownie
+        case .hantool: return .executorApplyHanTool
         }
     }
 
     public var displayName: String {
         switch self {
         case .addoncrop: return "주소 정리·파일 직접 받기"
-        case .fetchv: return "재생목록 조각 병렬 받기"
+        case .fetchv: return "재생목록·DASH 조각 병렬 받기"
         case .flixmate: return "FFmpeg 변환 받기"
         case .max: return "페이지 재생 관찰 받기"
         case .downie: return "사이트 추출기 받기"
+        case .hantool: return "HanTool 복구 엔진 받기"
         }
     }
 }
@@ -67,8 +72,11 @@ struct ExecutorChainState {
 }
 
 enum TechniqueExecutorChain {
-    /// Simple, universal first; heavier and more specific later. Eligibility removes the ones that cannot take the address.
-    static let canonicalOrder: [TechniqueExecutorID] = [.addoncrop, .fetchv, .flixmate, .max, .downie]
+    /// The recovery engine first (it only takes finished public files and playlists, verifies every piece and never
+    /// mixes sources), then simple and universal before heavier and more specific. Eligibility removes the ones that
+    /// cannot take the address. A remembered success for the same host (hashed, see `DownloadStrategyRegistry`) moves
+    /// that executor to the front when it is eligible.
+    static let canonicalOrder: [TechniqueExecutorID] = [.hantool, .addoncrop, .fetchv, .flixmate, .max, .downie]
 
     // MARK: Address gate (pure)
 
@@ -104,19 +112,25 @@ enum TechniqueExecutorChain {
     }
 
     /// Executors that can take this address kind, in canonical order, restricted to the ones actually installed.
-    static func plan(for url: URL, available: Set<TechniqueExecutorID>) -> [TechniqueExecutorID] {
+    /// `preferred` (a remembered success for this host) goes first when it is eligible; it never adds an executor.
+    static func plan(for url: URL, available: Set<TechniqueExecutorID>, preferred: TechniqueExecutorID? = nil) -> [TechniqueExecutorID] {
         guard addressAllowed(url) else { return [] }
         let kind = addressKind(url)
-        return canonicalOrder.filter { id in
+        var order = canonicalOrder.filter { id in
             guard available.contains(id) else { return false }
             switch (id, kind) {
             case (.addoncrop, .hls), (.addoncrop, .dash): return false
-            case (.fetchv, .file), (.fetchv, .page), (.fetchv, .dash): return false
-            case (.flixmate, .page): return false
+            case (.fetchv, .file), (.fetchv, .page): return false
+            case (.flixmate, .page), (.flixmate, .dash): return false   // the bundled FFmpeg has no DASH reader
             case (.max, .dash): return false
+            case (.hantool, .dash): return false
             default: return true
             }
         }
+        // An address that does not look like a file or playlist only gets the recovery engine's quick probe at the end.
+        if kind == .page, let i = order.firstIndex(of: .hantool) { order.append(order.remove(at: i)) }
+        if let p = preferred, let i = order.firstIndex(of: p), i > 0 { order.insert(order.remove(at: i), at: 0) }
+        return order
     }
 
     // MARK: Failure vocabulary (shared with the executables and the existing classifier)
@@ -132,7 +146,18 @@ enum TechniqueExecutorChain {
         if ["tls", "proxy", "filesystem", "resource", "auth", "permission", "drm", "cancelled", "verification"].contains(cat) { return false }
         if let s = httpStatus { return [404, 410].contains(s) || (500...599).contains(s) }
         if ["network", "timeout", "incomplete", "unsupported", "no_formats", "dns"].contains(cat) { return true }
+        // A downloader that gave up after receiving only PART of a file: its own typed wording (ContentTooShort /
+        // IncompleteRead), no HTTP status and nothing blocked above. The engine may leave it untyped ("other"); it is
+        // the recovery engine's own case, so the chain may start (the chain's safety gates are unchanged).
+        if (c == "download_failed" || c == "extract_failed"), isPartialTransfer(message: message, detail: detail) { return true }
         return ["unsupported", "no_formats", "network_error", "timeout", "incomplete", "playlist_unsupported"].contains(c)
+    }
+
+    /// The wording of an interrupted, partial transfer (never of a refusal): bytes arrived, fewer than announced.
+    static func isPartialTransfer(message: String?, detail: String?) -> Bool {
+        let text = ((message ?? "") + " " + (detail ?? "")).lowercased()
+        if text.contains("bytes read") && text.contains("more expected") { return true }
+        return ["incompleteread", "incomplete read", "contenttooshort", "content too short", "connection broken"].contains { text.contains($0) }
     }
 
     enum Decision: Equatable {

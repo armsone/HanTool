@@ -49,6 +49,14 @@ struct MediaCandidate: Identifiable, Equatable {
     var variantHeights: [Int] = []
     /// Size of a direct video file from a HEAD answer (Content-Length); nil = unknown. Never estimated.
     var reportedSize: Int64? = nil
+    /// A muted, looping <video> without native controls (card/hover preview of another post): never the page's main
+    /// video. Listed after the real videos (under "기타") whenever the page has another candidate; alone it stays listed.
+    var previewHint: Bool = false
+    /// Length (seconds) the page's own <video> element reported for this address once its metadata was loaded; nil =
+    /// not reported (never estimated). Read only by the site modules.
+    var reportedDuration: Double? = nil
+    /// Order in which the page showed this address (0 = first). A player that switches source shows the later one later.
+    var discoveryOrder: Int = 0
 
     var supported: Bool { kind != .blob && url != nil }
 

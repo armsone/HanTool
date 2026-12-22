@@ -84,6 +84,7 @@ public final class DownloadStrategyRegistry {
 
     private static let analysisDefaultsKey = "htd.strategy.lastAnalysisByHostHash.v1"
     private static let transferDefaultsKey = "htd.strategy.lastTransferByHostHash.v1"
+    private static let executorDefaultsKey = "htd.strategy.lastExecutorByHostHash.v1"
     private static let maxStoredHosts = 128
 
     private let lock = NSLock()
@@ -188,6 +189,27 @@ public final class DownloadStrategyRegistry {
         }
         map[hash] = strategy.rawValue
         UserDefaults.standard.set(map, forKey: Self.transferDefaultsKey)
+    }
+
+    /// Last independent executor that finished a download for this host (hashed host only, same store rules as above).
+    func preferredExecutor(for urlOrHost: String, usesUserDefaults: Bool) -> TechniqueExecutorID? {
+        guard usesUserDefaults, let hash = Self.hostHash(for: urlOrHost) else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        let map = UserDefaults.standard.dictionary(forKey: Self.executorDefaultsKey) as? [String: String]
+        return map?[hash].flatMap(TechniqueExecutorID.init(rawValue:))
+    }
+
+    func recordExecutorSuccess(_ executor: TechniqueExecutorID, for urlString: String, usesUserDefaults: Bool) {
+        guard usesUserDefaults, let hash = Self.hostHash(for: urlString) else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        var map = (UserDefaults.standard.dictionary(forKey: Self.executorDefaultsKey) as? [String: String]) ?? [:]
+        if map.count >= Self.maxStoredHosts, map[hash] == nil, let firstKey = map.keys.first {
+            map.removeValue(forKey: firstKey)
+        }
+        map[hash] = executor.rawValue
+        UserDefaults.standard.set(map, forKey: Self.executorDefaultsKey)
     }
 
     public func nextAnalysisStrategy(after tried: [AnalysisStrategy],

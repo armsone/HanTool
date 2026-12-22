@@ -52,10 +52,22 @@ struct MaxTech: TXTechnique {
           if (v.currentSrc) srcs.push(v.currentSrc);
           if (v.getAttribute('src')) srcs.push(v.src);
           v.querySelectorAll('source').forEach(function (s) { if (s.src) srcs.push(s.src); });
-          out.videos.push({ srcs: srcs, paused: !!v.paused, t: v.currentTime || 0, d: (isFinite(v.duration) ? v.duration : -1), w: v.videoWidth || 0, h: v.videoHeight || 0, rs: v.readyState | 0 });
+          out.videos.push({ i: i, srcs: srcs, paused: !!v.paused, t: v.currentTime || 0, d: (isFinite(v.duration) ? v.duration : -1), w: v.videoWidth || 0, h: v.videoHeight || 0, rs: v.readyState | 0,
+                            loop: !!v.loop, muted: !!v.muted, controls: !!v.controls });
         }
         try { performance.getEntriesByType('resource').forEach(function (e) { if (out.res.length < 400) out.res.push(e.name); }); } catch (e) {}
         if (window.__htdMax) { out.hooks = window.__htdMax.urls.slice(-300); out.eme = !!window.__htdMax.eme; }
+        try {
+          var dm = document.querySelector('meta[property="video:duration"],meta[property="og:video:duration"],meta[itemprop="duration"]');
+          if (dm && dm.content) out.announced = String(dm.content).slice(0, 40);
+          if (!out.announced) {
+            var ld = document.querySelectorAll('script[type="application/ld+json"]');
+            for (var k = 0; k < ld.length && k < 6 && !out.announced; k++) {
+              var m = /"duration"\s*:\s*"?([^",}\s]{1,40})/.exec(ld[k].textContent || '');
+              if (m) out.announced = m[1];
+            }
+          }
+        } catch (e) {}
         document.querySelectorAll('meta[property="og:video"],meta[property="og:video:url"],meta[property="og:video:secure_url"],meta[name="twitter:player:stream"]').forEach(function (m) { if (m.content) out.meta.push(m.content); });
         return JSON.stringify(out);
       } catch (e) { return ''; }
@@ -76,6 +88,17 @@ struct MaxTech: TXTechnique {
         var kind: Kind
         var weight: Int          // higher = more trustworthy (element in use > request > meta)
         var height: Int?
+        /// Length (seconds) the page's own <video> element reported for this address once its metadata loaded; nil = never reported.
+        var duration: Double? = nil
+        /// Seen on a <video> element (the page's players), and which one (page order).
+        var fromElement = false
+        var player: Int? = nil
+        /// A muted, looping <video> without controls: a card/hover preview of another post, never the page's own video.
+        var preview = false
+        /// Some real (non-preview) player or official reference used this address.
+        var notPreview = false
+        /// Order in which the address was first seen (a player that switches source shows the later one later).
+        var order = 0
     }
 
     // MARK: Observer
@@ -233,6 +256,10 @@ struct MaxTech: TXTechnique {
         }
         TXEmit.progress(phase: "verifying", percent: 99, message: "받은 파일을 확인하는 중입니다...")
         let probe = try TXMedia.verify(path: finalPath, workDir: o.outDir, audioOnly: false, tools: tools)
+        // The page announced a whole-video length and this file is clearly shorter: it is a preview or lead-in, not the video.
+        if let a = pageAnnouncedDuration, a >= announcedMin, let d = probe.duration, d < a * 0.95 {
+            throw TXFailure.incomplete("받은 영상 길이(\(clock(d)))가 페이지가 알린 영상 길이(\(clock(a)))보다 짧아 본편이 아닌 영상으로 보고 저장하지 않았습니다.")
+        }
         try TXMedia.emitVerified(path: finalPath, probe: probe, completeness: "max streamed file complete (\(r.bytes) bytes)", technique: id)
         verifiedOK = true
     }
@@ -277,10 +304,14 @@ struct MaxTech: TXTechnique {
         TXEmit.progress(phase: "analyzing", percent: 1, message: "재생되는 영상 주소를 찾는 중입니다...")
 
         let pageURL = web.url ?? url
-        var found: [Candidate: Bool] = [:]
+        var found: [String: Candidate] = [:]
+        var announced: Double? = nil
         var lastNew = Date()
         var played = false
-        let deadline = Date().addingTimeInterval(o.observeSeconds)
+        var nextOrder = 0
+        let started = Date()
+        var leadInOnly: String? = nil
+        var deadline = Date().addingTimeInterval(o.observeSeconds)
         while Date() < deadline {
             try TXCancel.check()
             if let f = observer.failure { throw f }
@@ -289,20 +320,50 @@ struct MaxTech: TXTechnique {
             TXEmit.log("probe: " + String((rawProbe ?? "nil").prefix(600)))
             if let raw = rawProbe, let probe = parseProbe(raw, base: pageURL) {
                 if probe.eme { throw TXFailure.protected("DRM 키를 요구하는 재생 페이지라 받지 않습니다.") }
-                for c in probe.candidates where found[c] == nil { found[c] = true; lastNew = Date() }
+                if let a = probe.announced, a != announced { announced = a }
+                for c in probe.candidates {
+                    let key = c.kind.rawValue + "|" + c.url.absoluteString
+                    if var old = found[key] {
+                        let before = old
+                        old.weight = max(old.weight, c.weight)
+                        old.height = old.height ?? c.height
+                        if let d = c.duration { old.duration = d }
+                        if c.fromElement { old.fromElement = true; old.player = old.player ?? c.player }
+                        if c.notPreview { old.notPreview = true; old.preview = false }
+                        else if c.preview && !old.notPreview { old.preview = true }
+                        if old != before { found[key] = old; lastNew = Date() }
+                    } else {
+                        var n = c
+                        n.order = nextOrder; nextOrder += 1
+                        found[key] = n; lastNew = Date()
+                    }
+                }
             }
-            // Settled: something usable was seen and nothing new appeared for a while.
-            if !found.isEmpty, Date().timeIntervalSince(lastNew) > 2.0 { break }
+            // Settled: a usable video was chosen and nothing new appeared for a while. A lead-in that the page announces
+            // as shorter than its video keeps the observation going until the player switches (or the time is over).
+            let picked = select(Array(found.values), announced: announced, maxHeight: o.maxHeight)
+            leadInOnly = picked.leadIn
+            // Only a lead-in is playing: give the player time to switch to the video (a lead-in is at most 90 s).
+            if picked.best == nil, picked.leadIn != nil { deadline = max(deadline, started.addingTimeInterval(45)) }
+            // A player address whose length is not reported yet is not judged yet (its metadata may still be loading).
+            let judged = picked.best.map { !$0.fromElement || $0.duration != nil || Date().timeIntervalSince(started) > 8 } ?? false
+            if judged, Date().timeIntervalSince(lastNew) > 2.0 { break }
             try spin(until: { false }, timeout: 0.5)
         }
-        let list = Array(found.keys)
-        guard let best = choose(list, maxHeight: o.maxHeight) else {
+        let picked = select(Array(found.values), announced: announced, maxHeight: o.maxHeight)
+        guard let best = picked.best else {
+            if let why = picked.leadIn ?? leadInOnly { throw TXFailure.noFormats(why) }
             throw TXFailure.noFormats("페이지가 재생에 쓰는 영상 주소를 찾지 못했습니다.")
         }
+        pageAnnouncedDuration = announced
+        TXEmit.log("choice: kind=\(best.kind.rawValue) weight=\(best.weight) duration=\(best.duration.map { String(Int($0)) } ?? "-") announced=\(announced.map { String(Int($0)) } ?? "-") candidates=\(found.count) previews=\(found.values.filter { $0.preview }.count)")
         return (best, pageURL)
     }
 
-    struct Probe { var candidates: [Candidate]; var eme: Bool }
+    /// The length the page announced for its video (standard metadata), kept for the finished file's length check.
+    static var pageAnnouncedDuration: Double? = nil
+
+    struct Probe { var candidates: [Candidate]; var eme: Bool; var announced: Double? }
 
     private static let previewMarkers = ["preview", "sample", "trailer", "teaser", "thumb"]
 
@@ -317,6 +378,32 @@ struct MaxTech: TXTechnique {
         return nil
     }
 
+    /// "PT1H2M3S", "3723", "1:02:03" -> seconds (same forms the app's page script reads); nil when not a usable length.
+    static func parseDuration(_ raw: String?) -> Double? {
+        guard let raw else { return nil }
+        let s = raw.trimmingCharacters(in: .whitespaces)
+        guard !s.isEmpty, s.count <= 40 else { return nil }
+        var n = 0.0
+        if let m = s.range(of: #"^P(?:\d+Y)?(?:\d+M)?(?:\d+D)?(?:T(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?)?$"#, options: [.regularExpression, .caseInsensitive]),
+           m == s.startIndex..<s.endIndex, s.uppercased().contains(where: { "HMS".contains($0) }) {
+            func part(_ suffix: Character) -> Double {
+                guard let t = s.uppercased().firstIndex(of: "T") else { return 0 }
+                let body = s.uppercased()[s.uppercased().index(after: t)...]
+                var num = ""
+                for ch in body { if ch == suffix { return Double(num) ?? 0 }; num = (ch.isNumber || ch == ".") ? num + String(ch) : "" }
+                return 0
+            }
+            n = part("H") * 3600 + part("M") * 60 + part("S")
+        } else if let v = Double(s) {
+            n = v
+        } else {
+            let p = s.split(separator: ":").map { Double($0) }
+            guard p.count >= 2, p.count <= 3, !p.contains(where: { $0 == nil }) else { return nil }
+            n = p.count == 3 ? p[0]! * 3600 + p[1]! * 60 + p[2]! : p[0]! * 60 + p[1]!
+        }
+        return n.isFinite && n > 0 && n < 1_000_000 ? n : nil
+    }
+
     static func parseProbe(_ raw: String, base: URL) -> Probe? {
         guard !raw.isEmpty, raw.utf8.count < 400_000, let d = raw.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return nil }
@@ -324,8 +411,20 @@ struct MaxTech: TXTechnique {
         for v in obj["videos"] as? [[String: Any]] ?? [] {
             let playing = ((v["t"] as? NSNumber)?.doubleValue ?? 0) > 0
             let height = (v["h"] as? NSNumber)?.intValue
-            for s in v["srcs"] as? [String] ?? [] {
-                if var c = classify(s, base: base, weight: playing ? 90 : 70) { c.height = c.height ?? ((height ?? 0) > 0 ? height : nil); out.append(c) }
+            let length = (v["d"] as? NSNumber)?.doubleValue
+            let loops = (v["loop"] as? Bool) ?? false, muted = (v["muted"] as? Bool) ?? false, controls = (v["controls"] as? Bool) ?? false
+            let isPreview = loops && muted && !controls
+            let player = (v["i"] as? NSNumber)?.intValue
+            // The length belongs to the address the element is on NOW (its last address), not to earlier ones.
+            let srcs = v["srcs"] as? [String] ?? []
+            for (k, s) in srcs.enumerated() {
+                if var c = classify(s, base: base, weight: playing ? 90 : 70) {
+                    c.height = c.height ?? ((height ?? 0) > 0 ? height : nil)
+                    c.fromElement = true; c.player = player
+                    c.preview = isPreview; c.notPreview = !isPreview
+                    if k == 0, let l = length, l > 0 { c.duration = l }
+                    out.append(c)
+                }
             }
         }
         for e in obj["hooks"] as? [[Any]] ?? [] {
@@ -337,18 +436,71 @@ struct MaxTech: TXTechnique {
         for s in obj["meta"] as? [String] ?? [] {
             if let c = classify(s, base: base, weight: 30) { out.append(c) }
         }
-        return Probe(candidates: out, eme: (obj["eme"] as? Bool) ?? false)
+        return Probe(candidates: out, eme: (obj["eme"] as? Bool) ?? false, announced: parseDuration(obj["announced"] as? String))
     }
 
-    /// Prefer what the page's own playing element used, then what its scripts requested, then declared metadata.
-    /// A plain file wins over a playlist at the same weight; segment-like playlists (media playlists) lose to masters.
-    static func choose(_ list: [Candidate], maxHeight: Int?) -> Candidate? {
-        func rank(_ c: Candidate) -> (Int, Int, Int) {
+    // MARK: Selection (same content rules as the app's candidate list: they read only what the page reports about its
+    // own players and never an address, a host or a site name)
+
+    static let leadInMax = 90.0, announcedMin = 120.0, announcedMinForLeadIn = 300.0
+    private static func matches(_ d: Double, announced: Double) -> Bool { abs(d - announced) <= max(5, announced * 0.03) }
+    static func clock(_ seconds: Double) -> String {
+        let s = max(0, Int(seconds.rounded()))
+        return s >= 3600 ? String(format: "%d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60) : String(format: "%d:%02d", s / 60, s % 60)
+    }
+
+    /// `best`: the address to take; nil with `leadIn` = only a lead-in is known so far (wait for the player to switch).
+    static func select(_ all: [Candidate], announced: Double?, maxHeight: Int?) -> (best: Candidate?, leadIn: String?) {
+        var list = all
+        // P: card/hover previews are never the page's video; kept only when nothing else exists (alone it stays listed).
+        let real = list.filter { !$0.preview || $0.notPreview }
+        if !real.isEmpty { list = real }
+        let announcedOK = announced.flatMap { $0 >= announcedMin ? $0 : nil }
+        // R1: one player reported several addresses with known lengths: the far shorter ones were its lead-in.
+        var hidden = Set<String>()
+        func key(_ c: Candidate) -> String { c.kind.rawValue + "|" + c.url.absoluteString }
+        var groups: [Int: [Candidate]] = [:]
+        for c in list where c.fromElement { if let p = c.player { groups[p, default: []].append(c) } }
+        for (_, g) in groups where g.count > 1 {
+            let known = g.filter { ($0.duration ?? 0) > 0 }
+            guard let longest = known.max(by: { ($0.duration ?? 0) < ($1.duration ?? 0) }), let ld = longest.duration, ld >= announcedMin else { continue }
+            for c in known where c.url != longest.url { if let d = c.duration, d <= leadInMax, d < ld * 0.25 { hidden.insert(key(c)) } }
+        }
+        // R2: an address matching the announced length exists: far shorter players are previews or other clips.
+        if let a = announcedOK {
+            let remaining = list.filter { $0.fromElement && !hidden.contains(key($0)) }
+            if remaining.contains(where: { $0.duration.map { matches($0, announced: a) } ?? false }) {
+                for c in remaining { if let d = c.duration, d > 0, !matches(d, announced: a), d < a * 0.5 { hidden.insert(key(c)) } }
+            }
+        }
+        list = list.filter { !hidden.contains(key($0)) }
+        // R3: the page announces a long video and the only known players are tiny lead-ins (the switch has not happened yet).
+        var leadIn: String? = nil
+        if let a = announcedOK, a >= announcedMinForLeadIn {
+            let anyMatch = list.contains { $0.fromElement && ($0.duration.map { matches($0, announced: a) } ?? false) }
+            if !anyMatch {
+                var blocked = Set<String>()
+                var shortest: Double? = nil
+                for c in list where c.fromElement { if let d = c.duration, d > 0, d <= leadInMax, d * 10 <= a { blocked.insert(key(c)); shortest = shortest.map { min($0, d) } ?? d } }
+                if !blocked.isEmpty {
+                    list = list.filter { !blocked.contains(key($0)) }
+                    leadIn = "페이지가 알린 영상 길이(\(clock(a)))보다 훨씬 짧은 영상(\(clock(shortest ?? 0)))만 재생되어 소개·예고로 보고 받지 않았습니다. 본편으로 바뀐 뒤에 다시 시도해 주세요."
+                }
+            }
+        }
+        return (rank(list, maxHeight: maxHeight), leadIn)
+    }
+
+    /// Prefer what the page's own playing element used, then what its scripts requested, then declared metadata. At the same
+    /// weight a longer known length wins, a plain file wins over a playlist, and the address shown later wins (a player that
+    /// switched source shows the real video after its lead-in). Segment-like playlists (media playlists) lose to masters.
+    static func rank(_ list: [Candidate], maxHeight: Int?) -> Candidate? {
+        func score(_ c: Candidate) -> (Int, Double, Int, Int, Int) {
             var h = c.height ?? 0
             if let cap = maxHeight, h > cap { h = -h }
             let masterBonus = c.kind == .hls && (c.url.lastPathComponent.contains("master") || c.url.lastPathComponent.contains("index")) ? 1 : 0
-            return (c.weight, c.kind == .file ? 2 : masterBonus, h)
+            return (c.weight, c.duration ?? 0, c.kind == .file ? 2 : masterBonus, h, c.order)
         }
-        return list.sorted { rank($0) > rank($1) }.first
+        return list.sorted { score($0) > score($1) }.first
     }
 }

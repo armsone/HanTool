@@ -148,6 +148,8 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
 
     /// Video candidates of the current top-level page (memory only).
     @Published private(set) var candidates: [MediaCandidate] = []
+    /// Length (seconds) of the main video the open page announces through standard metadata; nil = none. Read by `MediaTraits`.
+    @Published private(set) var pageDeclaredDuration: Double?
     /// Candidate id → job id queued from it on this page.
     @Published private(set) var queuedJobs: [String: String] = [:]
     @Published private(set) var discoveryProblem: String?
@@ -2436,6 +2438,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         geolocationCoordinator.cancelStale(currentSessionToken: sessionToken, currentGeneration: generation)
         bookmarkThumbnailTicket += 1
         candidates = []
+        pageDeclaredDuration = nil
         queuedJobs = [:]
         reportingFrames = []
         startDiscoveryWindow()
@@ -2482,6 +2485,8 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             // A late message from the previous top-level document is dropped.
             guard frame.request.url?.host?.lowercased() == page.host?.lowercased() else { return }
         }
+        if frame.isMainFrame, let n = (body["pageDurationSec"] as? NSNumber)?.doubleValue,
+           n.isFinite, n > 0, n < 1_000_000, pageDeclaredDuration != n { pageDeclaredDuration = n }
         let frameHost = frame.securityOrigin.host
         // Trusted native value (not the message payload): the frame's own document is the media request's Referer source.
         var frameURL: URL? = nil
@@ -2510,6 +2515,8 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
                 .compactMap { ($0 as? NSNumber)?.intValue }.filter { (1...32768).contains($0) })
             let reportedSize: Int64? = (d["sizeBytes"] as? NSNumber).map { $0.int64Value }
                 .flatMap { (2048...2_199_023_255_552).contains($0) ? $0 : nil }
+            let previewHint = (d["preview"] as? Bool) ?? false
+            let reportedDuration = (d["durationSec"] as? NSNumber).map { $0.doubleValue }.flatMap { $0.isFinite && $0 > 0 && $0 < 1_000_000 ? $0 : nil }
             let rawMasterURL = d["masterURL"] as? String
             let parsedMasterURL: URL?
             if let rawM = rawMasterURL, let v = MediaDiscovery.validate(rawURL: rawM, reportedKind: "hls", source: source) {
@@ -2529,13 +2536,13 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             }
             if kind == "blob" {
                 if source == "element" {
-                    addCandidate(url: nil, kind: .blob, title: title, isMainFrame: frame.isMainFrame, frameHost: frameHost, page: page, frameURL: frameURL, observationSource: obsSource, thumbnailDataURL: thumb, domElementId: domId, reportedWidth: reportedWidth, reportedHeight: reportedHeight, masterURL: parsedMasterURL, isMasterPlaylist: isMaster, sourceDescription: sourceDesc, matchedElementId: matchedElId, matchedImageAlt: matchedAlt, canHighlightOnPage: canHighlight, variantHeights: variantHeights, reportedSize: reportedSize)
+                    addCandidate(url: nil, kind: .blob, title: title, isMainFrame: frame.isMainFrame, frameHost: frameHost, page: page, frameURL: frameURL, observationSource: obsSource, thumbnailDataURL: thumb, domElementId: domId, reportedWidth: reportedWidth, reportedHeight: reportedHeight, masterURL: parsedMasterURL, isMasterPlaylist: isMaster, sourceDescription: sourceDesc, matchedElementId: matchedElId, matchedImageAlt: matchedAlt, canHighlightOnPage: canHighlight, variantHeights: variantHeights, reportedSize: reportedSize, previewHint: previewHint, reportedDuration: reportedDuration)
                 }
                 continue
             }
             guard let raw = d["url"] as? String,
                   let valid = MediaDiscovery.validate(rawURL: raw, reportedKind: kind, source: source) else { continue }
-            addCandidate(url: valid.0, kind: valid.1, title: title, isMainFrame: frame.isMainFrame, frameHost: frameHost, page: page, frameURL: frameURL, observationSource: obsSource, thumbnailDataURL: thumb, domElementId: domId, reportedWidth: reportedWidth, reportedHeight: reportedHeight, masterURL: parsedMasterURL, isMasterPlaylist: isMaster, sourceDescription: sourceDesc, matchedElementId: matchedElId, matchedImageAlt: matchedAlt, canHighlightOnPage: canHighlight, variantHeights: variantHeights, reportedSize: reportedSize)
+            addCandidate(url: valid.0, kind: valid.1, title: title, isMainFrame: frame.isMainFrame, frameHost: frameHost, page: page, frameURL: frameURL, observationSource: obsSource, thumbnailDataURL: thumb, domElementId: domId, reportedWidth: reportedWidth, reportedHeight: reportedHeight, masterURL: parsedMasterURL, isMasterPlaylist: isMaster, sourceDescription: sourceDesc, matchedElementId: matchedElId, matchedImageAlt: matchedAlt, canHighlightOnPage: canHighlight, variantHeights: variantHeights, reportedSize: reportedSize, previewHint: previewHint, reportedDuration: reportedDuration)
         }
     }
 
@@ -2544,7 +2551,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         return redactPersistedText(String(s.trimmingCharacters(in: .whitespaces).prefix(200)))
     }
 
-    private func addCandidate(url: URL?, kind: MediaCandidate.Kind, title: String, isMainFrame: Bool, frameHost: String, page: URL, frameURL: URL? = nil, observationSource: MediaCandidate.ObservationSource = .navigation, thumbnailDataURL: String? = nil, domElementId: String? = nil, reportedWidth: Int? = nil, reportedHeight: Int? = nil, masterURL: URL? = nil, isMasterPlaylist: Bool = false, sourceDescription: String? = nil, matchedElementId: String? = nil, matchedImageAlt: String? = nil, canHighlightOnPage: Bool = false, variantHeights: [Int] = [], reportedSize: Int64? = nil) {
+    private func addCandidate(url: URL?, kind: MediaCandidate.Kind, title: String, isMainFrame: Bool, frameHost: String, page: URL, frameURL: URL? = nil, observationSource: MediaCandidate.ObservationSource = .navigation, thumbnailDataURL: String? = nil, domElementId: String? = nil, reportedWidth: Int? = nil, reportedHeight: Int? = nil, masterURL: URL? = nil, isMasterPlaylist: Bool = false, sourceDescription: String? = nil, matchedElementId: String? = nil, matchedImageAlt: String? = nil, canHighlightOnPage: Bool = false, variantHeights: [Int] = [], reportedSize: Int64? = nil, previewHint: Bool = false, reportedDuration: Double? = nil) {
         let id = url?.absoluteString ?? "blob|\(frameHost)|\(domElementId ?? "")"
         let fallback = url.map { $0.lastPathComponent.isEmpty ? ($0.host ?? "영상") : $0.lastPathComponent } ?? "영상"
         if let idx = candidates.firstIndex(where: { $0.id == id }) {
@@ -2608,6 +2615,10 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             let resolvedCanHighlight = canHighlightOnPage || existing.canHighlightOnPage
             let resolvedVariantHeights = variantHeights.isEmpty ? existing.variantHeights : variantHeights
             let resolvedSize = reportedSize ?? existing.reportedSize
+            // The script reports the merged state of the address (a real player using it clears the hint).
+            let resolvedPreview = previewHint
+            // Site modules only: the page's own <video> length, kept once reported.
+            let resolvedDuration = reportedDuration ?? existing.reportedDuration
 
             // Thumbnail enrichment: never associate thumbnail from different frames when merging.
             // Compare isMainFrame, frameHost, frameURL before copying or retaining previous thumbnail if moving provenance.
@@ -2646,7 +2657,9 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
                 existing.matchedImageAlt == resolvedMatchedAlt &&
                 existing.canHighlightOnPage == resolvedCanHighlight &&
                 existing.variantHeights == resolvedVariantHeights &&
-                existing.reportedSize == resolvedSize {
+                existing.reportedSize == resolvedSize &&
+                existing.previewHint == resolvedPreview &&
+                existing.reportedDuration == resolvedDuration {
                 return
             }
 
@@ -2673,7 +2686,10 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
                 matchedImageAlt: resolvedMatchedAlt,
                 canHighlightOnPage: resolvedCanHighlight,
                 variantHeights: resolvedVariantHeights,
-                reportedSize: resolvedSize
+                reportedSize: resolvedSize,
+                previewHint: resolvedPreview,
+                reportedDuration: resolvedDuration,
+                discoveryOrder: existing.discoveryOrder
             )
             return
         }
@@ -2697,8 +2713,12 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             domElementId: domElementId, reportedWidth: reportedWidth, reportedHeight: reportedHeight,
             masterURL: masterURL, isMasterPlaylist: isMasterPlaylist,
             sourceDescription: sourceDescription, matchedElementId: matchedElementId, matchedImageAlt: matchedImageAlt, canHighlightOnPage: canHighlightOnPage,
-            variantHeights: variantHeights, reportedSize: reportedSize))
+            variantHeights: variantHeights, reportedSize: reportedSize, previewHint: previewHint,
+            reportedDuration: reportedDuration, discoveryOrder: nextCandidateOrder()))
     }
+
+    private var candidateOrderCounter = 0
+    private func nextCandidateOrder() -> Int { candidateOrderCounter += 1; return candidateOrderCounter }
 
     /// "페이지에서 보기": scrolls to and highlights the matched <video> or <a><img> element on the page
     func highlightCandidateOnPage(_ c: MediaCandidate) {
@@ -2754,16 +2774,86 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             lastError = "이 영상은 페이지 안에서 조각을 이어 붙여 재생하는 방식이라 주소로 바로 받을 수 없습니다. 목록에 HLS/DASH 후보가 있으면 그것을 고르거나 '영상 찾아받기'를 눌러 보세요."
             return nil
         }
-        if let existing = queuedJobs[latest.id], appModel?.jobs.contains(where: { $0.id == existing }) == true {
+        if let why = mediaRefusal(for: latest) {   // content traits: an intro, a preview or a different video than the page's main one
+            lastError = why
+            return nil
+        }
+        if let existing = queuedJobs[latest.id], isLiveQueuedJob(existing) {
             notice = "이미 대기열에 추가한 영상입니다. 진행 상황은 '다운로드 > 진행 중'에서 볼 수 있습니다."
             return existing
         }
-        guard let app = appModel, let jobId = app.addJobFromBrowserMedia(url, pageURL: latest.pageURL, refererURL: latest.frameURL, title: latest.title, route: viewRoute, maxHeight: maxHeight, audioOnly: audioOnly) else { return nil }
+        guard let app = appModel, let jobId = app.addJobFromBrowserMedia(url, pageURL: latest.pageURL, refererURL: latest.frameURL, title: latest.title, route: viewRoute, maxHeight: maxHeight, audioOnly: audioOnly, sizeHint: latest.reportedSize) else { return nil }
         queuedJobs[latest.id] = jobId
         lastError = nil
         let what = audioOnly ? "음원만(원본 음성 형식)" : (maxHeight.map { "\($0)p 이하 화질로" } ?? "")
-        notice = "\(what.isEmpty ? "" : what + " ")대기열에 추가했습니다. 진행 상황은 '다운로드 > 진행 중'에서 볼 수 있습니다."
+        let kind = MediaDeliveryKind.classify(kind: latest.kind, url: url, size: latest.reportedSize)
+        let way = !audioOnly && !kind.firstExecutors.isEmpty ? " " + kind.routeNote : ""
+        notice = "\(what.isEmpty ? "" : what + " ")대기열에 추가했습니다.\(way) 진행 상황은 '다운로드 > 진행 중'에서 볼 수 있습니다."
         return jobId
+    }
+
+    /// A queued job counts as present unless it is a direct page download that failed or was cancelled: such an entry
+    /// cannot be retried from the queue, so the video may be chosen again from the list.
+    private func isLiveQueuedJob(_ jobId: String) -> Bool {
+        guard let job = appModel?.jobs.first(where: { $0.id == jobId }) else { return false }
+        return !(appModel?.isFileDownload(job) == true && (job.state == .failed || job.state == .cancelled))
+    }
+
+    /// "열린 페이지에서 직접 받기": the video file the open page itself serves, saved by WebKit's own download in THIS
+    /// tab's web view (`WKWebView.startDownload`, same view and session as the page). Nothing is handed to the engine, an
+    /// executor, another view or URLSession, and nothing else is tried when the server or the check says no. Only a public
+    /// single file is taken; streams (HLS/DASH), blob players and every refusal are explained, never worked around.
+    @discardableResult
+    func directSaveCandidate(_ c: MediaCandidate) -> Bool {
+        guard c.sessionToken == sessionToken, c.generation == generation, let wv = webView,
+              let latest = candidates.first(where: { $0.id == c.id }),
+              latest.sessionToken == sessionToken, latest.generation == generation,
+              latest.url == c.url, latest.pageURL == c.pageURL else {
+            lastError = "페이지가 바뀌었거나 세션이 새로 시작되어 이전 목록의 영상은 받지 않았습니다. 목록에서 다시 골라 주세요."
+            return false
+        }
+        guard DirectPageDownload.samePageSite(live: wv.url, candidatePage: latest.pageURL) else {
+            lastError = "이 탭에서 열린 페이지가 목록을 만든 페이지와 달라 받지 않았습니다. '다시 찾기'를 누른 뒤 골라 주세요."
+            return false
+        }
+        guard let app = appModel else { return false }
+        if let why = mediaRefusal(for: latest) {   // content traits: an intro, a preview or a different video than the page's main one
+            lastError = why
+            return false
+        }
+        if let existing = queuedJobs[latest.id], isLiveQueuedJob(existing) {
+            notice = "이미 받았거나 받는 중인 영상입니다. 진행 상황은 '다운로드 > 진행 중'에서 볼 수 있습니다."
+            return false
+        }
+        let url: URL
+        switch DirectPageDownload.plan(kind: latest.kind.rawValue, url: latest.url) {
+        case .refused(let reason):
+            lastError = reason
+            return false
+        case .allowed(let u):
+            url = u
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        // The same Referer a player on this page would send (WebKit adds the page's own cookies by itself).
+        if let referer = MediaDiscovery.referer(page: latest.frameURL ?? latest.pageURL, media: url) {
+            request.setValue(referer, forHTTPHeaderField: "Referer")
+        }
+        let candidateId = latest.id
+        let expectation = directExpectation(for: latest)
+        let context = DirectPageDownloadContext(
+            key: DirectPageDownload.normalizedKey(url), pageURL: latest.pageURL.absoluteString, expectation: expectation,
+            started: { [weak self] jobId in
+                self?.queuedJobs[candidateId] = jobId
+                self?.lastError = nil
+                self?.notice = "열린 페이지에서 직접 받는 중입니다. 진행 상황은 '다운로드 > 진행 중'에서 볼 수 있습니다."
+            },
+            refused: { [weak self] reason in
+                self?.lastError = reason
+            })
+        lastError = nil
+        notice = "열린 페이지에서 직접 받기를 시작했습니다..."
+        return app.fileDownloads.startDirect(in: wv, request: request, context: context)
     }
 
     /// Supported candidates of the current list that are not yet queued, deduplicated by normalized address
@@ -2774,7 +2864,8 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         // Apply primary candidate list to bulk send to avoid sending duplicate renditions or clutter
         for c in primaryCandidates where c.supported {
             guard let url = c.url else { continue }
-            if let existing = queuedJobs[c.id], appModel?.jobs.contains(where: { $0.id == existing }) == true { continue }
+            if mediaRefusal(for: c) != nil { continue }
+            if let existing = queuedJobs[c.id], isLiveQueuedJob(existing) { continue }
             var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
             comps?.fragment = nil
             let lowScheme = comps?.scheme?.lowercased()
@@ -2804,17 +2895,47 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         return Array(Set(hs)).sorted(by: >)
     }
 
+    // MARK: Content traits of the list (the same rules for every page; no address or site name is read)
+
+    /// What `MediaTraits` found in the current list: entries that are not the page's video (listed no more) or cannot be
+    /// saved yet, with the reason. Pages without such a trait are not touched.
+    private var traitVerdict: MediaListVerdict {
+        MediaTraits.evaluate(candidates: candidates, declaredDuration: pageDeclaredDuration)
+    }
+
+    /// One line the rules want shown above the list (what they did and why), or nil.
+    var mediaNote: String? { traitVerdict.note }
+
+    /// Why saving this candidate is refused (intro, preview or a different video than the page's main one), or nil.
+    func mediaRefusal(for c: MediaCandidate) -> String? { traitVerdict.refusal(for: c.id) }
+
+    /// What the page announces about this video, for the finished file's check (nil = nothing that applies).
+    func directExpectation(for c: MediaCandidate) -> DirectFileExpectation? {
+        MediaTraits.expectation(for: c, in: candidates, declaredDuration: pageDeclaredDuration, verdict: traitVerdict)
+    }
+
+    /// The list without the entries the rules hid (they are never offered nor saved).
+    private var listedCandidates: [MediaCandidate] {
+        let hidden = traitVerdict.hidden
+        return hidden.isEmpty ? candidates : candidates.filter { hidden[$0.id] == nil }
+    }
+
     /// Primary candidates: one primary selectable preview per actual video, picking highest usable rendition
     /// with sound and preventing duplicate rendition links or ancillary clutter.
     var primaryCandidates: [MediaCandidate] {
+        let candidates = listedCandidates
         var groups: [String: [MediaCandidate]] = [:]
         var groupOrder: [String] = []
 
         // Pass 1: element candidates or genuine candidates that have a distinct positive group key
         // Resource-only tiny extras default to secondary when genuine candidates are available
         let hasGenuineCandidates = candidates.contains { $0.observationSource == .element || $0.kind == .hls || $0.kind == .dash || ($0.reportedHeight ?? 0) >= 360 }
+        // Card/hover previews (muted, looping, no controls) never crowd out the page's real video: with any other
+        // candidate on the page (a player, a stream, an official file link, a blob player) they go under "기타".
+        let hasNonPreviewCandidate = candidates.contains { !$0.previewHint && !($0.observationSource == .resource && $0.kind == .file) }
 
         for c in candidates {
+            if hasNonPreviewCandidate && c.previewHint { continue }
             if hasGenuineCandidates && c.observationSource == .resource && c.kind == .file && (c.reportedHeight ?? 0) < 360 && c.domElementId == nil {
                 // Ancillary resource-only tiny extras go straight to secondary if genuine candidates exist
                 continue
@@ -2873,6 +2994,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
 
     /// Secondary candidates: alternative renditions or formats for videos that have multiple candidates
     var secondaryCandidates: [MediaCandidate] {
+        let candidates = listedCandidates
         let primaryCandidatesList = primaryCandidates
         let primaryIDs = Set(primaryCandidatesList.map(\.id))
         let remaining = candidates.filter { !primaryIDs.contains($0.id) }

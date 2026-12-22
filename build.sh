@@ -360,7 +360,7 @@ if [ -d "$APP_BUNDLE/Contents/Resources" ]; then
   done
 fi
 
-echo "==> 독립 기법 실행기 5종 빌드 (htd-tech-addoncrop / fetchv / flixmate / max / downie)"
+echo "==> 독립 기법 실행기 6종 빌드 (htd-tech-addoncrop / fetchv / flixmate / max / downie / hantool)"
 # 각 실행기는 공통 소스와 자기 폴더만으로 따로 컴파일되는 별도 프로그램이다(서로·앱에 링크하지 않음).
 TECH_DIR="$APP_BUNDLE/Contents/Helpers/TechniqueExecutors"
 mkdir -p "$TECH_DIR"

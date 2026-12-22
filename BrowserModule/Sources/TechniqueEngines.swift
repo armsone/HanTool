@@ -46,7 +46,17 @@ enum StrategyTraceID: String {
     case executorApplyFlixmate = "executor.flixmate.apply"
     case executorApplyMax = "executor.max.apply"
     case executorApplyDownie = "executor.downie.apply"
+    case executorApplyHanTool = "executor.hantool.apply"
+    // Common result inspection before saving (htd-tech-hantool --inspect-file)
+    case inspectStart = "inspect.start"
+    case inspectOK = "inspect.ok"
+    case inspectUnavailable = "inspect.unavailable"
+    case inspectDefect = "inspect.defect"
+    case inspectRecover = "inspect.recover"
     case executorSwitch = "executor.switch.next"
+    // Delivery kinds (MediaDeliveryKind): a kind's own way started first / handed back to the general procedure
+    case kindRouteStart = "kind.route.start"
+    case kindRouteFallback = "kind.route.fallback"
     case executorStop = "executor.stop"
     case executorSuccess = "executor.success"
     // Switching

@@ -128,6 +128,16 @@ struct TXOptions {
     var describe = false
     var observeSeconds: Double = 12
     var runtime = "auto"      // downie: auto | current | stable
+    /// htd-tech-hantool only: inspect a finished file (no network, no download) and report a verdict.
+    var inspectFile: String? = nil
+    var expectDuration: Double? = nil
+    /// htd-tech-hantool --inspect-file only: a public finished HLS playlist whose total length is the expected length.
+    var expectPlaylist: String? = nil
+    /// htd-tech-hantool --inspect-file only: also run the engine-equivalent full check (document sniff, protection marks,
+    /// complete decode of every track) with `--out-dir` as the folder the file must live in. Used for files WebKit saved.
+    var fullCheck = false
+    /// htd-tech-hantool --inspect-file only: also check that picture and sound do not stay frozen/silent from some point to the end.
+    var tailCheck = false
 
     static func parse(_ args: [String]) -> TXOptions? {
         var o = TXOptions()
@@ -148,12 +158,18 @@ struct TXOptions {
             case "--workers": guard let v = next(), let n = Int(v), n > 0, n <= 32 else { return nil }; o.workers = n
             case "--observe-seconds": guard let v = next(), let n = Double(v), n > 0, n <= 120 else { return nil }; o.observeSeconds = n
             case "--runtime": guard let v = next(), ["auto", "current", "stable"].contains(v) else { return nil }; o.runtime = v
+            case "--inspect-file": guard let v = next(), v.hasPrefix("/") else { return nil }; o.inspectFile = v
+            case "--expect-duration": guard let v = next(), let n = Double(v), n > 0, n < 1_000_000 else { return nil }; o.expectDuration = n
+            case "--expect-playlist": guard let v = next(), v.utf8.count <= 4096 else { return nil }; o.expectPlaylist = v
+            case "--full-check": o.fullCheck = true
+            case "--tail-check": o.tailCheck = true
             case "--describe": o.describe = true
             default: return nil
             }
             i += 1
         }
         if o.describe { return o }
+        if o.inspectFile != nil { return o }
         guard !o.url.isEmpty, !o.outDir.isEmpty else { return nil }
         o.outDir = URL(fileURLWithPath: o.outDir).standardizedFileURL.path
         return o

@@ -3215,6 +3215,19 @@ struct MediaCandidatePanel: View {
                 if let problem = model.discoveryProblem {
                     Text(problem).font(.caption).foregroundColor(palette.warnColor).padding(10)
                 }
+                if let note = model.mediaNote {
+                    // What the content rules listed, hid or refused on this page and why.
+                    Text(note)
+                        .font(.caption)
+                        .foregroundColor(palette.textColor)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(palette.accentSoftColor))
+                        .padding(.horizontal, 10)
+                        .padding(.top, 6)
+                        .accessibilityLabel("목록 안내: \(note)")
+                }
                 if model.primaryCandidates.isEmpty {
                     VStack(spacing: 8) {
                         if model.isLoading {
@@ -3327,8 +3340,10 @@ struct MediaCandidateRow: View {
     @Environment(\.bkPalette) var palette
 
     private var queuedJob: JobRecord? {
-        guard let id = model.queuedJobs[candidate.id] else { return nil }
-        return appModel.jobs.first { $0.id == id }
+        guard let id = model.queuedJobs[candidate.id], let job = appModel.jobs.first(where: { $0.id == id }) else { return nil }
+        // A failed or cancelled direct page download cannot be retried from the queue: the video can be chosen again here.
+        if appModel.isFileDownload(job), job.state == .failed || job.state == .cancelled { return nil }
+        return job
     }
 
     /// A player hint without an address stays neutral ("찾는 중" → "주소 미확인"); it is never labelled as a failure.
@@ -3367,6 +3382,14 @@ struct MediaCandidateRow: View {
             }
             Divider()
             Button("음원만 저장 (원본 음성 형식 · MP3 변환 아님)") { model.saveCandidate(candidate, audioOnly: true) }
+            Section("이 페이지에서 바로") {
+                if case .refused = DirectPageDownload.plan(kind: candidate.kind.rawValue, url: candidate.url) {
+                    Button("열린 페이지에서 직접 받기 (불가: 이 영상은 파일 한 개로 제공되지 않음)") {}
+                        .disabled(true)
+                } else {
+                    Button("열린 페이지에서 직접 받기 (파일로 제공되는 영상)") { model.directSaveCandidate(candidate) }
+                }
+            }
         } label: {
             HStack(spacing: 4) {
                 Text("화질·음원")
@@ -3383,7 +3406,7 @@ struct MediaCandidateRow: View {
         .menuIndicator(.hidden)
         .fixedSize()
         .id("save|\(candidate.id)|\(choices.heights)|\(choices.isCap)")
-        .help("화질을 고르거나 음원만 저장합니다. 고르기 전에는 저장되지 않으며, 선택한 영상은 다운로드 대기열에 추가됩니다.")
+        .help("화질을 고르거나 음원만 저장합니다. '열린 페이지에서 직접 받기'는 지금 열려 있는 이 페이지가 파일로 제공하는 영상만 같은 탭에서 바로 받습니다. 고르기 전에는 저장되지 않으며, 선택한 영상은 다운로드 목록에 추가됩니다.")
         .accessibilityLabel("\(candidate.title) 화질·음원 선택 메뉴")
     }
 
@@ -3492,16 +3515,24 @@ struct MediaCandidateRow: View {
                         }
                     }
                     if queuedJob == nil {
-                        // Own row so the two save controls never share (or overlap) space with the other buttons.
-                        HStack {
-                            Spacer()
-                            saveMenu
+                        if let why = model.mediaRefusal(for: candidate) {
+                            // The content rules refuse this one (intro, preview, a different video): no save controls.
+                            Text(why)
+                                .font(.caption2).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .accessibilityLabel("저장할 수 없는 이유: \(why)")
+                        } else {
+                            // Own row so the two save controls never share (or overlap) space with the other buttons.
+                            HStack {
+                                Spacer()
+                                saveMenu
+                            }
                         }
                     }
                 } else {
                     Text(model.discoveryPhase == .searching
                          ? "플레이어가 준비되는 중입니다. 재생하면 받을 수 있는 주소가 목록에 자동으로 추가됩니다."
-                         : "이 플레이어에서 받을 수 있는 주소는 아직 찾지 못했습니다. 재생 후 '다시 찾기'나 '현재 페이지 분석'을 써 보세요.")
+                         : "이 플레이어에서 받을 수 있는 주소는 아직 찾지 못했습니다. 이 영상은 페이지 안에서 조각을 이어 붙여 재생하는 방식(blob)으로 보입니다. 받을 수 있는 공개 파일 주소가 없어 이 항목에는 저장 버튼과 '화질·음원' 메뉴('열린 페이지에서 직접 받기' 포함)가 나타나지 않습니다. 재생 후 '다시 찾기'나 '현재 페이지 분석'을 써 보세요.")
                         .font(.caption2).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }

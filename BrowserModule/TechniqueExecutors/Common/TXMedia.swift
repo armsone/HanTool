@@ -179,7 +179,8 @@ enum TXMedia {
     }
 
     /// Engine-equivalent verification of the produced file. Throws on failure; returns the probe on success.
-    static func verify(path: String, workDir: String, audioOnly: Bool, tools: (ffmpeg: String, ffprobe: String)) throws -> TXProbe {
+    static func verify(path: String, workDir: String, audioOnly: Bool, tools: (ffmpeg: String, ffprobe: String),
+                       decodeTimeoutCeiling: Double = 900) throws -> TXProbe {
         let fm = FileManager.default
         var st = stat()
         guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_nlink == 1, st.st_uid == geteuid() else {
@@ -207,7 +208,7 @@ enum TXMedia {
         } else if !p.hasVideo && !p.hasAudio {
             throw TXFailure.verification("산출물에 재생 가능한 영상/오디오 트랙이 없습니다.")
         }
-        let timeout = min(900.0, 120.0 + Double(st.st_size / (4 * 1024 * 1024)) * 5.0)
+        let timeout = min(decodeTimeoutCeiling, 120.0 + Double(st.st_size / (4 * 1024 * 1024)) * 5.0)
         let d = try TXProcess.run(tools.ffmpeg, ["-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file", "-i", "file:" + path,
                                                  "-map", "0:v?", "-map", "0:a?", "-f", "null", "-"], timeout: timeout, captureStdout: false)
         if d.timedOut { throw TXFailure.verification("전체 디코딩 확인 시간이 초과되어 마치지 못했습니다.", incomplete: true) }

@@ -20,6 +20,42 @@
   var items = [];
   var elementSiblingUrls = {}; // Tracks explicit sibling <source> URLs under <video> to suppress resource rediscovery
   var dirty = false;
+  // True only while scanElements() reports a muted, looping <video> without native controls (a card/hover preview,
+  // not the page's main player). Read by add(); such addresses are reported with preview:true and listed after real videos.
+  var curPreview = false;
+  function isPreviewVideo(v) { return !!(v && v.loop && v.muted && !v.controls); }
+  // Site modules only: the length each address's own <video> element reported once its metadata loaded (seconds, by
+  // address), and the main-video length the top page announces through standard metadata (og/schema.org). Read from the
+  // page's own state only: nothing is requested and no player data is touched.
+  var urlDuration = {};
+  var pageDuration = 0;
+  function parseDurationValue(v) {
+    if (v === null || v === undefined) { return 0; }
+    var s = String(v).trim();
+    if (!s || s.length > 40) { return 0; }
+    var n = 0;
+    var iso = /^P(?:\d+Y)?(?:\d+M)?(?:\d+D)?(?:T(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?)?$/i.exec(s);
+    if (iso && /[HMS]/i.test(s)) { n = parseFloat(iso[1] || 0) * 3600 + parseFloat(iso[2] || 0) * 60 + parseFloat(iso[3] || 0); }
+    else if (/^\d+(?:\.\d+)?$/.test(s)) { n = parseFloat(s); }
+    else {
+      var c = /^(?:(\d+):)?(\d{1,2}):(\d{2})$/.exec(s);
+      if (c) { n = parseInt(c[1] || '0', 10) * 3600 + parseInt(c[2], 10) * 60 + parseInt(c[3], 10); }
+    }
+    return (isFinite(n) && n > 0 && n < 1000000) ? n : 0;
+  }
+  function setPageDuration(n) {
+    if (n > 0 && n !== pageDuration) { pageDuration = n; dirty = true; }
+  }
+  function scanDeclaredDuration() {
+    try {
+      if (window !== window.top) { return; }
+      var metas = document.querySelectorAll('meta[property="video:duration"], meta[property="og:video:duration"], meta[itemprop="duration"]');
+      for (var i = 0; i < metas.length && i < 6; i++) {
+        var n = parseDurationValue(metas[i].getAttribute('content'));
+        if (n) { setPageDuration(n); return; }
+      }
+    } catch (e) {}
+  }
   var ticks = 0;
   var lastHref = location.href;
   var resSeen = 0;   // resource-timing entries already processed (the buffer is append-only)
@@ -580,7 +616,7 @@
       var blobKey = 'blob:' + (domId || '');
       if (source !== 'element' || seen[blobKey]) { return; }
       seen[blobKey] = 1;
-      items.push({ url: '', kind: 'blob', source: source, title: title, thumbnail: null, _posterUrl: posterUrl || null, domId: domId || null, reportedWidth: reportedWidth || null, reportedHeight: reportedHeight || null });
+      items.push({ url: '', kind: 'blob', source: source, title: title, thumbnail: null, preview: curPreview, _posterUrl: posterUrl || null, domId: domId || null, reportedWidth: reportedWidth || null, reportedHeight: reportedHeight || null });
       dirty = true;
       return;
     }
@@ -615,6 +651,14 @@
           if (domId && !items[k].domId) {
             items[k].domId = domId;
             dirty = true;
+          }
+          // Preview status comes from <video> elements only: a card preview marks the address, any real player or
+          // official link using the same address clears it for good. Resource entries do not decide either way.
+          if (source === 'element' && curPreview) {
+            if (!items[k].preview && !items[k]._notPreview) { items[k].preview = true; dirty = true; }
+          } else if (source !== 'resource') {
+            items[k]._notPreview = true;
+            if (items[k].preview) { items[k].preview = false; dirty = true; }
           }
           if (reportedWidth && (!items[k].reportedWidth || reportedWidth > items[k].reportedWidth)) {
             items[k].reportedWidth = reportedWidth;
@@ -682,6 +726,8 @@
       source: source,
       title: typeof title === 'function' ? title() : title,
       thumbnail: resolvedThumb,
+      preview: source === 'element' && curPreview,
+      _notPreview: source !== 'resource' && !curPreview,
       _posterUrl: posterUrl || null,
       domId: domId || null,
       reportedWidth: reportedWidth || null,
@@ -833,9 +879,11 @@
 
   function scanElements() {
     var vids = document.getElementsByTagName('video');
+    try {
     for (var i = 0; i < vids.length && i < 50; i++) {
       var v = vids[i];
       var t = label(v);
+      curPreview = isPreviewVideo(v);
       var domId = getOrCreateDomId(v);
       var posterResolved = resolvePosterUrl(v.poster);
       var posterThumb = posterResolved ? getPosterThumbnailByUrl(posterResolved) : null;
@@ -877,6 +925,12 @@
         var curH = parseQualityFromLabel(v.currentSrc) || vH;
         add(v.currentSrc, 'element', t, '', currentSrcThumb, posterResolved, domId, vW, curH);
       }
+      if (v.currentSrc && v.readyState >= 1 && isFinite(v.duration) && v.duration > 0) {
+        try {
+          var cu = new URL(v.currentSrc, document.baseURI); cu.hash = '';
+          if (urlDuration[cu.href] !== v.duration) { urlDuration[cu.href] = v.duration; dirty = true; }
+        } catch (e) {}
+      }
       if (v.src && v.src !== v.currentSrc) {
         var srcH = parseQualityFromLabel(v.src) || (v.currentSrc ? null : vH);
         var srcW = v.currentSrc ? null : vW;
@@ -889,6 +943,7 @@
         add(sib.url, 'element', t, sib.type, sib.thumb, posterResolved, domId, sib.width, sib.height);
       }
     }
+    } finally { curPreview = false; }
   }
 
   function isVideoObject(type) {
@@ -949,6 +1004,7 @@
       }
 
       if (isVideoObject(node['@type'])) {
+        if (window === window.top) { setPageDuration(parseDurationValue(node.duration)); }
         var contentUrl = extractMediaUrl(node.contentUrl);
         if (contentUrl && typeof contentUrl === 'string') {
           var rawName = extractText(node.name || node.headline || node.description);
@@ -1128,7 +1184,7 @@
         var canHighlight = false;
 
         if (it.source === 'element') {
-          sourceDesc = '페이지 영상 플레이어 (<video>)';
+          sourceDesc = it.preview ? '관련 영상 미리보기로 보임 (음소거·반복 재생 <video>)' : '페이지 영상 플레이어 (<video>)';
           matchedElId = it.domId;
           canHighlight = !!it.domId;
         } else if (match) {
@@ -1159,10 +1215,12 @@
           sourceDescription: sourceDesc,
           matchedElementId: matchedElId,
           matchedImageAlt: match ? match.alt : null,
-          canHighlightOnPage: canHighlight
+          canHighlightOnPage: canHighlight,
+          preview: !!it.preview,
+          durationSec: (it.url && urlDuration[it.url]) ? urlDuration[it.url] : null
         };
       });
-      handler.postMessage({ v: 1, type: 'media', top: window === window.top, items: sanitizedItems });
+      handler.postMessage({ v: 1, type: 'media', top: window === window.top, items: sanitizedItems, pageDurationSec: pageDuration || null });
     } catch (e) {}
   }
 
@@ -1207,6 +1265,7 @@
     scanLinkImages();
     scanResources();
     scanMetadata();
+    scanDeclaredDuration();
     scanPageHints();
     send(force);
   }
@@ -1214,6 +1273,8 @@
   function reset() {
     seen = {};
     items = [];
+    urlDuration = {};
+    pageDuration = 0;
     matchedLinkImages = {};
     elementSiblingUrls = {};
     resSeen = 0;
@@ -1272,7 +1333,7 @@
     new PerformanceObserver(function (list) { addEntries(list.getEntries()); send(false); })
       .observe({ type: 'resource', buffered: true });
   } catch (e) {}
-  ['play', 'playing', 'loadedmetadata', 'loadstart', 'canplay'].forEach(function (name) {
+  ['play', 'playing', 'loadedmetadata', 'durationchange', 'loadstart', 'canplay'].forEach(function (name) {
     document.addEventListener(name, function () { schedule(); burst(false); }, true);
   });
   window.addEventListener('pageshow', function () { reset(); scan(true); burst(true); });

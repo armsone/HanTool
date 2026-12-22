@@ -91,7 +91,7 @@ public struct ConnectionRecovery: Equatable {
 }
 
 @MainActor
-public final class AppModel: ObservableObject {
+public final class AppModel: ObservableObject, FileDownloadHosting {
     let visitHistory: VisitHistoryStore
     private let browserSessionStore: BrowserSessionStore
     /// True while a saved session may still be waiting for the first browser screen of this process. Until then a quit
@@ -107,6 +107,10 @@ public final class AppModel: ObservableObject {
     /// Per-job state of the independent technique executors (htd-tech-*), memory only. Present only after the existing
     /// engine procedure gave up on a plain "cannot / not now" failure; one chain per job, each executor at most once.
     private var executorChains: [String: ExecutorChainState] = [:]
+    /// Jobs whose finished result was rejected by the common inspection and handed to the recovery engine once (memory only,
+    /// job id -> the short sentence shown to the user): a job is recovered at most once, so a result can never be
+    /// re-downloaded in a loop, and the final message still says that and why it was recovered.
+    private var inspectionRecovered: [String: String] = [:]
     nonisolated static let recoveryHostLimit = 32
     /// Automatic "추가 서버 허용 후 다시 시도" bounds, per logical user attempt (automatic retries do not reset them).
     nonisolated static let autoRecoveryMaxRounds = 8
@@ -479,6 +483,10 @@ public final class AppModel: ObservableObject {
         var integratedDelegate: String?
         /// Set when this run is one of the independent technique executors instead of the engine.
         var executor: TechniqueExecutorID?
+        /// Set when this run is the common inspection (htd-tech-hantool --inspect-file) of the result that `inspectedRun`
+        /// reported as verified. It never downloads or changes anything; the judged run's outcome is completed from here.
+        var inspectedRun: ActiveRun?
+        var inspectedResult: EngineTaskResult?
         var restoreStateOnStop: JobState?
         /// Proxy client tag of this run ("j<n>"), so the helper's refusals are bound to this run only.
         var proxyClient = ""
@@ -3476,10 +3484,10 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
     /// Cookie header). Returns the new job id.
     func addJobFromBrowserMedia(_ media: URL, pageURL: URL, refererURL: URL? = nil, title: String,
                                 route sourceRoute: BrowsingRoute? = nil,
-                                maxHeight: Int? = nil, audioOnly: Bool = false) -> String? {
+                                maxHeight: Int? = nil, audioOnly: Bool = false, sizeHint: Int64? = nil) -> String? {
         if let primary = primaryModel {
             return primary.addJobFromBrowserMedia(media, pageURL: pageURL, refererURL: refererURL, title: title, route: sourceRoute,
-                                                  maxHeight: maxHeight, audioOnly: audioOnly)
+                                                  maxHeight: maxHeight, audioOnly: audioOnly, sizeHint: sizeHint)
         }
         guard let scheme = media.scheme?.lowercased(), scheme == "http" || scheme == "https",
               let host = media.host, !host.isEmpty else {
@@ -3523,9 +3531,62 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         if let route = sourceRoute {
             jobTransportRoutes[newJob.id] = route
         }
+        if !audioOnly { beginKindRoute(jobId: newJob.id, sizeHint: sizeHint) }
         persistJobs()
         processQueue()
         return newJob.id
+    }
+
+    // MARK: Delivery kinds: the receiving way is chosen from what the video is (see MediaDeliveryKind)
+
+    /// Jobs that started on their kind's own way (memory only) and what that way already tried.
+    private var kindRouteJobs: Set<String> = []
+    private var kindRouteTried: [String: [TechniqueExecutorID]] = [:]
+
+    /// A browser candidate of a kind with its own way (a very large file, a DASH manifest) starts on that way directly,
+    /// before the general procedure; every other kind keeps the general procedure unchanged. Nothing changes for jobs the
+    /// executors may not take (login sessions, protected targets, live, audio-only ...): `executorAllowed` decides.
+    private func beginKindRoute(jobId: String, sizeHint: Int64?) {
+        guard let index = jobs.firstIndex(where: { $0.id == jobId }), let url = URL(string: jobs[index].sourceURL),
+              executorAllowed(jobs[index]) else { return }
+        let kind = MediaDeliveryKind.classify(url: url, size: sizeHint)
+        let available = TechniqueExecutorChain.availableExecutors()
+        let order = kind.firstExecutors.filter { available.contains($0) }
+        guard !order.isEmpty else { return }
+        var chain = ExecutorChainState(order: order)
+        guard chain.advance() != nil else { return }
+        executorChains[jobId] = chain
+        kindRouteJobs.insert(jobId)
+        jobs[index].pendingDownload = true
+        jobs[index].stateMessage = kind.routeNote
+        StrategyTrace.emit(.kindRouteStart)
+    }
+
+    /// The kind's own way could not take the video (a plain "cannot / not now"): hand the job to the general procedure,
+    /// which then runs exactly as it would have without a kind way. Returns false when this job was not on a kind way.
+    private func fallBackToGeneralProcedure(index: Int, tried: [TechniqueExecutorID]) -> Bool {
+        let jobId = jobs[index].id
+        guard kindRouteJobs.remove(jobId) != nil else { return false }
+        kindRouteTried[jobId] = tried
+        executorChains[jobId] = nil
+        StrategyTrace.emit(.kindRouteFallback)
+        removeWorkDirectory(for: jobs[index])
+        jobs[index].generation += 1
+        jobs[index].workDirectory = nil
+        jobs[index].manifest = nil
+        jobs[index].state = .queued
+        jobs[index].pendingDownload = false
+        jobs[index].autoConfirm = true
+        jobs[index].progressPercent = 0
+        jobs[index].downloadedBytes = 0
+        jobs[index].totalBytes = 0
+        jobs[index].speed = 0
+        jobs[index].eta = 0
+        jobs[index].stateMessage = "이 종류에 맞는 받기 방식으로는 받지 못해 기본 방식으로 이어서 받습니다."
+        jobs[index].updatedAt = Date()
+        persistJobs()
+        processQueue()
+        return true
     }
 
     public func processQueue() {
@@ -4503,7 +4564,11 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             code: run.terminalPayload["code"] as? String, category: diag?["category"] as? String,
             message: run.terminalPayload["message"] as? String, detail: run.terminalPayload["detail"] as? String,
             httpStatus: (diag?["httpStatus"] as? NSNumber)?.intValue) else { return false }
-        let order = TechniqueExecutorChain.plan(for: url, available: TechniqueExecutorChain.availableExecutors())
+        let remembered = DownloadStrategyRegistry.shared.preferredExecutor(
+            for: initialPageHostOrURL(for: job), usesUserDefaults: config.usesUserDefaults)
+        let alreadyTried = kindRouteTried[job.id] ?? []
+        let order = TechniqueExecutorChain.plan(for: url, available: TechniqueExecutorChain.availableExecutors(), preferred: remembered)
+            .filter { !alreadyTried.contains($0) }
         var chain = ExecutorChainState(order: order)
         guard let first = chain.advance() else { return false }
         captureFailureDiagnostics(index: index, run: run, result: result)
@@ -4523,11 +4588,13 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         guard case .next(let why) = decision else {
             StrategyTrace.emit(.executorStop)
             executorChains[run.jobId] = nil
+            kindRouteJobs.remove(run.jobId)
             return false
         }
         chain.notes.append("\(id.rawValue):\(why)")
         captureFailureDiagnostics(index: index, run: run, result: result)
         guard let next = chain.advance() else {
+            if fallBackToGeneralProcedure(index: index, tried: chain.tried) { return true }
             // Every eligible executor was tried: end with an honest summary instead of the last executor's words alone.
             let tried = chain.tried.map { $0.displayName }.joined(separator: " → ")
             let last = run.terminalPayload["message"] as? String ?? "받지 못했습니다."
@@ -4573,7 +4640,9 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         }
         updateJob(job.id) {
             $0.state = .downloading
-            $0.stateMessage = "자동 전환: \(id.displayName) 방식으로 받는 중입니다..."
+            $0.stateMessage = inspectionRecovered[job.id] != nil
+                ? "검사에서 문제가 확인된 결과를 버리고 \(id.displayName) 방식으로 다시 받는 중입니다..."
+                : "자동 전환: \(id.displayName) 방식으로 받는 중입니다..."
             $0.progressPercent = 0
             $0.downloadedBytes = 0
             $0.totalBytes = 0
@@ -4689,7 +4758,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             // Not a terminal outcome: only the engine's hand-over before any transfer (decided at exit).
             if run.integrated && run.kind == .download { run.integratedDelegate = payload["reason"] as? String ?? "format" }
 
-        case "extractCompleted", "selectionChanged", "verificationIncomplete", "verificationFailed", "error", "verified":
+        case "extractCompleted", "selectionChanged", "verificationIncomplete", "verificationFailed", "error", "verified", "inspected":
             run.terminal = event
             run.terminalPayload = payload
 
@@ -4726,12 +4795,17 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             processQueue()
             return
         }
-        if run.integratedDelegate == nil { captureExitDiagnostics(run: run, index: index, result: result) }
+        if run.integratedDelegate == nil, run.inspectedRun == nil { captureExitDiagnostics(run: run, index: index, result: result) }
 
         if run.userStopped || (result.cancelled && !result.timedOut) {
             // pause/cancel already set the visible state; nothing may be promoted to success.
             persistJobs()
             processQueue()
+            return
+        }
+
+        if let judged = run.inspectedRun, let judgedResult = run.inspectedResult {
+            handleInspectionExit(index: index, run: run, result: result, judged: judged, judgedResult: judgedResult)
             return
         }
 
@@ -4806,26 +4880,10 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         case .download, .record:
             switch (run.terminal, clean) {
             case ("verified", true):
-                let verified = acceptVerified(index: index, payload: run.terminalPayload)
-                if verified { StrategyTrace.emit(.flixmateFinalizeDone) }
-                if verified, run.executor != nil { StrategyTrace.emit(.executorSuccess) }
-                if verified, run.kind == .download && jobs[index].runMode == .full,
-                   let strat = jobStrategies[run.jobId] {
-                    let hostKey = initialPageHostOrURL(for: jobs[index])
-                    DownloadStrategyRegistry.shared.recordAnalysisSuccess(
-                        strat.currentAnalysis, for: hostKey, usesUserDefaults: config.usesUserDefaults)
-                    DownloadStrategyRegistry.shared.recordTransferSuccess(
-                        strat.currentTransfer, for: hostKey, usesUserDefaults: config.usesUserDefaults)
-                    StrategyTrace.emit(.successMemoryRecorded)
-                }
-                jobStrategies[run.jobId] = nil
-                executorChains[run.jobId] = nil
-                if verified {
-                    persistJobs()
-                    beginPublish(jobId: run.jobId)
-                    return
-                }
-                failJob(index, run: run, result: result, defaultMessage: "엔진이 알려준 산출물 정보를 신뢰할 수 없어 저장하지 않았습니다.")
+                // Every finished result of the engine and of every executor is judged once more by the common inspection
+                // before it is accepted for saving (HanTool Engine's own results were inspected by itself already).
+                if startInspection(index: index, run: run, result: result) { return }
+                if finishVerified(index: index, run: run, result: result) { return }
             case ("selectionChanged", _) where run.kind == .record:
                 // Live formats come and go: re-analyse instead of retrying a stale selection.
                 jobs[index].state = .selectionChanged
@@ -4883,6 +4941,158 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         case .publish:
             break
         }
+        jobs[index].updatedAt = Date()
+        persistJobs()
+        processQueue()
+    }
+
+    // MARK: Common result inspection (HanTool Engine `--inspect-file`)
+
+    /// A verified result is accepted for saving: remember what worked, then publish (exactly once). Returns true when the
+    /// publish step was started (nothing may follow), false after the job was failed here.
+    private func finishVerified(index: Int, run: ActiveRun, result: EngineTaskResult) -> Bool {
+        let verified = acceptVerified(index: index, payload: run.terminalPayload)
+        if verified { StrategyTrace.emit(.flixmateFinalizeDone) }
+        if verified, run.executor != nil { StrategyTrace.emit(.executorSuccess) }
+        if verified, run.kind == .download && jobs[index].runMode == .full {
+            let hostKey = initialPageHostOrURL(for: jobs[index])
+            if let strat = jobStrategies[run.jobId] {
+                DownloadStrategyRegistry.shared.recordAnalysisSuccess(
+                    strat.currentAnalysis, for: hostKey, usesUserDefaults: config.usesUserDefaults)
+                DownloadStrategyRegistry.shared.recordTransferSuccess(
+                    strat.currentTransfer, for: hostKey, usesUserDefaults: config.usesUserDefaults)
+                StrategyTrace.emit(.successMemoryRecorded)
+            }
+            if let executor = run.executor {
+                DownloadStrategyRegistry.shared.recordExecutorSuccess(
+                    executor, for: hostKey, usesUserDefaults: config.usesUserDefaults)
+                StrategyTrace.emit(.successMemoryRecorded)
+            }
+        }
+        jobStrategies[run.jobId] = nil
+        executorChains[run.jobId] = nil
+        kindRouteJobs.remove(run.jobId)
+        if verified {
+            persistJobs()
+            beginPublish(jobId: run.jobId)
+            return true
+        }
+        inspectionRecovered[run.jobId] = nil
+        failJob(index, run: run, result: result, defaultMessage: "엔진이 알려준 산출물 정보를 신뢰할 수 없어 저장하지 않았습니다.")
+        return false
+    }
+
+    /// Starts the common inspection of the file a run just reported as verified. Applies to the engine and to every
+    /// executor except HanTool Engine itself (it inspected its own result before reporting). The inspection only reads
+    /// the file: nothing is downloaded, changed or published here. Returns false when it does not apply or cannot start
+    /// (then the result goes on exactly as before: it was already verified by its own engine).
+    private func startInspection(index: Int, run: ActiveRun, result: EngineTaskResult) -> Bool {
+        let job = jobs[index]
+        guard run.kind == .download, run.inspectedRun == nil, run.executor != .hantool,
+              job.runMode == .full, !job.isLive,
+              let primary = run.terminalPayload["primary"] as? [String: Any], let path = primary["path"] as? String,
+              let work = job.workDirectory,
+              (try? Publisher.validateOwnedRegularFile(path: path, root: work)) != nil,
+              let exe = TechniqueExecutorChain.executablePath(.hantool) else { return false }
+        var args = ["--inspect-file", path, "--tail-check", "--job-id", job.id, "--generation", "\(job.generation)"]
+        if let tools = Bundle.main.resourceURL.map({ $0.appendingPathComponent("EngineRuntime/_internal/tools").path }),
+           FileManager.default.fileExists(atPath: tools) { args += ["--tools-dir", tools] }
+        if job.requestedAudioOnly { args.append("--audio-only") }
+        // A finished public HLS playlist knows how long the result must be: skipped fragments then cannot go unnoticed.
+        if !job.useLoginSession, !job.urlWasRedacted, let url = URL(string: job.sourceURL),
+           TechniqueExecutorChain.addressAllowed(url), TechniqueExecutorChain.addressKind(url) == .hls {
+            args += ["--expect-playlist", job.sourceURL]
+            if let r = job.pageReferer, let u = URL(string: r), u.scheme?.hasPrefix("http") == true { args += ["--referer", r] }
+        }
+        let inspection = ActiveRun(jobId: job.id, generation: job.generation, kind: .download)
+        inspection.inspectedRun = run
+        inspection.inspectedResult = result
+        activeRuns[job.id] = inspection
+        StrategyTrace.emit(.inspectStart)
+        jobs[index].state = .verifying
+        jobs[index].phase = "verifying"
+        jobs[index].stateMessage = "받은 영상을 저장하기 전에 끝까지 최종 검사하는 중입니다..."
+        jobs[index].updatedAt = Date()
+        persistJobs()
+        let jobId = job.id, generation = job.generation
+        inspection.handle = EngineBridge.shared.launch(
+            jobId: jobId, generation: generation, executable: exe, arguments: args,
+            workingDirectory: work, timeout: 900,
+            onLine: { [weak self] line in
+                guard let data = line.data(using: .utf8),
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      (json["jobID"] as? String) == jobId,
+                      (json["generation"] as? NSNumber)?.intValue == generation else { return }
+                let event = json["event"] as? String ?? ""
+                let payload = json["payload"] as? [String: Any] ?? [:]
+                DispatchQueue.main.async { MainActor.assumeIsolated { _ = self?.handleEngineEvent(run: inspection, event: event, payload: payload) } }
+            },
+            onExit: { [weak self] result in
+                MainActor.assumeIsolated { self?.handleExit(run: inspection, result: result) }
+            })
+        processQueue()
+        return true
+    }
+
+    /// The inspection ended. Only a definite defect stops the result: `ok` and `unavailable` (tool missing, timeout,
+    /// crash) let the already verified result go on unchanged. A defective result is never saved; it is requested again
+    /// once through HanTool Engine when the address allows it, otherwise the job fails with the reason.
+    private func handleInspectionExit(index: Int, run: ActiveRun, result: EngineTaskResult, judged: ActiveRun, judgedResult: EngineTaskResult) {
+        let clean = !result.cancelled && result.exitCode == 0 && result.readyHandshake && result.groupClean && result.pipesDrained
+        guard result.groupClean, result.pipesDrained else {
+            // A leftover inspection process is a cleanup problem exactly like an unclean engine run: the result is not saved.
+            jobStrategies[run.jobId] = nil
+            executorChains[run.jobId] = nil
+            failJob(index, run: run, result: result, defaultMessage: "결과물 검사 프로세스를 정리하지 못해 저장하지 않았습니다.")
+            jobs[index].updatedAt = Date()
+            persistJobs()
+            processQueue()
+            return
+        }
+        var verdict = "unavailable"
+        var findings: [[String: Any]] = []
+        if clean, run.terminal == "inspected" {
+            verdict = run.terminalPayload["verdict"] as? String ?? "unavailable"
+            findings = run.terminalPayload["findings"] as? [[String: Any]] ?? []
+        }
+        guard verdict == "defect", !findings.isEmpty else {
+            StrategyTrace.emit(verdict == "ok" ? .inspectOK : .inspectUnavailable)
+            if finishVerified(index: index, run: judged, result: judgedResult) { return }
+            jobs[index].updatedAt = Date()
+            persistJobs()
+            processQueue()
+            return
+        }
+
+        StrategyTrace.emit(.inspectDefect)
+        let reason = findings.prefix(2).compactMap { $0["message"] as? String }.joined(separator: " ")
+        let safeReason = redactPersistedText(String(reason.prefix(240)))
+        diagnostics.noteFailure(jobId: run.jobId, generation: run.generation, stage: .download, code: "other", category: "incomplete",
+                                httpStatus: nil, tuning: nil, context: diagnosticContext(index, run: judged))
+        let job = jobs[index]
+        // A cut-off file (picture and sound frozen to the end) is what the source delivers: receiving it again would give the same file.
+        let contentDefect = findings.contains { ($0["code"] as? String) == "frozen_silent_tail" }
+        if inspectionRecovered[job.id] == nil, !contentDefect, judged.executor != .hantool, executorAllowed(job),
+           let url = URL(string: job.sourceURL), [.file, .hls].contains(TechniqueExecutorChain.addressKind(url)),
+           TechniqueExecutorChain.executablePath(.hantool) != nil {
+            inspectionRecovered[job.id] = "받은 영상의 검사에서 문제가 확인되어 그 결과는 저장하지 않고, 복구 엔진으로 다시 받아 검증했습니다. (\(safeReason))"
+            var chain = ExecutorChainState(order: [.hantool])
+            chain.notes.append("inspection:" + ((findings.first?["code"] as? String) ?? "defect"))
+            _ = chain.advance()
+            executorChains[job.id] = chain
+            jobStrategies[job.id] = nil
+            StrategyTrace.emit(.inspectRecover)
+            // The damaged result is dropped (its own work folder is removed by the requeue); nothing from it is kept or published.
+            requeueForExecutor(index: index, message: "받은 영상을 검사했더니 문제가 있어 저장하지 않고 복구 엔진으로 다시 받습니다. \(safeReason)")
+            return
+        }
+        jobStrategies[job.id] = nil
+        executorChains[job.id] = nil
+        inspectionRecovered[job.id] = nil
+        jobs[index].state = .failed
+        jobs[index].stateMessage = "받은 영상을 검사했더니 문제가 있어 저장하지 않았습니다. \(safeReason)"
+        jobs[index].pendingDownload = false
+        jobs[index].autoConfirm = false
         jobs[index].updatedAt = Date()
         persistJobs()
         processQueue()
@@ -5572,6 +5782,8 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             } else {
                 jobs[index].state = .completed
                 jobs[index].stateMessage = subtitleOnly ? "자막을 저장했습니다." : "정상적으로 저장되었습니다."
+                    + (inspectionRecovered[run.jobId].map { " " + $0 } ?? "")
+                inspectionRecovered[run.jobId] = nil
                 jobs[index].manifest?.subtitlesFailed = false
                 jobs[index].manifest?.subtitleError = nil
             }
@@ -5625,6 +5837,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         }
         autoRecoveryWaiting[jobId] = nil
         executorChains[jobId] = nil
+        inspectionRecovered[jobId] = nil
         jobs[index].state = .paused
         jobs[index].stateMessage = "사용자에 의해 일시 정지되었습니다. 재개하면 처음부터 다시 받습니다."
         jobs[index].updatedAt = Date()
@@ -5655,6 +5868,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
     public func cancelJob(jobId: String) {
         dependencyPlans[jobId] = nil
         executorChains[jobId] = nil
+        inspectionRecovered[jobId] = nil
         guard let index = jobs.firstIndex(where: { $0.id == jobId }) else { return }
 
         if isFileDownload(jobs[index]) {
@@ -5711,6 +5925,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         connectionRecoveries[jobId] = nil
         jobStrategies[jobId] = nil
         executorChains[jobId] = nil
+        inspectionRecovered[jobId] = nil
         integratedAttempted.remove(jobId)
         resetAutoRecovery(jobId)   // a user retry (also '허용 후 다시 시도') is a new logical attempt
 
@@ -5916,6 +6131,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
     public func deleteJob(jobId: String, removeFile: Bool, suppressAlert: Bool = false) {
         dependencyPlans[jobId] = nil
         executorChains[jobId] = nil
+        inspectionRecovered[jobId] = nil
         guard let index = jobs.firstIndex(where: { $0.id == jobId }) else { return }
         let job = jobs[index]
         if isFileDownload(job), holdFilePartRecord(index: index, suppressAlert: suppressAlert) { return }
@@ -5998,20 +6214,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
     /// the volume itself is a live mount. Any other outcome (permission error, detached volume, unreadable parent) is
     /// "unknown" and must keep the record.
     static func isPartFolderConfirmedAbsent(_ dir: String) -> Bool {
-        var st = stat()
-        guard lstat(dir, &st) != 0, errno == ENOENT else { return false }
-        let parent = (dir as NSString).deletingLastPathComponent
-        var parentStat = stat()
-        guard stat(parent, &parentStat) == 0, (parentStat.st_mode & S_IFMT) == S_IFDIR,
-              access(parent, R_OK | X_OK) == 0 else { return false }
-        let comps = (dir as NSString).pathComponents
-        if comps.count >= 3, comps[0] == "/", comps[1] == "Volumes" {
-            let volume = "/Volumes/" + comps[2]
-            var volStat = stat(), volumesStat = stat()
-            guard stat(volume, &volStat) == 0, stat("/Volumes", &volumesStat) == 0,
-                  volStat.st_dev != volumesStat.st_dev else { return false }
-        }
-        return true
+        FileDownloadCoordinator.isPartFolderConfirmedAbsent(dir)
     }
 
     private func startFilePartCancelAndDelete(index: Int, dir: String, suppressAlert: Bool) -> Bool {
@@ -6087,6 +6290,20 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         jobs[i].progressPercent = total > 0 ? min(99.9, Double(downloaded) / Double(total) * 100) : 0
     }
 
+    /// Status line of a running file download (e.g. while the finished file is being checked); only while it is running.
+    func setFileDownloadMessage(jobId: String, message: String) {
+        guard let i = jobs.firstIndex(where: { $0.id == jobId }), jobs[i].state == .downloading else { return }
+        jobs[i].stateMessage = message
+        jobs[i].speed = 0
+        jobs[i].progressPercent = 99.9
+        persistJobs()
+    }
+
+    func checkDirectFile(path: String, workDirectory: String, jobId: String, expectation: DirectFileExpectation?,
+                         completion: @escaping @MainActor (DirectFileVerdict) -> Void) -> () -> Void {
+        startDirectFileCheck(path: path, workDirectory: workDirectory, jobId: jobId, expectation: expectation, completion: completion)
+    }
+
     /// The transfer itself finished: the partial file is complete. Persisted before the final move so a stop in between
     /// is reported as "complete, preserved" instead of "maybe incomplete".
     func markFileDownloadTransferred(jobId: String) {
@@ -6119,7 +6336,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
 
     /// `error == nil` is a verified success (file exists at `path`); anything else is recorded as a failure.
     /// `keepPart`: the work folder still holds the received file, so its recorded location is kept.
-    func finishFileDownload(jobId: String, path: String, error: String?, keepPart: Bool = false) {
+    func finishFileDownload(jobId: String, path: String, error: String?, keepPart: Bool = false, successMessage: String? = nil) {
         fileDownloadCancels[jobId] = nil
         fileDownloadStamps[jobId] = nil
         if !keepPart, let i = jobs.firstIndex(where: { $0.id == jobId }), jobs[i].filePartDirectory != nil {
@@ -6136,7 +6353,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             jobs[i].downloadedBytes = size
             jobs[i].totalBytes = size
             jobs[i].progressPercent = 100
-            jobs[i].stateMessage = "파일을 받았습니다."
+            jobs[i].stateMessage = successMessage ?? "파일을 받았습니다."
         } else {
             jobs[i].state = .failed
             jobs[i].stateMessage = error ?? "파일을 받았지만 저장된 파일을 확인하지 못했습니다."
@@ -6320,164 +6537,6 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
     func showAlert(_ message: String) {
         self.alertMessage = message
         self.showingAlert = true
-    }
-}
-
-
-/// Owns WebKit's WKDownload objects for ordinary files (not tied to a browser tab, so closing the tab keeps the
-/// transfer and its list entry consistent). Progress, success and failure are mirrored into AppModel.jobs.
-@MainActor
-final class FileDownloadCoordinator: NSObject, WKDownloadDelegate {
-    private unowned let app: AppModel
-    /// `workDir` is a fresh, uniquely named directory created by this coordinator next to the final folder: WebKit writes
-    /// only inside it, and only this directory is ever deleted. The finished file is then moved to its final name
-    /// without replacing anything (see `moveWithoutReplacing`).
-    private struct Entry {
-        var jobId: String?; var folder: URL?; var name = ""; var workDir: URL?; var partial: URL?
-        var pageURL: String?
-        var cancelRequested = false; var observers: [NSKeyValueObservation] = []
-    }
-    private var entries: [ObjectIdentifier: Entry] = [:]
-
-    init(app: AppModel) { self.app = app }
-
-    func adopt(_ download: WKDownload) {
-        download.delegate = self
-        let fileURL = download.originalRequest?.url?.absoluteString
-        let pageURL = [download.webView?.url, download.originalRequest?.mainDocumentURL]
-            .compactMap { $0?.absoluteString }
-            .first { $0 != fileURL }
-        entries[ObjectIdentifier(download)] = Entry(pageURL: pageURL)
-    }
-
-    func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String,
-                  completionHandler: @escaping (URL?) -> Void) {
-        let folder: URL
-        if !app.destinationFolder.isEmpty {
-            folder = URL(fileURLWithPath: (app.destinationFolder as NSString).expandingTildeInPath, isDirectory: true)
-        } else {
-            folder = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
-        }
-        let name = Self.safeFileName(suggestedFilename)
-        let workDir = folder.appendingPathComponent(".HanTool-\(UUID().uuidString).part", isDirectory: true)
-        do {
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            // Not `withIntermediateDirectories`: this fails if the name already exists, so the directory is certainly new.
-            try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: false)
-        } catch {
-            entries[ObjectIdentifier(download)] = nil
-            app.showAlert("파일을 받을 폴더를 준비하지 못했습니다: \(error.localizedDescription)")
-            completionHandler(nil)
-            return
-        }
-        let partial = workDir.appendingPathComponent(name)
-
-        let key = ObjectIdentifier(download)
-        let jobId = app.beginFileDownload(source: download.originalRequest?.url?.absoluteString ?? response.url?.absoluteString ?? "",
-                                          destination: folder.appendingPathComponent(name).path,
-                                          partDirectory: workDir.path, partFile: partial.path,
-                                          pageURL: entries[key]?.pageURL) { [weak self, weak download] in
-            self?.requestCancel(key: key, download: download)
-        }
-        var entry = entries[key] ?? Entry()
-        entry.jobId = jobId
-        entry.folder = folder
-        entry.name = name
-        entry.workDir = workDir
-        entry.partial = partial
-        let progress = download.progress
-        let expected = response.expectedContentLength
-        let push: @Sendable (Progress) -> Void = { [weak self] p in
-            let done = p.completedUnitCount
-            let total = p.totalUnitCount > 0 ? p.totalUnitCount : expected
-            Task { @MainActor in self?.app.updateFileDownload(jobId: jobId, downloaded: done, total: total) }
-        }
-        entry.observers = [
-            progress.observe(\.completedUnitCount, options: [.new]) { p, _ in push(p) },
-            progress.observe(\.totalUnitCount, options: [.new]) { p, _ in push(p) }
-        ]
-        entries[key] = entry
-        completionHandler(partial)
-    }
-
-    func downloadDidFinish(_ download: WKDownload) {
-        let key = ObjectIdentifier(download)
-        guard let entry = entries[key] else { return }
-        if entry.cancelRequested { return }   // the cancel completion cleans up
-        entries[key] = nil
-        guard let jobId = entry.jobId, let folder = entry.folder, let partial = entry.partial else { return }
-        app.markFileDownloadTransferred(jobId: jobId)
-        if let final = Self.moveWithoutReplacing(partial, intoFolder: folder, name: entry.name) {
-            let gone = removeOwnedWorkDir(entry)
-            app.finishFileDownload(jobId: jobId, path: final.path, error: nil, keepPart: !gone)
-        } else {
-            // The finished file stays in our work directory (not deleted) so nothing already received is lost.
-            app.finishFileDownload(jobId: jobId, path: partial.path,
-                                   error: "받은 파일을 \(folder.path) 폴더에 저장하지 못했습니다. 완성된 파일은 여기에 보존되어 있습니다: \(partial.path)",
-                                   keepPart: true)
-        }
-    }
-
-    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
-        let key = ObjectIdentifier(download)
-        guard let entry = entries[key] else { return }
-        if entry.cancelRequested { return }   // the cancel completion cleans up
-        entries[key] = nil
-        let gone = removeOwnedWorkDir(entry)
-        guard let jobId = entry.jobId, let folder = entry.folder else { return }
-        let left = gone ? "" : " 받던 임시 폴더는 자동 삭제하지 않고 보존했습니다: \(entry.workDir?.path ?? "")"
-        app.finishFileDownload(jobId: jobId, path: folder.appendingPathComponent(entry.name).path,
-                               error: "파일을 받지 못했습니다: \(error.localizedDescription)" + left, keepPart: !gone)
-    }
-
-    /// User cancel: the job is already marked cancelled by AppModel. The entry (and so the work directory) stays owned
-    /// until WebKit reports the cancel as completed; only then is our own work directory removed.
-    private func requestCancel(key: ObjectIdentifier, download: WKDownload?) {
-        guard var entry = entries[key], !entry.cancelRequested, let download else { return }
-        entry.cancelRequested = true
-        entries[key] = entry
-        download.cancel { [weak self] _ in
-            Task { @MainActor in
-                guard let self, let done = self.entries.removeValue(forKey: key) else { return }
-                let gone = self.removeOwnedWorkDir(done)
-                if let jobId = done.jobId {
-                    if gone { self.app.clearFilePart(jobId: jobId) } else { self.app.keepFilePart(jobId: jobId) }
-                }
-            }
-        }
-    }
-
-    /// Only the directory this coordinator created for this transfer (never a path that merely had a chosen name).
-    /// Returns whether the directory is confirmed gone; only then may the record forget its location.
-    @discardableResult
-    private func removeOwnedWorkDir(_ entry: Entry) -> Bool {
-        guard let dir = entry.workDir else { return true }
-        do {
-            try FileManager.default.removeItem(at: dir)
-            return true
-        } catch {
-            // A failed removal (e.g. NAS dropped mid-transfer) is "gone" only if the folder is positively confirmed absent.
-            return AppModel.isPartFolderConfirmedAbsent(dir.path)
-        }
-    }
-
-    /// Final name " (2)", " (3)", ... when taken. `renamex_np(RENAME_EXCL)` fails instead of replacing, so a file another
-    /// app or the user created in the meantime is never overwritten.
-    private static func moveWithoutReplacing(_ source: URL, intoFolder folder: URL, name: String) -> URL? {
-        let ext = (name as NSString).pathExtension
-        let stem = (name as NSString).deletingPathExtension
-        for n in 1...10_000 {
-            let leaf = n == 1 ? name : (ext.isEmpty ? "\(stem) (\(n))" : "\(stem) (\(n)).\(ext)")
-            let target = folder.appendingPathComponent(leaf)
-            if renamex_np(source.path, target.path, UInt32(RENAME_EXCL)) == 0 { return target }
-            if errno != EEXIST { return nil }
-        }
-        return nil
-    }
-
-    private static func safeFileName(_ raw: String) -> String {
-        let base = (raw as NSString).lastPathComponent.replacingOccurrences(of: ":", with: "_")
-        return base.isEmpty || base == "." || base == ".." ? "download" : String(base.prefix(200))
     }
 }
 

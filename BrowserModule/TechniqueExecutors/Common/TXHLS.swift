@@ -82,7 +82,7 @@ enum TXHLS {
             throw TXFailure.unsupported("재생목록 형식이 아닙니다.")
         }
         if let why = TXSafety.hlsProtection(text) { throw TXFailure.protected(why) }
-        let lines = text.split(whereSeparator: { $0 == "\n" || $0 == "\r" }).map { $0.trimmingCharacters(in: .whitespaces) }
+        let lines = text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
 
         if lines.contains(where: { $0.hasPrefix("#EXT-X-STREAM-INF") }) {
             var variants: [HLSVariant] = []
@@ -383,6 +383,16 @@ enum TXHLSJob {
             }
         }
 
+        try transferAndFinish(url: url, o: o, tools: tools, headers: headers, video: video, audio: audio, workers: workers,
+                              adaptive: adaptive, technique: technique, label: label, source: "fragments")
+    }
+
+    /// Fragment lists (video, optional separate audio) -> transfer -> ordered join -> MP4 -> verify -> `verified`.
+    /// Shared by the HLS and the DASH fragment paths: only how the lists were read differs. `forceMP4Parts` is for lists
+    /// whose parts are always fragmented MP4 / MP4 files (DASH).
+    static func transferAndFinish(url: URL, o: TXOptions, tools: (ffmpeg: String, ffprobe: String), headers: [String: String],
+                                  video: HLSMedia, audio: HLSMedia?, workers: Int, adaptive: Bool, technique: String, label: String,
+                                  source: String, forceMP4Parts: Bool = false) throws {
         let work = (o.outDir as NSString).appendingPathComponent(".\(technique)-fragments")
         try? FileManager.default.removeItem(atPath: work)
         try TXFiles.ensureDirectory(work)
@@ -399,7 +409,7 @@ enum TXHLSJob {
                                    config: .init(workers: workers, adaptive: adaptive, headers: headers, label: label),
                                    progressBase: 2, progressSpan: videoSpan)
         let videoParts = try vt.run()
-        let videoRaw = (work as NSString).appendingPathComponent(video.isFragmentedMP4 ? "video.mp4" : "video.ts")
+        let videoRaw = (work as NSString).appendingPathComponent(forceMP4Parts || video.isFragmentedMP4 ? "video.mp4" : "video.ts")
         try TXSegmentTransfer.concatenate(videoParts, to: videoRaw)
 
         var inputs = [videoRaw]
@@ -410,7 +420,7 @@ enum TXHLSJob {
                                        config: .init(workers: workers, adaptive: adaptive, headers: headers, label: label + "(음성)"),
                                        progressBase: 2 + videoSpan, progressSpan: 96 - videoSpan)
             let aParts = try at.run()
-            let aRaw = (work as NSString).appendingPathComponent(a.isFragmentedMP4 ? "audio.mp4" : "audio.ts")
+            let aRaw = (work as NSString).appendingPathComponent(forceMP4Parts || a.isFragmentedMP4 ? "audio.mp4" : "audio.ts")
             try TXSegmentTransfer.concatenate(aParts, to: aRaw)
             inputs.append(aRaw)
         }
@@ -429,7 +439,7 @@ enum TXHLSJob {
             throw TXFailure.incomplete("받은 영상 길이가 재생목록의 길이보다 짧아 완성하지 못했습니다.")
         }
         try TXMedia.emitVerified(path: dst, probe: probe,
-                                 completeness: "\(technique) fragments \(video.segments.count)/\(video.segments.count) joined",
+                                 completeness: "\(technique) \(source) \(video.segments.count)/\(video.segments.count) joined",
                                  technique: technique)
         verifiedOK = true
     }
