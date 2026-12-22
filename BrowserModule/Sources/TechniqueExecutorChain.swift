@@ -72,10 +72,8 @@ struct ExecutorChainState {
 }
 
 enum TechniqueExecutorChain {
-    /// The recovery engine first (it only takes finished public files and playlists, verifies every piece and never
-    /// mixes sources), then simple and universal before heavier and more specific. Eligibility removes the ones that
-    /// cannot take the address. A remembered success for the same host (hashed, see `DownloadStrategyRegistry`) moves
-    /// that executor to the front when it is eligible.
+    /// The one fixed order of the chain: the recovery engine first, then simple and universal before heavier and more
+    /// specific. The same order for every public page; only executors that are not installed are left out.
     static let canonicalOrder: [TechniqueExecutorID] = [.hantool, .addoncrop, .fetchv, .flixmate, .max, .downie]
 
     // MARK: Address gate (pure)
@@ -90,9 +88,10 @@ enum TechniqueExecutorChain {
         }
     }
 
-    /// Hosts that are protected streams or subscription DRM services: never handled by any executor.
+    /// Subscription DRM services (their content is encrypted and licence-bound): never handled by any executor.
+    /// Only real DRM services are listed; an ordinary public site is never excluded by its name, whether its own
+    /// content is protected is decided from what is actually fetched (see TXSafety manifest / MP4 checks).
     private static let protectedHostSuffixes: [String] = [
-        "av19c.com",
         "netflix.com", "nflxvideo.net", "primevideo.com", "disneyplus.com", "hulu.com", "max.com", "hbomax.com",
         "peacocktv.com", "paramountplus.com", "tving.com", "wavve.com", "watcha.com", "coupangplay.com",
         "laftel.net", "tv.apple.com", "crunchyroll.com", "viki.com", "iq.com", "hotstar.com", "jiocinema.com",
@@ -111,26 +110,12 @@ enum TechniqueExecutorChain {
         return !isProtectedTarget(host: url.host)
     }
 
-    /// Executors that can take this address kind, in canonical order, restricted to the ones actually installed.
-    /// `preferred` (a remembered success for this host) goes first when it is eligible; it never adds an executor.
-    static func plan(for url: URL, available: Set<TechniqueExecutorID>, preferred: TechniqueExecutorID? = nil) -> [TechniqueExecutorID] {
+    /// Every installed executor in the one fixed order. Nothing here looks at the address, the host or any earlier
+    /// result: each executor is tried once, an executor that cannot take the page or finds no video hands over to the
+    /// next one (it ends with `unsupported`), and the first verified result ends the chain.
+    static func plan(for url: URL, available: Set<TechniqueExecutorID>) -> [TechniqueExecutorID] {
         guard addressAllowed(url) else { return [] }
-        let kind = addressKind(url)
-        var order = canonicalOrder.filter { id in
-            guard available.contains(id) else { return false }
-            switch (id, kind) {
-            case (.addoncrop, .hls), (.addoncrop, .dash): return false
-            case (.fetchv, .file), (.fetchv, .page): return false
-            case (.flixmate, .page), (.flixmate, .dash): return false   // the bundled FFmpeg has no DASH reader
-            case (.max, .dash): return false
-            case (.hantool, .dash): return false
-            default: return true
-            }
-        }
-        // An address that does not look like a file or playlist only gets the recovery engine's quick probe at the end.
-        if kind == .page, let i = order.firstIndex(of: .hantool) { order.append(order.remove(at: i)) }
-        if let p = preferred, let i = order.firstIndex(of: p), i > 0 { order.insert(order.remove(at: i), at: 0) }
-        return order
+        return canonicalOrder.filter { available.contains($0) }
     }
 
     // MARK: Failure vocabulary (shared with the executables and the existing classifier)

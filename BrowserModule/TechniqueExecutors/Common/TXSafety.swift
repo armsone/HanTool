@@ -1,15 +1,16 @@
 import Foundation
 
 // Scope guard shared by every executor: public, unprotected media only.
-//  * known protected targets are refused before any request is made
+//  * known subscription DRM services are refused before any request is made
 //  * encrypted/DRM-marked manifests are refused as `protected` (no key is fetched, nothing is decrypted)
 //  * encrypted MP4 boxes in a downloaded file are refused as `protected`
 // This never weakens the app's own blocking: it only ever adds refusals.
 
 enum TXSafety {
-    /// Hosts of known protected targets: the AV19C page (stream protection) and subscription DRM services.
+    /// Subscription DRM services (encrypted, licence-bound content). No ordinary public site is excluded by its name:
+    /// whether content is protected is decided below from what is actually fetched (manifest keys, ContentProtection,
+    /// encrypted MP4 boxes), which stays unchanged.
     private static let protectedHostSuffixes: [String] = [
-        "av19c.com",
         "netflix.com", "nflxvideo.net", "primevideo.com", "disneyplus.com", "hulu.com", "max.com", "hbomax.com",
         "peacocktv.com", "paramountplus.com", "tving.com", "wavve.com", "watcha.com", "coupangplay.com",
         "laftel.net", "tv.apple.com", "crunchyroll.com", "viki.com", "iq.com", "hotstar.com", "jiocinema.com",

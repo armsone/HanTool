@@ -313,7 +313,6 @@ enum PrimaryPlayingVideoSelector {
     }
 
     static let minDuration = 45.0
-    private static let previewMarkers = ["preview", "sample", "trailer", "teaser", "thumb"]
 
     /// Script evaluated in the page: reports every <video> (bounded) and the HLS resources the page itself loaded.
     static let probeScript = #"""
@@ -376,8 +375,8 @@ enum PrimaryPlayingVideoSelector {
     private static func usable(_ raw: String, reportedKind: String, source: String) -> (URL, MediaCandidate.Kind)? {
         guard let (url, kind) = MediaDiscovery.validate(rawURL: raw, reportedKind: reportedKind, source: source),
               url.scheme?.lowercased() == "https", kind == .hls || kind == .file else { return nil }
-        let lower = url.absoluteString.lowercased()
-        if previewMarkers.contains(where: { lower.contains($0) }) { return nil }
+        // No word in the address decides anything: the one playing, visible, long-enough main video (or the one single
+        // distinct HLS address the page itself loaded) is judged by what the page actually plays.
         return (url, kind)
     }
 

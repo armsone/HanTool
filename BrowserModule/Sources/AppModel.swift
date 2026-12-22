@@ -4535,19 +4535,32 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
 
     // MARK: Independent technique executors (htd-tech-*): automatic, ordered recovery
 
-    /// Job-level gate: public, unprotected media only, and only jobs the executors can serve without any account data.
-    /// Pages with their own dedicated handling (FC2 content, av19c, Beeg), login sessions, connection-assist routes,
-    /// live recordings, audio-only choices and known protected services never enter the chain.
+    /// Job-level gate: only what the executors can really serve. Judged by the actual request state, never by a site
+    /// name, a brand, an address prefix, the fact that a page has its own dedicated handling, or where the job came from:
+    /// live recordings, audio-only choices, FC2 content (its freeze+silence verification lives only in the engine),
+    /// connection-assist routes (the executors cannot carry that route) and redacted addresses never enter the chain.
+    /// The executors are started with the address (and a validated page referer) only: never cookies, user agent, proxy
+    /// or any login data (see `TechniqueExecutorChain.arguments` and `executorReferer`). The protection of the CONTENT
+    /// itself is checked on what is fetched (encrypted/DRM-marked manifests and encrypted MP4 boxes are refused by every
+    /// executor), and the known paid DRM services stay refused by `TechniqueExecutorChain.isProtectedTarget`.
     private func executorAllowed(_ job: JobRecord) -> Bool {
-        guard job.runMode == .full, !job.isLive, !job.requestedAudioOnly, !job.useLoginSession, !job.urlWasRedacted,
+        guard job.runMode == .full, !job.isLive, !job.requestedAudioOnly, !job.urlWasRedacted,
               !isFileDownload(job), !isFC2Job(job), job.publishedMediaPath == nil, !job.pendingPublish,
-              resolvedBeegOrAv19cPageURL(for: job) == nil, resolvedPrimaryVideoPageURL(for: job) == nil,
               (jobTransportRoutes[job.id] ?? job.sourceRoute.flatMap(BrowsingRoute.init(rawValue:)) ?? defaultRoute) != .assist,
               let url = URL(string: job.sourceURL), TechniqueExecutorChain.addressAllowed(url) else { return false }
         for raw in [job.pageReferer, job.browserPageReference, job.retryPageURL, job.pageHost] {
             if let raw, TechniqueExecutorChain.isProtectedTarget(host: URL(string: raw)?.host ?? raw) { return false }
         }
         return true
+    }
+
+    /// The referer an executor may receive. A job that used the login session sends the page referer only when the
+    /// existing page-address validation accepts it (no credentials, token/session/auth paths or unknown queries);
+    /// otherwise the referer is simply left out, the executor still runs. Other jobs keep their referer as before.
+    private func executorReferer(for job: JobRecord) -> String? {
+        guard let raw = job.pageReferer else { return nil }
+        guard job.useLoginSession else { return raw }
+        return validateSafeRetryPageURL(raw, fromBrowser: false, hasPageProvenance: true)
     }
 
     /// The existing engine procedure ended with a plain "cannot / not now" failure: hand over, once per job, to the
@@ -4564,10 +4577,8 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             code: run.terminalPayload["code"] as? String, category: diag?["category"] as? String,
             message: run.terminalPayload["message"] as? String, detail: run.terminalPayload["detail"] as? String,
             httpStatus: (diag?["httpStatus"] as? NSNumber)?.intValue) else { return false }
-        let remembered = DownloadStrategyRegistry.shared.preferredExecutor(
-            for: initialPageHostOrURL(for: job), usesUserDefaults: config.usesUserDefaults)
         let alreadyTried = kindRouteTried[job.id] ?? []
-        let order = TechniqueExecutorChain.plan(for: url, available: TechniqueExecutorChain.availableExecutors(), preferred: remembered)
+        let order = TechniqueExecutorChain.plan(for: url, available: TechniqueExecutorChain.availableExecutors())
             .filter { !alreadyTried.contains($0) }
         var chain = ExecutorChainState(order: order)
         guard let first = chain.advance() else { return false }
@@ -4675,7 +4686,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             .flatMap { FileManager.default.fileExists(atPath: $0) ? $0 : nil }
         let args = TechniqueExecutorChain.arguments(
             for: id, url: job.sourceURL, outDir: dir.path, jobId: job.id, generation: job.generation,
-            maxHeight: job.requestedMaxHeight, referer: job.pageReferer, toolsDir: toolsDir, engineDir: engineDir)
+            maxHeight: job.requestedMaxHeight, referer: executorReferer(for: job), toolsDir: toolsDir, engineDir: engineDir)
         let jobId = job.id, generation = job.generation
         run.handle = EngineBridge.shared.launch(
             jobId: jobId, generation: generation, executable: exe, arguments: args,
@@ -4961,11 +4972,6 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                     strat.currentAnalysis, for: hostKey, usesUserDefaults: config.usesUserDefaults)
                 DownloadStrategyRegistry.shared.recordTransferSuccess(
                     strat.currentTransfer, for: hostKey, usesUserDefaults: config.usesUserDefaults)
-                StrategyTrace.emit(.successMemoryRecorded)
-            }
-            if let executor = run.executor {
-                DownloadStrategyRegistry.shared.recordExecutorSuccess(
-                    executor, for: hostKey, usesUserDefaults: config.usesUserDefaults)
                 StrategyTrace.emit(.successMemoryRecorded)
             }
         }

@@ -365,16 +365,21 @@ struct MaxTech: TXTechnique {
 
     struct Probe { var candidates: [Candidate]; var eme: Bool; var announced: Double? }
 
-    private static let previewMarkers = ["preview", "sample", "trailer", "teaser", "thumb"]
+    /// Words that only HINT a card/hover preview when they are whole tokens of the address PATH (never host or query, and
+    /// never a reason to drop the address): a real player of the page (`notPreview`) always overrides the hint, and the
+    /// length rules below decide the rest. A main video is never excluded by a word in its address.
+    private static let previewHintTokens: Set<String> = ["preview", "sample", "trailer", "teaser", "thumb"]
+    private static func pathHintsPreview(_ u: URL) -> Bool {
+        u.path.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).contains { previewHintTokens.contains(String($0)) }
+    }
 
     static func classify(_ raw: String, base: URL, weight: Int) -> Candidate? {
         guard !raw.hasPrefix("blob:"), !raw.hasPrefix("data:"), let u = URL(string: raw, relativeTo: base)?.absoluteURL,
               let s = u.scheme?.lowercased(), s == "http" || s == "https", u.user == nil else { return nil }
-        let lower = u.absoluteString.lowercased()
-        if previewMarkers.contains(where: { lower.contains($0) }) { return nil }
         let ext = u.pathExtension.lowercased()
-        if ext == "m3u8" { return Candidate(url: u, kind: .hls, weight: weight, height: TXHTML.heightHint(u.lastPathComponent)) }
-        if ["mp4", "m4v", "webm", "mov"].contains(ext) { return Candidate(url: u, kind: .file, weight: weight, height: TXHTML.heightHint(u.lastPathComponent)) }
+        let hint = pathHintsPreview(u)
+        if ext == "m3u8" { var c = Candidate(url: u, kind: .hls, weight: weight, height: TXHTML.heightHint(u.lastPathComponent)); c.preview = hint; return c }
+        if ["mp4", "m4v", "webm", "mov"].contains(ext) { var c = Candidate(url: u, kind: .file, weight: weight, height: TXHTML.heightHint(u.lastPathComponent)); c.preview = hint; return c }
         return nil
     }
 
