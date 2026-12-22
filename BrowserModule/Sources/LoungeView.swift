@@ -217,6 +217,7 @@ struct LoungeWorkspaceView: View {
                 guard let store else { return }
                 Task { await store.refresh(force: true) }
             }
+            playerController.loadIfNeeded()
         }
         .onChange(of: appearance.palette.id) { _, id in
             reader.apply(theme: id, backgroundColor: NSColor(palette.bgColor))

@@ -197,7 +197,10 @@ private final class LoungeSalesStore: NSObject, ObservableObject, WKNavigationDe
 
     /// 창이 다시 열렸을 때 지금 보여 줄 수 있는지. 이미 검증·표시된 숫자를 같은
     /// 인증 계정·세션 안에서 그대로 이어 쓰는 경우이며, 인증 검증 자체를 생략하는 것은 아니다.
-    private func canResumeDisplayedSales(for appModel: AppModel) -> Bool {
+    /// 이 검사는 이번 화면의 출현 검증(`appearanceHTOMSVerified`)과 별개로, 첫 body에도
+    /// 이미 표시된 값이 남아 있는지를 판단한다. 표시 후 다시 열리면 `viewAppeared`가
+    /// 하던 것처럼 세션 확인과 필요한 재조회를 그대로 이어서 수행한다.
+    func canResumeDisplayedSales(for appModel: AppModel) -> Bool {
         guard connected,
               displayedAccountKey != nil,
               LoungeSalesAccess.isAllowed(appModel: appModel),
@@ -1683,21 +1686,18 @@ struct LoungePrivateSalesCard: View {
             .accessibilityElement(children: .combine)
             .accessibilityAddTraits(.isHeader)
 
-            if store.canDisplaySales(for: appModel, appearanceToken: appearanceToken) {
+            if store.canDisplaySales(for: appModel, appearanceToken: appearanceToken)
+                || store.canResumeDisplayedSales(for: appModel) {
                 let labels = Self.periodHeaderLabels()
                 metric(label: labels.day, value: store.todayAmount)
                 metricWithTarget(label: labels.month, value: store.monthTotal, target: store.monthTarget)
                 metricWithTarget(label: labels.year, value: store.yearTotal, target: store.yearTarget)
-                if store.loading || store.hasPartialFailure {
+                if store.hasPartialFailure && !store.loading {
                     HStack(spacing: 4) {
                         Spacer(minLength: 2)
-                        if store.loading {
-                            Text("매출 불러오는 중").font(.system(size: 9)).foregroundColor(palette.mutedColor).lineLimit(1)
-                        } else if store.hasPartialFailure {
-                            Button("일부 재시도") { store.retryFailed(appModel: appModel) }
-                                .buttonStyle(.lounge)
-                                .controlSize(.mini)
-                        }
+                        Button("일부 재시도") { store.retryFailed(appModel: appModel) }
+                            .buttonStyle(.lounge)
+                            .controlSize(.mini)
                     }
                 }
                 if !chartPoints.isEmpty {
@@ -1715,20 +1715,19 @@ struct LoungePrivateSalesCard: View {
                 } else {
                     HStack(spacing: 4) {
                         Spacer(minLength: 0)
+                        // 아직 이번 기간 자료가 없으면 로딩 문구 대신 빈 그래프 자리를 유지한다.
                         if !isCurrentPeriodLoading {
-                            Button("재시도") { store.retryFailed(appModel: appModel) }.buttonStyle(.lounge).controlSize(.mini)
+                            Button("재시도") { store.retryFailed(appModel: appModel) }
+                                .buttonStyle(.lounge)
+                                .controlSize(.mini)
+                            Text(emptyChartMessage).font(.system(size: 9)).foregroundColor(palette.mutedColor)
+                                .multilineTextAlignment(.trailing)
                         }
-                        Text(emptyChartMessage).font(.system(size: 9)).foregroundColor(palette.mutedColor)
-                            .multilineTextAlignment(.trailing)
                     }
                     .frame(maxWidth: .infinity, alignment: .trailing).layoutValue(key: LoungeMarketChartSlot.self, value: true)
                 }
             } else if store.loading {
-                HStack(spacing: 6) {
-                    Spacer(minLength: 2)
-                    ProgressView().controlSize(.mini)
-                    Text("매출 불러오는 중").font(.system(size: 10)).foregroundColor(palette.mutedColor)
-                }
+                placeholderContent
             } else {
                 HStack(spacing: 8) {
                     Spacer(minLength: 2)
@@ -1760,6 +1759,21 @@ struct LoungePrivateSalesCard: View {
             store.viewDisappeared(token: appearanceToken)
             appearanceToken = nil
         }
+    }
+
+    /// 아직 보여 줄 값이 없을 때의 자리. 숫자를 0이나 가짜 값으로 채우지 않고
+    /// 같은 행과 같은 그래프 영역을 유지해, 첫 조회가 끝나도 카드 레이아웃이 튀지 않게 한다.
+    @ViewBuilder private var placeholderContent: some View {
+        let labels = Self.periodHeaderLabels()
+        metric(label: labels.day, value: nil)
+        metricWithTarget(label: labels.month, value: nil, target: nil)
+        metricWithTarget(label: labels.year, value: nil, target: nil)
+        HStack(spacing: 4) {
+            Spacer(minLength: 0)
+            ProgressView().controlSize(.mini)
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+        .layoutValue(key: LoungeMarketChartSlot.self, value: true)
     }
 
     private func metric(label: String, value: Double?) -> some View {
@@ -1860,18 +1874,15 @@ struct LoungePrivateSalesCard: View {
     }
 
     private var emptyChartMessage: String {
-        if isCurrentPeriodLoading {
-            return "그래프 자료를 불러오는 중입니다"
-        }
         if period == .week {
             return store.dailyFailed ? "\(period.title) 매출 자료를 읽지 못했습니다" : "주간 매출 자료가 부족합니다"
         }
         if period == .month {
-            return store.dailyFailed ? "\(period.title) 매출 자료를 읽지 못했습니다" : "그래프 자료를 불러오는 중입니다"
+            return store.dailyFailed ? "\(period.title) 매출 자료를 읽지 못했습니다" : "그래프 자료가 부족합니다"
         }
         if (period == .halfYear || period == .year) && !store.hasYearData {
             return "\(period.title) 매출 자료를 읽지 못했습니다"
         }
-        return "그래프 자료를 불러오는 중입니다"
+        return "그래프 자료가 부족합니다"
     }
 }
