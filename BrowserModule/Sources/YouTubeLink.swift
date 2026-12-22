@@ -122,4 +122,155 @@ enum YouTubeLink {
             """#
         return WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: dragWorld)
     }
+
+    static let captionsWorld = WKContentWorld.world(name: "HttpsDownYouTubeCaptions")
+
+    /// All-frames user script for YouTube / youtube-nocookie: keeps player captions/subtitles disabled
+    /// without touching account settings or storage, prevents caption flicker, and avoids DOM/click loops.
+    static var disableCaptionsScript: WKUserScript {
+        let source = #"""
+        (function () {
+          try {
+            if (!/^(?:(?:[a-z0-9-]+\.)*youtube\.com|(?:[a-z0-9-]+\.)*youtube-nocookie\.com)$/i.test(location.hostname)) return;
+            if (window.__htdYTCaptionsDisabled) return;
+            window.__htdYTCaptionsDisabled = true;
+
+            var styleId = 'htd-yt-no-captions-style';
+            function ensureStyle() {
+              if (document.getElementById(styleId)) return;
+              var parent = document.head || document.documentElement;
+              if (!parent) return;
+              var style = document.createElement('style');
+              style.id = styleId;
+              style.textContent = '.ytp-caption-window-container,.caption-window,.ytp-caption-segment{display:none!important;opacity:0!important;visibility:hidden!important;}';
+              parent.appendChild(style);
+            }
+            ensureStyle();
+
+            var boundTracks = typeof WeakSet === 'function' ? new WeakSet() : null;
+            function disableTrackList(list) {
+              if (!list) return;
+              for (var i = 0; i < list.length; i++) {
+                var t = list[i];
+                if (t && (t.kind === 'subtitles' || t.kind === 'captions') && t.mode !== 'disabled') {
+                  try { t.mode = 'disabled'; } catch (e) {}
+                }
+              }
+              if (boundTracks && !boundTracks.has(list)) {
+                boundTracks.add(list);
+                try {
+                  list.addEventListener('change', function () { disableTrackList(list); }, false);
+                  list.addEventListener('addtrack', function () { disableTrackList(list); }, false);
+                } catch (e) {}
+              }
+            }
+
+            var btnSelector = '.ytp-subtitles-button[aria-pressed="true"],button.ytmClosedCaptioningButtonButton[aria-pressed="true"]';
+            var btnState = typeof WeakMap === 'function' ? new WeakMap() : null;
+            var retryTimer = null;
+
+            function scheduleRetry(delay) {
+              if (retryTimer) return;
+              retryTimer = setTimeout(function () {
+                retryTimer = null;
+                disableCaptions();
+              }, delay);
+            }
+
+            function disableCaptions() {
+              ensureStyle();
+              var videos = document.querySelectorAll('video');
+              for (var i = 0; i < videos.length; i++) {
+                disableTrackList(videos[i].textTracks);
+              }
+              var btns = document.querySelectorAll(btnSelector);
+              var now = Date.now();
+              var nextRetryDelay = 0;
+              for (var j = 0; j < btns.length; j++) {
+                var btn = btns[j];
+                var st = btnState ? btnState.get(btn) : null;
+                if (!st) {
+                  st = { lastClickAt: 0, clicked: false };
+                  if (btnState) btnState.set(btn, st);
+                }
+                if (st.clicked) continue;
+                var elapsed = now - st.lastClickAt;
+                if (elapsed >= 400) {
+                  st.lastClickAt = now;
+                  st.clicked = true;
+                  try { btn.click(); } catch (e) {}
+                } else {
+                  var wait = 400 - elapsed + 20;
+                  if (!nextRetryDelay || wait < nextRetryDelay) nextRetryDelay = wait;
+                }
+              }
+              if (nextRetryDelay > 0) scheduleRetry(nextRetryDelay);
+            }
+
+            var scheduled = false;
+            function scheduleCheck() {
+              if (scheduled) return;
+              scheduled = true;
+              setTimeout(function () {
+                scheduled = false;
+                disableCaptions();
+              }, 120);
+            }
+
+            document.addEventListener('loadedmetadata', scheduleCheck, true);
+            document.addEventListener('play', scheduleCheck, true);
+            document.addEventListener('playing', scheduleCheck, true);
+            window.addEventListener('yt-navigate-finish', scheduleCheck, true);
+            window.addEventListener('yt-page-data-updated', scheduleCheck, true);
+            window.addEventListener('popstate', scheduleCheck, true);
+            window.addEventListener('hashchange', scheduleCheck, true);
+
+            var relevantSelector = 'video,.ytp-subtitles-button,button.ytmClosedCaptioningButtonButton';
+            function isRelevantMutation(m) {
+              if (m.type === 'attributes') {
+                return m.target && m.target.nodeType === 1 && m.target.getAttribute('aria-pressed') === 'true' && m.target.matches && m.target.matches('.ytp-subtitles-button,button.ytmClosedCaptioningButtonButton');
+              }
+              if (m.type === 'childList' && m.addedNodes) {
+                for (var i = 0; i < m.addedNodes.length; i++) {
+                  var n = m.addedNodes[i];
+                  if (!n || n.nodeType !== 1) continue;
+                  if ((n.matches && n.matches(relevantSelector)) || (n.querySelector && n.querySelector(relevantSelector))) return true;
+                }
+              }
+              return false;
+            }
+
+            if (typeof MutationObserver === 'function') {
+              var observer = new MutationObserver(function (mutations) {
+                if (!document.getElementById(styleId)) ensureStyle();
+                var shouldCheck = false;
+                for (var i = 0; i < mutations.length; i++) {
+                  var m = mutations[i];
+                  if (m.type === 'attributes' && m.target && m.target.nodeType === 1 && m.target.matches && m.target.matches('.ytp-subtitles-button,button.ytmClosedCaptioningButtonButton')) {
+                    if (m.target.getAttribute('aria-pressed') === 'true') {
+                      shouldCheck = true;
+                    } else if (btnState) {
+                      btnState.delete(m.target);
+                    }
+                  } else if (!shouldCheck && isRelevantMutation(m)) {
+                    shouldCheck = true;
+                  }
+                }
+                if (shouldCheck) scheduleCheck();
+              });
+              var root = document.documentElement || document;
+              observer.observe(root, {
+                childList: true,
+                subtree: true,
+                attributes: true,
+                attributeFilter: ['aria-pressed']
+              });
+            }
+
+            disableCaptions();
+          } catch (e) {}
+        })();
+        """#
+        return WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: captionsWorld)
+    }
 }

@@ -247,14 +247,37 @@ public final class DownloadStrategyRegistry {
             return true
         }
         let combined = ((message ?? "") + " " + (detail ?? "")).lowercased()
+        if ["401", "403", "429"].contains(where: { containsStandaloneStatusToken($0, in: combined) }) {
+            return true
+        }
         let blockedKeywords = [
-            "401", "403", "429", "로그인", "인증", "권한", "보호", "drm", "암호화",
+            "로그인", "인증", "권한", "보호", "drm", "암호화",
             "키 오류", "key error", "인증서", "certificate", "tls", "ssl", "프록시", "proxy",
             "저장 공간", "용량 부족", "취소", "검증", "변조", "선택 변경", "차단", "보안",
             "login", "sign in", "sign-in", "auth", "forbidden", "unauthorized",
             "too many requests", "permission"
         ]
         return blockedKeywords.contains(where: { combined.contains($0) })
+    }
+
+    private static func containsStandaloneStatusToken(_ token: String, in text: String) -> Bool {
+        var searchStart = text.startIndex
+        while searchStart < text.endIndex,
+              let range = text.range(of: token, range: searchStart..<text.endIndex) {
+            let hasLeadingDigit = range.lowerBound > text.startIndex &&
+                isASCIIDigit(text[text.index(before: range.lowerBound)])
+            let hasTrailingDigit = range.upperBound < text.endIndex &&
+                isASCIIDigit(text[range.upperBound])
+            if !hasLeadingDigit && !hasTrailingDigit {
+                return true
+            }
+            searchStart = range.upperBound
+        }
+        return false
+    }
+
+    private static func isASCIIDigit(_ character: Character) -> Bool {
+        character.isASCII && character.isNumber
     }
 
     /// Strict fail-fast check: only explicit transient/analysis errors are allowed; unknown errors return false.

@@ -245,6 +245,11 @@ final class FileDownloadCoordinator: NSObject, WKDownloadDelegate {
                 completionHandler(nil)
                 return
             }
+        } else if let http = response as? HTTPURLResponse, (400...599).contains(http.statusCode) {
+            entries.removeValue(forKey: key)
+            app.showAlert("서버가 파일 대신 오류(HTTP \(http.statusCode))로 답해 받지 않았습니다.")
+            completionHandler(nil)
+            return
         }
         let name = direct != nil ? DirectPageDownload.fileName(suggested: suggestedFilename, mime: response.mimeType)
                                  : Self.safeFileName(suggestedFilename)

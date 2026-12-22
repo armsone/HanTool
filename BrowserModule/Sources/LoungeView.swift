@@ -2558,6 +2558,7 @@ final class LoungePpabangPlayerController: NSObject, ObservableObject {
         let userContentController = WKUserContentController()
         let script = WKUserScript(source: Self.bridgeScript, injectionTime: .atDocumentEnd, forMainFrameOnly: true)
         userContentController.addUserScript(script)
+        userContentController.addUserScript(YouTubeLink.disableCaptionsScript)
         configuration.userContentController = userContentController
 
         ScrollGestureWeb.prepare(configuration)

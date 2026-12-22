@@ -493,6 +493,83 @@ ditto "$BROWSER_RUNTIME_SOURCE" "$APP_BUNDLE/Contents/Resources/EngineRuntime"
 echo "==> 검증된 안정판 브라우저 엔진 런타임(StableEngineRuntime) 복사"
 ditto "$STABLE_BROWSER_RUNTIME_SOURCE" "$APP_BUNDLE/Contents/Resources/StableEngineRuntime"
 
+# 두 엔진 런타임에서 경로·내용·권한·확장 속성이 완전히 같은 일반 파일만 하드링크로 한 벌만 보관한다(앱 용량 절감).
+# - 심볼릭 링크는 쓰지 않는다: 앱이 런타임·도구를 lstat 일반 파일로만 받아들이므로 하드링크만 보안 경계를 바꾸지 않는다.
+# - 하드링크는 앱 번들 안의 두 복사본 사이에서만 만든다(원본 런타임·설치본은 건드리지 않는다). 내용이 하나라도 다르면
+#   (서명이 다른 .so, 다른 버전의 htd-engine 등) 각자의 파일을 그대로 둔다. 링크가 풀려도(Finder 복사 등) 내용은 같아 동작이 같다.
+# - 링크 전후 두 런타임의 파일 목록·권한·SHA-256이 완전히 같아야 하며, 다르면 빌드를 중단한다.
+echo "==> 두 엔진 런타임 동일 파일 하드링크 공유"
+python3 -I - "$APP_BUNDLE" "$APP_BUNDLE/Contents/Resources/EngineRuntime" "$APP_BUNDLE/Contents/Resources/StableEngineRuntime" <<'PY'
+import hashlib, os, stat, subprocess, sys
+
+bundle, run_a, run_b = (os.path.realpath(p) for p in sys.argv[1:4])
+for run in (run_a, run_b):
+    if os.path.islink(run) or not os.path.isdir(run) or not run.startswith(bundle + os.sep):
+        raise SystemExit("오류: 앱 번들 밖이거나 올바르지 않은 런타임 경로입니다: " + run)
+
+def sha256(path):
+    d = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            d.update(chunk)
+    return d.hexdigest()
+
+def with_xattrs(root):
+    """확장 속성이 하나라도 붙은 파일의 상대경로 집합(xattr 명령). 이런 파일은 공유하지 않는다."""
+    res = subprocess.run(["/usr/bin/xattr", "-r", root], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True)
+    return {os.path.relpath(line.rsplit(": ", 1)[0], root) for line in res.stdout.decode("utf-8", "surrogateescape").splitlines() if ": " in line}
+
+def manifest(root):
+    """상대경로 -> (종류, 권한, 크기, SHA-256 또는 링크 대상). 링크 공유와 무관하게 내용만 기록한다."""
+    out = {}
+    for cur, dirs, files in os.walk(root, followlinks=False):
+        for name in dirs + files:
+            full = os.path.join(cur, name)
+            rel = os.path.relpath(full, root)
+            st = os.lstat(full)
+            if stat.S_ISLNK(st.st_mode):
+                out[rel] = ("l", 0, 0, os.readlink(full))
+            elif stat.S_ISDIR(st.st_mode):
+                out[rel] = ("d", st.st_mode & 0o7777, 0, "")
+            elif stat.S_ISREG(st.st_mode):
+                out[rel] = ("f", st.st_mode & 0o7777, st.st_size, sha256(full))
+            else:
+                raise SystemExit("오류: 지원하지 않는 파일 형식: " + full)
+    return out
+
+before = (manifest(run_a), manifest(run_b))
+skip_xattr = with_xattrs(run_a) | with_xattrs(run_b)
+
+shared = shared_bytes = 0
+for rel, entry in sorted(before[0].items()):
+    if entry[0] != "f" or before[1].get(rel) != entry:
+        continue   # 한쪽에만 있거나 종류·권한·크기·내용이 다르면 공유하지 않는다
+    pa, pb = os.path.join(run_a, rel), os.path.join(run_b, rel)
+    sa, sb = os.lstat(pa), os.lstat(pb)
+    if sa.st_dev != sb.st_dev or (sa.st_ino == sb.st_ino):
+        continue
+    if getattr(sa, "st_flags", 0) != getattr(sb, "st_flags", 0) or rel in skip_xattr:
+        continue
+    if sa.st_nlink != 1 or sb.st_nlink != 1:
+        continue   # 이미 다른 곳과 연결된 파일은 건드리지 않는다
+    tmp = pb + ".htd-share-tmp"
+    os.link(pa, tmp)
+    os.replace(tmp, pb)
+    shared += 1
+    shared_bytes += sa.st_size
+
+after = (manifest(run_a), manifest(run_b))
+if before != after:
+    raise SystemExit("오류: 하드링크 공유 전후 런타임 파일 목록 또는 내용이 달라져 빌드를 중단합니다.")
+for rel, entry in after[0].items():
+    if entry[0] == "f" and os.lstat(os.path.join(run_a, rel)).st_ino == os.lstat(os.path.join(run_b, rel)).st_ino:
+        continue
+    # 공유되지 않은 파일은 각자 독립 파일이어야 한다(다른 런타임과 inode를 섞지 않는다)
+    if entry[0] == "f" and os.lstat(os.path.join(run_b, rel)).st_nlink != 1:
+        raise SystemExit("오류: 예상하지 못한 하드링크가 있습니다: " + rel)
+print(f"    공유 {shared}개, {shared_bytes}바이트 (전후 파일 목록·권한·SHA-256 동일 확인)")
+PY
+
 # BrowserModule/Engine의 모든 *.py 및 *.mjs 복사 (폴백 및 진단용)
 if [ -d "$ROOT_DIR/BrowserModule/Engine" ]; then
   echo "==> BrowserModule/Engine 스크립트 복사 (*.py, *.mjs)"

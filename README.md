@@ -498,6 +498,8 @@ Apple Intelligence 다듬기)만 씁니다. 외부 AI나 웹 번역기로는 보
    (`SPARKLE_TARBALL=<로컬 tar.xz>`로 오프라인 사용 가능).
 2. `Resources/AppIcon-source.png`가 바뀌었으면 `scripts/make-icon.sh`(sips + iconutil)로 `Resources/AppIcon.icns` 생성.
 3. 사전 빌드 및 서명된 `EngineRuntime`의 유효성(존재, 서명 팀) 검증 및 포함.
+   `EngineRuntime`과 `StableEngineRuntime`에서 경로·권한·내용(SHA-256)이 완전히 같은 일반 파일은 앱 번들 안에서 하드링크로 한 벌만 보관해 용량을 줄입니다
+   (심볼릭 링크 미사용·앱 코드의 일반 파일 검사 유지, 전후 파일 목록·내용 동등성 검사 실패 시 빌드 중단, 내용이 다른 파일은 각자 보존).
 4. `swiftc`로 컴파일(`-F Vendor/Sparkle -framework Sparkle`, rpath `@executable_path/../Frameworks`).
 5. Info.plist·아이콘 복사, Sparkle.framework를 `ditto`로 심볼릭 링크 보존 복사, 피드 URL·공개키 주입.
 6. 외부 AI 공통 런타임·제공사 레지스트리(`Resources/aibi-browser-runtime.js`, `Resources/aibi-providers.json`, AIBI 0.5.3)를

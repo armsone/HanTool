@@ -273,7 +273,11 @@ enum MediaDiscovery {
     /// A verified HLS master (all renditions inside) wins; otherwise the largest known direct file; otherwise the video
     /// the page is playing. Needs at least two supported primaries to mean anything.
     static func recommendation(among primaries: [MediaCandidate]) -> (id: String, reason: String)? {
-        let supported = primaries.filter(\.supported)
+        // A card/hover preview is never the page's own video: with a real video beside it, only the real ones compete
+        // (and one real video alone has nothing to be preferred over). Previews alone keep the previous behaviour.
+        let allSupported = primaries.filter(\.supported)
+        let real = allSupported.filter { !$0.previewHint }
+        let supported = real.isEmpty ? allSupported : real
         guard supported.count >= 2 else { return nil }
         if let master = supported.filter({ $0.kind == .hls && $0.isMasterPlaylist })
             .max(by: { ($0.variantHeights.first ?? $0.reportedHeight ?? 0) < ($1.variantHeights.first ?? $1.reportedHeight ?? 0) }) {

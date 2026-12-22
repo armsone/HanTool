@@ -1126,6 +1126,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             ucc.add(MediaScriptHandler(model: self, sessionToken: sessionToken), contentWorld: world,
                     name: MediaDiscovery.handlerName)
             ucc.addUserScript(YouTubeLink.dragScript)
+            ucc.addUserScript(YouTubeLink.disableCaptionsScript)
             installLinkMenuCapture(into: ucc)
             AutoShorts.install(into: ucc, model: self)
             BrowserGeolocationCoordinator.install(into: ucc, model: self, sessionToken: sessionToken)
@@ -1136,6 +1137,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         } else {
             let ucc = existing ?? WKUserContentController()
             ucc.addUserScript(YouTubeLink.dragScript)
+            ucc.addUserScript(YouTubeLink.disableCaptionsScript)
             installLinkMenuCapture(into: ucc)
             AutoShorts.install(into: ucc, model: self)
             BrowserGeolocationCoordinator.install(into: ucc, model: self, sessionToken: sessionToken)
