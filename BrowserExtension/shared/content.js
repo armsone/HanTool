@@ -4094,6 +4094,8 @@
     if (!document.body) return "empty";
     const { total, hangul } = countProseLetters(document.body);
     if (total === 0) return hasTranslatableImageCandidate() ? "translate" : "empty";
+    // 한국어로 명시된 페이지는 외국어 목록(파일명 등)이 많아 비율이 낮아도, 한글 본문이 있으면 자동 번역하지 않는다.
+    if (hangul > 0 && /^ko(?:-|$)/i.test(document.documentElement.lang.trim())) return "korean";
     return hangul * 100 <= total ? "translate" : "korean";
   }
 
