@@ -790,7 +790,12 @@ final class HandyDictationController: NSObject {
             logger.error("Dictation start failed: stage=secure_event_input")
             flash("보안 입력 중에는 받아쓰기를 시작할 수 없습니다.", isError: true); return
         }
-        let t = DictationTarget.capture()
+        var t = DictationTarget.capture()
+        // AX로 편집 요소를 확정하지 못한 대상도, 기록 시작 시점의 창을 남겨 두면
+        // 붙여넣기 전에 포커스가 같은 앱·창에 있는지 다시 확인할 수 있다.
+        if t.isCopyOnly, t.pid != ProcessInfo.processInfo.processIdentifier, !t.isSecure, !t.isNonEditable, !t.blocksPaste {
+            t.pasteWindow = DictationTarget.focusedWindow(for: t.pid)
+        }
         if t.isSecure {
             logger.error("Dictation start failed: stage=secure_text_field")
             flash("비밀번호 칸에는 받아쓰기를 사용할 수 없습니다.", isError: true); return
@@ -1046,9 +1051,11 @@ final class HandyDictationController: NSObject {
 
     private func insert(_ text: String, into original: DictationTarget) {
         let copyHint = "메뉴의 '마지막 받아쓰기 복사'로 가져올 수 있습니다."
+        // AX 편집 요소가 확정되지 않은 대상(Electron/웹 편집기 등)은 글자 하나하나를
+        // 추측해 치지 않고, 원래 대상이 그대로일 때만 클립보드 경유 ⌘V로 보낸다.
         if original.isCopyOnly {
-            logger.error("Dictation insert failed: stage=target_copy_only")
-            flash("자동 입력할 수 없는 위치입니다. \(copyHint)", isError: false); return
+            insertByPaste(text, into: original, copyHint: copyHint)
+            return
         }
         guard Self.accessibilityReady() else {
             logger.error("Dictation insert failed: stage=permission_denied")
@@ -1083,6 +1090,146 @@ final class HandyDictationController: NSObject {
             logger.error("Dictation insert failed: stage=deliver_failed")
             flash("입력하지 못했습니다. \(copyHint)", isError: true)
         }
+    }
+
+    /// AX가 편집 요소를 확정하지 못한 대상(Electron/웹 편집기 등)에서 ⌘V를 보낸다.
+    /// 기존 클립보드 내용이 있으면 붙여넣기 후 변경되지 않았을 때만 안전하게 복구한다.
+    private func insertByPaste(_ text: String, into original: DictationTarget, copyHint: String) {
+        if original.isSecure || IsSecureEventInputEnabled() {
+            logger.error("Dictation insert failed: stage=secure_input")
+            flash("보안 입력 중이라 입력하지 않았습니다. \(copyHint)", isError: true); return
+        }
+        if original.isNonEditable {
+            logger.error("Dictation insert failed: stage=target_not_editable")
+            flash("자동 입력할 수 없는 위치입니다. \(copyHint)", isError: false); return
+        }
+        if original.blocksPaste {
+            logger.error("Dictation insert failed: stage=target_ambiguous")
+            flash("입력 위치를 확인하지 못했습니다. \(copyHint)", isError: true); return
+        }
+        // 자기 프로세스 AX는 응답자 체인으로 판정한다. AX 기반 재확인은 교차 프로세스 대상에만 적용한다.
+        if original.pid == ProcessInfo.processInfo.processIdentifier {
+            logger.error("Dictation insert failed: stage=own_app_target_unavailable")
+            flash("자동 입력할 수 없는 위치입니다. \(copyHint)", isError: false); return
+        }
+        // 앱 PID만 같아서는 붙여넣지 않는다. 시작할 때 확인한 창과 전송 직전의 창이 모두
+        // 확인되고 같아야 하며, 그 사이 식별 가능한 포커스 요소가 바뀌어도 보내지 않는다.
+        guard let expectedWindow = original.pasteWindow else {
+            logger.error("Dictation insert failed: stage=target_window_unavailable")
+            flash("입력 위치를 확인하지 못했습니다. \(copyHint)", isError: true); return
+        }
+        guard let front = NSWorkspace.shared.frontmostApplication,
+              front.processIdentifier == original.pid else {
+            logger.error("Dictation insert failed: stage=target_app_changed")
+            flash("입력 위치가 바뀌어 입력하지 않았습니다. \(copyHint)", isError: true); return
+        }
+        guard let currentWindow = DictationTarget.focusedWindow(for: original.pid),
+              CFEqual(currentWindow, expectedWindow) else {
+            logger.error("Dictation insert failed: stage=target_window_changed")
+            flash("입력 위치가 바뀌어 입력하지 않았습니다. \(copyHint)", isError: true); return
+        }
+        // AX가 불완전한 웹/Electron 입력창은 시작 시 copyOnly로 남았다가 뒤늦게 편집 가능으로
+        // 노출될 수 있다. 같은 앱·같은 창·동일 포커스임을 확인하고 보안·비편집·모호 상태는 차단한다.
+        let current = DictationTarget.capture()
+        guard current.pid == original.pid else {
+            logger.error("Dictation insert failed: stage=target_changed")
+            flash("입력 위치가 바뀌어 입력하지 않았습니다. \(copyHint)", isError: true); return
+        }
+        guard !current.isSecure else {
+            logger.error("Dictation insert failed: stage=secure_text_field")
+            flash("비밀번호 칸에는 받아쓰기를 사용할 수 없습니다. \(copyHint)", isError: true); return
+        }
+        guard !current.isNonEditable else {
+            logger.error("Dictation insert failed: stage=target_not_editable")
+            flash("자동 입력할 수 없는 위치입니다. \(copyHint)", isError: false); return
+        }
+        guard !current.blocksPaste else {
+            logger.error("Dictation insert failed: stage=target_ambiguous")
+            flash("입력 위치를 확인하지 못했습니다. \(copyHint)", isError: true); return
+        }
+        guard original.matchesPasteFocus(current) else {
+            logger.error("Dictation insert failed: stage=target_focus_changed")
+            flash("입력 위치가 바뀌어 입력하지 않았습니다. \(copyHint)", isError: true); return
+        }
+        if DictationTarget.currentFocusedIsSecure(pid: original.pid) {
+            logger.error("Dictation insert failed: stage=secure_text_field")
+            flash("비밀번호 칸에는 받아쓰기를 사용할 수 없습니다. \(copyHint)", isError: true); return
+        }
+        if !NSEvent.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty {
+            logger.error("Dictation insert failed: stage=modifiers_held")
+            flash("키를 누른 상태라 입력하지 않았습니다. 다시 시도해 주세요.", isError: true); return
+        }
+
+        // 기존 클립보드 내용을 백업해 두고, 붙여넣기 후 외부 변경이 없을 때만 복구한다.
+        let pasteboard = NSPasteboard.general
+        let savedItems = Self.snapshotPasteboard(pasteboard)
+        pasteboard.clearContents()
+        guard pasteboard.setString(text, forType: .string) else {
+            Self.restorePasteboard(pasteboard, items: savedItems)
+            logger.error("Dictation insert failed: stage=clipboard_write_failed")
+            flash("클립보드에 복사하지 못해 입력하지 않았습니다. \(copyHint)", isError: true); return
+        }
+        let changeCount = pasteboard.changeCount
+        if sendPasteCommand(to: original.pid, expectedChangeCount: changeCount, expectedWindow: expectedWindow) {
+            if !savedItems.isEmpty {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    guard pasteboard.changeCount == changeCount else { return }
+                    Self.restorePasteboard(pasteboard, items: savedItems)
+                }
+            }
+            flash("입력했습니다.", isError: false)
+        } else {
+            if pasteboard.changeCount == changeCount, !savedItems.isEmpty {
+                Self.restorePasteboard(pasteboard, items: savedItems)
+            }
+            logger.error("Dictation insert failed: stage=paste_event_failed")
+            flash("자동 입력할 수 없는 위치입니다. \(copyHint)", isError: false)
+        }
+    }
+
+    private static func snapshotPasteboard(_ pasteboard: NSPasteboard) -> [[NSPasteboard.PasteboardType: Data]] {
+        (pasteboard.pasteboardItems ?? []).compactMap { item in
+            var dict: [NSPasteboard.PasteboardType: Data] = [:]
+            for type in item.types {
+                if let data = item.data(forType: type) {
+                    dict[type] = data
+                }
+            }
+            return dict.isEmpty ? nil : dict
+        }
+    }
+
+    private static func restorePasteboard(_ pasteboard: NSPasteboard, items: [[NSPasteboard.PasteboardType: Data]]) {
+        guard !items.isEmpty else { return }
+        let restored: [NSPasteboardItem] = items.map { dict in
+            let item = NSPasteboardItem()
+            for (type, data) in dict {
+                item.setData(data, forType: type)
+            }
+            return item
+        }
+        pasteboard.clearContents()
+        pasteboard.writeObjects(restored)
+    }
+
+    /// 클립보드 내용은 바꾸지 않고 대상 프로세스에 ⌘V 한 쌍만 보낸다.
+    /// 전송 직전 클립보드 변경 횟수와 포커스 창이 예상과 같은지 다시 확인해, 외부 복사본에
+    /// 잘못 붙거나 다른 창으로 입력되는 것을 막는다.
+    private func sendPasteCommand(to pid: pid_t, expectedChangeCount: Int, expectedWindow: AXUIElement) -> Bool {
+        let source = CGEventSource(stateID: .privateState)
+        // 0x09: kVK_ANSI_V
+        guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: true),
+              let keyUp = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: false) else { return false }
+        keyDown.flags = .maskCommand
+        keyUp.flags = .maskCommand
+        guard !IsSecureEventInputEnabled(),
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+              let currentWindow = DictationTarget.focusedWindow(for: pid),
+              CFEqual(currentWindow, expectedWindow),
+              NSPasteboard.general.changeCount == expectedChangeCount else { return false }
+        keyDown.postToPid(pid)
+        keyUp.postToPid(pid)
+        return true
     }
 
     // MARK: - 표시(비활성 패널)
@@ -1147,23 +1294,42 @@ private struct DictationTarget {
     let windowNumber: Int
     let isSecure: Bool
     let isNonEditable: Bool
+    let blocksPaste: Bool
+    let focusElements: [AXUIElement]
+
+    /// AX로 편집 가능 여부를 확정하지 못한 대상에서, 붙여넣기 전에 시작 창과 전송 직전 창이 같은지 확인할 창.
+    /// nil이면 창을 실제로 확인하지 못한 것이므로 붙여넣기하지 않는다.
+    var pasteWindow: AXUIElement? = nil
 
     var isCopyOnly: Bool { element == nil && responder == nil && window == nil }
 
     private static let textRoles: Set<String> = [
         kAXTextFieldRole as String, kAXTextAreaRole as String, kAXComboBoxRole as String, "AXSearchField",
     ]
+    // 창이나 패널 같은 컨테이너는 텍스트 입력 요소가 아니지만, 그 자체가 "비편집 내용"은 아니다.
+    // 포커스가 창에 잡힌 경우까지 비편집으로 단정하면 웹/Electron의 입력창을 놓친다.
     private static let nonEditableRoles: Set<String> = [
         kAXStaticTextRole as String, "AXHeading", "AXLink", kAXImageRole as String,
         kAXButtonRole as String, kAXRadioButtonRole as String, kAXCheckBoxRole as String,
         kAXPopUpButtonRole as String, kAXMenuButtonRole as String, kAXSliderRole as String,
         kAXIncrementorRole as String, kAXScrollBarRole as String, kAXMenuRole as String,
         kAXMenuItemRole as String, kAXTabGroupRole as String, kAXToolbarRole as String,
-        kAXWindowRole as String, kAXSheetRole as String, "AXDialog", kAXDrawerRole as String,
+        kAXSheetRole as String, "AXDialog", kAXDrawerRole as String,
     ]
 
-    private static func copyOnly(pid: pid_t, isSecure: Bool = false, isNonEditable: Bool = false) -> DictationTarget {
-        DictationTarget(pid: pid, element: nil, responder: nil, window: nil, windowTitle: nil, windowNumber: 0, isSecure: isSecure, isNonEditable: isNonEditable)
+    private static func copyOnly(pid: pid_t, isSecure: Bool = false, isNonEditable: Bool = false,
+                                 blocksPaste: Bool = false, focusElements: [AXUIElement] = []) -> DictationTarget {
+        DictationTarget(pid: pid, element: nil, responder: nil, window: nil, windowTitle: nil, windowNumber: 0,
+                        isSecure: isSecure, isNonEditable: isNonEditable, blocksPaste: blocksPaste,
+                        focusElements: deduplicateElements(focusElements))
+    }
+
+    private static func deduplicateElements(_ elements: [AXUIElement]) -> [AXUIElement] {
+        var unique: [AXUIElement] = []
+        for el in elements where !unique.contains(where: { CFEqual($0, el) }) {
+            unique.append(el)
+        }
+        return unique
     }
 
     static func capture() -> DictationTarget {
@@ -1189,36 +1355,41 @@ private struct DictationTarget {
             guard !IsSecureEventInputEnabled(),
                   NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
                   let current = focusedWindow(for: pid), CFEqual(window, current) else {
-                return copyOnly(pid: pid, isSecure: IsSecureEventInputEnabled())
+                return copyOnly(pid: pid, isSecure: IsSecureEventInputEnabled(), blocksPaste: true)
             }
             candidates = retry
         }
-        for element in candidates where isSecureElement(element) {
-            return copyOnly(pid: app.processIdentifier, isSecure: true)
+        let uniqueCandidates = deduplicateElements(candidates)
+        for element in uniqueCandidates where isSecureElement(element) {
+            return copyOnly(pid: app.processIdentifier, isSecure: true, blocksPaste: true, focusElements: uniqueCandidates)
         }
-        let editableCandidates = candidates.filter { element in
+        let editableCandidates = uniqueCandidates.filter { element in
             let role = stringAttribute(element, kAXRoleAttribute as CFString)
             return isEditableElement(element, role: role)
         }
         if let first = editableCandidates.first {
             guard editableCandidates.dropFirst().allSatisfy({ CFEqual($0, first) }) else {
-                return copyOnly(pid: app.processIdentifier)
+                return copyOnly(pid: app.processIdentifier, blocksPaste: true, focusElements: uniqueCandidates)
             }
             return DictationTarget(pid: app.processIdentifier, element: first, responder: nil,
-                                   window: nil, windowTitle: nil, windowNumber: 0, isSecure: false, isNonEditable: false)
+                                   window: nil, windowTitle: nil, windowNumber: 0, isSecure: false, isNonEditable: false,
+                                   blocksPaste: false, focusElements: uniqueCandidates)
         }
 
         if isTrustedWindowEditor(bundleIdentifier: app.bundleIdentifier),
            let (win, title) = focusedStandardWindow(for: app.processIdentifier, appElement: appElement),
-           candidates.allSatisfy({ isAllowedWindowFallbackCandidate($0, window: win) }) {
+           uniqueCandidates.allSatisfy({ isAllowedWindowFallbackCandidate($0, window: win) }) {
             return DictationTarget(pid: app.processIdentifier, element: nil, responder: nil,
-                                   window: win, windowTitle: title, windowNumber: 0, isSecure: false, isNonEditable: false)
+                                   window: win, windowTitle: title, windowNumber: 0, isSecure: false, isNonEditable: false,
+                                   blocksPaste: false, focusElements: uniqueCandidates)
         }
-        let hasNonEditable = candidates.contains { element in
+        // 포커스 후보가 모두 알려진 비편집 역할일 때만 단정한다. 하나라도 역할이 불명확한
+        // 후보가 있으면 웹/Electron 입력창일 수 있으므로 비편집으로 단정하지 않고 붙여넣기 경로에 맡긴다.
+        let hasNonEditable = !uniqueCandidates.isEmpty && uniqueCandidates.allSatisfy { element in
             guard let role = stringAttribute(element, kAXRoleAttribute as CFString) else { return false }
             return nonEditableRoles.contains(role)
         }
-        return copyOnly(pid: app.processIdentifier, isNonEditable: hasNonEditable)
+        return copyOnly(pid: app.processIdentifier, isNonEditable: hasNonEditable, focusElements: uniqueCandidates)
     }
 
     private static func focusedElements(for pid: pid_t, appElement: AXUIElement) -> [AXUIElement] {
@@ -1251,6 +1422,19 @@ private struct DictationTarget {
 
     private static func isSecureElement(_ element: AXUIElement) -> Bool {
         stringAttribute(element, kAXSubroleAttribute as CFString) == (kAXSecureTextFieldSubrole as String)
+            || stringAttribute(element, kAXRoleAttribute as CFString) == "AXSecureTextField"
+    }
+
+    /// 붙여넣기 직전 현재 포커스가 비밀번호 입력칸으로 바뀌었는지 확인한다.
+    /// AX 정보가 불완전한 앱에서는 nil(판단 불가)을 안전 측으로 오인하지 않도록 false 로 둔다.
+    fileprivate static func currentFocusedIsSecure(pid: pid_t) -> Bool {
+        guard pid > 0 else { return false }
+        let appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElement, 0.25)
+        for element in focusedElements(for: pid, appElement: appElement) {
+            if isSecureElement(element) { return true }
+        }
+        return false
     }
 
     static func focusedWindow(for pid: pid_t) -> AXUIElement? {
@@ -1292,13 +1476,14 @@ private struct DictationTarget {
     }
 
     private static func isEditableElement(_ element: AXUIElement, role: String?) -> Bool {
-        if let role, nonEditableRoles.contains(role) { return false }
-        if let role, textRoles.contains(role) { return true }
+        // AXEditable이 명시적으로 true이면 역할 이름만 보고 비편집이라고 단정하지 않는다.
         var editableRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(element, "AXEditable" as CFString, &editableRef) == .success,
            let editable = editableRef as? Bool, editable {
             return true
         }
+        if let role, nonEditableRoles.contains(role) { return false }
+        if let role, textRoles.contains(role) { return true }
         return selectedTextSettable(element)
             || attributeSettable(element, kAXSelectedTextRangeAttribute as CFString)
     }
@@ -1314,7 +1499,17 @@ private struct DictationTarget {
         }
         if secure { return copyOnly(pid: ownPID, isSecure: true) }
         return DictationTarget(pid: ownPID, element: nil, responder: r,
-                               window: nil, windowTitle: nil, windowNumber: window.windowNumber, isSecure: false, isNonEditable: false)
+                               window: nil, windowTitle: nil, windowNumber: window.windowNumber, isSecure: false, isNonEditable: false,
+                               blocksPaste: false, focusElements: [])
+    }
+
+    /// copyOnly 붙여넣기 경로에서 시작 시점과 직전 시점의 식별 가능한 포커스 요소가 동일한지 확인한다.
+    /// 시작 시점에 포커스 요소가 식별되지 않았다면(AX 불완전) 같은 창 조건에 맡긴다.
+    func matchesPasteFocus(_ current: DictationTarget) -> Bool {
+        if focusElements.isEmpty { return true }
+        guard !current.focusElements.isEmpty else { return false }
+        return focusElements.count == current.focusElements.count
+            && focusElements.allSatisfy { orig in current.focusElements.contains { CFEqual(orig, $0) } }
     }
 
     func matches(_ other: DictationTarget) -> Bool {
