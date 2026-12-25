@@ -214,6 +214,7 @@ enum HTFileRecovery {
         while true {
             probeResult = try probe(url, headers: headers)
             if let t = probeResult.total, let free = TXFiles.freeBytes(at: o.outDir), free < t + 64 * 1024 * 1024 {
+                TXDiag.storage("space", needBytes: t + 64 * 1024 * 1024)
                 throw TXFailure.filesystem("저장 공간이 부족합니다.")
             }
             do {
@@ -266,10 +267,10 @@ enum HTFileRecovery {
 
         try? FileManager.default.removeItem(atPath: part)
         let fd = open(part, O_RDWR | O_CREAT | O_TRUNC, 0o600)
-        guard fd >= 0 else { throw TXFailure.filesystem("받을 파일을 만들 수 없습니다.") }
+        guard fd >= 0 else { TXDiag.storage("create", errno: errno); throw TXFailure.filesystem("받을 파일을 만들 수 없습니다.") }
         var fdOpen = true
         defer { if fdOpen { close(fd) } }
-        guard ftruncate(fd, off_t(total)) == 0 else { throw TXFailure.filesystem("저장 공간을 확보하지 못했습니다.") }
+        guard ftruncate(fd, off_t(total)) == 0 else { TXDiag.storage("reserve", errno: errno, needBytes: total); throw TXFailure.filesystem("저장 공간을 확보하지 못했습니다.") }
 
         let lock = NSLock()
         var received = Array(repeating: Int64(0), count: count)      // validated prefix of every chunk
@@ -299,7 +300,7 @@ enum HTFileRecovery {
             }
         }
         // Every piece is in place. Make sure the file is exactly the announced size and the source is still the same one.
-        guard fsync(fd) == 0 else { throw TXFailure.filesystem("받은 파일을 디스크에 기록하지 못했습니다.") }
+        guard fsync(fd) == 0 else { TXDiag.storage("sync", errno: errno); throw TXFailure.filesystem("받은 파일을 디스크에 기록하지 못했습니다.") }
         close(fd); fdOpen = false
         let size = (try? FileManager.default.attributesOfItem(atPath: part)[.size] as? NSNumber)?.int64Value ?? -1
         guard size == total else { throw TXFailure.incomplete("받은 크기가 서버가 알린 크기와 달라 완성하지 못했습니다.") }
@@ -319,6 +320,7 @@ enum HTFileRecovery {
         let meter = HTCommon.Meter(total: probe.total, message: "파일을 받는 중입니다...")
         var attemptsUsed = 0
         let maxAttempts = 4
+        TXDiag.startTrack("file", unit: "whole", total: 1)
         while true {
             try TXCancel.check()
             try? FileManager.default.removeItem(atPath: part)
@@ -329,9 +331,12 @@ enum HTFileRecovery {
                 let n = try HTFetch.shared.fetch(probe.url, expect: .whole, fd: fd, offset: 0, extraHeaders: headers,
                                                  timeout: 30, progress: { meter.add($0) })
                 if let t = probe.total, n != t { throw TXFailure.incomplete("받은 크기가 서버가 알린 크기와 달라 다시 받습니다.") }
-                guard fsync(fd) == 0 else { throw TXFailure.filesystem("받은 파일을 디스크에 기록하지 못했습니다.") }
+                guard fsync(fd) == 0 else { TXDiag.storage("sync", errno: errno); throw TXFailure.filesystem("받은 파일을 디스크에 기록하지 못했습니다.") }
+                TXDiag.pieceDone("file")
                 return "whole body, \(attemptsUsed) retried"
             } catch let f as TXFailure {
+                let again = ["network_error", "timeout", "incomplete"].contains(f.code) && attemptsUsed + 1 < maxAttempts
+                if f.exit != .cancelled { TXDiag.pieceFailed("file", number: 1, code: f.code, wait: again ? 0.5 * Double(attemptsUsed + 1) : nil) }
                 guard ["network_error", "timeout", "incomplete"].contains(f.code), attemptsUsed + 1 < maxAttempts else { throw f }
                 attemptsUsed += 1
                 usleep(UInt32(500_000 * attemptsUsed))
@@ -386,7 +391,7 @@ enum HTHLSRecovery {
         if let a = audio {
             let adir = (work as NSString).appendingPathComponent("audio")
             try TXFiles.ensureDirectory(adir)
-            let t = try transfer(media: a, dir: adir, workers: workers, headers: headers, base: 2 + videoSpan, span: 94 - videoSpan, label: "음성 조각")
+            let t = try transfer(media: a, dir: adir, workers: workers, headers: headers, base: 2 + videoSpan, span: 94 - videoSpan, label: "음성 조각", track: "audio")
             stats.repaired += t.repaired; stats.retries += t.retries; stats.pieces += t.pieces
             let aRaw = (work as NSString).appendingPathComponent(a.isFragmentedMP4 ? "audio.mp4" : "audio.ts")
             try TXSegmentTransfer.concatenate(t.parts, to: aRaw)
@@ -409,14 +414,16 @@ enum HTHLSRecovery {
     }
 
     private static func transfer(media: HLSMedia, dir: String, workers: Int, headers: [String: String],
-                                 base: Double, span: Double, label: String) throws -> (parts: [String], repaired: Int, retries: Int, pieces: Int) {
+                                 base: Double, span: Double, label: String, track: String = "video") throws -> (parts: [String], repaired: Int, retries: Int, pieces: Int) {
         var pieces: [HLSSegment] = []
         if let i = media.initSegment { pieces.append(i) }
         pieces.append(contentsOf: media.segments)
         let hasInit = media.initSegment != nil
         let paths = (0..<pieces.count).map { (dir as NSString).appendingPathComponent(String(format: "seg_%06d.part", $0)) }
         let meter = HTCommon.Meter(total: nil, base: base, span: span)
-        let pool = HTLedgerPool(count: pieces.count, limits: .init(maxWorkers: workers))
+        let pool = HTLedgerPool(count: pieces.count, limits: .init(maxWorkers: workers), track: track, unit: "fragment",
+                                firstNumber: hasInit ? 0 : 1,
+                                second: { i in hasInit && i == 0 ? nil : pieces.prefix(i).reduce(0) { $0 + $1.duration } })
         let doneLock = NSLock()
         var doneBytes: Int64 = 0
         var lastReport = Date.distantPast
@@ -425,7 +432,7 @@ enum HTHLSRecovery {
             let path = paths[idx]
             try? FileManager.default.removeItem(atPath: path)
             let fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0o600)
-            guard fd >= 0 else { throw TXFailure.filesystem("조각 파일을 만들 수 없습니다.") }
+            guard fd >= 0 else { TXDiag.storage("create", errno: errno); throw TXFailure.filesystem("조각 파일을 만들 수 없습니다.") }
             defer { close(fd) }
             let expect: HTExpect
             if let len = seg.rangeLength, let off = seg.rangeOffset {

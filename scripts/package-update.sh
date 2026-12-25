@@ -113,7 +113,7 @@ else:
     for rel in ("build.sh", "update-config.env", "Info.plist", "scripts/bootstrap-sparkle.sh", "scripts/make-icon.sh"):
         hash_path(os.path.join(root, rel), rel)
     for rel in ("Sources", "CCMBModule", "BrowserModule", "BrowserExtension", "SafariExtension",
-                "WakeHelper", "Resources", "Vendor/Sparkle"):
+                "WakeHelper", "WebAppRunner", "Resources", "Vendor/Sparkle"):
         hash_path(os.path.join(root, rel), rel, prune=True)
     # 선택된 외부 런타임: 실제 경로, 전체 내용, 서명 정보
     rt = os.path.realpath(runtime)

@@ -189,6 +189,7 @@ final class TXSegmentTransfer {
         var adaptive: Bool
         var headers: [String: String]
         var label: String          // progress phase text prefix
+        var track = "video"        // diagnostics only: video | audio
     }
 
     private let media: HLSMedia
@@ -220,9 +221,10 @@ final class TXSegmentTransfer {
     /// Fetches the init segment (if any) and every media segment. Returns the part paths in playback order.
     func run() throws -> [String] {
         var ordered: [String] = []
+        TXDiag.startTrack(config.track, unit: "fragment", total: media.segments.count + (media.initSegment == nil ? 0 : 1))
         if let initSeg = media.initSegment {
             let p = (dir as NSString).appendingPathComponent("init.part")
-            try fetch(initSeg, to: p)
+            try fetch(initSeg, to: p, number: 0)
             if let why = TXSafety.mp4ProtectionReason(path: p) { throw TXFailure.protected(why) }
             ordered.append(p)
         }
@@ -243,7 +245,7 @@ final class TXSegmentTransfer {
                     lock.unlock()
                     let part = (dir as NSString).appendingPathComponent(String(format: "seg_%06d.part", i))
                     do {
-                        try fetch(media.segments[i], to: part)
+                        try fetch(media.segments[i], to: part, number: i + 1)
                         lock.lock()
                         paths[i] = part
                         doneCount += 1
@@ -287,7 +289,12 @@ final class TXSegmentTransfer {
                         total: nil, speed: speed, eta: eta, message: "\(config.label) \(done)/\(total)")
     }
 
-    private func fetch(_ seg: HLSSegment, to path: String) throws {
+    /// Playback second where a fragment starts (diagnostics only, worked out when it fails).
+    private func startSecond(_ number: Int) -> Double? {
+        number > 0 ? media.segments.prefix(number - 1).reduce(0) { $0 + $1.duration } : nil
+    }
+
+    private func fetch(_ seg: HLSSegment, to path: String, number: Int) throws {
         var headers = config.headers
         if let len = seg.rangeLength, let off = seg.rangeOffset { headers["Range"] = "bytes=\(off)-\(off + len - 1)" }
         var attempt = 0
@@ -312,15 +319,22 @@ final class TXSegmentTransfer {
                     }
                 }
                 lock.lock(); bytes += r.bytes; lock.unlock()
+                TXDiag.pieceDone(config.track)
                 return
             } catch let f as TXFailure {
                 // Only plain network/timeout/incomplete failures retry; everything else is final and propagates.
+                let again = ["network_error", "timeout", "incomplete"].contains(f.code) && attempt < 3
+                if f.exit != .cancelled {
+                    TXDiag.pieceFailed(config.track, number: number, code: f.code, atSec: startSecond(number),
+                                       wait: again ? 0.4 * Double(1 << attempt) : nil)
+                }
                 guard ["network_error", "timeout", "incomplete"].contains(f.code) else { throw f }
                 lastError = f
                 lock.lock()
                 consecutiveFailures += 1
                 if config.adaptive && consecutiveFailures >= 3 && allowedWorkers > 1 {
                     allowedWorkers = max(1, allowedWorkers / 2)
+                    TXDiag.parallel(config.track, min: allowedWorkers)
                     consecutiveFailures = 0
                 }
                 lock.unlock()
@@ -342,7 +356,7 @@ final class TXSegmentTransfer {
             while true {
                 let chunk = (try? h.read(upToCount: 4 * 1024 * 1024)) ?? Data()
                 if chunk.isEmpty { break }
-                do { try out.write(contentsOf: chunk) } catch { throw TXFailure.filesystem("파일에 쓰지 못했습니다.") }
+                do { try out.write(contentsOf: chunk) } catch { TXDiag.storage("join", errno: TXDiag.posix(error)); throw TXFailure.filesystem("파일에 쓰지 못했습니다.") }
             }
             try? h.close()
             try? fm.removeItem(atPath: p)
@@ -417,7 +431,7 @@ enum TXHLSJob {
             let adir = (work as NSString).appendingPathComponent("audio")
             try TXFiles.ensureDirectory(adir)
             let at = TXSegmentTransfer(media: a, dir: adir,
-                                       config: .init(workers: workers, adaptive: adaptive, headers: headers, label: label + "(음성)"),
+                                       config: .init(workers: workers, adaptive: adaptive, headers: headers, label: label + "(음성)", track: "audio"),
                                        progressBase: 2 + videoSpan, progressSpan: 96 - videoSpan)
             let aParts = try at.run()
             let aRaw = (work as NSString).appendingPathComponent(forceMP4Parts || a.isFragmentedMP4 ? "audio.mp4" : "audio.ts")

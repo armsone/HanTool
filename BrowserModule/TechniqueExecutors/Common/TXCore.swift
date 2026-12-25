@@ -255,6 +255,7 @@ enum TXFiles {
             try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true,
                                                     attributes: [.posixPermissions: 0o700])
         } catch {
+            TXDiag.storage("create", errno: TXDiag.posix(error))
             throw TXFailure.filesystem("저장 폴더를 만들 수 없습니다.", detail: (error as NSError).localizedDescription)
         }
     }
@@ -301,6 +302,7 @@ enum TXMain {
             }
             exit(0)
         }
+        TXDiag.begin()
         TXEmit.jobID = options.jobID
         TXEmit.generation = options.generation
         TXCancel.install()
@@ -311,8 +313,10 @@ enum TXMain {
         do {
             try T.run(options)
             // A technique that returns normally has emitted `verified`.
+            TXDiag.emit(outDir: options.outDir)
             exit(TXExit.ok.rawValue)
         } catch let f as TXFailure {
+            TXDiag.emit(outDir: options.outDir)
             if f.exit != .cancelled {
                 var payload: [String: Any] = ["code": f.code, "message": f.message, "detail": String(f.detail.prefix(200))]
                 var diag: [String: Any] = ["category": f.category]
@@ -324,6 +328,7 @@ enum TXMain {
             }
             exit(f.exit.rawValue)
         } catch {
+            TXDiag.emit(outDir: options.outDir)
             TXEmit.event("error", ["code": "unexpected", "message": "unexpected failure", "detail": String("\(error)".prefix(200)),
                                    "diag": ["category": "other"]])
             exit(TXExit.failed.rawValue)

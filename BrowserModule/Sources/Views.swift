@@ -1127,7 +1127,7 @@ fileprivate struct BrowserControlBarContent: View {
 
                 Button(action: selectDestinationFolder) {
                     HStack(spacing: 4) {
-                        Text(URL(fileURLWithPath: appModel.destinationFolder).lastPathComponent)
+                        Text("폴더")
                             .font(.caption)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -1143,17 +1143,7 @@ fileprivate struct BrowserControlBarContent: View {
                 .accessibilityLabel("저장 폴더 변경")
 
                 HStack(spacing: 4) {
-                    Button {
-                        BrowserAdHideManager.shared.toggle(appModel: appModel, model: appModel.browser)
-                    } label: {
-                        Text("광고").fixedSize()
-                        .font(.caption.bold())
-                        .foregroundColor(adHide.isEditing ? palette.accentColor : palette.textColor)
-                    }
-                    .buttonStyle(.plain)
-                    .help("광고 숨기기 편집: 이 페이지에서 숨길 부분을 드래그하거나, 이미 숨긴 영역(점선)을 클릭해 해제합니다. 선택한 요소만 숨기며(안정적으로 찾을 수 있으면 같은 사이트의 다른 페이지에서도 숨김) 네트워크 요청은 바뀌지 않습니다. 오른쪽 스위치와는 별개입니다.")
-                    .accessibilityLabel("광고 숨기기 편집")
-                    Toggle("광고 차단", isOn: Binding(
+                    Toggle("", isOn: Binding(
                         get: { appModel.preferences.adBlockingEnabled },
                         set: { newValue in
                             appModel.preferences.setAdBlockingEnabled(newValue)
@@ -1162,15 +1152,23 @@ fileprivate struct BrowserControlBarContent: View {
                             }
                         }))
                         .labelsHidden()
-                        .toggleStyle(.switch)
+                        .toggleStyle(.checkbox)
                         .controlSize(.small)
                         .fixedSize()
                         .help("웹 페이지 안의 주요 서드파티 광고 도메인 연결을 차단합니다. 브라우저 화면에만 적용되며 외부 전송이나 추가 다운로드 없이 동작합니다.")
                         .accessibilityLabel("광고 차단")
+                    Button {
+                        BrowserAdHideManager.shared.toggle(appModel: appModel, model: appModel.browser)
+                    } label: {
+                        Text("광고").fixedSize()
+                        .font(.caption.bold())
+                        .foregroundColor(adHide.isEditing ? palette.accentColor : palette.textColor)
+                    }
+                    .buttonStyle(.plain)
+                    .help("광고 숨기기 편집: 이 페이지에서 숨길 부분을 드래그하거나, 이미 숨긴 영역(점선)을 클릭해 해제합니다. 선택한 요소만 숨기며(안정적으로 찾을 수 있으면 같은 사이트의 다른 페이지에서도 숨김) 네트워크 요청은 바뀌지 않습니다. 체크박스와는 별개입니다.")
+                    .accessibilityLabel("광고 숨기기 편집")
                 }
-                .padding(.horizontal, 6)
                 .frame(height: 26)
-                .background(Capsule().fill(palette.surfaceColor))
                 .fixedSize()
 
                 ConnectionHelpSwitch(appModel: appModel, connection: appModel.connection)
@@ -2101,29 +2099,25 @@ struct ConnectionHelpSwitch: View {
     @Environment(\.bkPalette) var palette
 
     var body: some View {
-        HStack(spacing: 6) {
-            HStack(spacing: 6) {
-                Text("우회").fixedSize()
-                    .font(.caption.bold())
-                    .foregroundColor(palette.textColor)
-                Toggle("HTTPS 연결 도움", isOn: Binding(
-                    get: { connection.enabled },
-                    set: { appModel.setConnectionAssist($0) }))
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                    .font(.caption.bold())
-                    .disabled(appModel.hasActiveRun || appModel.isMeasuringSpeed)
-                    .help(appModel.isMeasuringSpeed ? "속도 측정 중에는 연결 방식을 바꿀 수 없습니다."
-                          : "켜면 이 앱의 분석·다운로드와 앱 안 브라우저가 앱 전용 연결 경로를 거치고, 첫 TLS 메시지를 나눠 보냅니다. "
-                          + "다른 앱이나 시스템 설정은 바꾸지 않습니다. 연결을 바꾸면 페이지가 다시 열리고 로그인 데이터는 유지됩니다. "
-                          + "모든 사이트의 접속을 보장하지는 않습니다.")
-                    .accessibilityLabel("HTTPS 연결 도움")
-            }
-            .padding(.horizontal, 8)
-            .frame(height: 26)
-            .background(Capsule().fill(palette.surfaceColor))
+        HStack(spacing: 4) {
+            Toggle("HTTPS 연결 도움", isOn: Binding(
+                get: { connection.enabled },
+                set: { appModel.setConnectionAssist($0) }))
+                .labelsHidden()
+                .toggleStyle(.checkbox)
+                .controlSize(.small)
+                .fixedSize()
+                .disabled(appModel.hasActiveRun || appModel.isMeasuringSpeed)
+                .help(appModel.isMeasuringSpeed ? "속도 측정 중에는 연결 방식을 바꿀 수 없습니다."
+                      : "켜면 이 앱의 분석·다운로드와 앱 안 브라우저가 앱 전용 연결 경로를 거치고, 첫 TLS 메시지를 나눠 보냅니다. "
+                      + "다른 앱이나 시스템 설정은 바꾸지 않습니다. 연결을 바꾸면 페이지가 다시 열리고 로그인 데이터는 유지됩니다. "
+                      + "모든 사이트의 접속을 보장하지는 않습니다.")
+                .accessibilityLabel("HTTPS 연결 도움")
+            Text("우회").fixedSize()
+                .font(.caption.bold())
+                .foregroundColor(palette.textColor)
         }
+        .frame(height: 26)
         .accessibilityElement(children: .contain)
         .accessibilityValue("HTTPS 연결 도움 상태: \(connection.shortStatus)")
     }
@@ -2169,19 +2163,18 @@ struct BrowserPopupSwitch: View {
             Toggle("이 사이트 팝업 허용", isOn: binding)
                 .disabled(host == nil)
         } else {
-            HStack(spacing: 6) {
+            HStack(spacing: 4) {
+                Toggle("팝업 허용", isOn: binding)
+                    .labelsHidden()
+                    .toggleStyle(.checkbox)
+                    .controlSize(.small)
+                    .disabled(host == nil)
+                    .accessibilityLabel("팝업 허용")
                 Text("팝업").fixedSize()
                     .font(.caption.bold())
                     .foregroundColor(palette.textColor)
-                Toggle("팝업 허용", isOn: binding)
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                    .disabled(host == nil)
             }
-            .padding(.horizontal, 8)
             .frame(height: 26)
-            .background(Capsule().fill(palette.surfaceColor))
             .help("현재 사이트의 팝업을 허용합니다. 끄면 팝업을 열 때 물어봅니다.")
         }
     }
@@ -2225,7 +2218,20 @@ struct AIPanelSwitch: View {
     }
 
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 4) {
+            Toggle("", isOn: Binding(
+                get: { appModel.isAIPanelOpen },
+                set: { setPanelOpen($0) }
+            ))
+                .labelsHidden()
+                .toggleStyle(.checkbox)
+                .controlSize(.small)
+                .fixedSize()
+                .help(hasAnyEnabled
+                      ? "비서 대화창을 열거나 닫습니다 (\(selectedName)). 닫아도 대화 내용은 유지됩니다."
+                      : "켜져 있는 AI 서비스가 없습니다. 클릭하면 설정 > AI 연결로 이동합니다.")
+                .accessibilityLabel("비서 대화창 토글 (\(selectedName))")
+
             Menu {
                 Button {
                     setPanelOpen(!appModel.isAIPanelOpen)
@@ -2277,25 +2283,9 @@ struct AIPanelSwitch: View {
             .fixedSize()
             .help("기본 AI 서비스 빠른 선택 (\(selectedName))")
             .accessibilityLabel("기본 AI 서비스 빠른 선택 메뉴 (\(selectedName))")
-
-            Toggle("비서 대화창 (\(selectedName))", isOn: Binding(
-                get: { appModel.isAIPanelOpen },
-                set: { val in
-                    setPanelOpen(val)
-                }
-            ))
-            .labelsHidden()
-            .toggleStyle(.switch)
-            .controlSize(.small)
-            .fixedSize()
         }
-        .padding(.horizontal, 8)
         .frame(height: 26)
-        .background(Capsule().fill(palette.surfaceColor))
-        .help(hasAnyEnabled
-              ? "비서 대화창을 열거나 닫습니다 (\(selectedName)). 닫아도 대화 내용은 유지됩니다."
-              : "켜져 있는 AI 서비스가 없습니다. 클릭하면 설정 > AI 연결로 이동합니다.")
-        .accessibilityLabel("비서 대화창 토글 (\(selectedName))")
+        .fixedSize()
     }
 
     private func chooseService(_ id: String) {

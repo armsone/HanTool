@@ -207,6 +207,7 @@ struct AddoncropTech: TXTechnique {
         let started = Date()
         func size() -> Int64 { ((try? FileManager.default.attributesOfItem(atPath: part)[.size]) as? NSNumber)?.int64Value ?? 0 }
         var failures = 0
+        TXDiag.startTrack("file", unit: "range", total: 0)
         while true {
             try TXCancel.check()
             var h = headers
@@ -227,6 +228,8 @@ struct AddoncropTech: TXTechnique {
                 if r.status == 206 {
                     if let cr = r.headers["content-range"], let slash = cr.lastIndex(of: "/"), let t = Int64(cr[cr.index(after: slash)...]) { total = t }
                     have = size()
+                    TXDiag.pieceDone("file")
+                    if let t = total { TXDiag.setTotal("file", Int(t / chunk + (t % chunk == 0 ? 0 : 1)), unit: "range") }
                     if let t = total, have >= t { return t }
                     if r.bytes == 0 { throw TXFailure.incomplete("전송이 중간에 멈췄습니다.") }
                     if total == nil && r.bytes < chunk { return nil }
@@ -236,10 +239,16 @@ struct AddoncropTech: TXTechnique {
                     rangesWork = false
                     if let len = r.headers["content-length"], let t = Int64(len) { total = t }
                     have = size()
+                    TXDiag.setTotal("file", 1, unit: "whole")
+                    TXDiag.pieceDone("file")
                     return total
                 }
                 failures = 0
             } catch let f as TXFailure {
+                if f.exit != .cancelled {
+                    let again = ["network_error", "timeout", "incomplete"].contains(f.code) && failures < 3
+                    TXDiag.pieceFailed("file", number: Int(have / chunk) + 1, code: f.code, wait: again ? 0.5 * Double(failures + 1) : nil)
+                }
                 guard ["network_error", "timeout", "incomplete"].contains(f.code), failures < 3 else { throw f }
                 failures += 1
                 have = size()

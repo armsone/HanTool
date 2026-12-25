@@ -216,8 +216,10 @@ final class HTFetch: NSObject, URLSessionDataDelegate {
                 let n = pwrite(a.fd, base.advanced(by: done), data.count - done, off_t(a.offset + a.written + Int64(done)))
                 if n < 0 {
                     if errno == EINTR { continue }
-                    if errno == ENOSPC { a.failure = .filesystem("저장 공간이 부족합니다.") }
-                    else { a.failure = .filesystem("파일에 쓰지 못했습니다.", detail: "errno \(errno)") }
+                    let code = errno
+                    TXDiag.storage("write", errno: code)
+                    if code == ENOSPC { a.failure = .filesystem("저장 공간이 부족합니다.") }
+                    else { a.failure = .filesystem("파일에 쓰지 못했습니다.", detail: "errno \(code)") }
                     return false
                 }
                 done += n
@@ -231,7 +233,7 @@ final class HTFetch: NSObject, URLSessionDataDelegate {
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard let a = attempt(task) else { return }
-        if let e = error, a.failure == nil { a.error = e }
+        if let e = error, a.failure == nil { a.error = e; TXDiag.requestFailed(e) }
         a.sem.signal()
     }
 
@@ -246,6 +248,10 @@ final class HTFetch: NSObject, URLSessionDataDelegate {
         let host = url.host?.lowercased() ?? ""
         if TXSafety.isPrivateHost(host), !TXSafety.isPrivateHost(a.originHost) { completionHandler(nil); return }
         completionHandler(request)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        TXDiag.network(metrics)
     }
 
     static func parseContentRange(_ v: String) -> (start: Int64, end: Int64, total: Int64?)? {
@@ -293,8 +299,17 @@ final class HTLedgerPool {
     private(set) var retries = 0       // attempts beyond the first, all pieces
     private(set) var minWorkersSeen: Int
     private var pendingWork: Int { order.count }
+    /// Diagnostics only: which track the pieces belong to, the number shown for index 0, and where a piece starts.
+    private let track: String
+    private let firstNumber: Int
+    private let second: ((Int) -> Double?)?
 
-    init(count: Int, limits: Limits, alreadyDone: Set<Int> = []) {
+    init(count: Int, limits: Limits, alreadyDone: Set<Int> = [], track: String = "file", unit: String = "range", firstNumber: Int = 1,
+         second: ((Int) -> Double?)? = nil) {
+        self.track = track
+        self.firstNumber = firstNumber
+        self.second = second
+        TXDiag.startTrack(track, unit: unit, total: count)
         self.limits = limits
         items = Array(repeating: Item(), count: count)
         order = []
@@ -369,6 +384,7 @@ final class HTLedgerPool {
         items[index].done = true
         if items[index].total > 1 { repaired += 1 }
         doneCount += 1
+        TXDiag.pieceDone(track)
         failureStreak = 0
         successStreak += 1
         if successStreak >= 8 && allowed < limits.maxWorkers { allowed += 1; successStreak = 0 }
@@ -379,7 +395,11 @@ final class HTLedgerPool {
         lock.lock(); defer { lock.unlock() }
         items[index].running = false
         let retryable = ["network_error", "timeout", "incomplete"].contains(f.code)
+        func observe(_ wait: Double?) {
+            TXDiag.pieceFailed(track, number: index + firstNumber, code: f.code, atSec: second?(index), wait: wait)
+        }
         guard retryable else {
+            if f.exit != .cancelled { observe(nil) }
             if failure == nil { failure = f }
             return
         }
@@ -388,16 +408,20 @@ final class HTLedgerPool {
         if failureStreak >= 2 && allowed > 1 {
             allowed = max(1, allowed / 2)
             minWorkersSeen = min(minWorkersSeen, allowed)
+            TXDiag.parallel(track, min: minWorkersSeen)
             failureStreak = 0
         }
         if items[index].progressed { items[index].noProgress = 0 } else { items[index].noProgress += 1 }
         if items[index].noProgress >= limits.noProgressAttempts || items[index].total >= limits.totalAttempts {
+            observe(nil)
             if failure == nil { failure = f }
             return
         }
         let n = max(0, items[index].noProgress)
         let base = min(4.0, 0.25 * pow(2.0, Double(n)))
-        items[index].notBefore = Date().addingTimeInterval(base + Double.random(in: 0...0.2))
+        let wait = base + Double.random(in: 0...0.2)
+        observe(wait)
+        items[index].notBefore = Date().addingTimeInterval(wait)
         order.append(index)       // behind the pieces that have not been tried yet
     }
 }

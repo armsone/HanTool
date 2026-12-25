@@ -56,7 +56,8 @@ enum TXTailCheck {
         if start >= minLeadIn, common >= minTail, common >= dur * 0.5 {
             r.verdict = "defect"
             r.findings.append(TXFinding(code: "frozen_silent_tail",
-                message: "약 \(Int(start.rounded()))초부터 끝까지 화면과 소리가 멈춰 있어 영상 전체가 아니라 앞부분만 받아진 파일로 보입니다."))
+                message: "약 \(Int(start.rounded()))초부터 끝까지 화면과 소리가 멈춰 있어 영상 전체가 아니라 앞부분만 받아진 파일로 보입니다.",
+                numbers: ["atSec": TXFinding.whole(start), "actualSec": TXFinding.whole(dur)]))
         }
     }
 }

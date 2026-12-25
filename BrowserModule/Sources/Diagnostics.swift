@@ -8,15 +8,20 @@ import Darwin
 // MARK: - Vocabulary
 
 enum DiagStage: String { case extract, download, record, publish }
-enum DiagKind: String { case phase, tuning, failure, outcome }
+/// `attempt` … `inspection` are the detail records of DiagnosticsDetail.swift (`change` = moved to another way).
+enum DiagKind: String {
+    case phase, tuning, failure, outcome
+    case attempt, step, change, retry, abort, skip, stop, race, metrics, inspection
+}
 enum DiagPhase: String {
     case extracting, downloading, verifying, converting, recording, processing, publishing, published, other
 }
 enum DiagTerminal: String {
-    case extractCompleted, selectionChanged, verificationIncomplete, verificationFailed, error, verified, missing
+    case extractCompleted, selectionChanged, verificationIncomplete, verificationFailed, error, verified, inspected, missing
 }
 enum DiagErrorCategory: String {
     case http, tls, proxy, dns, network, timeout, incomplete, unsupported, resource, filesystem, process, other
+    case auth, drm, verification, cancelled, permission, noFormats = "no_formats"
 }
 enum DiagProtocol: String {
     case http, https, m3u8, m3u8_native, http_dash_segments, http_dash_segments_generator
@@ -583,7 +588,11 @@ enum Diag {
     static let knownErrorCodes: Set<String> = [
         "assist_http_unsupported", "engine_missing", "session_mismatch", "extract_failed", "extract_empty",
         "playlist_unsupported", "browser_required", "live_upcoming", "drm", "live_protocol", "no_formats", "bad_request",
-        "download_failed", "no_output", "engine_exception", "bad_command", "publish_failed", "subtitle_publish_failed"
+        "download_failed", "no_output", "engine_exception", "bad_command", "publish_failed", "subtitle_publish_failed",
+        // independent executors (TXFailure) and the engine's own verification outcomes
+        "network_error", "timeout", "incomplete", "unsupported", "drm_protected", "auth_required", "tls_error", "disk_full",
+        "blocked", "source_changed", "range_unsupported", "unexpected", "cancelled", "verificationFailed",
+        "verificationIncomplete", "selectionChanged", "inspection_defect", "resolver_failed", "file_download_failed"
     ]
 
     static func int(_ value: Any?, _ range: ClosedRange<Int>) -> Int? {
@@ -659,9 +668,9 @@ enum DiagSanitize {
         return ns.substring(with: m.range)
     }
 
-    /// CFBundleVersion as a plain build number (digits only, at most 6).
+    /// CFBundleVersion as a plain build number (digits only, at most 14: a yyyyMMddHHmm stamp fits).
     static func buildNumber(_ raw: String?) -> String? {
-        guard let raw = raw, (1...6).contains(raw.count), raw.allSatisfy({ $0 >= "0" && $0 <= "9" }) else { return nil }
+        guard let raw = raw, (1...14).contains(raw.count), raw.allSatisfy({ $0 >= "0" && $0 <= "9" }) else { return nil }
         return raw
     }
 
@@ -843,6 +852,17 @@ struct DiagEvent: Equatable {
     var refusalHost: String?
     var refusalCode: DiagRefusalCode?
     var httpEvidence: DiagHttpEvidence?
+    /// Milliseconds since 1970, a random id of this app launch and the record's number within it (nil = older record).
+    var at: Int?
+    var launch: String?
+    var seq: Int?
+    var detail = DiagDetail()
+
+    /// One run of one app launch (start, end, failure and measurements of a run share it).
+    var runKey: String? {
+        guard let launch = launch, let run = detail["run"] else { return nil }
+        return "\(launch):\(run)"
+    }
 
     init(time: Int, kind: DiagKind, job: String, attempt: Int, stage: DiagStage) {
         self.time = time; self.kind = kind; self.job = job; self.attempt = attempt; self.stage = stage
@@ -879,11 +899,21 @@ struct DiagEvent: Equatable {
             refusalCode = DiagRefusalCode(rawValue: r["code"] as? String ?? "") ?? .other
         }
         httpEvidence = DiagHttpEvidence(json: d["httpEvidence"])
+        at = Diag.int(d["at"], 1_000_000_000_000...4_000_000_000_000)
+        launch = (d["launch"] as? String).flatMap { l in
+            l.count == 8 && l.allSatisfy { ($0 >= "0" && $0 <= "9") || ($0 >= "a" && $0 <= "f") } ? l : nil
+        }
+        seq = Diag.int(d["seq"], 1...1_000_000_000)
+        detail = DiagDetail(json: d)
     }
 
     var json: [String: Any] {
         var d: [String: Any] = ["v": Diag.schemaVersion, "t": time, "kind": kind.rawValue, "job": job,
                                 "attempt": attempt, "stage": stage.rawValue]
+        if let at = at { d["at"] = at }
+        if let launch = launch { d["launch"] = launch }
+        if let seq = seq { d["seq"] = seq }
+        detail.write(into: &d)
         if let phase = phase { d["phase"] = phase.rawValue }
         if let host = host { d["host"] = host }
         if let extractor = extractor { d["extractor"] = extractor }
@@ -913,13 +943,40 @@ struct DiagEvent: Equatable {
         return d
     }
 
-    /// One JSONL line (with newline), or nil when it would exceed the per-line bound.
-    func line() -> Data? {
+    private func encoded() -> Data? {
         guard var data = try? JSONSerialization.data(withJSONObject: json, options: [.sortedKeys]),
               data.count < DiagnosticsDisk.maxLineBytes else { return nil }
         data.append(0x0A)
         return data
     }
+
+    /// This record within the per-line bound: as it is, or (marked `trimmed`) with its longest lists shortened first.
+    /// nil only when even the short form does not fit.
+    func fitted() -> (event: DiagEvent, line: Data)? {
+        if let line = encoded() { return (self, line) }
+        var e = self
+        e.detail.trimmed = true
+        if let m = e.detail.metrics { e.detail.metrics = DiagMetrics(payload: m.json, maxPieces: 4) }
+        if let line = e.encoded() { return (e, line) }
+        e.detail.message = e.detail.message.map { String($0.prefix(160)) }
+        e.detail.addresses = Array(e.detail.addresses.prefix(1))
+        if let d = e.httpEvidence?.discovery {
+            let c = d.counts
+            let counts = DiagDiscoveryCounts(frames: c.frames, candidates: c.candidates, probes: c.probes,
+                                             networkErrors: c.networkErrors, rejected: c.rejected, truncated: true)
+            func shorter(_ steps: [DiagDiscoveryStep]) -> DiagDiscoveryDetails {
+                DiagDiscoveryDetails(terminal: d.terminal, lastStage: d.lastStage, lastCompletedStage: d.lastCompletedStage,
+                                     counts: counts, steps: steps)
+            }
+            e.httpEvidence?.discovery = shorter(Array(d.steps.prefix(5)) + (d.steps.count > 6 ? [d.steps[d.steps.count - 1]] : []))
+            if let line = e.encoded() { return (e, line) }
+            e.httpEvidence?.discovery = shorter([])
+        }
+        return e.encoded().map { (e, $0) }
+    }
+
+    /// One JSONL line (with newline), or nil when it would exceed the per-line bound.
+    func line() -> Data? { fitted()?.line }
 }
 
 // MARK: - Disk (two known files, bounded, owner-only)
@@ -940,12 +997,85 @@ final class DiagnosticsDisk: @unchecked Sendable {
     private var bytes = 0
     private var needsLeadingNewline = false
     private var failureLogged = false
+    private var previousLines = 0
+    private var losses = DiagLosses()
+    /// Job record id → random diagnostic id, oldest first (what lets a job keep its history after a restart).
+    private var links: [(job: String, trace: String)] = []
+    static let maxLinks = 600
+    static let maxStateBytes = 128 << 10
+    private let statePath: String
 
     init(directory: URL) {
         self.directory = directory.path
         currentPath = directory.appendingPathComponent("trace-current.jsonl").path
         previousPath = directory.appendingPathComponent("trace-previous.jsonl").path
+        statePath = directory.appendingPathComponent("trace-state.json").path
     }
+
+    /// Links and loss counters of earlier launches. Two UUIDs per link and plain numbers; every value is revalidated.
+    func loadState() -> [(job: String, trace: String)] {
+        guard prepareDirectory() else { return [] }
+        if let opened = openOwned(statePath, flags: O_RDONLY) {
+            defer { close(opened.fd) }
+            if opened.size > 0, opened.size <= Self.maxStateBytes {
+                var buffer = [UInt8](repeating: 0, count: opened.size)
+                let n = buffer.withUnsafeMutableBytes { read(opened.fd, $0.baseAddress!, opened.size) }
+                if n == opened.size, let d = (try? JSONSerialization.jsonObject(with: Data(buffer))) as? [String: Any] {
+                    losses = DiagLosses(json: d["losses"] as? [String: Any] ?? [:])
+                    losses.unreadable = 0
+                    for pair in (d["links"] as? [[String]] ?? []).suffix(Self.maxLinks) where pair.count == 2 {
+                        if let j = Diag.uuid(pair[0]), let t = Diag.uuid(pair[1]) { links.append((j, t)) }
+                    }
+                }
+            }
+        }
+        if losses.since == 0 { losses.since = Int(Date().timeIntervalSince1970) }
+        return links
+    }
+
+    /// Serial queue only. New private file, then an atomic replace; a failure leaves the older state in place.
+    private func writeState() {
+        let object: [String: Any] = ["v": Diag.schemaVersion, "losses": losses.json, "links": links.map { [$0.job, $0.trace] }]
+        guard prepareDirectory(), let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else { return }
+        let temp = statePath + ".new"
+        _ = unlink(temp)
+        let fd = open(temp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return }
+        let ok = data.withUnsafeBytes { raw -> Bool in
+            var offset = 0
+            while offset < raw.count {
+                let n = write(fd, raw.baseAddress! + offset, raw.count - offset)
+                if n > 0 { offset += n } else if n < 0 && errno == EINTR { continue } else { return false }
+            }
+            return true
+        }
+        close(fd)
+        if !ok || rename(temp, statePath) != 0 { _ = unlink(temp) }
+    }
+
+    func addLink(job: String, trace: String) {
+        queue.async { [self] in
+            links.removeAll { $0.job == job }
+            links.append((job, trace))
+            if links.count > Self.maxLinks { links.removeFirst(links.count - Self.maxLinks) }
+            writeState()
+        }
+    }
+
+    /// Adds to one loss counter. Written back now and then only (powers of two), so a failing disk is not hammered.
+    func count(_ key: WritableKeyPath<DiagLosses, Int>, _ n: Int = 1) {
+        queue.async { [self] in addLoss(key, n) }
+    }
+
+    private func addLoss(_ key: WritableKeyPath<DiagLosses, Int>, _ n: Int) {
+        guard n > 0 else { return }
+        losses[keyPath: key] += n
+        let v = losses[keyPath: key]
+        if n > 1 || v & (v - 1) == 0 { writeState() }
+    }
+
+    /// Waits for pending writes and returns the exact counters (export only).
+    func currentLosses() -> DiagLosses { queue.sync { writeState(); return losses } }
 
     private func logFailureOnce() {
         guard !failureLogged else { return }
@@ -1003,9 +1133,14 @@ final class DiagnosticsDisk: @unchecked Sendable {
     func loadRecent(limit: Int) -> [DiagEvent] {
         guard prepareDirectory() else { logFailureOnce(); return [] }
         var all: [DiagEvent] = []
-        if let previous = readFile(previousPath) { all += previous.events }
+        if let previous = readFile(previousPath) {
+            all += previous.events
+            previousLines = previous.lines
+            losses.unreadable += previous.lines - previous.events.count
+        }
         if let current = readFile(currentPath) {
             all += current.events
+            losses.unreadable += current.lines - current.events.count
             lines = current.lines
             bytes = current.bytes
             needsLeadingNewline = !current.endsWithNewline
@@ -1015,16 +1150,20 @@ final class DiagnosticsDisk: @unchecked Sendable {
 
     func append(_ line: Data) {
         queue.async { [self] in
-            guard prepareDirectory() else { logFailureOnce(); return }
+            guard prepareDirectory() else { logFailureOnce(); addLoss(\.writeFailed, 1); return }
             if lines >= Self.maxFileEvents || bytes + line.count > Self.maxFileBytes {
                 _ = unlink(previousPath)
                 _ = rename(currentPath, previousPath)
+                let removed = previousLines
+                previousLines = lines
+                addLoss(\.rotated, removed)
                 lines = 0
                 bytes = 0
                 needsLeadingNewline = false
             }
             guard let opened = openOwned(currentPath, flags: O_WRONLY | O_APPEND | O_CREAT) else {
                 logFailureOnce()
+                addLoss(\.writeFailed, 1)
                 return
             }
             defer { close(opened.fd) }
@@ -1045,6 +1184,8 @@ final class DiagnosticsDisk: @unchecked Sendable {
                 needsLeadingNewline = false
             } else {
                 logFailureOnce()
+                needsLeadingNewline = true   // a partly written line must not swallow the next record
+                addLoss(\.writeFailed, 1)
             }
         }
     }
@@ -1054,15 +1195,23 @@ final class DiagnosticsDisk: @unchecked Sendable {
 
 @MainActor
 final class DiagnosticsStore {
-    nonisolated static let maxEvents = 500
-    private static let maxTrackedJobs = 256
+    /// Exactly what the two bounded disk files can hold: a restart loses nothing that is still kept.
+    nonisolated static let maxEvents = DiagnosticsDisk.maxFileEvents * 2
+    private static let maxTrackedJobs = DiagnosticsDisk.maxLinks
+    /// Tuning changes recorded per job generation; further ones are only counted.
+    private static let maxTuningPerRun = 60
 
     private struct JobTrace {
         var id: String
         var generation: Int
         var lastPhase: DiagPhase?
         var lastTuningKey: String?
+        var tuningCount = 0
     }
+
+    /// Random id of this app launch; `seq` numbers its records without gaps, so lost records can be counted.
+    private let launch = String(format: "%08x", UInt32.random(in: 1...UInt32.max))
+    private var seq = 0
 
     private let disk: DiagnosticsDisk
     private(set) var events: [DiagEvent] = []
@@ -1071,26 +1220,35 @@ final class DiagnosticsStore {
 
     init(directory: URL) {
         disk = DiagnosticsDisk(directory: directory)
+        for link in disk.loadState() where traces[link.job] == nil {
+            traces[link.job] = JobTrace(id: link.trace, generation: -1)
+            traceOrder.append(link.job)
+        }
         events = disk.loadRecent(limit: Self.maxEvents)
     }
 
     func snapshot() -> [DiagEvent] { Array(events.suffix(Self.maxEvents)) }
 
-    public func traceJobId(jobId: String, generation: Int) -> String? {
-        guard let t = traces[jobId], t.generation == generation else { return nil }
-        return t.id
-    }
+    /// The job's diagnostic id: the same one for every generation and after an app restart.
+    public func traceJobId(jobId: String, generation: Int) -> String? { traces[Self.key(jobId)]?.id }
+
+    /// Exact loss counters (waits for pending writes; used by the export only).
+    func currentLosses() -> DiagLosses { disk.currentLosses() }
+
+    private static func key(_ jobId: String) -> String { UUID(uuidString: jobId)?.uuidString.lowercased() ?? jobId }
 
     public func hasTraceLinkage(jobId: String, generation: Int) -> Bool {
         traceJobId(jobId: jobId, generation: generation) != nil
     }
 
-    private func trace(jobId: String, generation: Int) -> JobTrace {
+    private func trace(jobId raw: String, generation: Int) -> JobTrace {
+        let jobId = Self.key(raw)
         if var t = traces[jobId] {
             if t.generation != generation {
                 t.generation = generation
                 t.lastPhase = nil
                 t.lastTuningKey = nil
+                t.tuningCount = 0
                 traces[jobId] = t
             }
             return t
@@ -1101,10 +1259,12 @@ final class DiagnosticsStore {
         if traceOrder.count > Self.maxTrackedJobs {
             traces[traceOrder.removeFirst()] = nil
         }
+        if Diag.uuid(jobId) != nil { disk.addLink(job: jobId, trace: t.id) }
         return t
     }
 
-    private func make(_ kind: DiagKind, jobId: String, generation: Int, stage: DiagStage, context: DiagContext) -> DiagEvent {
+    private func make(_ kind: DiagKind, jobId: String, generation: Int, stage: DiagStage, context: DiagContext,
+                      link: DiagRunLink? = nil) -> DiagEvent {
         let t = trace(jobId: jobId, generation: generation)
         var e = DiagEvent(time: Int(Date().timeIntervalSince1970), kind: kind, job: t.id,
                           attempt: max(0, min(generation, 9999)), stage: stage)
@@ -1115,41 +1275,64 @@ final class DiagnosticsStore {
         e.frameHost = DiagSanitize.host(context.frameHost)
         e.requested = context.requested
         e.attached = context.attached
+        link?.fill(&e.detail)
         return e
     }
 
     /// Append only after the whitelist struct exists.
-    private func record(_ event: DiagEvent) {
-        events.append(event)
+    private func record(_ raw: DiagEvent) {
+        var event = raw
+        seq += 1
+        event.seq = seq
+        event.launch = launch
+        event.at = Int(Date().timeIntervalSince1970 * 1000)
+        guard let fitted = event.fitted() else { disk.count(\.oversized); return }
+        if fitted.event.detail.trimmed { disk.count(\.trimmed) }
+        events.append(fitted.event)
         if events.count > Self.maxEvents { events.removeFirst(events.count - Self.maxEvents) }
-        if let line = event.line() { disk.append(line) }
+        disk.append(fitted.line)
     }
 
-    func notePhase(jobId: String, generation: Int, stage: DiagStage, phase raw: String, context: DiagContext) {
+    /// Detail record: `fill` can only set the typed fields of `DiagDetail`.
+    func note(_ kind: DiagKind, jobId: String, generation: Int, stage: DiagStage, context: DiagContext,
+              link: DiagRunLink? = nil, _ fill: (inout DiagDetail) -> Void = { _ in }) {
+        var e = make(kind, jobId: jobId, generation: generation, stage: stage, context: context, link: link)
+        fill(&e.detail)
+        record(e)
+    }
+
+    func notePhase(jobId: String, generation: Int, stage: DiagStage, phase raw: String, context: DiagContext,
+                   link: DiagRunLink? = nil) {
         let phase = DiagSanitize.phase(raw)
         var t = trace(jobId: jobId, generation: generation)
         guard t.lastPhase != phase else { return }
         t.lastPhase = phase
-        traces[jobId] = t
-        var e = make(.phase, jobId: jobId, generation: generation, stage: stage, context: context)
+        traces[Self.key(jobId)] = t
+        var e = make(.phase, jobId: jobId, generation: generation, stage: stage, context: context, link: link)
         e.phase = phase
         record(e)
     }
 
-    func noteTuning(jobId: String, generation: Int, stage: DiagStage, tuning raw: Any?, context: DiagContext) {
+    func noteTuning(jobId: String, generation: Int, stage: DiagStage, tuning raw: Any?, context: DiagContext,
+                    link: DiagRunLink? = nil) {
         guard let tuning = DiagTuning(payload: raw) else { return }
         var t = trace(jobId: jobId, generation: generation)
         guard t.lastTuningKey != tuning.changeKey else { return }
         t.lastTuningKey = tuning.changeKey
-        traces[jobId] = t
-        var e = make(.tuning, jobId: jobId, generation: generation, stage: stage, context: context)
+        t.tuningCount += 1
+        traces[Self.key(jobId)] = t
+        guard t.tuningCount <= Self.maxTuningPerRun else { disk.count(\.suppressed); return }
+        var e = make(.tuning, jobId: jobId, generation: generation, stage: stage, context: context, link: link)
         e.tuning = tuning
         record(e)
     }
 
     func noteFailure(jobId: String, generation: Int, stage: DiagStage, code: String?, category: String?,
-                     httpStatus: Any?, tuning raw: Any?, context: DiagContext) {
-        var e = make(.failure, jobId: jobId, generation: generation, stage: stage, context: context)
+                     httpStatus: Any?, tuning raw: Any?, context: DiagContext, link: DiagRunLink? = nil,
+                     _ fill: (inout DiagDetail) -> Void = { _ in }) {
+        var e = make(.failure, jobId: jobId, generation: generation, stage: stage, context: context, link: link)
+        e.phase = trace(jobId: jobId, generation: generation).lastPhase
+        fill(&e.detail)
         e.errorCode = code.map(Diag.errorCode)
         e.errorCategory = category.flatMap { DiagErrorCategory(rawValue: $0) } ?? .other
         e.httpStatus = Diag.int(httpStatus, 100...599)
@@ -1164,8 +1347,12 @@ final class DiagnosticsStore {
     }
 
     func noteOutcome(jobId: String, generation: Int, stage: DiagStage, terminal: String?, result: EngineTaskResult,
-                     context: DiagContext) {
-        var e = make(.outcome, jobId: jobId, generation: generation, stage: stage, context: context)
+                     context: DiagContext, link: DiagRunLink? = nil, _ fill: (inout DiagDetail) -> Void = { _ in }) {
+        var e = make(.outcome, jobId: jobId, generation: generation, stage: stage, context: context, link: link)
+        e.detail["signal"] = result.terminatedBySignal.map { Int($0) }
+        e.detail["spawnErrno"] = result.spawnErrno.map { Int($0) }
+        e.detail["stderrBytes"] = result.stderrBytes
+        fill(&e.detail)
         e.terminal = terminal.flatMap { DiagTerminal(rawValue: $0) } ?? .missing
         e.outcome = DiagOutcome(result: result)
         record(e)
@@ -1422,6 +1609,7 @@ struct DiagnosticsManifest: Encodable {
     let traceEventLimit = DiagnosticsStore.maxEvents
     let queue: DiagnosticsQueueSnapshot?
     let connectionFailures: DiagnosticsConnectionFailuresSnapshot?
+    let detail: DiagnosticsDetailSummary?
 }
 
 enum DiagnosticsExporter {
@@ -1446,7 +1634,7 @@ enum DiagnosticsExporter {
         return out
     }
 
-    private static func escape(_ raw: String) -> String {
+    static func escape(_ raw: String) -> String {
         var out = ""
         for c in raw {
             switch c {
@@ -1461,7 +1649,7 @@ enum DiagnosticsExporter {
         return out
     }
 
-    private static func categoryLabel(_ c: DiagErrorCategory?) -> String {
+    static func categoryLabel(_ c: DiagErrorCategory?) -> String {
         switch c {
         case .http: return "HTTP 응답"
         case .tls: return "TLS"
@@ -1475,11 +1663,17 @@ enum DiagnosticsExporter {
         case .filesystem: return "파일 시스템"
         case .process: return "프로세스"
         case .other: return "기타"
+        case .auth: return "로그인·접근 거부"
+        case .drm: return "보호된 콘텐츠"
+        case .verification: return "완료 검사"
+        case .cancelled: return "취소"
+        case .permission: return "권한"
+        case .noFormats: return "받을 형식 없음"
         case nil: return "기록 없음"
         }
     }
 
-    private static func stageLabel(_ s: DiagStage) -> String {
+    static func stageLabel(_ s: DiagStage) -> String {
         switch s {
         case .extract: return "분석"
         case .download: return "다운로드"
@@ -1498,7 +1692,9 @@ enum DiagnosticsExporter {
 
     /// Korean overview built only from the sanitized typed events and bounded current queue snapshot
     /// (every dynamic string is escaped; no unallowlisted links, scripts, or external resources).
-    static func reportData(_ events: [DiagEvent], queue: DiagnosticsQueueSnapshot? = nil) -> Data {
+    static func reportData(_ events: [DiagEvent], queue: DiagnosticsQueueSnapshot? = nil,
+                           detail: DiagnosticsDetailSummary? = nil) -> Data {
+        let failureTotal = events.filter { $0.kind == .failure }.count
         let failures = events.filter { $0.kind == .failure }.suffix(reportMaxRows).reversed()
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
@@ -1547,6 +1743,7 @@ enum DiagnosticsExporter {
                 failureStageLabel,
                 e.pageHost ?? "기록 없음", e.frameHost ?? "기록 없음", e.host ?? "기록 없음", e.requestHost ?? "기록 없음",
                 categoryLabel(e.errorCategory) + (e.errorCode.map { " (\($0))" } ?? ""),
+                errorText(e),
                 e.httpStatus.map { "HTTP \($0)" } ?? "기록 없음",
                 httpRespLabel,
                 e.proto?.rawValue ?? "기록 없음",
@@ -1558,7 +1755,7 @@ enum DiagnosticsExporter {
         }
         let head = [
             "시각", "단계·시도", "진단 실패 단계", "방문한 사이트", "프레임", "작업 주소 호스트", "실제 응답 호스트",
-            "오류 분류(코드)", "HTTP 상태", "HTTP 응답 메타데이터", "프로토콜",
+            "오류 분류(코드)", "구체적 설명", "HTTP 상태", "HTTP 응답 메타데이터", "프로토콜",
             "브라우저 맥락 첨부", "선택 형식 요청 옵션", "연결 도움이 막은 호스트"
         ]
         let failureBody = failures.isEmpty
@@ -1642,13 +1839,15 @@ enum DiagnosticsExporter {
         let html = """
         <!DOCTYPE html>
         <html lang="ko"><head><meta charset="utf-8"><title>HTD 진단 요약</title>
-        <style>body{font-family:-apple-system,sans-serif;margin:16px}table{border-collapse:collapse;font-size:13px;margin-bottom:20px}th,td{border:1px solid #bbb;padding:4px 8px;text-align:left;vertical-align:top}th{background:#eee}h2{font-size:15px;margin-top:20px;margin-bottom:8px}a{color:#0066cc;word-break:break-all}</style>
+        <style>body{font-family:-apple-system,sans-serif;margin:16px}table{border-collapse:collapse;font-size:13px;margin-bottom:20px}th,td{border:1px solid #bbb;padding:4px 8px;text-align:left;vertical-align:top}th{background:#eee}h2{font-size:15px;margin-top:20px;margin-bottom:8px}h3{font-size:13px;margin:18px 0 4px}a{color:#0066cc;word-break:break-all}</style>
         </head><body>
         <h1>HTD 진단 요약</h1>
         <p>동일한 로그 저장 ZIP에 보관된 현재 대기열 스냅샷, 최근 추적 이벤트 최대 \(DiagnosticsStore.maxEvents)건과 최근 실패 요약 최대 \(reportMaxRows)건(최신순)이 함께 포함되며, 현재 대기열 작업뿐만 아니라 이전 실패 기록도 함께 표시될 수 있습니다. 주소 전체 경로·쿼리·제목·본문·로그인 비밀값은 기록되지 않으며, 알 수 없는 항목은 '기록 없음'으로 표시됩니다. HTTP 상태는 실제 수신된 숫자 코드만 기록하며 원인을 임의로 추론하지 않습니다. '작업 주소 호스트'는 등록된 작업 주소의 호스트이며, 실제 오류 응답을 준 호스트는 '실제 응답 호스트'입니다(개인정보 보호를 위해 IP 주소는 제외되고 검증된 DNS 호스트명만 기록됨). '브라우저 맥락 첨부'는 앱이 엔진 실행 요청에 전달한 브라우저 컨텍스트이며, '선택 형식 요청 옵션'은 다운로더가 선택된 미디어 형식에 적용한 헤더 옵션 존재 여부로 서로 구분됩니다. 두 항목 모두 실제 헤더가 전송되었음을 증명하지 않습니다. 자세한 내용은 trace.jsonl 및 manifest.json을 참고하세요.</p>
+        \(detail.map { summarySection($0) } ?? "")
         \(queueSection)
-        <h2>최근 실패 요약</h2>
+        <h2>최근 실패 요약 (전체 \(failureTotal)건 중 \(failures.count)건 표시, 생략 \(failureTotal - failures.count)건)</h2>
         \(failureBody)
+        \(timelineSection(events, queue: queue))
         </body></html>
         """
         return Data(html.utf8)
@@ -1662,7 +1861,8 @@ enum DiagnosticsExporter {
         runtimeMode: String,
         eventCount: Int,
         queue: DiagnosticsQueueSnapshot? = nil,
-        connectionFailures: [ConnectionManager.BlockedHost] = []
+        connectionFailures: [ConnectionManager.BlockedHost] = [],
+        detail: DiagnosticsDetailSummary? = nil
     ) -> Data {
         let os = ProcessInfo.processInfo.operatingSystemVersion
         let info = Bundle.main.infoDictionary
@@ -1740,7 +1940,8 @@ enum DiagnosticsExporter {
                               runtimeMode: ["bundled", "development", "invalid"].contains(runtimeMode) ? runtimeMode : "invalid"),
                 traceEvents: eventCount,
                 queue: queueSnapshot,
-                connectionFailures: failuresSnapshot)
+                connectionFailures: failuresSnapshot,
+                detail: detail)
         }
 
         let encoder = JSONEncoder()

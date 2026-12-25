@@ -520,6 +520,34 @@ def diag_error(exc, meta=None):
     return out
 
 
+def report_cookies(emit, ctx, counts):
+    """Diagnostics only: how many session cookies the jar took and refused (numbers, never names or values)."""
+    if (ctx or {}).get("session"):
+        emit("cookieResult", {"accepted": counts[0], "rejected": counts[1]})
+
+
+def _diag_raw(detail, exc):
+    """
+    Uncut failure sentence and address for the app's diagnostic masker. They travel over the private pipe to the app,
+    which keeps them in memory only and stores nothing but its masked form. Never raises.
+    """
+    out = {}
+    try:
+        text = str(exc) if exc is not None and str(exc) else str(detail or "")
+        if text:
+            out["rawError"] = text[:1500]
+        if exc is not None:
+            import fragments
+            for e in fragments._chain(exc):
+                url = getattr(getattr(e, "response", None), "url", None)
+                if isinstance(url, str) and url.startswith(("http://", "https://")) and len(url) <= 2000:
+                    out["rawURL"] = url
+                    break
+    except Exception:
+        pass
+    return out
+
+
 def emit_error(job_id, gen, code, message, detail="", exc=None, tuning=None, meta=None):
     payload = {"code": code, "message": message, "detail": redact(detail, 200)}
     if exc is not None:
@@ -545,6 +573,9 @@ def emit_error(job_id, gen, code, message, detail="", exc=None, tuning=None, met
             payload["diag"] = diag
     if tuning:
         payload["tuning"] = tuning          # fixed-key controller snapshot (fragments.get_diagnostic_snapshot)
+    raw = _diag_raw(detail, exc)
+    if raw:
+        payload["diag"] = dict(payload.get("diag") or {}, **raw)
     emit_event(job_id, gen, "error", payload)
 
 
@@ -738,7 +769,7 @@ def run_extract(job_id, generation, url, ctx=None):
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             try:
-                apply_context_cookies(ydl, ctx, url)
+                report_cookies(lambda ev, p: emit_event(job_id, generation, ev, p), ctx, apply_context_cookies(ydl, ctx, url))
             except ValueError as e:
                 emit_error(job_id, generation, "session_mismatch", str(e))
                 return 1
@@ -1700,7 +1731,7 @@ def run_download(job_id, generation, request):
         paths = {}
         try:
             with yt_dlp.YoutubeDL(sopts) as sy:
-                apply_context_cookies(sy, ctx, url)
+                report_cookies(emit_job_event, ctx, apply_context_cookies(sy, ctx, url))
                 install_ccma_https_compat(sy, url)
                 try:
                     sinfo = sy.extract_info(url, download=True)
@@ -1798,7 +1829,7 @@ def run_download(job_id, generation, request):
             prog_hook.__enter__()
         with yt_dlp.YoutubeDL(opts) as ydl:
             try:
-                apply_context_cookies(ydl, ctx, url)
+                report_cookies(emit_job_event, ctx, apply_context_cookies(ydl, ctx, url))
             except ValueError as e:
                 emit_job_error("session_mismatch", str(e))
                 return 1

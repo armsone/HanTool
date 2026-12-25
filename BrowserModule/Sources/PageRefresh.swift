@@ -1201,6 +1201,7 @@ final class PageRefreshMenuObserver {
     @MainActor
     private func handleMenuTracking(_ notification: Notification) {
         guard let menu = notification.object as? NSMenu else { return }
+        MenuPairRow.install(in: menu)
         guard let (item, tabID) = findMarkerItem(in: menu) else { return }
         replaceMarkerItem(item, tabID: tabID, in: menu)
     }

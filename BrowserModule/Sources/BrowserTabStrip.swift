@@ -61,6 +61,9 @@ public struct BrowserTabStrip: View {
                             bookmarkAppearance: bookmarkAppearance
                         )
                     }
+                    if !appModel.pageTabs.isEmpty {
+                        trailingNewTabButton
+                    }
                 }
             }
             .frame(height: Self.tabStripHeight)
@@ -168,6 +171,26 @@ public struct BrowserTabStrip: View {
         .accessibilityLabel(label)
         .accessibilityValue(active ? "즐겨찾기 홈 선택됨" : "")
         .accessibilityAddTraits(active ? [.isButton, .isSelected] : [.isButton])
+    }
+
+    private var trailingNewTabButton: some View {
+        Button {
+            appModel.openExplicitBlankTab()
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(palette.mutedColor)
+                .frame(width: 24, height: 24)
+                .background(
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(palette.surfaceColor.opacity(0.6))
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 6))
+        }
+        .buttonStyle(.plain)
+        .help("마지막 탭 뒤에 새 탭 열기")
+        .accessibilityLabel("마지막 탭 뒤에 새 탭 열기")
+        .accessibilityAddTraits([.isButton])
     }
 }
 

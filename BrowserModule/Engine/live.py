@@ -142,7 +142,8 @@ def run_record(api, job_id, generation, request):
         return 1
     with ydl:
         try:
-            api.apply_context_cookies(ydl, ctx, url)
+            api.report_cookies(lambda ev, p: api.emit_event(job_id, generation, ev, p), ctx,
+                               api.apply_context_cookies(ydl, ctx, url))
         except ValueError as e:
             api.emit_error(job_id, generation, "session_mismatch", str(e))
             return 1

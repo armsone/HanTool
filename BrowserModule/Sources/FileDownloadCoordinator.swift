@@ -334,6 +334,7 @@ final class FileDownloadCoordinator: NSObject, WKDownloadDelegate {
             entry.direct?.refused("영상을 받지 못했습니다: \(error.localizedDescription)")
             return
         }
+        (app as? AppModel)?.noteFileDownloadError(jobId: jobId, error: error)
         let left = gone ? "" : " 받던 임시 폴더는 자동 삭제하지 않고 보존했습니다: \(entry.workDir?.path ?? "")"
         app.finishFileDownload(jobId: jobId, path: folder.appendingPathComponent(entry.name).path,
                                error: "파일을 받지 못했습니다: \(error.localizedDescription)" + left, keepPart: !gone, successMessage: nil)

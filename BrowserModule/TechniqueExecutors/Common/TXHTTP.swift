@@ -85,6 +85,7 @@ final class TXHTTP: NSObject, URLSessionDataDelegate {
         let fm = FileManager.default
         if !append || !fm.fileExists(atPath: path) {
             guard fm.createFile(atPath: path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+                TXDiag.storage("create")
                 throw TXFailure.filesystem("파일을 만들 수 없습니다.")
             }
         }
@@ -120,6 +121,7 @@ final class TXHTTP: NSObject, URLSessionDataDelegate {
         if TXCancel.requested { throw TXFailure.cancelled() }
         if let w = job.writeError {
             let ns = w as NSError
+            TXDiag.storage("write", errno: TXDiag.posix(w))
             if ns.domain == NSPOSIXErrorDomain && ns.code == ENOSPC {
                 throw TXFailure.filesystem("저장 공간이 부족합니다.")
             }
@@ -219,7 +221,7 @@ final class TXHTTP: NSObject, URLSessionDataDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard let j = job(task) else { return }
         // A cancel we caused (size limit / write error) is reported through its own flag.
-        if let e = error, !(j.limitExceeded || j.writeError != nil) { j.error = e }
+        if let e = error, !(j.limitExceeded || j.writeError != nil) { j.error = e; TXDiag.requestFailed(e) }
         if j.truncated { j.error = nil }
         j.sem.signal()
     }
@@ -237,6 +239,10 @@ final class TXHTTP: NSObject, URLSessionDataDelegate {
             completionHandler(nil); return
         }
         completionHandler(request)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        TXDiag.network(metrics)
     }
 
     // TLS is never relaxed: no didReceive challenge override.

@@ -2784,6 +2784,12 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
             notice = "이미 대기열에 추가한 영상입니다. 진행 상황은 '다운로드 > 진행 중'에서 볼 수 있습니다."
             return existing
         }
+        if let existing = appModel?.duplicateMediaJob(url, audioOnly: audioOnly, maxHeight: maxHeight) {
+            queuedJobs[latest.id] = existing.id
+            notice = "이미 받았거나 받는 중인 영상입니다. 진행 상황은 '다운로드' 목록에서 볼 수 있습니다."
+            lastError = nil
+            return existing.id
+        }
         guard let app = appModel, let jobId = app.addJobFromBrowserMedia(url, pageURL: latest.pageURL, refererURL: latest.frameURL, title: latest.title, route: viewRoute, maxHeight: maxHeight, audioOnly: audioOnly, sizeHint: latest.reportedSize) else { return nil }
         queuedJobs[latest.id] = jobId
         lastError = nil
@@ -3035,9 +3041,9 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
 
     /// "전체를 다운로드로 보내기": runs the per-item `saveCandidate` (same provenance checks, no recording intent)
     /// over a snapshot of the current list. The loop stops as soon as the session or page generation changes.
-    func saveAllCandidates() {
+    func saveAllCandidates(quality: [String: Int] = [:]) {
         guard let app = appModel else { return }
-        let snapshot = bulkSendableCandidates
+        let snapshot = bulkSendableCandidates.filter { downloadJob(forVideo: $0, in: app.serviceOwner.jobs) == nil }
         guard !snapshot.isEmpty else {
             app.setDropFeedback("다운로드로 보낼 수 있는 영상이 없습니다.")
             return
@@ -3054,7 +3060,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
                     staleStop = true
                     break
                 }
-                if let id = saveCandidate(c), !jobIdsBefore.contains(id) {
+                if let id = saveCandidate(c, quality: quality[c.id]), !jobIdsBefore.contains(id) {
                     added += 1
                 } else {
                     skipped += 1
@@ -3068,6 +3074,48 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         } else {
             app.setDropFeedback("\(added)개 영상을 다운로드로 보냈습니다.")
         }
+    }
+
+    /// Entries the content rules removed from the list (lead-in, preview), with why. Shown folded, never savable.
+    var excludedCandidates: [(candidate: MediaCandidate, reason: String)] {
+        let hidden = traitVerdict.hidden
+        return candidates.compactMap { c in hidden[c.id].map { (c, $0) } }
+    }
+
+    /// Saves the chosen resolution of a video: a separately listed rendition of that height when the page has one,
+    /// else the same entry with a height cap (the normal quality step picks it from the playlist).
+    @discardableResult
+    func saveCandidate(_ c: MediaCandidate, quality: Int?) -> String? {
+        guard let quality else { return saveCandidate(c) }
+        if c.variantHeights.isEmpty, c.reportedHeight != quality,
+           let rendition = listedCandidates.first(where: {
+               $0.supported && $0.distinctVideoKey == c.distinctVideoKey && $0.reportedHeight == quality
+           }) {
+            return saveCandidate(rendition)
+        }
+        return saveCandidate(c, maxHeight: quality)
+    }
+
+    /// The download this video already has: one queued from this list, else a finished or running one for the same
+    /// address. A failed direct page download is not returned (it can only be chosen again from the list).
+    func downloadJob(forVideo c: MediaCandidate, in jobs: [JobRecord]) -> JobRecord? {
+        guard let app = appModel else { return nil }
+        let renditions = [c] + listedCandidates.filter { $0.id != c.id && $0.distinctVideoKey == c.distinctVideoKey }
+        for rendition in renditions {
+            if let id = queuedJobs[rendition.id], isLiveQueuedJob(id), let job = jobs.first(where: { $0.id == id }) { return job }
+        }
+        for rendition in renditions {
+            if let url = rendition.url, let job = app.existingMediaJob(url) { return job }
+        }
+        return nil
+    }
+
+    /// The open page's own http(s) address at this moment, for "send to downloader". Never the address field text.
+    var downloaderPageAddress: URL? {
+        guard !isShowingHome, let url = webView?.url ?? currentURL,
+              ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+              url.host?.isEmpty == false, url.user == nil, url.password == nil else { return nil }
+        return url
     }
 
     /// "현재 페이지 분석": the existing yt-dlp page extraction with this session.

@@ -499,6 +499,8 @@ public final class AppModel: ObservableObject, FileDownloadHosting {
         /// Diagnostics only: what this run asked for, and what the exact context submitted to the engine carried.
         var requestedContext: DiagAttachment?
         var attachedContext: DiagAttachment?
+        /// Diagnostics only: what is written about this run (method, route, times); no decision reads it.
+        var diag = DiagRunLink()
         init(jobId: String, generation: Int, kind: RunKind) {
             self.jobId = jobId
             self.generation = generation
@@ -1390,10 +1392,13 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         // Capture the resume intent of really-running assistant runs before anything rewrites run state.
         sawWorkspace.beginAssistantShutdown()
         for run in activeRuns.values {
+            if let i = jobs.firstIndex(where: { $0.id == run.jobId }) { noteStop(index: i, reason: .appQuit) }
             run.userStopped = true
+            noteAbort(run)
             _ = run.publishControl?.requestCancel()
             run.handle?.cancel()
         }
+        _ = diagnostics.currentLosses()   // the quit records and loss counters reach the disk before the app ends
         if let run = speedRun {
             run.stopped = true
             run.handle?.cancel()
@@ -1734,17 +1739,26 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             errorCode: run.terminalPayload["code"] as? String,
             errorDetail: run.terminalPayload["detail"] as? String ?? "", sourceRedacted: job.urlWasRedacted)
         guard case .allow(let hosts) = verdict else {
-            if case .stop(let why) = verdict, !why.isEmpty { connectionRecoveries[job.id]?.problem = why }
+            if case .stop(let why) = verdict, !why.isEmpty {
+                connectionRecoveries[job.id]?.problem = why
+                noteJob(.skip, index: index, stage: diagnosticStage(run.kind) ?? .extract) { $0.reason = DiagReason.recoveryStop(why) }
+            }
             return false
         }
         let sent = connection.allowExactHosts(hosts)
         guard !sent.isEmpty, Set(sent) == Set(hosts) else {
+            noteJob(.skip, index: index, stage: diagnosticStage(run.kind) ?? .extract) { $0.reason = .hostAllowFailed }
             connectionRecoveries[job.id]?.problem = "차단 기록이 바뀌어 자동으로 허용하지 않았습니다. 아래 주소를 확인한 뒤 다시 시도해 주세요."
             return false
         }
         let used = AutoRecoveryBudget(rounds: budget.rounds + 1, hosts: budget.hosts + sent.count)
         autoRecoveryBudgets[job.id] = used
         connectionRecoveries[job.id] = nil
+        captureFailureDiagnostics(index: index, run: run, result: result)
+        noteJob(.retry, index: index, stage: diagnosticStage(run.kind) ?? .extract) {
+            $0.reason = .assistExtraServers; $0["count"] = used.rounds; $0["limit"] = Self.autoRecoveryMaxRounds
+            $0["hosts"] = sent.count; $0["next"] = job.generation + 1
+        }
         requeueForRetry(index)
         let generation = jobs[index].generation
         jobs[index].stateMessage = "추가 서버 연결을 허용하고 자동으로 다시 시도하는 중... "
@@ -1771,6 +1785,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             reason = "HTTPS 연결 도움이 다시 시작되었거나 꺼졌습니다."
         }
         if let reason = reason {
+            noteJob(.abort, index: i, stage: .extract) { $0.reason = .policyNotConfirmed }
             jobs[i].state = .failed
             jobs[i].pendingDownload = false
             jobs[i].stateMessage = redactPersistedText(
@@ -3459,6 +3474,60 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         processQueue()
     }
 
+    /// A finished (file still present) or unfinished download of exactly this address, video only.
+    func existingMediaJob(_ url: URL) -> JobRecord? {
+        serviceOwner.jobs.last { $0.sourceURL == url.absoluteString && !$0.requestedAudioOnly && Self.blocksDuplicate($0) }
+    }
+
+    func duplicateMediaJob(_ url: URL, audioOnly: Bool, maxHeight: Int?) -> JobRecord? {
+        serviceOwner.jobs.last {
+            $0.sourceURL == url.absoluteString && $0.requestedAudioOnly == audioOnly && $0.requestedMaxHeight == maxHeight
+                && Self.blocksDuplicate($0)
+        }
+    }
+
+    private static func blocksDuplicate(_ job: JobRecord) -> Bool {
+        if job.state == .completed || job.state == .completedWithSubtitleFailure {
+            guard let path = job.publishedMediaPath else { return false }
+            return FileManager.default.fileExists(atPath: path)
+        }
+        return !job.state.isTerminal
+    }
+
+    enum PageAddressSendResult: Equatable {
+        case added(host: String), alreadyQueued, openedInBrowser, failed
+
+        var message: String {
+            switch self {
+            case .added(let host): return "\(host) 주소를 다운로더에 등록했습니다."
+            case .alreadyQueued: return "이미 다운로드 목록에 있는 주소입니다."
+            case .openedInBrowser: return "이 사이트는 브라우저의 영상 목록에서 골라 받습니다."
+            case .failed: return "이 주소는 등록하지 못했습니다."
+            }
+        }
+    }
+
+    /// Hands the open page's address to the downloader exactly as if it were typed there and registered. Whatever the
+    /// user was typing in the downloader's field is kept.
+    func sendPageAddressToDownloader(_ url: URL) -> PageAddressSendResult {
+        let owner = serviceOwner
+        let address = url.absoluteString
+        guard address.count <= 4096, let host = url.host else { return .failed }
+        if owner.jobs.contains(where: { $0.sourceURL == address && Self.blocksDuplicate($0) }) { return .alreadyQueued }
+        let typed = owner.urlInput
+        let before = Set(owner.jobs.map(\.id))
+        owner.urlInput = address
+        owner.addJobFromInput()
+        // The normal path empties the field when it accepted the address.
+        let accepted = owner.urlInput.isEmpty
+        owner.urlInput = typed
+        if owner.jobs.contains(where: { !before.contains($0.id) }) {
+            setDropFeedback(PageAddressSendResult.added(host: host).message)
+            return .added(host: host)
+        }
+        return accepted ? .openedInBrowser : .failed
+    }
+
     /// "이 페이지를 다운로드에 사용" from the login window: the job is bound to that page's site and session.
     func addJobFromLoginPage(_ url: URL, route sourceRoute: BrowsingRoute? = nil) {
         if let primary = primaryModel { primary.addJobFromLoginPage(url, route: sourceRoute); return }
@@ -3570,6 +3639,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         kindRouteJobs.insert(jobId)
         jobs[index].pendingDownload = true
         jobs[index].stateMessage = kind.routeNote
+        noteJob(.change, index: index, stage: .download) { $0.toMethod = chain.current.map { DiagMethod($0) }; $0.reason = .kindRoute }
         StrategyTrace.emit(.kindRouteStart)
     }
 
@@ -3581,6 +3651,9 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         kindRouteTried[jobId] = tried
         executorChains[jobId] = nil
         StrategyTrace.emit(.kindRouteFallback)
+        noteJob(.change, index: index, stage: .download) {
+            $0.method = tried.last.map { DiagMethod($0) }; $0.reason = .kindRouteFailed; $0["next"] = jobs[index].generation + 1
+        }
         removeWorkDirectory(for: jobs[index])
         jobs[index].generation += 1
         jobs[index].workDirectory = nil
@@ -3622,6 +3695,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             case .publish:
                 beginPublish(jobId: job.id)
             case .interruptRedacted:
+                if let i = jobs.firstIndex(where: { $0.id == job.id }) { noteJob(.abort, index: i, stage: .extract) { $0.reason = .addressRedacted } }
                 updateJob(job.id) {
                     $0.state = .interrupted
                     $0.pendingDownload = false
@@ -3685,6 +3759,15 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         if (job.pageHost ?? "").lowercased() == "video.fc2.com" { return true }
         for raw in [job.sourceURL, job.browserPageReference, job.retryPageURL] {
             if let raw = raw, validateFC2ContentURL(raw) != nil { return true }
+        }
+        return false
+    }
+
+    /// The av19c Korea detail jobs: their embed chain (detail page → player iframe → signed playlist) is
+    /// only followed with the connection-assist proxy, so every attempt of such a job uses that route.
+    private func isAv19cKoreaJob(_ job: JobRecord) -> Bool {
+        for raw in [job.sourceURL, job.browserPageReference, job.retryPageURL] {
+            if let raw = raw, validateAv19cKoreaDetailURL(raw) != nil { return true }
         }
         return false
     }
@@ -3790,8 +3873,15 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             $0.updatedAt = Date()
         }
         let run = ActiveRun(jobId: job.id, generation: job.generation, kind: .extract)
+        run.diag.method = DiagMethod(analysisStrategy)
         activeRuns[job.id] = run
         persistJobs()
+
+        // The av19c Korea detail pages need the connection-assist route: the engine only follows their
+        // embed chain through the proxy. A direct choice the user made explicitly still wins.
+        if isAv19cKoreaJob(job), directChosenJobs[job.id] == nil {
+            assistPinnedJobs.insert(job.id)
+        }
 
         let analysisRoute = jobTransportRoutes[job.id]
             ?? job.sourceRoute.flatMap(BrowsingRoute.init(rawValue:))
@@ -3827,7 +3917,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                 if route == .assist {
                     self.assistPinnedJobs.insert(job.id)
                     guard let helper = helper, helper.isReady, helper.webProxyConfiguration() != nil else {
-                        self.abortRun(run, message: "연결 도움이 준비되지 않아 시작할 수 없습니다.")
+                        self.abortRun(run, message: "연결 도움이 준비되지 않아 시작할 수 없습니다.", reason: .helperNotReady)
                         return
                     }
                 }
@@ -3836,19 +3926,20 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                 let store: WKWebsiteDataStore
                 if self.isPrimaryRoute(route) {
                     if self.session.dataStore != nil && self.session.proxyGeneration != expectedGeneration {
-                        self.abortRun(run, message: "브라우저 세션 저장소 상태가 현재 연결 경로와 맞지 않아 시작할 수 없습니다.")
+                        self.abortRun(run, message: "브라우저 세션 저장소 상태가 현재 연결 경로와 맞지 않아 시작할 수 없습니다.", reason: .sessionMismatch)
                         return
                     }
                     store = self.session.ensureStore(proxy: proxy, generation: expectedGeneration)
                 } else {
                     if self.session.alternateStore != nil && self.session.alternateProxyGeneration != expectedGeneration {
-                        self.abortRun(run, message: "브라우저 세션 저장소 상태가 현재 연결 경로와 맞지 않아 시작할 수 없습니다.")
+                        self.abortRun(run, message: "브라우저 세션 저장소 상태가 현재 연결 경로와 맞지 않아 시작할 수 없습니다.", reason: .sessionMismatch)
                         return
                     }
                     store = self.session.ensureAlternateStore(proxy: proxy, generation: expectedGeneration)
                 }
                 let resolver = LinkMediaResolver(pageURL: pageURL, mode: browserPage.mode)
                 run.onCancel = { resolver.cancel() }
+                self.noteAttempt(run, route: route == .assist ? .assist : .direct)
                 resolver.start(dataStore: store) { [weak self] result in
                     guard let self = self, self.activeRuns[job.id] === run else { return }
                     run.onCancel = nil
@@ -3860,6 +3951,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                     }
                     switch result {
                     case .failure(let error):
+                        self.noteResolverFailure(run, error: error)
                         let isKnownRetryableResolverError: Bool
                         if let resolverError = error as? LinkMediaResolver.ResolverError {
                             switch resolverError {
@@ -3889,6 +3981,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                             state.triedAnalysis.append(next)
                             state.currentAnalysis = next
                             self.jobStrategies[job.id] = state
+                            self.noteChange(index: index, run: run, to: DiagMethod(next), reason: .analysisFailed)
                             self.jobs[index].generation += 1
                             self.jobs[index].state = .queued
                             self.jobs[index].pendingDownload = false
@@ -3904,8 +3997,9 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                         }
                         self.jobStrategies[job.id] = nil
                         if route == .assist, !isResolverCancel { self.assistExhausted[job.id] = run.generation }
-                        self.abortRun(run, message: error.localizedDescription)
+                        self.abortRun(run, message: error.localizedDescription, reason: .resolverFailed)
                     case .success(let resolved):
+                        self.noteFound(run, url: resolved.mediaURL)
                         guard let index = self.jobs.firstIndex(where: { $0.id == job.id && $0.generation == run.generation }) else {
                             self.activeRuns.removeValue(forKey: job.id)
                             self.persistJobs()
@@ -3916,7 +4010,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                             guard let originalSite = self.jobs[index].loginSite,
                                   let mediaHost = resolved.mediaURL.host,
                                   let mediaSite = siteDomain(forHost: mediaHost) else {
-                                self.abortRun(run, message: "이 영상 주소에는 로그인 사이트를 확인할 수 없어 시작하지 않았습니다.")
+                                self.abortRun(run, message: "이 영상 주소에는 로그인 사이트를 확인할 수 없어 시작하지 않았습니다.", reason: .loginSiteUnknown)
                                 return
                             }
                             let pageSite = resolved.pageURL.host.flatMap { siteDomain(forHost: $0) }
@@ -3967,7 +4061,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                 let helper = prepareAssistRoute()
                 if !helper.isReady {
                     if helper.isFailed {
-                        abortRun(run, message: "HTTPS 연결 도움을 시작하지 못했습니다. 위의 연결 도움 상태를 확인해 주세요.")
+                        abortRun(run, message: "HTTPS 연결 도움을 시작하지 못했습니다. 위의 연결 도움 상태를 확인해 주세요.", reason: .helperFailed)
                         return
                     }
                     Task { @MainActor [weak self] in
@@ -3980,7 +4074,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                         }
                         guard self.activeRuns[job.id] === run else { return }
                         guard helper.isReady else {
-                            self.abortRun(run, message: "HTTPS 연결 도움이 준비되지 않아 시작하지 않았습니다. 위의 연결 도움 상태를 확인해 주세요.")
+                            self.abortRun(run, message: "HTTPS 연결 도움이 준비되지 않아 시작하지 않았습니다. 위의 연결 도움 상태를 확인해 주세요.", reason: .helperNotReady)
                             return
                         }
                         startResolver()
@@ -4050,6 +4144,9 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         var protected: AnalysisProbe?
         var unclean = false
         var finished = false
+        /// Diagnostics only.
+        var started = 0
+        var notRun = 0
         init(parent: ActiveRun, job: JobRecord, strategies: [AnalysisStrategy], dedicatedPage: URL?, primaryPage: URL?) {
             self.parent = parent
             self.job = job
@@ -4076,19 +4173,22 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
     private func bindRaceCancel(_ race: AnalysisRace) {
         race.parent.onCancel = { [weak self] in
             race.parent.userStopped = true
-            self?.stopProbes(race)
+            self?.stopProbes(race, reason: race.parent.diag.stopReason ?? .other)
             Task { @MainActor [weak self] in self?.advanceAnalysis(race) }
         }
     }
 
-    private func stopProbes(_ race: AnalysisRace) {
+    private func stopProbes(_ race: AnalysisRace, reason: DiagReason) {
+        noteNotStarted(race, reason: reason)
         race.pending = []
-        for probe in race.running { probe.run.userStopped = true }
+        for probe in race.running { probe.run.userStopped = true; probe.run.diag.stopReason = reason }
         for probe in race.running {
             probe.run.onCancel?()
             if let handle = probe.run.handle {
                 handle.cancel()   // leaves `running` when the process has exited
             } else {
+                if probe.run.diag.launchedAt == nil { noteAbort(probe.run) }
+                else { noteEnd(probe.run, result: reason == .raceWon ? .lost : .cancelled, reason: reason) }
                 endProbe(race, probe)
             }
         }
@@ -4104,6 +4204,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
     private func probeFailed(_ race: AnalysisRace, _ probe: AnalysisProbe, message: String) {
         guard !probe.run.probeDone else { return }
         endProbe(race, probe)
+        noteAbort(probe.run)
         probe.message = message
         if !probe.run.userStopped, race.winner == nil { race.failed.append(probe) }
         // Deferred: a probe can fail synchronously while the free places are still being filled.
@@ -4140,6 +4241,8 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         let child = ActiveRun(jobId: race.job.id, generation: race.job.generation, kind: .extract)
         child.parent = race.parent
         child.forcedRoute = race.route
+        child.diag.method = DiagMethod(strategy)
+        race.started += 1
         let probe = AnalysisProbe(run: child, strategy: strategy, job: race.job)
         race.running.append(probe)
         child.abort = { [weak self] message in self?.probeFailed(race, probe, message: message) }
@@ -4152,6 +4255,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         }
         guard let browserPage = page else {
             guard let path = DownieExtractionEngine.shared.path(for: strategy) else {
+                child.diag.abortReason = .methodUnavailable
                 probeFailed(race, probe, message: "이 확인 방식은 사용할 수 없습니다.")
                 return
             }
@@ -4181,6 +4285,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             }
             guard let self = self, self.isCurrent(child), !child.userStopped else { return }
             if let helper = helper, !helper.isReady || helper.webProxyConfiguration() == nil {
+                child.diag.abortReason = .helperNotReady
                 self.probeFailed(race, probe, message: "HTTPS 연결 도움이 준비되지 않아 시작하지 않았습니다. 위의 연결 도움 상태를 확인해 주세요.")
                 return
             }
@@ -4191,6 +4296,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                 ? self.session.dataStore != nil && self.session.proxyGeneration != expected
                 : self.session.alternateStore != nil && self.session.alternateProxyGeneration != expected
             if mismatch {
+                child.diag.abortReason = .sessionMismatch
                 self.probeFailed(race, probe, message: "브라우저 세션 저장소 상태가 현재 연결 경로와 맞지 않아 시작할 수 없습니다.")
                 return
             }
@@ -4200,13 +4306,16 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             if route == .assist { self.assistPinnedJobs.insert(race.job.id) }
             let resolver = LinkMediaResolver(pageURL: browserPage.url, mode: browserPage.mode)
             child.onCancel = { resolver.cancel() }
+            self.noteAttempt(child, route: route == .assist ? .assist : .direct)
             resolver.start(dataStore: store) { [weak self] result in
                 guard let self = self, self.isCurrent(child) else { return }
                 child.onCancel = nil
                 switch result {
                 case .failure(let error):
+                    self.noteResolverFailure(child, error: error)
                     self.probeFailed(race, probe, message: error.localizedDescription)
                 case .success(let resolved):
+                    self.noteFound(child, url: resolved.mediaURL)
                     self.extractResolved(race, probe, resolved)
                 }
             }
@@ -4220,6 +4329,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         if job.useLoginSession {
             guard let originalSite = job.loginSite, let mediaHost = resolved.mediaURL.host,
                   let mediaSite = siteDomain(forHost: mediaHost) else {
+                child.diag.abortReason = .loginSiteUnknown
                 probeFailed(race, probe, message: "이 영상 주소에는 로그인 사이트를 확인할 수 없어 시작하지 않았습니다.")
                 return
             }
@@ -4258,6 +4368,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
 
     private func handleProbeEvent(_ child: ActiveRun, event: String, payload: [String: Any]) {
         guard isCurrent(child), !child.userStopped else { return }
+        markEventTimes(child, event: event, payload: payload)
         switch event {
         case "formatsExtracted":
             child.extractPayload = payload
@@ -4283,14 +4394,19 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             let category = (child.terminalPayload["diag"] as? [String: Any])?["category"] as? String
             if clean, child.terminal == "extractCompleted", child.extractPayload != nil {
                 race.winner = probe
-                stopProbes(race)
+                captureProbeExit(probe.run, result: result)
+                stopProbes(race, reason: .raceWon)
             } else if category?.lowercased() == "drm" || child.terminalPayload["code"] as? String == "drm" {
                 race.protected = probe
-                stopProbes(race)
+                captureProbeExit(probe.run, result: result)
+                stopProbes(race, reason: .raceProtected)
             } else {
                 race.failed.append(probe)
-                if race.unclean { stopProbes(race) }
+                captureProbeExit(probe.run, result: result)
+                if race.unclean { stopProbes(race, reason: .raceCleanup) }
             }
+        } else {
+            captureProbeExit(child, result: result)
         }
         advanceAnalysis(race)
     }
@@ -4310,6 +4426,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             jobStrategies[jobId] = state
         }
 
+        noteRace(race, index: index)
         if let winner = race.winner, let result = winner.result {
             finishRace(race)
             let found = winner.job
@@ -4364,6 +4481,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                 }
                 activeRuns[jobId] = race.parent
             }
+            noteJob(.change, index: index, stage: .extract) { $0.reason = .assistChecksFailed; $0.route = .direct }
             race.route = .direct
             race.pending = race.strategies
             race.failed = []
@@ -4417,7 +4535,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         let helper = prepareAssistRoute()
         if !helper.isReady {
             if helper.isFailed {
-                abortRun(run, message: "HTTPS 연결 도움을 시작하지 못했습니다. 위의 연결 도움 상태를 확인해 주세요.")
+                abortRun(run, message: "HTTPS 연결 도움을 시작하지 못했습니다. 위의 연결 도움 상태를 확인해 주세요.", reason: .helperFailed)
                 return
             }
             Task { @MainActor [weak self] in
@@ -4433,7 +4551,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                 }
                 guard self.isCurrent(run) else { return }
                 guard helper.isReady else {
-                    self.abortRun(run, message: "HTTPS 연결 도움이 준비되지 않아 시작하지 않았습니다. 위의 연결 도움 상태를 확인해 주세요.")
+                    self.abortRun(run, message: "HTTPS 연결 도움이 준비되지 않아 시작하지 않았습니다. 위의 연결 도움 상태를 확인해 주세요.", reason: .helperNotReady)
                     return
                 }
                 self.continuePrepareAssistContext(for: job, run: run, helper: helper, launch: launch)
@@ -4449,7 +4567,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         run.proxyClient = "j\(runSerial)"
         run.helperGeneration = helper.generation
         guard let proxy = helper.engineProxyURL(client: run.proxyClient) else {
-            abortRun(run, message: "HTTPS 연결 도움이 준비되지 않아 시작하지 않았습니다. 위의 연결 도움 상태를 확인해 주세요.")
+            abortRun(run, message: "HTTPS 연결 도움이 준비되지 않아 시작하지 않았습니다. 위의 연결 도움 상태를 확인해 주세요.", reason: .helperNotReady)
             return
         }
 
@@ -4461,17 +4579,17 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                 } else {
                     guard plan.hosts.count <= 16 else {
                         dependencyPlans[job.id] = nil
-                        abortRun(run, message: "허용할 추가 서버 목록이 제한(16개)을 초과하여 다운로드를 시작하지 않았습니다.")
+                        abortRun(run, message: "허용할 추가 서버 목록이 제한(16개)을 초과하여 다운로드를 시작하지 않았습니다.", reason: .tooManyHosts)
                         return
                     }
                     guard plan.hosts.allSatisfy({ $0.count <= 253 && ConnectionManager.isAllowableHost($0) }) else {
                         dependencyPlans[job.id] = nil
-                        abortRun(run, message: "유효하지 않은 추가 서버 주소가 포함되어 다운로드를 시작하지 않았습니다.")
+                        abortRun(run, message: "유효하지 않은 추가 서버 주소가 포함되어 다운로드를 시작하지 않았습니다.", reason: .invalidHosts)
                         return
                     }
                     guard helper.isReady else {
                         dependencyPlans[job.id] = nil
-                        abortRun(run, message: "HTTPS 연결 도움이 준비되지 않아 추가 서버를 허용하지 못했습니다. 연결 도움 상태를 확인해 주세요.")
+                        abortRun(run, message: "HTTPS 연결 도움이 준비되지 않아 추가 서버를 허용하지 못했습니다. 연결 도움 상태를 확인해 주세요.", reason: .helperNotReady)
                         return
                     }
                     let needed = plan.hosts.filter { !helper.covers(host: $0) }
@@ -4479,13 +4597,13 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                         let budget = autoRecoveryBudgets[job.id] ?? AutoRecoveryBudget()
                         if budget.hosts + needed.count > Self.autoRecoveryMaxHosts {
                             dependencyPlans[job.id] = nil
-                            abortRun(run, message: "다운로드에 필요한 추가 서버(\(needed.count)개)가 자동 허용 한도(작업당 최대 \(Self.autoRecoveryMaxHosts)개 중 남은 \(max(0, Self.autoRecoveryMaxHosts - budget.hosts))개)를 초과하여 다운로드를 시작하지 않았습니다. 직접 주소를 확인해 주세요.")
+                            abortRun(run, message: "다운로드에 필요한 추가 서버(\(needed.count)개)가 자동 허용 한도(작업당 최대 \(Self.autoRecoveryMaxHosts)개 중 남은 \(max(0, Self.autoRecoveryMaxHosts - budget.hosts))개)를 초과하여 다운로드를 시작하지 않았습니다. 직접 주소를 확인해 주세요.", reason: .hostBudget)
                             return
                         }
                         let sent = helper.allowPlannedHosts(needed)
                         guard !sent.isEmpty, Set(sent) == Set(needed) else {
                             dependencyPlans[job.id] = nil
-                            abortRun(run, message: "추가 서버 허용을 연결 도움에 전달하지 못해 다운로드를 시작하지 않았습니다.")
+                            abortRun(run, message: "추가 서버 허용을 연결 도움에 전달하지 못해 다운로드를 시작하지 않았습니다.", reason: .hostAllowFailed)
                             return
                         }
                         autoRecoveryBudgets[job.id] = AutoRecoveryBudget(rounds: budget.rounds, hosts: budget.hosts + sent.count)
@@ -4504,11 +4622,11 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                 return
             }
             if let problem = problem {
-                self.abortRun(run, message: problem)
+                self.abortRun(run, message: problem, reason: .policyNotConfirmed)
                 return
             }
             guard helper.engineProxyURL(client: run.proxyClient) == proxy else {
-                self.abortRun(run, message: "기다리는 동안 연결 도움이 다시 시작되어 시작하지 않았습니다. '다시 시도'를 눌러 주세요.")
+                self.abortRun(run, message: "기다리는 동안 연결 도움이 다시 시작되어 시작하지 않았습니다. '다시 시도'를 눌러 주세요.", reason: .helperRestarted)
                 return
             }
             self.prepareSessionContext(for: job, run: run, base: ["proxy": proxy], launch: launch)
@@ -4531,8 +4649,10 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                                        session: job.useLoginSession, userAgent: job.useLoginSession)
         let launch: ([String: Any]) -> Void = { [weak self] ctx in
             self?.debugLastContextKeys = ctx.keys.sorted()
+            run.diag.loginSession = job.useLoginSession
             run.requestedContext = requested
             run.attachedContext = DiagAttachment(context: ctx)
+            self?.noteAttempt(run, route: isProxy ? .assist : .direct)
             rawLaunch(ctx)
         }
         guard job.useLoginSession else {
@@ -4540,7 +4660,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             return
         }
         guard session.isAlive, let site = job.loginSite ?? siteDomain(forURL: job.sourceURL) else {
-            abortRun(run, message: "이 작업에 연결된 로그인 세션이 끝났습니다. 브라우저에서 다시 로그인한 뒤 '다시 시도'를 눌러 주세요.")
+            abortRun(run, message: "이 작업에 연결된 로그인 세션이 끝났습니다. 브라우저에서 다시 로그인한 뒤 '다시 시도'를 눌러 주세요.", reason: .loginSessionEnded)
             return
         }
         let base = context
@@ -4548,7 +4668,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         if let explicit = job.originStoreIsAlternate ?? jobStoreIsAlternate[job.id] {
             fromAlternate = explicit
         } else if job.fromBrowser && job.useLoginSession {
-            abortRun(run, message: "이전 버전에서 추가된 브라우저 로그인 작업의 저장소를 확인할 수 없습니다. 브라우저에서 다시 선택해 주세요.")
+            abortRun(run, message: "이전 버전에서 추가된 브라우저 로그인 작업의 저장소를 확인할 수 없습니다. 브라우저에서 다시 선택해 주세요.", reason: .storeUnknown)
             return
         } else {
             fromAlternate = false
@@ -4561,9 +4681,11 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                 return
             }
             guard let exported = exported else {
-                self.abortRun(run, message: "이 작업에 연결된 로그인 세션이 끝났습니다. 브라우저에서 다시 로그인한 뒤 '다시 시도'를 눌러 주세요.")
+                self.abortRun(run, message: "이 작업에 연결된 로그인 세션이 끝났습니다. 브라우저에서 다시 로그인한 뒤 '다시 시도'를 눌러 주세요.", reason: .loginSessionEnded)
                 return
             }
+            run.diag.cookiesSent = exported.accepted
+            run.diag.cookiesSkipped = exported.rejected
             var ctx = base
             ctx["session"] = exported.payload
             launch(ctx)
@@ -4571,10 +4693,13 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
     }
 
     /// Ends a run that never started an engine process.
-    private func abortRun(_ run: ActiveRun, message: String) {
+    private func abortRun(_ run: ActiveRun, message: String, reason: DiagReason = .other) {
+        run.diag.abortReason = reason
+        run.diag.abortMessage = message
         if run.parent != nil { run.abort?(message); return }
         guard activeRuns[run.jobId] === run else { return }
         activeRuns.removeValue(forKey: run.jobId)
+        noteAbort(run)
         if !run.userStopped, let index = jobs.firstIndex(where: { $0.id == run.jobId && $0.generation == run.generation }) {
             jobs[index].state = .failed
             jobs[index].stateMessage = message
@@ -4799,6 +4924,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             return
         }
         guard let dir = newWorkDirectory(job: job) else {
+            noteStartFailure(job, method: integrated ? .integrated : nil, reason: .workDirectoryFailed)
             updateJob(job.id) { $0.state = .failed; $0.stateMessage = "작업 폴더를 만들 수 없습니다." }
             persistJobs()
             processQueue()
@@ -4818,6 +4944,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         } else if let built = makeDownloadSpec(job: job, outputDir: dir.path) {
             spec = built.spec
         } else {
+            noteStartFailure(job, method: nil, reason: .noFormatSelected)
             updateJob(job.id) { $0.state = .failed; $0.stateMessage = "선택한 형식을 확인할 수 없습니다. 다시 분석해 주세요."; $0.pendingDownload = false }
             persistJobs()
             processQueue()
@@ -4901,6 +5028,9 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         }
         let run = ActiveRun(jobId: job.id, generation: job.generation, kind: recording ? .record : .download)
         run.integrated = integrated
+        run.diag.method = integrated ? .integrated : recording ? .liveRecord
+            : job.runMode == .subtitlesOnly ? .subtitlesOnly : DiagMethod(transferStrategy)
+        run.diag.parts = ((spec["expected"] as? [String: Any])?["components"] as? [Any])?.count
         if job.runMode == .subtitlesOnly { run.restoreStateOnStop = .completedWithSubtitleFailure }
         activeRuns[job.id] = run
         persistJobs()
@@ -4974,14 +5104,16 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         guard usesAssist(jobs[index]), !run.proxyClient.isEmpty, run.executor == nil, run.terminal == nil,
               run.restoreStateOnStop == nil, !run.userStopped, !result.cancelled || result.timedOut,
               result.groupClean, result.pipesDrained else { return false }
-        return switchToNextAssistStrategy(index: index, kind: run.kind)
+        captureFailureDiagnostics(index: index, run: run, result: result)
+        return switchToNextAssistStrategy(index: index, kind: run.kind, from: run, reason: .assistSilentExit)
     }
 
     /// Requeues the job on the next untried engine way (all of them carry assist). False when none is left.
-    private func switchToNextAssistStrategy(index: Int, kind: RunKind) -> Bool {
+    private func switchToNextAssistStrategy(index: Int, kind: RunKind, from run: ActiveRun, reason: DiagReason) -> Bool {
         let job = jobs[index]
         guard job.runMode == .full, var state = jobStrategies[job.id] else { return false }
         let name: String
+        let nextMethod: DiagMethod
         if kind == .extract {
             let capabilities = analysisCapabilities(for: job)
             guard let next = DownloadStrategyRegistry.shared.nextAnalysisStrategy(
@@ -4989,18 +5121,21 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                 stableAvailable: isStableRuntimeAvailable, supportsPrimaryVideo: capabilities.primaryVideo) else { return false }
             state.triedAnalysis.append(next)
             state.currentAnalysis = next
+            nextMethod = DiagMethod(next)
             name = "분석 방식 전환 중: \(next.displayName)..."
         } else if kind == .download {
             guard let next = DownloadStrategyRegistry.shared.nextTransferStrategy(
                 after: state.triedTransfer, stableAvailable: isFC2Job(job) ? false : isStableRuntimeAvailable) else { return false }
             state.triedTransfer.append(next)
             state.currentTransfer = next
+            nextMethod = DiagMethod(next)
             removeWorkDirectory(for: job)
             name = "전송 방식 전환 중: \(next.displayName)..."
         } else {
             return false
         }
         jobStrategies[job.id] = state
+        noteChange(index: index, run: run, to: nextMethod, reason: reason)
         jobs[index].generation += 1
         jobs[index].workDirectory = nil
         jobs[index].state = .queued
@@ -5071,6 +5206,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         guard let first = chain.advance() else { return false }
         captureFailureDiagnostics(index: index, run: run, result: result)
         StrategyTrace.emit(.executorChainStart)
+        noteChange(index: index, run: run, to: DiagMethod(first), reason: .generalFailed)
         executorChains[job.id] = chain
         jobStrategies[job.id] = nil
         requeueForExecutor(index: index, message: "기본 방식으로 받지 못해 다른 받기 방식으로 자동 전환합니다: \(first.displayName)")
@@ -5103,6 +5239,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             return false
         }
         StrategyTrace.emit(.executorSwitch)
+        noteChange(index: index, run: run, to: DiagMethod(next), reason: .executorFailed)
         executorChains[run.jobId] = chain
         requeueForExecutor(index: index, message: "다음 받기 방식으로 자동 전환합니다: \(next.displayName)")
         return true
@@ -5130,6 +5267,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
     private func startExecutorRun(job: JobRecord, chain: ExecutorChainState) {
         guard let id = chain.current, activeRuns[job.id] == nil else { return }
         guard let dir = newWorkDirectory(job: job) else {
+            noteStartFailure(job, method: DiagMethod(id), reason: .workDirectoryFailed)
             executorChains[job.id] = nil
             updateJob(job.id) { $0.state = .failed; $0.stateMessage = "작업 폴더를 만들 수 없습니다."; $0.pendingDownload = false }
             persistJobs()
@@ -5153,7 +5291,9 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         }
         let run = ActiveRun(jobId: job.id, generation: job.generation, kind: .download)
         run.executor = id
+        run.diag.method = DiagMethod(id)
         activeRuns[job.id] = run
+        noteAttempt(run, route: .direct)
         StrategyTrace.emit(id.applyTrace)
         persistJobs()
 
@@ -5206,6 +5346,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         guard activeRuns[run.jobId] === run,
               let index = jobs.firstIndex(where: { $0.id == run.jobId && $0.generation == run.generation }) else { return false }
         if run.userStopped { return false }
+        markEventTimes(run, event: event, payload: payload)
         captureEventDiagnostics(run: run, index: index, event: event, payload: payload)
 
         switch event {
@@ -5293,7 +5434,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             processQueue()
             return
         }
-        if run.integratedDelegate == nil, run.inspectedRun == nil { captureExitDiagnostics(run: run, index: index, result: result) }
+        captureExitDiagnostics(run: run, index: index, result: result)
 
         if run.userStopped || (result.cancelled && !result.timedOut) {
             // pause/cancel already set the visible state; nothing may be promoted to success.
@@ -5360,6 +5501,8 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                     state.triedAnalysis.append(next)
                     state.currentAnalysis = next
                     jobStrategies[run.jobId] = state
+                    captureFailureDiagnostics(index: index, run: run, result: result)
+                    noteChange(index: index, run: run, to: DiagMethod(next), reason: .analysisFailed)
                     jobs[index].generation += 1
                     jobs[index].state = .queued
                     jobs[index].pendingDownload = false
@@ -5382,21 +5525,28 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                 // Every finished result of the engine and of every executor is judged once more by the common inspection
                 // before it is accepted for saving (HanTool Engine's own results were inspected by itself already).
                 if startInspection(index: index, run: run, result: result) { return }
+                if run.kind == .download, run.executor != .hantool {
+                    noteJob(.skip, index: index, stage: .download) { $0.method = .inspect; $0.reason = .methodUnavailable }
+                }
                 if finishVerified(index: index, run: run, result: result) { return }
             case ("selectionChanged", _) where run.kind == .record:
+                captureFailureDiagnostics(index: index, run: run, result: result)
                 // Live formats come and go: re-analyse instead of retrying a stale selection.
                 jobs[index].state = .selectionChanged
                 jobs[index].pendingDownload = false
                 jobs[index].availableFormats = []
                 jobs[index].stateMessage = redactPersistedText(run.terminalPayload["reason"] as? String ?? "방송 상태가 바뀌어 녹화하지 않았습니다.")
             case ("selectionChanged", _):
+                captureFailureDiagnostics(index: index, run: run, result: result)
                 jobs[index].state = .selectionChanged
                 jobs[index].pendingDownload = false
                 jobs[index].stateMessage = redactPersistedText(run.terminalPayload["reason"] as? String ?? "선택한 규격과 서버 응답이 달라져 다운로드를 차단했습니다.")
             case ("verificationIncomplete", _):
+                captureFailureDiagnostics(index: index, run: run, result: result)
                 jobs[index].state = .verificationIncomplete
                 jobs[index].stateMessage = redactPersistedText(run.terminalPayload["reason"] as? String ?? "파일을 끝까지 검증하지 못해 저장하지 않았습니다.")
             case ("verificationFailed", _):
+                captureFailureDiagnostics(index: index, run: run, result: result)
                 jobs[index].state = .failed
                 jobs[index].stateMessage = redactPersistedText(run.terminalPayload["reason"] as? String ?? "손상되었거나 영상이 아닌 파일이라 저장하지 않았습니다.")
             default:
@@ -5412,6 +5562,8 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                     state.triedTransfer.append(next)
                     state.currentTransfer = next
                     jobStrategies[run.jobId] = state
+                    captureFailureDiagnostics(index: index, run: run, result: result)
+                    noteChange(index: index, run: run, to: DiagMethod(next), reason: .transferFailed)
                     jobs[index].generation += 1
                     jobs[index].workDirectory = nil
                     jobs[index].state = .queued
@@ -5503,7 +5655,9 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         let inspection = ActiveRun(jobId: job.id, generation: job.generation, kind: .download)
         inspection.inspectedRun = run
         inspection.inspectedResult = result
+        inspection.diag.method = .inspect
         activeRuns[job.id] = inspection
+        noteAttempt(inspection, route: .local)
         StrategyTrace.emit(.inspectStart)
         jobs[index].state = .verifying
         jobs[index].phase = "verifying"
@@ -5563,8 +5717,11 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         StrategyTrace.emit(.inspectDefect)
         let reason = findings.prefix(2).compactMap { $0["message"] as? String }.joined(separator: " ")
         let safeReason = redactPersistedText(String(reason.prefix(240)))
-        diagnostics.noteFailure(jobId: run.jobId, generation: run.generation, stage: .download, code: "other", category: "incomplete",
-                                httpStatus: nil, tuning: nil, context: diagnosticContext(index, run: judged))
+        diagnostics.noteFailure(jobId: run.jobId, generation: run.generation, stage: .download, code: "inspection_defect", category: "verification",
+                                httpStatus: nil, tuning: nil, context: diagnosticContext(index, run: judged), link: judged.diag) {
+            $0.inspection = DiagInspection(payload: run.terminalPayload)
+            $0.cause = DiagCause.classify(code: nil, httpStatus: nil, texts: findings.map { $0["message"] as? String })
+        }
         let job = jobs[index]
         // A cut-off file (picture and sound frozen to the end) is what the source delivers: receiving it again would give the same file.
         let contentDefect = findings.contains { ($0["code"] as? String) == "frozen_silent_tail" }
@@ -5578,12 +5735,13 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             executorChains[job.id] = chain
             jobStrategies[job.id] = nil
             StrategyTrace.emit(.inspectRecover)
+            noteChange(index: index, run: judged, to: .execHantool, reason: .inspectionDefect)
             // The damaged result is dropped (its own work folder is removed by the requeue); nothing from it is kept or published.
             requeueForExecutor(index: index, message: "받은 영상을 검사했더니 문제가 있어 저장하지 않고 복구 엔진으로 다시 받습니다. \(safeReason)")
             return
         }
         if usesAssist(job), !contentDefect {
-            if switchToNextAssistStrategy(index: index, kind: .download) { return }
+            if switchToNextAssistStrategy(index: index, kind: .download, from: judged, reason: .inspectionDefect) { return }
             assistExhausted[job.id] = jobs[index].generation
         }
         jobStrategies[job.id] = nil
@@ -5643,6 +5801,10 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         let delay = Self.fc2ResetRetryDelays[used]
         fc2ResetRetryCounts[key] = used + 1
         captureFailureDiagnostics(index: index, run: run, result: result)
+        noteJob(.retry, index: index, stage: run.kind == .download ? .download : .extract) {
+            $0.method = run.diag.method; $0.reason = .connectionReset; $0["count"] = used + 1
+            $0["limit"] = Self.fc2ResetRetryDelays.count; $0["waitMs"] = Int(delay * 1000); $0["next"] = job.generation + 1
+        }
         removeWorkDirectory(for: jobs[index])   // this attempt's own folder only (nothing was transferred)
         jobs[index].generation += 1
         jobs[index].workDirectory = nil
@@ -5688,6 +5850,8 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         let delegated = clean && run.terminal == nil && run.integratedDelegate != nil && !result.timedOut
         guard delegated || isAutoSwitchAllowed(run: run, result: result) else { return false }
         StrategyTrace.emit(delegated ? .integratedDelegate : .integratedFallback)
+        if !delegated { captureFailureDiagnostics(index: index, run: run, result: result) }
+        noteChange(index: index, run: run, to: nil, reason: delegated ? .integratedDelegated : .integratedFailed)
         removeWorkDirectory(for: jobs[index])   // this attempt's own folder only; nothing from it is kept or reused
         jobStrategies[run.jobId] = nil           // the separated path rebuilds its own strategy state
         jobs[index].generation += 1
@@ -5726,16 +5890,30 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
     private func capturePublishPhase(run: ActiveRun, index: Int, phase: String) {
         guard jobs[index].generation == run.generation else { return }
         diagnostics.notePhase(jobId: run.jobId, generation: run.generation, stage: .publish, phase: phase,
-                              context: diagnosticContext(index, run: run))
+                              context: diagnosticContext(index, run: run), link: run.diag)
     }
 
-    private func capturePublishFailure(run: ActiveRun, index: Int, error: Error) {
+    private func capturePublishFailure(run: ActiveRun, index: Int, error: Error, freeMB: Int?) {
         guard jobs[index].generation == run.generation else { return }
-        if case PublishError.cancelledBeforePublish = error { return }   // a cancellation is not a failure
+        if case PublishError.cancelledBeforePublish = error {   // a cancellation is not a failure
+            noteEnd(run, result: .cancelled, reason: run.diag.stopReason)
+            return
+        }
+        let (cause, code_) = Self.publishCause(error)
+        noteEnd(run, result: .failed, cause: cause)
         let code = run.restoreStateOnStop != nil ? "subtitle_publish_failed" : "publish_failed"
-        let category = error is CocoaError || error is POSIXError ? "filesystem" : "other"
+        let category = error is CocoaError || error is POSIXError || error is PublishError ? "filesystem" : "other"
         diagnostics.noteFailure(jobId: run.jobId, generation: run.generation, stage: .publish, code: code,
-                                category: category, httpStatus: nil, tuning: nil, context: diagnosticContext(index, run: run))
+                                category: category, httpStatus: nil, tuning: nil, context: diagnosticContext(index, run: run), link: run.diag) {
+            $0.cause = cause
+            var why = error.localizedDescription
+            if case PublishError.copyFailed(let text) = error { why += " | " + text }
+            if case PublishError.renameFailed(let text) = error { why += " | " + text }
+            $0.message = DiagMask.message([why], hide: diagnosticHidden(index))
+            $0["errno"] = code_
+            $0["freeMB"] = freeMB
+            $0["ms"] = DiagRunLink.ms(run.diag.launchedAt)
+        }
     }
 
     /// Minimal facts of the current job: host of its address (URL.host only), extractor, protocol of the chosen format.
@@ -5767,30 +5945,63 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         case "progress":
             let context = diagnosticContext(index, run: run)
             if let phase = payload["phase"] as? String {
-                diagnostics.notePhase(jobId: run.jobId, generation: run.generation, stage: stage, phase: phase, context: context)
+                diagnostics.notePhase(jobId: run.jobId, generation: run.generation, stage: stage, phase: phase, context: context, link: run.diag)
             }
             if let tuning = payload["tuning"] {
-                diagnostics.noteTuning(jobId: run.jobId, generation: run.generation, stage: stage, tuning: tuning, context: context)
+                diagnostics.noteTuning(jobId: run.jobId, generation: run.generation, stage: stage, tuning: tuning, context: context, link: run.diag)
             }
         case "processing":
             diagnostics.notePhase(jobId: run.jobId, generation: run.generation, stage: stage, phase: "processing",
-                                  context: diagnosticContext(index, run: run))
+                                  context: diagnosticContext(index, run: run), link: run.diag)
+        case "diagnostic" where !run.diag.metricsNoted:
+            guard let metrics = DiagMetrics(payload: payload) else { break }
+            run.diag.metricsNoted = true
+            run.diag.failedRequests = (metrics.json["requests"] as? [Any] ?? []).compactMap { DiagAddress(json: $0) }.filter { $0.role == "failed" }
+            diagnostics.note(.metrics, jobId: run.jobId, generation: run.generation, stage: stage,
+                             context: diagnosticContext(index, run: run), link: run.diag) { $0.metrics = metrics }
+        case "inspected":
+            guard let verdict = DiagInspection(payload: payload) else { break }
+            diagnostics.note(.inspection, jobId: run.jobId, generation: run.generation, stage: stage,
+                             context: diagnosticContext(index, run: run), link: run.diag) { $0.inspection = verdict }
         default:
             break
         }
     }
 
     private func captureExitDiagnostics(run: ActiveRun, index: Int, result: EngineTaskResult) {
-        guard let stage = diagnosticStage(run.kind) else { return }
+        guard let stage = diagnosticStage(run.kind), !run.diag.outcomeNoted else { return }
+        run.diag.outcomeNoted = true
         var context = diagnosticContext(index, run: run)
         if context.extractor == nil { context.extractor = run.extractPayload?["extractor"] as? String }
         diagnostics.noteOutcome(jobId: run.jobId, generation: run.generation, stage: stage, terminal: run.terminal,
-                                result: result, context: context)
+                                result: result, context: context, link: run.diag) { d in
+            let clean = !result.cancelled && result.exitCode == 0 && result.readyHandshake && result.groupClean && result.pipesDrained
+            let category = (run.terminalPayload["diag"] as? [String: Any])?["category"] as? String
+            if run.userStopped || (result.cancelled && !result.timedOut) {
+                d.result = run.diag.stopReason == .raceWon ? .lost : .cancelled
+                d.reason = run.diag.stopReason
+            } else if result.timedOut { d.result = .timeout }
+            else if clean, ["extractCompleted", "verified", "inspected"].contains(run.terminal ?? "") { d.result = .success }
+            else if clean, run.terminal == nil, run.integratedDelegate != nil { d.result = .delegated }
+            else if category?.lowercased() == "drm" || run.terminalPayload["code"] as? String == "drm" { d.result = .protected }
+            else { d.result = .failed }
+            if d.result == .failed || d.result == .timeout || d.result == .protected { d.cause = diagnosticCause(run, result) }
+            fillTimes(run, &d)
+            fillRefusals(run, &d)
+            if run.diag.cookiesAccepted != nil { run.diag.fillLogin(&d) }
+            if run.terminal == "verified", let p = run.terminalPayload["primary"] as? [String: Any] {
+                d.tracks = (Diag.bool(p["hasVideo"]) == true ? ["video"] : []) + (Diag.bool(p["hasAudio"]) == true ? ["audio"] : [])
+                d["durationSec"] = (p["duration"] as? NSNumber).flatMap { $0.doubleValue.isFinite ? Int(max(0, min($0.doubleValue, 1e7))) : nil }
+                d["sizeBytes"] = Diag.int(p["size"], 0...1_000_000_000_000_000)
+            }
+        }
     }
 
-    /// Failure class from the engine's typed `diag`/`code`/`tuning` fields only; message/detail are never read.
+    /// Failure class from the engine's typed `diag`/`code`/`tuning` fields. message/detail are only matched against the
+    /// fixed phrases of `DiagCause` (memory only); the text itself is never handed to the store.
     private func captureFailureDiagnostics(index: Int, run: ActiveRun, result: EngineTaskResult) {
-        guard let stage = diagnosticStage(run.kind) else { return }
+        guard let stage = diagnosticStage(run.kind), !run.diag.failureNoted else { return }
+        run.diag.failureNoted = true
         var code: String?
         var category: String
         var status: Any?
@@ -5801,6 +6012,12 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             category = diag?["category"] as? String ?? "other"
             status = diag?["httpStatus"]
             tuning = run.terminalPayload["tuning"]
+        } else if ["verificationFailed", "verificationIncomplete"].contains(run.terminal ?? "") {
+            code = run.terminal
+            category = "verification"
+        } else if run.terminal == "selectionChanged" {
+            code = run.terminal
+            category = "other"
         } else if result.timedOut {
             category = "timeout"
         } else if result.spawnError != nil || result.terminatedBySignal != nil || !result.readyHandshake {
@@ -5822,7 +6039,323 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             context.refusalCode = DiagRefusalCode(rawValue: refusal.code)?.rawValue ?? DiagRefusalCode.other.rawValue
         }
         diagnostics.noteFailure(jobId: run.jobId, generation: run.generation, stage: stage, code: code, category: category,
-                                httpStatus: status, tuning: tuning, context: context)
+                                httpStatus: status, tuning: tuning, context: context, link: run.diag) { d in
+            d.cause = diagnosticCause(run, result)
+            d["ms"] = DiagRunLink.ms(run.diag.launchedAt)
+            fillRefusals(run, &d)
+            let texts = diagnosticTexts(run, result)
+            d.message = DiagMask.message(texts, hide: diagnosticHidden(index))
+            d.addresses = Array(run.diag.failedRequests.prefix(3))
+            let engineDiag = run.terminalPayload["diag"] as? [String: Any]
+            if d.addresses.isEmpty, let raw = engineDiag?["rawURL"] as? String, var a = DiagAddress(url: raw, role: "failed") {
+                a.status = Diag.int(status, 100...599)
+                d.addresses = [a]
+            }
+            if d.addresses.isEmpty, let a = DiagAddress(hostOnly: (run.terminalPayload["diag"] as? [String: Any])?["requestHost"] as? String,
+                                                        status: Diag.int(status, 100...599)) { d.addresses = [a] }
+            run.diag.fillLogin(&d)
+            d["atBytes"] = run.diag.lastBytes
+            d["atPercent"] = run.diag.lastPercent
+            d["fragment"] = DiagCause.number("fragment\\s+([0-9]{1,7})", in: texts, range: 0...10_000_000)
+            d["retriesReported"] = DiagCause.number("giving up after ([0-9]{1,5}) retries", in: texts, range: 0...100_000)
+            d["errno"] = DiagCause.number("errno ([0-9]{1,3})", in: texts, range: 1...255)
+            if [.diskFull, .writeFailed, .ioError, .readOnlyVolume, .permissionDenied].contains(d.cause) || category == "filesystem" {
+                d["freeMB"] = Self.diagnosticFreeMB(config.workRoot.path)
+            }
+        }
+    }
+
+    // MARK: Detail records (observation only: fixed vocabulary and numbers, nothing here decides anything)
+
+    private func diagnosticTexts(_ run: ActiveRun, _ result: EngineTaskResult) -> [String?] {
+        // The engine's uncut error sentence stays in memory only; the store gets it through `DiagMask` alone.
+        let uncut = (run.terminalPayload["diag"] as? [String: Any])?["rawError"] as? String
+        return [run.terminalPayload["message"] as? String, uncut ?? run.terminalPayload["detail"] as? String,
+                run.terminalPayload["reason"] as? String, result.spawnError]
+    }
+
+    private func diagnosticCause(_ run: ActiveRun, _ result: EngineTaskResult) -> DiagCause? {
+        if run.terminal == "verified" { return .resultUntrusted }
+        if run.terminal != nil {
+            let status = Diag.int((run.terminalPayload["diag"] as? [String: Any])?["httpStatus"], 100...599)
+            return DiagCause.classify(code: run.terminalPayload["code"] as? String, httpStatus: status, texts: diagnosticTexts(run, result))
+        }
+        if result.timedOut { return .engineTimeout }
+        if result.spawnError != nil { return DiagCause.classify(code: nil, httpStatus: nil, texts: [result.spawnError]) ?? .spawnFailed }
+        if result.terminatedBySignal != nil { return .killedBySignal }
+        if !result.groupClean || !result.pipesDrained { return .cleanupIncomplete }
+        if !result.readyHandshake { return .handshakeMissing }
+        return .abnormalExit
+    }
+
+    nonisolated private static func diagnosticFreeMB(_ path: String) -> Int? {
+        ((try? FileManager.default.attributesOfFileSystem(forPath: path))?[.systemFreeSize] as? NSNumber).map { Int($0.int64Value / 1_048_576) }
+    }
+
+    /// Case of the publish error plus the system error number whose standard text it carries.
+    nonisolated private static func publishCause(_ error: Error) -> (DiagCause?, Int?) {
+        var text = ""
+        var cause: DiagCause?
+        switch error as? PublishError {
+        case .sourceNotFound: cause = .publishSourceMissing
+        case .unsafeSource: cause = .publishUnsafe
+        case .destinationNotWritable: cause = .destinationNotWritable
+        case .copyFailed(let why): cause = .publishCopyFailed; text = why
+        case .renameFailed(let why): cause = .publishRenameFailed; text = why
+        case .tooManyNameCollisions: cause = .tooManyNames
+        case .cancelledBeforePublish, nil: break
+        }
+        let known: [Int32] = [ENOSPC, EDQUOT, EACCES, EPERM, EROFS, EIO, ENOENT, ENAMETOOLONG, EEXIST, EXDEV, ENOTSUP, EINVAL, ENOTDIR, ENXIO, ESTALE]
+        var number = known.first { !text.isEmpty && text.contains(String(cString: strerror($0))) }
+        if number == nil {
+            let ns = error as NSError
+            if let u = (ns.domain == NSPOSIXErrorDomain ? ns : ns.userInfo[NSUnderlyingErrorKey] as? NSError), u.domain == NSPOSIXErrorDomain {
+                number = Int32(u.code)
+            }
+        }
+        switch number {
+        case ENOSPC, EDQUOT: cause = .diskFull
+        case EROFS: cause = .readOnlyVolume
+        case EACCES, EPERM: cause = .permissionDenied
+        case EIO: cause = .ioError
+        default: break
+        }
+        return (cause, number.map { Int($0) })
+    }
+
+    /// Titles and media ids never appear in a stored error sentence.
+    private func diagnosticHidden(_ index: Int) -> [String] {
+        let job = jobs[index]
+        return [job.title, job.mediaId ?? ""].filter { !$0.isEmpty && !$0.contains("://") }
+    }
+
+    /// The address the built-in browser found (masked): host, known path words, query names, sign-in marks.
+    private func noteFound(_ run: ActiveRun, url: URL) {
+        guard let index = diagnosticIndex(run), let stage = diagnosticStage(run.kind),
+              let address = DiagAddress(url: url.absoluteString, role: "found") else { return }
+        diagnostics.note(.step, jobId: run.jobId, generation: run.generation, stage: stage,
+                         context: diagnosticContext(index, run: run), link: run.diag) {
+            $0.reason = .addressFound; $0.addresses = [address]
+            $0["loginSession"] = jobs[index].useLoginSession ? 1 : 0
+        }
+    }
+
+    private func markEventTimes(_ run: ActiveRun, event: String, payload: [String: Any]) {
+        if let n = (payload["downloadedBytes"] as? NSNumber)?.int64Value, n > 0 { run.diag.lastBytes = Int(n) }
+        if let p = (payload["percent"] as? NSNumber)?.doubleValue, p.isFinite, p >= 0, p <= 100 { run.diag.lastPercent = Int(p) }
+        if event == "cookieResult" {
+            run.diag.cookiesAccepted = Diag.int(payload["accepted"], 0...100_000)
+            run.diag.cookiesRejected = Diag.int(payload["rejected"], 0...100_000)
+        }
+        guard run.diag.firstDataAt == nil else { return }
+        if run.diag.firstEventAt == nil { run.diag.firstEventAt = Date() }
+        if event == "formatsExtracted" || ((payload["downloadedBytes"] as? NSNumber)?.int64Value ?? 0) > 0 { run.diag.firstDataAt = Date() }
+    }
+
+    private func fillTimes(_ run: ActiveRun, _ d: inout DiagDetail) {
+        guard let start = run.diag.launchedAt else { return }
+        d["ms"] = DiagRunLink.ms(start)
+        d["firstEventMs"] = run.diag.firstEventAt.flatMap { DiagRunLink.ms(start, $0) }
+        d["firstDataMs"] = run.diag.firstDataAt.flatMap { DiagRunLink.ms(start, $0) }
+    }
+
+    /// Servers the connection assist refused for this very run (its own client tag in the same helper generation).
+    private func fillRefusals(_ run: ActiveRun, _ d: inout DiagDetail) {
+        guard !run.proxyClient.isEmpty, let helper = connectionManager(for: .assist), helper.generation == run.helperGeneration else { return }
+        let refused = helper.refusals(forClient: run.proxyClient)
+        d["refusedHosts"] = refused.count
+        d.refusals = refused.prefix(8).compactMap { DiagRefusal(host: $0.host, code: $0.code, count: $0.count) }
+        if refused.count > d.refusals.count { d["refusalsOmitted"] = refused.count - d.refusals.count }
+    }
+
+    private func diagnosticIndex(_ run: ActiveRun) -> Int? {
+        jobs.firstIndex { $0.id == run.jobId && $0.generation == run.generation }
+    }
+
+    /// A record about the job itself (retry, change, stop …), not about one run.
+    private func noteJob(_ kind: DiagKind, index: Int, stage: DiagStage, link: DiagRunLink? = nil, _ fill: (inout DiagDetail) -> Void = { _ in }) {
+        diagnostics.note(kind, jobId: jobs[index].id, generation: jobs[index].generation, stage: stage,
+                         context: diagnosticContext(index), link: link, fill)
+    }
+
+    private func noteChange(index: Int, run: ActiveRun, to next: DiagMethod?, reason: DiagReason) {
+        noteJob(.change, index: index, stage: diagnosticStage(run.kind) ?? .extract) {
+            $0.method = run.diag.method; $0.toMethod = next; $0.reason = reason; $0["next"] = jobs[index].generation + 1
+        }
+    }
+
+    /// The run really starts now, on this route. A browser run that found an address goes on in the same run: one step.
+    private func noteAttempt(_ run: ActiveRun, route: DiagRoute) {
+        guard let index = diagnosticIndex(run), let stage = diagnosticStage(run.kind) else { return }
+        if run.diag.launchedAt != nil {
+            diagnostics.note(.step, jobId: run.jobId, generation: run.generation, stage: stage,
+                             context: diagnosticContext(index, run: run), link: run.diag) {
+                $0.reason = .addressFound; $0["ms"] = DiagRunLink.ms(run.diag.launchedAt)
+            }
+            return
+        }
+        let job = jobs[index]
+        run.diag.route = route
+        if route == .local { run.diag.routeReason = .localWork }
+        else if run.executor != nil { run.diag.routeReason = .executorDirectOnly }
+        else if run.forcedRoute == .direct { run.diag.routeReason = .assistChecksFailed }
+        else if directChosenJobs[job.id] != nil { run.diag.routeReason = .userDirectChoice }
+        else if route == .assist, jobDirectRetried[job.id] == true, jobTransportRoutes[job.id] == .assist { run.diag.routeReason = .directTimeoutOrReset }
+        else if jobTransportRoutes[job.id] != nil || job.sourceRoute != nil { run.diag.routeReason = .jobRoute }
+        else { run.diag.routeReason = .defaultSetting }
+        run.diag.launchedAt = Date()
+        diagnostics.note(.attempt, jobId: run.jobId, generation: run.generation, stage: stage,
+                         context: diagnosticContext(index, run: run), link: run.diag) {
+            $0["prepMs"] = DiagRunLink.ms(run.diag.createdAt); $0["parts"] = run.diag.parts
+            run.diag.fillLogin(&$0)
+            if let a = DiagAddress(url: job.sourceURL, role: "input") { $0.addresses = [a] }
+        }
+    }
+
+    /// End of a run that has no engine process result (page observation, publishing).
+    private func noteEnd(_ run: ActiveRun, result: DiagResult, reason: DiagReason? = nil, cause: DiagCause? = nil) {
+        guard run.diag.launchedAt != nil, !run.diag.outcomeNoted, let index = diagnosticIndex(run),
+              let stage = diagnosticStage(run.kind) else { return }
+        run.diag.outcomeNoted = true
+        diagnostics.note(.outcome, jobId: run.jobId, generation: run.generation, stage: stage,
+                         context: diagnosticContext(index, run: run), link: run.diag) {
+            $0.result = result; $0.reason = reason; $0.cause = cause
+            fillTimes(run, &$0)
+        }
+    }
+
+    /// The run ended before its engine started. When the page observation had already run, that part gets its end instead.
+    private func noteAbort(_ run: ActiveRun) {
+        guard !run.diag.outcomeNoted, let index = diagnosticIndex(run), let stage = diagnosticStage(run.kind) else { return }
+        if run.diag.launchedAt != nil {
+            noteEnd(run, result: run.userStopped ? .cancelled : .failed, reason: run.userStopped ? run.diag.stopReason : run.diag.abortReason)
+            return
+        }
+        run.diag.outcomeNoted = true
+        diagnostics.note(.abort, jobId: run.jobId, generation: run.generation, stage: stage,
+                         context: diagnosticContext(index, run: run), link: run.diag) {
+            $0.reason = run.userStopped ? run.diag.stopReason : run.diag.abortReason ?? .other
+            $0["prepMs"] = DiagRunLink.ms(run.diag.createdAt)
+            $0.message = DiagMask.message([run.diag.abortMessage], hide: diagnosticHidden(index))
+            run.diag.fillLogin(&$0)
+            if let a = DiagAddress(url: jobs[index].sourceURL, role: "input") { $0.addresses = [a] }
+        }
+    }
+
+    private func noteStartFailure(_ job: JobRecord, method: DiagMethod?, reason: DiagReason) {
+        guard let index = jobs.firstIndex(where: { $0.id == job.id }) else { return }
+        noteJob(.abort, index: index, stage: .download) {
+            $0.method = method; $0.reason = reason
+            if reason == .workDirectoryFailed { $0["freeMB"] = Self.diagnosticFreeMB(config.storeDirectory.path) }
+        }
+    }
+
+    private func noteStop(index: Int, reason: DiagReason) {
+        activeRuns[jobs[index].id]?.diag.stopReason = reason
+        noteJob(.stop, index: index, stage: activeRuns[jobs[index].id].flatMap { diagnosticStage($0.kind) } ?? .extract) { $0.reason = reason }
+    }
+
+    private func noteResolverFailure(_ run: ActiveRun, error: Error) {
+        guard let index = diagnosticIndex(run), !run.diag.failureNoted else { return }
+        var cause: DiagCause?
+        var cancelled = false
+        switch error as? LinkMediaResolver.ResolverError {
+        case .scriptUnavailable: cause = .scriptRuntime
+        case .cancelled: cancelled = true
+        case .timedOut: cause = .timedOut
+        case .navigationFailed(let why): cause = DiagCause.classify(code: nil, httpStatus: nil, texts: [why]) ?? .pageLoadFailed
+        case .noMediaFound: cause = .noVideoFound
+        case .pageChanged: cause = .pageChanged
+        case nil: break
+        }
+        noteEnd(run, result: cancelled ? .cancelled : cause == .timedOut ? .timeout : .failed, reason: cancelled ? run.diag.stopReason : nil, cause: cause)
+        guard !cancelled else { return }
+        run.diag.failureNoted = true
+        diagnostics.noteFailure(jobId: run.jobId, generation: run.generation, stage: .extract, code: "resolver_failed",
+                                category: cause == .timedOut ? "timeout" : "other", httpStatus: nil, tuning: nil,
+                                context: diagnosticContext(index, run: run), link: run.diag) {
+            $0.cause = cause; $0["ms"] = DiagRunLink.ms(run.diag.launchedAt)
+            $0.message = DiagMask.message([error.localizedDescription], hide: diagnosticHidden(index))
+        }
+    }
+
+    /// One probe of the parallel analysis ended (winner, failed, protected, or stopped because another one decided it).
+    private func captureProbeExit(_ run: ActiveRun, result: EngineTaskResult) {
+        guard let index = diagnosticIndex(run) else { return }
+        captureExitDiagnostics(run: run, index: index, result: result)
+        let clean = !result.cancelled && result.exitCode == 0 && result.readyHandshake && result.groupClean && result.pipesDrained
+        if !run.userStopped, !(clean && run.terminal == "extractCompleted") { captureFailureDiagnostics(index: index, run: run, result: result) }
+    }
+
+    private func noteNotStarted(_ race: AnalysisRace, reason: DiagReason) {
+        guard let index = diagnosticIndex(race.parent) else { return }
+        for strategy in race.pending {
+            race.notRun += 1
+            noteJob(.skip, index: index, stage: .extract) {
+                $0.method = DiagMethod(strategy); $0.route = race.route == .assist ? .assist : .direct; $0.reason = reason
+            }
+        }
+    }
+
+    /// Settled round of the parallel analysis (one record per route).
+    private func noteRace(_ race: AnalysisRace, index: Int) {
+        let failed = race.failed.count + (race.protected == nil ? 0 : 1)
+        noteJob(.race, index: index, stage: .extract) {
+            $0.method = race.winner?.run.diag.method
+            $0.route = race.route == .assist ? .assist : .direct
+            $0.reason = race.winner != nil ? .raceWon : race.protected != nil ? .raceProtected : race.unclean ? .raceCleanup : nil
+            $0["started"] = race.started; $0["failed"] = failed; $0["notRun"] = race.notRun
+            $0["cancelled"] = max(0, race.started - failed - (race.winner == nil ? 0 : 1))
+        }
+        race.started = 0
+        race.notRun = 0
+    }
+
+    private func noteFileDownloadCancelled(index: Int, reason: DiagReason) {
+        let link = fileDownloadLinks.removeValue(forKey: jobs[index].id)
+        noteJob(.outcome, index: index, stage: .download, link: link) {
+            $0.result = .cancelled; $0.reason = reason; $0["ms"] = DiagRunLink.ms(link?.launchedAt)
+        }
+    }
+
+    private func noteFileDownloadEnd(index: Int, error: String?) {
+        let job = jobs[index]
+        let link = fileDownloadLinks.removeValue(forKey: job.id)
+        let raw = fileDownloadErrors.removeValue(forKey: job.id).map { $0 as NSError }
+        let ms = DiagRunLink.ms(link?.launchedAt)
+        guard let error = error else {
+            noteJob(.outcome, index: index, stage: .download, link: link) { $0.result = .success; $0["ms"] = ms }
+            return
+        }
+        var cause = DiagCause.classify(code: nil, httpStatus: nil, texts: [error])
+        if error.contains("저장하지 못했습니다. 완성된 파일은") { cause = .publishRenameFailed }
+        if error.contains("끝까지 검사하지 못해") { cause = .inspectionIncomplete }
+        let byNumber: [Int: DiagCause] = [NSURLErrorTimedOut: .timedOut, NSURLErrorCannotFindHost: .dnsFailed, NSURLErrorDNSLookupFailed: .dnsFailed,
+                                          NSURLErrorCannotConnectToHost: .unreachable, NSURLErrorNotConnectedToInternet: .unreachable,
+                                          NSURLErrorNetworkConnectionLost: .brokenEarly, NSURLErrorSecureConnectionFailed: .tlsFailed,
+                                          NSURLErrorServerCertificateUntrusted: .tlsCertificate, NSURLErrorCannotWriteToFile: .writeFailed]
+        if let raw = raw, raw.domain == NSURLErrorDomain, let known = byNumber[raw.code] { cause = known }
+        noteJob(.outcome, index: index, stage: .download, link: link) { $0.result = .failed; $0.cause = cause; $0["ms"] = ms }
+        diagnostics.noteFailure(jobId: job.id, generation: job.generation, stage: .download, code: "file_download_failed",
+                                category: raw?.domain == NSURLErrorDomain ? "network" : "other", httpStatus: nil, tuning: nil,
+                                context: diagnosticContext(index), link: link) {
+            $0.cause = cause; $0["ms"] = ms
+            if let raw = raw, raw.domain == NSURLErrorDomain { $0["urlError"] = abs(raw.code) }
+            $0.message = DiagMask.message([error, raw?.localizedDescription], hide: diagnosticHidden(index))
+            let failing = (raw?.userInfo[NSURLErrorFailingURLErrorKey] as? URL)?.absoluteString
+            if var a = DiagAddress(url: failing ?? job.sourceURL, role: failing == nil ? "input" : "failed") {
+                if let raw = raw, raw.domain == NSURLErrorDomain { a.urlError = abs(raw.code) }
+                $0.addresses = [a]
+            }
+        }
+    }
+
+    /// Local check of a page-started file download: verdict and the tool's own end.
+    func noteDirectCheck(jobId: String, inspected: [String: Any]?, metrics: [String: Any]?) {
+        guard let index = jobs.firstIndex(where: { $0.id == jobId }) else { return }
+        let link = fileDownloadLinks[jobId]
+        if let verdict = DiagInspection(payload: inspected) { noteJob(.inspection, index: index, stage: .download, link: link) { $0.inspection = verdict } }
+        if let m = DiagMetrics(payload: metrics) { noteJob(.metrics, index: index, stage: .download, link: link) { $0.metrics = m } }
     }
 
     // MARK: Diagnostic export (user-initiated, read-only, nothing is sent anywhere)
@@ -5906,6 +6439,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             connectionFailures = []
             if let job = jobs.first(where: { $0.id == tid }),
                let traceId = diagnostics.traceJobId(jobId: job.id, generation: job.generation) {
+                // Every generation of the job, also those of earlier app launches.
                 events = allEvents.filter { $0.job == traceId }
             } else {
                 events = []
@@ -5917,11 +6451,12 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
 
         let queueSnapshot = captureQueueSnapshot(events: events, jobId: targetJobId)
         let trace = DiagnosticsExporter.traceData(events)
-        let report = DiagnosticsExporter.reportData(events, queue: queueSnapshot)
+        let detail = DiagnosticsDetailSummary(events: events, all: allEvents, losses: diagnostics.currentLosses())
+        let report = DiagnosticsExporter.reportData(events, queue: queueSnapshot, detail: detail)
         let manifest = DiagnosticsExporter.manifestData(
             health: health, connectionHelp: connection.enabled,
             runtimeMode: EngineBridge.shared.runtimeModeName, eventCount: events.count,
-            queue: queueSnapshot, connectionFailures: connectionFailures)
+            queue: queueSnapshot, connectionFailures: connectionFailures, detail: detail)
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let ok = DiagnosticsExporter.writeZip(manifest: manifest, trace: trace, report: report, destination: url)
             DispatchQueue.main.async {
@@ -6155,6 +6690,10 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         jobDirectRetried[job.id] = true
         jobTransportRoutes[job.id] = .assist
         let hadAutoConfirm = job.autoConfirm
+        noteJob(.retry, index: index, stage: diagnosticStage(run.kind) ?? .extract) {
+            $0.method = run.diag.method; $0.route = .assist; $0.reason = .directTimeoutOrReset
+            $0["count"] = 1; $0["limit"] = 1; $0["next"] = job.generation + 1
+        }
         requeueForRetry(index)
         if hadAutoConfirm {
             jobs[index].autoConfirm = true
@@ -6224,6 +6763,8 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         run.publishControl = control
         if jobs[index].runMode == .subtitlesOnly { run.restoreStateOnStop = .completedWithSubtitleFailure }
         activeRuns[jobId] = run
+        run.diag.method = .publish
+        noteAttempt(run, route: .local)
         capturePublishPhase(run: run, index: index, phase: "publishing")
         persistJobs()   // intent is on disk before the first byte moves
         processQueue()
@@ -6243,13 +6784,16 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                     journalURL: journal, jobId: jobId, generation: generation,
                     existingBaseName: existingBase, control: control)
             }
+            // Free space is looked at here (a slow or detached volume must never hold up the main thread).
+            var freeMB: Int?
+            if case .failure = outcome { freeMB = Self.diagnosticFreeMB(destination) }
             DispatchQueue.main.async {
-                MainActor.assumeIsolated { self?.finishPublish(run: run, outcome: outcome) }
+                MainActor.assumeIsolated { self?.finishPublish(run: run, outcome: outcome, freeMB: freeMB) }
             }
         }
     }
 
-    private func finishPublish(run: ActiveRun, outcome: Result<PublishResult, Error>) {
+    private func finishPublish(run: ActiveRun, outcome: Result<PublishResult, Error>, freeMB: Int? = nil) {
         guard activeRuns[run.jobId] === run else { return }
         activeRuns.removeValue(forKey: run.jobId)
         guard let index = jobs.firstIndex(where: { $0.id == run.jobId && $0.generation == run.generation }) else {
@@ -6262,6 +6806,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         switch outcome {
         case .success(let result):
             capturePublishPhase(run: run, index: index, phase: "published")
+            noteEnd(run, result: .success)
             let subtitleOnly = jobs[index].runMode == .subtitlesOnly
             if let media = result.publishedMediaPath { jobs[index].publishedMediaPath = media }
             // The saved file is the authority for the final size: only a verified, non-subtitle-only publish with a
@@ -6299,7 +6844,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             removeWorkDirectory(for: jobs[index])
 
         case .failure(let error):
-            capturePublishFailure(run: run, index: index, error: error)
+            capturePublishFailure(run: run, index: index, error: error, freeMB: freeMB)
             if let restore = run.restoreStateOnStop, jobs[index].publishedMediaPath != nil {
                 jobs[index].state = restore
                 jobs[index].runMode = .full
@@ -6338,6 +6883,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         guard [.extracting, .downloading, .processing, .verifying, .queued].contains(jobs[index].state) else { return }
         // A live recording cannot be paused and resumed later; it is finished (saved) or cancelled.
         if jobs[index].isLive && jobs[index].pendingDownload { return }
+        noteStop(index: index, reason: .userPause)
         if let run = activeRuns[jobId], run.generation == jobs[index].generation, run.kind != .publish {
             run.userStopped = true
             run.onCancel?()
@@ -6364,6 +6910,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             return
         }
         resetAutoRecovery(jobId)
+        noteJob(.retry, index: index, stage: .extract) { $0.reason = .userResume; $0["next"] = jobs[index].generation + 1 }
         jobs[index].generation += 1
         jobs[index].state = .queued
         jobs[index].stateMessage = "재시작 대기 중입니다 (새 작업 폴더에서 처음부터)."
@@ -6381,6 +6928,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
 
         if isFileDownload(jobs[index]) {
             if jobs[index].state == .downloading {
+                noteFileDownloadCancelled(index: index, reason: .userCancel)
                 fileDownloadCancels[jobId]?()
                 fileDownloadCancels[jobId] = nil
                 jobs[index].state = .cancelled
@@ -6394,6 +6942,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
 
         if jobs[index].state == .publishing, let run = activeRuns[jobId], run.generation == jobs[index].generation,
            run.kind == .publish, let control = run.publishControl {
+            noteStop(index: index, reason: .userCancel)
             switch control.requestCancel() {
             case .alreadyCommitted:
                 showAlert("이미 저장이 확정되어 취소할 수 없습니다. 저장된 파일은 그대로 유지됩니다.")
@@ -6404,6 +6953,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             return
         }
 
+        if jobs[index].state.isActive || activeRuns[jobId] != nil { noteStop(index: index, reason: .userCancel) }
         if let run = activeRuns[jobId], run.generation == jobs[index].generation {
             run.userStopped = true
             run.onCancel?()
@@ -6448,6 +6998,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
            let media = jobs[index].manifest?.primaryMediaFile ?? jobs[index].manifest?.subtitleFiles.first?.path,
            let work = jobs[index].workDirectory,
            (try? Publisher.validateOwnedRegularFile(path: media, root: work)) != nil {
+            noteJob(.retry, index: index, stage: .publish) { $0.reason = .userRepublish }
             jobs[index].state = .queued
             jobs[index].stateMessage = "저장을 다시 시도합니다."
             persistJobs()
@@ -6486,6 +7037,9 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         }
 
         let isBeeg = validateBeegWebURL(jobs[index].sourceURL) != nil
+        noteJob(.retry, index: index, stage: .extract) {
+            $0.reason = directChosenJobs[jobId] != nil ? .userDirectChoice : .userRetry; $0["next"] = jobs[index].generation + 1
+        }
         requeueForRetry(index)
         if isBeeg {
             jobs[index].autoConfirm = true
@@ -6537,6 +7091,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             return
         }
         resetAutoRecovery(jobId)
+        noteJob(.retry, index: index, stage: .download) { $0.reason = .userSubtitleRetry; $0["next"] = jobs[index].generation + 1 }
         jobs[index].generation += 1
         jobs[index].runMode = .subtitlesOnly
         jobs[index].pendingDownload = true
@@ -6651,6 +7206,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         let job = jobs[index]
         if isFileDownload(job), holdFilePartRecord(index: index, suppressAlert: suppressAlert) { return }
         if isFileDownload(job), job.state == .downloading {
+            noteFileDownloadCancelled(index: index, reason: .userDelete)
             fileDownloadCancels[jobId]?()
             fileDownloadCancels[jobId] = nil
         }
@@ -6659,7 +7215,9 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                 if !suppressAlert { showAlert("저장이 진행 중이라 지금은 삭제할 수 없습니다.") }
                 return
             }
+            noteStop(index: index, reason: .userDelete)
             run.userStopped = true
+            noteAbort(run)   // the record is removed below: its end is written now
             run.onCancel?()
             run.handle?.cancel()
         }
@@ -6735,6 +7293,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
     private func startFilePartCancelAndDelete(index: Int, dir: String, suppressAlert: Bool) -> Bool {
         let jobId = jobs[index].id
         let hasCleanup = fileDownloadCancels[jobId] != nil
+        if jobs[index].state == .downloading { noteFileDownloadCancelled(index: index, reason: .userDelete) }
         fileDownloadCancels[jobId]?()
         fileDownloadCancels[jobId] = nil
         jobs[index].state = .cancelled
@@ -6761,6 +7320,10 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
     private var fileDownloadCancels: [String: () -> Void] = [:]
     /// Deleted by the user while its transfer was still being cancelled: removed from the list once cleanup is confirmed.
     private var fileDownloadDeletesPending: Set<String> = []
+    /// Diagnostics only: run link and the system's error number of a page-started file download.
+    private var fileDownloadLinks: [String: DiagRunLink] = [:]
+    private var fileDownloadErrors: [String: Error] = [:]
+    func noteFileDownloadError(jobId: String, error: Error) { fileDownloadErrors[jobId] = error }
     private var fileDownloadStamps: [String: (time: Date, bytes: Int64)] = [:]
     private lazy var ownFileDownloads = FileDownloadCoordinator(app: self)
     /// 웹페이지의 파일 저장은 작업 대기열을 가진 주 모델이 받는다(추가 창에서 시작한 저장도 같은 목록에 쌓인다).
@@ -6786,6 +7349,11 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         job.stateMessage = "파일을 받는 중입니다."
         jobs.append(job)
         fileDownloadCancels[job.id] = cancel
+        var link = DiagRunLink()
+        link.method = .webkitFile
+        link.launchedAt = Date()
+        fileDownloadLinks[job.id] = link
+        noteJob(.attempt, index: jobs.count - 1, stage: .download, link: link)
         persistJobs()
         return job.id
     }
@@ -6857,7 +7425,12 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         if !keepPart, let i = jobs.firstIndex(where: { $0.id == jobId }), jobs[i].filePartDirectory != nil {
             jobs[i].filePartDirectory = nil; jobs[i].filePartFile = nil; jobs[i].filePartFinished = false
         }
-        guard let i = jobs.firstIndex(where: { $0.id == jobId }), jobs[i].state == .downloading else { return }
+        guard let i = jobs.firstIndex(where: { $0.id == jobId }), jobs[i].state == .downloading else {
+            fileDownloadLinks[jobId] = nil
+            fileDownloadErrors[jobId] = nil
+            return
+        }
+        noteFileDownloadEnd(index: i, error: error)
         jobs[i].speed = 0
         jobs[i].updatedAt = Date()
         let size = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? NSNumber)?.int64Value
@@ -6912,6 +7485,12 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             return
         }
 
+        var interrupted: [(id: String, stage: DiagStage)] = []
+        defer {   // written once the list exists: attempts cut off by the previous launch keep a visible end
+            for cut in interrupted {
+                if let i = jobs.firstIndex(where: { $0.id == cut.id }) { noteJob(.stop, index: i, stage: cut.stage) { $0.reason = .appRestarted } }
+            }
+        }
         jobs = loaded.map { job in
             var j = job
             let wasActive = j.state.isActive && j.state != .publishing
@@ -6960,6 +7539,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             if j.state == .publishing {
                 reconcilePublishing(&j)
             } else if j.state.isActive {
+                interrupted.append((j.id, j.state == .extracting ? .extract : j.state == .recording ? .record : .download))
                 j.state = .interrupted
                 j.stateMessage = "이전 실행 중 앱이 종료되어 안전하게 중단되었습니다."
             }

@@ -388,6 +388,16 @@ struct BrowserPane: View {
     @State private var bookmarkTarget: BookmarkItem?
     @State private var showingHomeSettings = false
     @State private var showingCacheSettings = false
+    @State private var showingInstalledApps = false
+    @State private var showingBrowserMenu = false
+    @State private var menuPage = BrowserMenuPage.grid
+    // 주소줄에 고정한 도구. 고정하지 않아도 ☰ 메뉴에서 같은 기능을 쓴다.
+    @AppStorage("browserToolbarPinHome", store: HTDBrowserDefaults.standard) private var pinHome = true
+    @AppStorage("browserToolbarPinBookmark", store: HTDBrowserDefaults.standard) private var pinBookmark = true
+    @AppStorage("browserToolbarPinShortLink", store: HTDBrowserDefaults.standard) private var pinShortLink = false
+    @AppStorage("browserToolbarPinSiteRoute", store: HTDBrowserDefaults.standard) private var pinSiteRoute = false
+    @AppStorage("browserToolbarPinMobile", store: HTDBrowserDefaults.standard) private var pinMobile = false
+    @AppStorage("browserToolbarPinCapture", store: HTDBrowserDefaults.standard) private var pinCapture = true
     @State private var siteLoginPolicyRevision = 0
     @AppStorage(AutoShorts.storageKey, store: HTDBrowserDefaults.standard) private var autoShortsEnabled = true
     @State private var showingPopupSettings = false
@@ -687,6 +697,12 @@ struct BrowserPane: View {
             AddressRouteSheet(flow: addressFlow)
                 .byungkiThemed(palette)
         }
+        .sheet(isPresented: $showingInstalledApps) {
+            InstalledWebAppsView {
+                showingInstalledApps = false
+            }
+            .byungkiThemed(palette)
+        }
         .sheet(isPresented: $showingCacheSettings) {
             BrowserCacheSettingsSheet(appModel: appModel) {
                 showingCacheSettings = false
@@ -728,11 +744,21 @@ struct BrowserPane: View {
             addressBarGroup
 
             primaryActionGroup
-
-            secondaryOverflowMenu
         }
         .padding(.horizontal, 10)
         .frame(height: BrowserView.headerHeight)
+        .contentShape(Rectangle())
+        .contextMenu { toolbarPinItems }
+    }
+
+    @ViewBuilder
+    private var toolbarPinItems: some View {
+        Toggle("홈 버튼 고정", isOn: $pinHome)
+        Toggle("즐겨찾기 별 고정", isOn: $pinBookmark)
+        Toggle("단축 주소 고정", isOn: $pinShortLink)
+        Toggle("연결 도움 고정", isOn: $pinSiteRoute)
+        Toggle("모바일 보기 고정", isOn: $pinMobile)
+        Toggle("화면 캡처 고정", isOn: $pinCapture)
     }
 
     private var navigationGroup: some View {
@@ -783,6 +809,7 @@ struct BrowserPane: View {
                 isRefreshPopoverPresented = false
             }
 
+            if pinHome {
             Button {
                 if plannerSession == nil, appModel.supportsFavoritesHome {
                     appModel.selectFavoritesHome()
@@ -798,7 +825,9 @@ struct BrowserPane: View {
             .buttonStyle(.plain)
             .help("시작 화면으로 이동")
             .accessibilityLabel("시작 화면으로 이동")
+            }
 
+            if pinBookmark {
             Button(action: toggleBookmark) {
                 Image(systemName: isCurrentURLBookmarked ? "star.fill" : "star")
                     .foregroundColor(isCurrentURLBookmarked ? .yellow : palette.textColor)
@@ -833,14 +862,16 @@ struct BrowserPane: View {
             .accessibilityAction(named: "카테고리 선택", chooseBookmarkCategory)
             .help((isCurrentURLBookmarked ? "즐겨찾기 해제" : "현재 페이지를 즐겨찾기에 추가") + " · 길게 눌러 카테고리 선택")
             .accessibilityLabel(isCurrentURLBookmarked ? "즐겨찾기 해제" : "현재 페이지를 즐겨찾기에 추가")
+            }
         }
         .foregroundColor(palette.textColor)
     }
 
     private var addressBarGroup: some View {
         HStack(spacing: 4) {
+            HStack(spacing: 2) {
             TextField("주소, 검색, 명령어", text: $model.address)
-                .textFieldStyle(.roundedBorder)
+                .textFieldStyle(.plain)
                 .focused($addressFocused)
                 .onSubmit { submitAddressField() }
                 .background(AddressFieldAnchor(box: addressFieldAnchor))
@@ -901,6 +932,49 @@ struct BrowserPane: View {
                 .onChange(of: contactsIndex.authorizationStatus) { _, _ in
                     restorePendingContactsPickerIfNeeded()
                 }
+                .accessibilityLabel("사이트 주소")
+
+            Button { submitAddressField() } label: {
+                Image(systemName: "arrow.right.circle.fill")
+                    .foregroundStyle(palette.accentColor)
+                    .frame(width: 18, height: 18)
+                    .contentShape(Rectangle())
+            }
+                .buttonStyle(.plain)
+                .highPriorityGesture(
+                    LongPressGesture(minimumDuration: 0.5)
+                        .exclusively(before: TapGesture())
+                        .onEnded { result in
+                            switch result {
+                            case .first(true):
+                                model.address = ""
+                                let pasted = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                                if pasted.isEmpty {
+                                    model.notice = "클립보드에 주소가 없습니다."
+                                } else {
+                                    model.address = pasted
+                                    pickerSelection = 0   // a pasted search phrase goes straight to the default engine
+                                    runAddressCommand()
+                                }
+                            case .second:
+                                submitAddressField()
+                            default:
+                                break
+                            }
+                        }
+                )
+                .help("짧게 누르면 주소 열기, 길게 누르면 클립보드 주소 붙여 넣고 바로 열기")
+                .accessibilityLabel("주소 열기")
+                .accessibilityHint("짧게 누르면 주소 열기, 길게 누르면 클립보드 주소 붙여 넣고 바로 열기")
+            }
+            .padding(.leading, 7)
+            .padding(.trailing, 3)
+            .frame(height: 24)
+            .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
+            .overlay(RoundedRectangle(cornerRadius: 6)
+                .strokeBorder(addressFocused ? palette.accentColor : Color(nsColor: .separatorColor),
+                              lineWidth: addressFocused ? 2 : 1)
+                .allowsHitTesting(false))
                 .overlay(alignment: .topLeading) {
                     if slashListVisible {
                         AddressSlashPicker(choices: slashChoices,
@@ -931,37 +1005,9 @@ struct BrowserPane: View {
                         }
                     }
                 }
-                .accessibilityLabel("사이트 주소")
+            .zIndex(1)
 
-            Button("열기") { submitAddressField() }
-                .buttonStyle(.bkProminent)
-                .controlSize(.small)
-                .highPriorityGesture(
-                    LongPressGesture(minimumDuration: 0.5)
-                        .exclusively(before: TapGesture())
-                        .onEnded { result in
-                            switch result {
-                            case .first(true):
-                                model.address = ""
-                                let pasted = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                                if pasted.isEmpty {
-                                    model.notice = "클립보드에 주소가 없습니다."
-                                } else {
-                                    model.address = pasted
-                                    pickerSelection = 0   // a pasted search phrase goes straight to the default engine
-                                    runAddressCommand()
-                                }
-                            case .second:
-                                submitAddressField()
-                            default:
-                                break
-                            }
-                        }
-                )
-                .help("짧게 누르면 주소 열기, 길게 누르면 클립보드 주소 붙여 넣고 바로 열기")
-                .accessibilityLabel("주소 열기")
-                .accessibilityHint("짧게 누르면 주소 열기, 길게 누르면 클립보드 주소 붙여 넣고 바로 열기")
-
+            if pinShortLink || shortLinkFeedback != nil {
             Button {
                 copyShortLink()
             } label: {
@@ -1014,14 +1060,17 @@ struct BrowserPane: View {
                 }
             }
             .zIndex(1)
-            .onChange(of: ObjectIdentifier(model)) { _, _ in cancelShortLinkState() }
-            .onChange(of: model.currentURL) { _, _ in cancelShortLinkState() }
-            .onChange(of: model.isShowingHome) { _, _ in cancelShortLinkState() }
-            .onDisappear { cancelShortLinkState() }
+            }
 
-            siteRouteControl
+            if pinSiteRoute || siteRouteNeedsAttention {
+                siteRouteControl
+            }
         }
         .frame(minWidth: 160, maxWidth: .infinity)
+        .onChange(of: ObjectIdentifier(model)) { _, _ in cancelShortLinkState() }
+        .onChange(of: model.currentURL) { _, _ in cancelShortLinkState() }
+        .onChange(of: model.isShowingHome) { _, _ in cancelShortLinkState() }
+        .onDisappear { cancelShortLinkState() }
     }
 
     private var addressCommand: AddressCommand {
@@ -1884,7 +1933,18 @@ struct BrowserPane: View {
 
     /// Per-site "HTTPS 연결 도움" for the page this tab shows. Clicking sets an explicit on/off for this exact host
     /// (opposite of what the page uses now); the menu can also clear the choice (back to the global default).
-    private var siteRouteControl: some View {
+    private struct SiteRouteState {
+        let host: String?
+        let routable: Bool
+        let choice: SiteRouteChoice?
+        let pageRoute: BrowsingRoute
+        let effective: BrowsingRoute
+        let waiting: Bool
+        let inherited: Bool
+        let currentHTTPURL: URL?
+    }
+
+    private var siteRouteState: SiteRouteState {
         let host = model.routeSubjectHost
         let routable = host.map { SiteRouteRules.isRoutable(host: $0) } ?? false
         let choice = siteRoutes.choice(forHost: host)
@@ -1898,31 +1958,59 @@ struct BrowserPane: View {
                   scheme == "http" || scheme == "https" else { return nil }
             return currentURL
         }()
+        return SiteRouteState(host: host, routable: routable, choice: choice, pageRoute: pageRoute, effective: effective,
+                              waiting: waiting, inherited: inherited, currentHTTPURL: currentHTTPURL)
+    }
+
+    /// 설정이 아직 적용되지 않았거나 연결 도움이 실패한 때에는 고정하지 않아도 주소줄에 보인다.
+    private var siteRouteNeedsAttention: Bool {
+        let state = siteRouteState
+        return state.waiting || (state.pageRoute == .assist && !connection.enabled && browsingConnection.isFailed)
+    }
+
+    /// 네이티브 메뉴 항목은 처음 만든 글자를 유지하므로, 보이는 값이 바뀌면 메뉴를 다시 만든다.
+    private var siteRouteKey: String {
+        let state = siteRouteState
+        return "\(state.host ?? "-")|\(state.choice?.rawValue ?? "-")|\(state.pageRoute.rawValue)|\(appModel.defaultRoute.rawValue)|\(connection.enabled)|\(browsingConnection.isFailed)|\(extensions.siteAutoOptOutRevision)|\(state.currentHTTPURL?.absoluteString ?? "-")"
+    }
+
+    @ViewBuilder
+    private var siteRouteItems: some View {
+        let state = siteRouteState
+        let host = state.host, routable = state.routable, choice = state.choice, pageRoute = state.pageRoute
+        let waiting = state.waiting, inherited = state.inherited, currentHTTPURL = state.currentHTTPURL
+        if let host {
+            Text("사이트: \(host)")
+            Text(choice == nil ? "저장된 설정 없음 (기본값: 연결 도움 \(appModel.defaultRoute == .assist ? "켜짐" : "꺼짐"))"
+                 : "저장된 설정: 연결 도움 \(choice == .on ? "켜짐" : "꺼짐")")
+            Text("이 탭의 연결: \(pageRoute.label)\(inherited ? " (열어 준 페이지에서 이어받음, 저장되지 않음)" : "")\(waiting ? " — 설정은 다음 이동부터 적용" : "")")
+            Divider()
+        }
+        Button(choice == .on ? "✓ 이 사이트는 연결 도움 켜기" : "이 사이트는 연결 도움 켜기") { model.setSiteRoute(.on) }
+            .disabled(!routable)
+        Button(choice == .off ? "✓ 이 사이트는 연결 도움 끄기" : "이 사이트는 연결 도움 끄기") { model.setSiteRoute(.off) }
+            .disabled(!routable)
+        Button("설정 지우기 (기본값 따르기)") { model.setSiteRoute(nil) }
+            .disabled(!routable || choice == nil)
+        if pageRoute == .assist, !connection.enabled, browsingConnection.isFailed {
+            Divider()
+            Button("이 사이트용 연결 도움 다시 시작") { appModel.restartBrowsingAssist() }
+        }
+        if let currentURL = currentHTTPURL {
+            Divider()
+            let siteOptedOut = extensions.isSiteAutoTranslateOptedOut(for: currentURL)
+            Button(siteOptedOut ? "이 사이트 자동 번역 켜기" : "이 사이트 자동 번역 끄기") {
+                extensions.toggleSiteAutoTranslateOptOut(for: currentURL, tabModel: model)
+            }
+        }
+    }
+
+    private var siteRouteControl: some View {
+        let state = siteRouteState
+        let host = state.host, routable = state.routable, effective = state.effective
+        let waiting = state.waiting, currentHTTPURL = state.currentHTTPURL
         return Menu {
-            if let host {
-                Text("사이트: \(host)")
-                Text(choice == nil ? "저장된 설정 없음 (기본값: 연결 도움 \(appModel.defaultRoute == .assist ? "켜짐" : "꺼짐"))"
-                     : "저장된 설정: 연결 도움 \(choice == .on ? "켜짐" : "꺼짐")")
-                Text("이 탭의 연결: \(pageRoute.label)\(inherited ? " (열어 준 페이지에서 이어받음, 저장되지 않음)" : "")\(waiting ? " — 설정은 다음 이동부터 적용" : "")")
-                Divider()
-            }
-            Button(choice == .on ? "✓ 이 사이트는 연결 도움 켜기" : "이 사이트는 연결 도움 켜기") { model.setSiteRoute(.on) }
-                .disabled(!routable)
-            Button(choice == .off ? "✓ 이 사이트는 연결 도움 끄기" : "이 사이트는 연결 도움 끄기") { model.setSiteRoute(.off) }
-                .disabled(!routable)
-            Button("설정 지우기 (기본값 따르기)") { model.setSiteRoute(nil) }
-                .disabled(!routable || choice == nil)
-            if pageRoute == .assist, !connection.enabled, browsingConnection.isFailed {
-                Divider()
-                Button("이 사이트용 연결 도움 다시 시작") { appModel.restartBrowsingAssist() }
-            }
-            if let currentURL = currentHTTPURL {
-                Divider()
-                let siteOptedOut = extensions.isSiteAutoTranslateOptedOut(for: currentURL)
-                Button(siteOptedOut ? "이 사이트 자동 번역 켜기" : "이 사이트 자동 번역 끄기") {
-                    extensions.toggleSiteAutoTranslateOptOut(for: currentURL, tabModel: model)
-                }
-            }
+            siteRouteItems
         } label: {
             Image(systemName: effective == .assist ? "network.badge.shield.half.filled" : "network")
                 .foregroundColor(waiting ? palette.warnColor : (effective == .assist ? palette.successColor : palette.textColor))
@@ -1938,10 +2026,8 @@ struct BrowserPane: View {
               : !routable ? "IP 주소, localhost, 내부망 주소에는 사이트별 연결 설정을 쓸 수 없습니다."
               : "이 사이트(\(host ?? ""))만 HTTPS 연결 도움을 \(effective == .assist ? "끄려면" : "켜려면") 누르세요. 현재: \(effective == .assist ? "켜짐" : "꺼짐")")
         .accessibilityLabel("이 사이트\(host.map { "(\($0))" } ?? "")의 HTTPS 연결 도움: \(effective == .assist ? "켜짐" : "꺼짐")")
-        // The menu rows are native NSMenu items that keep the text they were first built with while the label and the
-        // tooltip (same `host` above) are redrawn, so a page on a new site still listed the previous site. Tie the
-        // control's identity to everything the rows show so a change rebuilds the menu.
-        .id("\(host ?? "-")|\(choice?.rawValue ?? "-")|\(pageRoute.rawValue)|\(appModel.defaultRoute.rawValue)|\(connection.enabled)|\(browsingConnection.isFailed)|\(extensions.siteAutoOptOutRevision)|\(currentHTTPURL?.absoluteString ?? "-")")
+        .menuIndicator(.hidden)
+        .id(siteRouteKey)
     }
 
     /// 지금 보던 공개 웹페이지(라운지에서 사용자가 추천·붙이기를 누를 때만 쓴다).
@@ -1953,96 +2039,407 @@ struct BrowserPane: View {
 
     private var primaryActionGroup: some View {
         HStack(spacing: 6) {
-            Menu {
-                Button {
-                    BrowserScreenshotManager.shared.captureVisibleArea(appModel: appModel, model: model)
-                } label: {
-                    Label("영역 캡처", systemImage: "camera")
-                }
-                .disabled(model.isShowingHome || model.webView == nil || screenshotManager.isCapturing)
-
-                Button {
-                    BrowserScreenshotManager.shared.captureFullPage(appModel: appModel, model: model)
-                } label: {
-                    Label("전체 페이지 스크롤 캡처", systemImage: "doc.viewfinder")
-                }
-                .disabled(model.isShowingHome || model.webView == nil || screenshotManager.isCapturing)
-
-                if plannerSession == nil && appModel.lounge != nil {
-                    Divider()
+            if pinCapture {
+                Menu {
                     Button {
-                        BrowserScreenshotManager.shared.pinLiveWidget(appModel: appModel, model: model)
+                        BrowserScreenshotManager.shared.captureVisibleArea(appModel: appModel, model: model)
                     } label: {
-                        Label("라이브위젯", systemImage: "pin")
+                        Label("영역 캡처", systemImage: "camera")
                     }
-                    .disabled(model.isShowingHome || model.webView == nil || screenshotManager.isCapturing
-                              || appModel.isLoungePresented || appModel.isTabOverviewPresented)
-                }
-            } label: {
-                Image(systemName: "camera")
-                    .frame(width: 22, height: 22)
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            .disabled(model.isShowingHome || model.webView == nil)
-            .help("화면 캡처")
-            .accessibilityLabel("화면 캡처")
+                    .disabled(model.isShowingHome || model.webView == nil || screenshotManager.isCapturing)
 
-            mobileModeMenu
+                    Button {
+                        BrowserScreenshotManager.shared.captureFullPage(appModel: appModel, model: model)
+                    } label: {
+                        Label("전체 페이지 스크롤 캡처", systemImage: "doc.viewfinder")
+                    }
+                    .disabled(model.isShowingHome || model.webView == nil || screenshotManager.isCapturing)
+
+                    if plannerSession == nil && appModel.lounge != nil {
+                        Divider()
+                        Button {
+                            BrowserScreenshotManager.shared.pinLiveWidget(appModel: appModel, model: model)
+                        } label: {
+                            Label("라이브위젯", systemImage: "pin")
+                        }
+                        .disabled(model.isShowingHome || model.webView == nil || screenshotManager.isCapturing
+                                    || appModel.isLoungePresented || appModel.isTabOverviewPresented)
+                    }
+                } label: {
+                    Image(nsImage: ToolbarArtwork.image(for: .camera, height: 18, tint: NSColor(palette.textColor)))
+                        .frame(width: 24, height: 22, alignment: .center)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .disabled(model.isShowingHome || model.webView == nil)
+                .help("화면 캡처")
+                .accessibilityLabel("화면 캡처")
+            }
+
+            if pinMobile || appModel.mobileMode(for: model.tabID) != nil {
+                mobileModeMenu
+            }
 
             ExtensionActionButton(manager: extensions)
                 .fixedSize()
                 .foregroundStyle(palette.textColor)
 
-            Button(action: {
-                appModel.isMediaCandidatePresented.toggle()
-            }) {
-                HStack(spacing: 4) {
-                    Image(systemName: "arrow.down.circle")
-                    Text("페이지 영상")
-                    if !model.primaryCandidates.isEmpty {
-                        Text("\(model.primaryCandidates.count)")
-                            .font(.caption2.bold())
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
-                            .background(Capsule().fill(palette.accentSoftColor))
-                            .foregroundColor(palette.accentColor)
-                    }
+            videoDownloadButton
+
+            browserMenuButton
+        }
+        // 버튼 묶음 어디에 링크를 끌어다 놓아도 바로 등록한다.
+        .urlDropTarget(appModel: appModel)
+    }
+
+    private var videoDownloadButton: some View {
+        let count = model.isShowingHome ? 0 : model.primaryCandidates.filter(\.supported).count
+        let hasVideos = count > 0
+        let skyTint = NSColor(BrowserBlue.ink(palette))
+        return Button {
+            appModel.isMediaCandidatePresented.toggle()
+        } label: {
+            HStack(spacing: 4) {
+                Image(nsImage: ToolbarArtwork.image(
+                    for: .download(hasVideo: hasVideos),
+                    height: 18,
+                    tint: hasVideos ? nil : .secondaryLabelColor
+                ))
+                if hasVideos {
+                    Text("영상 \(count)개")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(BrowserBlue.ink(palette))
+                        .lineLimit(1)
                 }
-                .foregroundStyle(palette.textColor)
+                Image(nsImage: ToolbarArtwork.image(
+                    for: .chevron,
+                    height: 6,
+                    tint: hasVideos ? skyTint : .secondaryLabelColor
+                ))
             }
-            .buttonStyle(.bordered)
-            .controlSize(.regular)
-            .help("현재 페이지의 영상 후보 목록을 확인합니다. 링크를 끌어다 놓아 바로 다운로드할 수도 있습니다.")
-            .accessibilityLabel("현재 페이지의 영상 목록 확인 (링크 끌어다 놓기 지원)")
-            .urlDropTarget(appModel: appModel)
-            .popover(isPresented: $appModel.isMediaCandidatePresented, arrowEdge: .bottom) {
-                MediaCandidatePanel(appModel: appModel, model: appModel.browser) {
-                    appModel.isMediaCandidatePresented = false
-                }
-                .id(appModel.browser.tabID)
+            .padding(.horizontal, hasVideos ? 8 : 4)
+            .frame(height: 26, alignment: .center)
+            .background(
+                RoundedRectangle(cornerRadius: 7)
+                    .fill(hasVideos ? Color.cyan.opacity(0.12) : Color.clear)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7)
+                    .stroke(hasVideos ? Color.cyan.opacity(0.55) : Color.clear, lineWidth: 1)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .help(hasVideos
+            ? "영상 \(count)개 감지됨. 영상 받기 목록을 열거나 현재 주소를 다운로더로 보냅니다."
+            : "감지된 영상 없음. 영상 받기 목록을 열거나 현재 주소를 다운로더로 보냅니다.")
+        .accessibilityLabel(hasVideos
+            ? "영상 \(count)개 감지됨, 영상 받기 열기"
+            : "감지된 영상 없음, 영상 받기 열기")
+        .accessibilityHint("누르면 이 페이지의 영상 받기 목록을 엽니다")
+        // 화면에 보이는 이 창의 페이지만 다룬다(작업창 탭·즐겨찾기 홈 뒤의 다른 탭 주소를 보내지 않는다).
+        .popover(isPresented: Binding(
+            get: { isPaneActive && appModel.isMediaCandidatePresented },
+            set: { if isPaneActive { appModel.isMediaCandidatePresented = $0 } }
+        ), arrowEdge: .bottom) {
+            MediaCandidatePanel(appModel: appModel, model: model) {
+                appModel.isMediaCandidatePresented = false
+            }
+            .byungkiThemed(palette)
+            .id(model.tabID)
+        }
+    }
+
+    private enum BrowserMenuPage: Equatable {
+        case grid, bookmarks, mobile, refresh, addressBar, settings
+
+        var title: String {
+            switch self {
+            case .grid: return ""
+            case .bookmarks: return "즐겨찾기"
+            case .mobile: return "모바일 보기"
+            case .refresh: return "자동 새로고침"
+            case .addressBar: return "주소줄 설정"
+            case .settings: return "브라우저 설정"
             }
         }
     }
 
-    private var secondaryOverflowMenu: some View {
+    private var browserMenuButton: some View {
+        Button {
+            menuPage = .grid
+            showingBrowserMenu.toggle()
+        } label: {
+            Image(nsImage: ToolbarArtwork.image(for: .gear, height: 18, tint: NSColor(palette.textColor)))
+                .frame(width: 26, height: 26, alignment: .center)
+                .background(RoundedRectangle(cornerRadius: 7)
+                    .fill(showingBrowserMenu ? palette.surface2Color : Color.clear))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .help("메뉴 — 즐겨찾기, 앱, 주소줄, 브라우저 설정")
+        .accessibilityLabel("브라우저 메뉴")
+        .popover(isPresented: $showingBrowserMenu, arrowEdge: .bottom) {
+            browserMenuContent
+                .byungkiThemed(palette)
+        }
+        .onChange(of: model.tabID) { _, _ in showingBrowserMenu = false }
+    }
+
+    private var browserMenuContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if menuPage == .grid {
+                browserMenuGrid
+            } else {
+                Button {
+                    menuPage = .grid
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "chevron.left")
+                        Text(menuPage.title).font(.system(size: 14, weight: .bold))
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(menuPage.title), 메뉴로 돌아가기")
+                Divider()
+                switch menuPage {
+                case .bookmarks: bookmarksMenuPage
+                case .mobile:
+                    VStack(alignment: .leading, spacing: 2) { mobileModeItems }
+                        .buttonStyle(BrowserMenuRowStyle())
+                case .refresh:
+                    PageRefreshPopoverView(coordinator: PageRefreshCoordinator.coordinator(for: model)) {
+                        menuPage = .grid
+                    }
+                    .frame(maxWidth: .infinity)
+                case .addressBar:
+                    VStack(alignment: .leading, spacing: 8) { toolbarPinItems }
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .padding(.horizontal, 8)
+                case .settings: settingsMenuPage
+                case .grid: EmptyView()
+                }
+            }
+        }
+        .padding(14)
+        .frame(width: 452)
+        .background(palette.cardColor)
+        .foregroundColor(palette.textColor)
+    }
+
+    /// 팝오버를 닫은 뒤 시트나 다른 화면을 연다.
+    private func closeMenu(then action: @escaping () -> Void) {
+        showingBrowserMenu = false
+        DispatchQueue.main.async(execute: action)
+    }
+
+    @ViewBuilder
+    private var browserMenuGrid: some View {
+        let siteURL = model.webView?.url ?? model.currentURL
+        let canInstall = !model.isShowingHome && ["http", "https"].contains(siteURL?.scheme?.lowercased() ?? "")
+        let refresh = PageRefreshCoordinator.coordinator(for: model)
+        let interval = refresh.isTimerActive ? refresh.displayInterval.map { Int($0.rounded()) } : nil
+        let mobile = appModel.mobileMode(for: model.tabID)
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                BrowserMenuTile(title: "즐겨찾기", symbol: isCurrentURLBookmarked ? "star.fill" : "star",
+                                iconColor: .yellow, isPinned: pinBookmark,
+                                onTogglePin: { pinBookmark.toggle() }) {
+                    menuPage = .bookmarks
+                }
+                BrowserMenuTile(title: "단축 주소", symbol: "link", subtitle: shortLinkFeedback?.label,
+                                iconColor: BrowserBlue.ink(palette), isPinned: pinShortLink,
+                                isEnabled: !isShorteningLink && shortLinkCandidateURL != nil,
+                                onTogglePin: { pinShortLink.toggle() }) {
+                    copyShortLink()
+                }
+                BrowserMenuTile(title: "모바일 보기", symbol: mobile?.profile.systemImageName ?? "iphone",
+                                subtitle: mobile?.profile.displayName, isOn: mobile != nil, isPinned: pinMobile,
+                                onTogglePin: { pinMobile.toggle() }) {
+                    menuPage = .mobile
+                }
+                BrowserMenuTile(title: "자동 새로고침", symbol: "clock.arrow.2.circlepath",
+                                subtitle: interval.map { Self.refreshLabel($0) },
+                                iconColor: BrowserBlue.ink(palette), isOn: interval != nil,
+                                isEnabled: !model.isShowingHome && model.webView != nil) {
+                    menuPage = .refresh
+                }
+            }
+            HStack(spacing: 8) {
+                BrowserMenuTile(title: "앱으로 설치", symbol: "plus.app", isEnabled: canInstall) {
+                    closeMenu {
+                        guard let webView = model.webView, let url = webView.url else { return }
+                        Task { @MainActor in await WebAppInstaller.present(webView: webView, url: url) }
+                    }
+                }
+                BrowserMenuTile(title: "설치한 앱", symbol: "square.grid.2x2") {
+                    closeMenu { showingInstalledApps = true }
+                }
+                BrowserMenuTile(title: "주소줄 설정", symbol: "pin") { menuPage = .addressBar }
+                BrowserMenuTile(title: "브라우저 설정", symbol: "gearshape") { menuPage = .settings }
+            }
+            Divider()
+            Label("우클릭으로 주소줄에 고정", systemImage: "pin")
+                .font(.system(size: 11))
+                .foregroundColor(palette.mutedColor)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private static func refreshLabel(_ seconds: Int) -> String {
+        if seconds < 60 { return "\(seconds)초마다" }
+        return seconds % 60 == 0 ? "\(seconds / 60)분마다" : "\(seconds / 60)분 \(seconds % 60)초마다"
+    }
+
+    @ViewBuilder
+    private var bookmarksMenuPage: some View {
+        let count = preferences.bookmarks.count
+        let groups = preferences.categories.map { ($0.name, Optional($0.id)) } + [("미분류", nil)]
+        VStack(alignment: .leading, spacing: 2) {
+            Button {
+                closeMenu {
+                    if plannerSession == nil, appModel.supportsFavoritesHome { appModel.selectFavoritesHome() }
+                    else { model.showBuiltInHome() }
+                }
+            } label: {
+                Label("시작 화면 열기", systemImage: "house")
+            }
+            Button(action: toggleBookmark) {
+                Label(isCurrentURLBookmarked ? "즐겨찾기 해제" : "현재 페이지 즐겨찾기 추가",
+                      systemImage: isCurrentURLBookmarked ? "star.fill" : "star")
+            }
+            .disabled(model.isShowingHome || model.currentURL == nil)
+            if plannerSession == nil && appModel.lounge != nil {
+                Button {
+                    closeMenu {
+                        if let page = loungeCurrentPage { appModel.lounge?.recommend(title: page.title, url: page.url) }
+                    }
+                } label: {
+                    Label("현재 페이지를 라운지에 추천", systemImage: "newspaper")
+                }
+                .disabled(loungeCurrentPage == nil)
+            }
+        }
+        .buttonStyle(BrowserMenuRowStyle())
+        Divider()
+        if count == 0 {
+            Text("저장된 즐겨찾기 없음").font(.system(size: 12)).foregroundColor(palette.mutedColor)
+        } else {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(groups, id: \.0) { name, id in
+                        let items = preferences.bookmarks.filter { $0.categoryID == id }
+                        if !items.isEmpty {
+                            Text(name)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(palette.mutedColor)
+                                .padding(.top, 4)
+                            ForEach(items) { item in
+                                Button(item.title) {
+                                    closeMenu {
+                                        if plannerSession == nil { appModel.dismissPageOverlays(for: model) }
+                                        model.open(item.url)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .buttonStyle(BrowserMenuRowStyle())
+            }
+            .frame(height: min(300, CGFloat(count) * 32 + 80))
+        }
+    }
+
+    @ViewBuilder
+    private var settingsMenuPage: some View {
         let siteURL = model.webView?.url ?? model.currentURL
         let isPersistentStore = model.webView?.configuration.websiteDataStore.isPersistent == true
-        let isSiteLoginEligible = model.usesPrimaryStore && isPersistentStore && !model.isShowingHome && SiteLoginPolicy.isEligible(siteURL)
-        let siteLoginDisabledReason: String? = {
-            if isSiteLoginEligible { return nil }
-            if !model.usesPrimaryStore {
-                return "별도 연결에서는 로그인 유지를 지원하지 않습니다"
+        VStack(alignment: .leading, spacing: 2) {
+            Button { closeMenu { showingAdManagement = true } } label: {
+                Label("광고 차단 관리", systemImage: "shield.lefthalf.filled")
             }
-            if model.isShowingHome || siteURL == nil {
-                return "웹페이지가 열리면 설정할 수 있습니다"
+            Button { closeMenu { showingPopupSettings = true } } label: {
+                Label("팝업·리디렉션 관리", systemImage: "rectangle.on.rectangle.slash")
             }
-            if !isPersistentStore {
-                return "임시 세션에서는 로그인 유지를 지원하지 않습니다"
+            settingsSubmenu("연결 도움", symbol: "network") {
+                siteRouteItems
+                Divider()
+                Toggle(isOn: Binding(
+                    get: { appModel.preferences.autoRetryTLS },
+                    set: { appModel.setBrowserAutoRetryTLS($0) }
+                )) {
+                    Text("HTTPS 첫 연결 자동 재시도")
+                }
+                Text("나눠 보내기 연결에만 적용 · 사이트별 연결 선택은 그대로")
             }
-            return "이 주소에서는 로그인 유지를 지원하지 않습니다"
-        }()
+            .help("HTTPS 첫 연결 자동 재시도는 기본으로 켜져 있습니다. 연결 도움 안에서만 동작하며, 요청·로그인 정보는 다시 보내지 않습니다.")
+            settingsSubmenu("번역 설정", symbol: "character.bubble") { translationItems }
+            settingsSubmenu("마우스 제스처", symbol: "hand.draw") {
+                Button("제스처 설정") {
+                    closeMenu {
+                        UnifiedNavigationModel.shared.openBrowserSettingsPane(
+                            .gestures, appModel: appModel,
+                            selectTool: { HTDHostExport.shared.selectToolFromSidebar($0) },
+                            clearTool: { HTDHostExport.shared.clearHostedTool() })
+                    }
+                }
+                Toggle("마우스 제스처 사용", isOn: Binding(
+                    get: { appModel.preferences.mouseGesturesEnabled },
+                    set: { appModel.preferences.setMouseGesturesEnabled($0) }
+                ))
+            }
+            if AutoShorts.isBundledInHTT, AutoShorts.isYouTubeHost(siteURL?.host) {
+                Toggle("YouTube 쇼츠 자동 넘김", isOn: $autoShortsEnabled)
+                    .modifier(MenuSwitchRow())
+                    .onChange(of: autoShortsEnabled) { _, enabled in
+                        for tab in appModel.allBrowserTabs where AutoShorts.isShortsURL(tab.webView?.url) || AutoShorts.isYouTubeHost(tab.webView?.url?.host) {
+                            tab.webView?.evaluateJavaScript("window.__htdAutoShorts?.setEnabled(\(enabled));", completionHandler: nil)
+                        }
+                    }
+            }
+            Button { closeMenu { showingCacheSettings = true } } label: {
+                Label("캐시 정리", systemImage: "externaldrive.badge.xmark")
+            }
+            Button { closeMenu { showingHomeSettings = true } } label: {
+                Label("시작 페이지 설정", systemImage: "house.badge.wifi")
+            }
+        }
+        .buttonStyle(BrowserMenuRowStyle())
+        Divider()
+        loginSessionMenuItems(siteURL: siteURL, isPersistentStore: isPersistentStore)
+    }
 
+    private func settingsSubmenu<Content: View>(_ title: String, symbol: String,
+                                                @ViewBuilder content: () -> Content) -> some View {
+        Menu {
+            content()
+        } label: {
+            HStack {
+                Label(title, systemImage: symbol)
+                Spacer()
+                Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(palette.mutedColor)
+            }
+            .font(.system(size: 13))
+            .foregroundColor(palette.textColor)
+            .padding(.horizontal, 8)
+            .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+    }
+
+    @ViewBuilder
+    private func loginSessionMenuItems(siteURL: URL?, isPersistentStore: Bool) -> some View {
+        let isSiteLoginEligible = model.usesPrimaryStore && isPersistentStore && !model.isShowingHome && SiteLoginPolicy.isEligible(siteURL)
         let committedURL = model.popupCommittedURL
         let liveURL = model.webView?.url
         let continuityHost: String? = {
@@ -2057,291 +2454,57 @@ struct BrowserPane: View {
             }
             return committedHost
         }()
+        let siteLoginDisabledReason: String? = {
+            if isSiteLoginEligible { return nil }
+            if !model.usesPrimaryStore { return "별도 연결에서는 로그인 유지를 지원하지 않습니다" }
+            if model.isShowingHome || siteURL == nil { return "웹페이지가 열리면 설정할 수 있습니다" }
+            if !isPersistentStore { return "임시 세션에서는 로그인 유지를 지원하지 않습니다" }
+            return "이 주소에서는 로그인 유지를 지원하지 않습니다"
+        }()
         let continuityDisabledReason: String? = {
             if continuityHost != nil { return nil }
-            if !model.usesPrimaryStore {
-                return "별도 연결에서는 로그인 복원을 지원하지 않습니다"
-            }
-            if model.isShowingHome || committedURL == nil || liveURL == nil {
-                return "웹페이지가 열리면 설정할 수 있습니다"
-            }
+            if !model.usesPrimaryStore { return "별도 연결에서는 로그인 복원을 지원하지 않습니다" }
+            if model.isShowingHome || committedURL == nil || liveURL == nil { return "웹페이지가 열리면 설정할 수 있습니다" }
             if committedURL?.scheme?.lowercased() != "https" || liveURL?.scheme?.lowercased() != "https" {
                 return "HTTPS 웹페이지에서만 설정할 수 있습니다"
             }
             return "페이지 이동이 완료되면 설정할 수 있습니다"
         }()
 
-        return Menu {
-            Menu {
-                Button {
-                    if plannerSession == nil, appModel.supportsFavoritesHome { appModel.selectFavoritesHome() }
-                    else { model.showBuiltInHome() }
-                } label: {
-                    Label("시작 화면 열기", systemImage: "house")
-                }
-                Button(action: toggleBookmark) {
-                    Label(isCurrentURLBookmarked ? "즐겨찾기 해제" : "현재 페이지 즐겨찾기 추가",
-                          systemImage: isCurrentURLBookmarked ? "star.fill" : "star")
-                }
-                .disabled(model.isShowingHome || model.currentURL == nil)
-                if plannerSession == nil && appModel.lounge != nil {
-                    Button {
-                        if let page = loungeCurrentPage { appModel.lounge?.recommend(title: page.title, url: page.url) }
-                    } label: {
-                        Label("현재 페이지를 라운지에 추천…", systemImage: "newspaper")
-                    }
-                    .disabled(loungeCurrentPage == nil)
-                }
-                Divider()
-                if preferences.bookmarks.isEmpty {
-                    Text("저장된 즐겨찾기 없음")
-                } else {
-                    ForEach(preferences.categories) { cat in
-                        let items = preferences.bookmarks.filter { $0.categoryID == cat.id }
-                        if !items.isEmpty {
-                            Menu(cat.name) {
-                                ForEach(items) { item in
-                                    Button(item.title) {
-                                        if plannerSession == nil { appModel.dismissPageOverlays(for: model) }
-                                        model.open(item.url)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let uncategorized = preferences.bookmarks.filter { $0.categoryID == nil }
-                    if !uncategorized.isEmpty {
-                        Menu("미분류") {
-                            ForEach(uncategorized) { item in
-                                Button(item.title) {
-                                    if plannerSession == nil { appModel.dismissPageOverlays(for: model) }
-                                    model.open(item.url)
-                                }
-                            }
-                        }
-                    }
-                }
-            } label: {
-                Label("즐겨찾기", systemImage: "bookmark")
-            }
-
-            Button {
-                if let ps = plannerSession {
-                    ps.showingPlannerSurface.toggle()
-                } else {
-                    appModel.toggleAIPanel()
-                }
-            } label: {
-                let name = appModel.aiServices.selectedService.name
-                Label(appModel.isAIPanelOpen ? "AI (\(name)) 대화창 닫기" : "AI (\(name)) 대화창 열기", systemImage: "sparkles")
-            }
-
-            Divider()
-
-            Menu {
-                Text("확장 상태: \(extensions.statusText)")
-                if !extensions.issues.isEmpty {
-                    Text("확장 문제: \(extensions.issues.prefix(2).joined(separator: ", "))")
-                }
-                Divider()
-                if extensions.isSupported {
-                    if extensions.isConnected {
-                        Button("한툴 번역 (바로 번역)") { extensions.performAction() }
-                            .disabled(!extensions.canPerformAction)
-                        Button("원문 보기") { extensions.performOriginalAction() }
-                            .disabled(!extensions.canPerformAction)
-                        Button("번역 상세 설정 및 메뉴…") { extensions.openSettingsMenu() }
-                            .disabled(!extensions.canPerformAction)
-                        Divider()
-                        Button("업데이트 다시 불러오기") { extensions.reload() }
-                        Button(extensions.isEnabled ? "연결 끄기" : "연결 켜기") {
-                            extensions.setEnabled(!extensions.isEnabled)
-                        }
-                    } else if extensions.registeredAppPath != nil {
-                        Button("업데이트 다시 불러오기") { extensions.reload() }
-                            .disabled(extensions.status == .loading)
-                        Button(extensions.isEnabled ? "연결 끄기" : "연결 켜기") {
-                            extensions.setEnabled(!extensions.isEnabled)
-                        }
-                    }
-                    if !extensions.isInsideHTT {
-                        Button("한툴 번역 확장 연결…") { extensions.chooseAppAndConnect() }
-                            .disabled(extensions.status == .loading)
-                        if extensions.installedAppAvailable {
-                            Button("설치된 한툴 연결 (\(BrowserExtensionManager.installedAppPath))") {
-                                extensions.connectInstalledApp()
-                            }
-                            .disabled(extensions.status == .loading)
-                        }
-                    }
-                    if extensions.registeredAppPath != nil && !extensions.isInsideHTT {
-                        Divider()
-                        Button("확장 등록 제거") { extensions.removeRegistration() }
-                    }
-                }
-            } label: {
-                Label("번역 확장 설정 및 진단", systemImage: "character.bubble")
-            }
-
-            Divider()
-
-            Button {
-                UnifiedNavigationModel.shared.openBrowserSettingsPane(
-                    .gestures, appModel: appModel,
-                    selectTool: { HTDHostExport.shared.selectToolFromSidebar($0) },
-                    clearTool: { HTDHostExport.shared.clearHostedTool() })
-            } label: {
-                Label("제스쳐…", systemImage: "hand.draw")
-            }
-
-            Toggle(isOn: Binding(
-                get: { appModel.preferences.mouseGesturesEnabled },
-                set: { appModel.preferences.setMouseGesturesEnabled($0) }
-            )) {
-                Label("마우스 제스쳐 사용", systemImage: "power")
-            }
-
-            Toggle(isOn: Binding(
-                get: { appModel.preferences.autoRetryTLS },
-                set: { appModel.setBrowserAutoRetryTLS($0) }
-            )) {
-                Label("HTTPS 첫 연결 자동 재시도 (켬 기본)", systemImage: "arrow.triangle.2.circlepath")
-            }
-            .help("기본으로 켜져 있습니다. 연결 도움 안에서만 동작하며, 나눠 보낸 첫 TLS 메시지에 서버가 아무 응답 없이 연결만 끊으면, 같은 서버 주소로 나누지 않은 같은 메시지를 한 번만 다시 보냅니다. 사이트별 연결 선택은 바꾸지 않으며, 요청·로그인 정보는 다시 보내지 않습니다.")
-            Text("나눠 보내기 연결에만 적용 · 사이트별 연결 선택은 그대로")
-
-            if AutoShorts.isBundledInHTT {
-                Toggle(isOn: $autoShortsEnabled) {
-                    Label("YouTube 쇼츠 자동 넘김", systemImage: "film")
-                }
-                .onChange(of: autoShortsEnabled) { enabled in
-                    for tab in appModel.allBrowserTabs where AutoShorts.isShortsURL(tab.webView?.url) || AutoShorts.isYouTubeHost(tab.webView?.url?.host) {
-                        tab.webView?.evaluateJavaScript("window.__htdAutoShorts?.setEnabled(\(enabled));", completionHandler: nil)
-                    }
-                }
-            }
-
-            Button {
-                showingCacheSettings = true
-            } label: {
-                Label("캐시 정리…", systemImage: "externaldrive.badge.xmark")
-            }
-
-            Button {
-                showingPopupSettings = true
-            } label: {
-                Label("팝업·리디렉션…", systemImage: "rectangle.on.rectangle.slash")
-            }
-
-            Button {
-                showingAdManagement = true
-            } label: {
-                Label("광고 차단 관리…", systemImage: "shield.lefthalf.filled")
-            }
-
-            Button {
-                showingHomeSettings = true
-            } label: {
-                Label("시작 페이지 설정…", systemImage: "gearshape")
-            }
-
-            Divider()
-
+        VStack(alignment: .leading, spacing: 2) {
             if model.usesPrimaryStore,
                model.webView?.configuration.websiteDataStore.isPersistent != false,
                SiteCredentialCapture.isCommittedDocument(model.webView?.url, committedURL: model.popupCommittedURL),
                let pageOrigin = SiteCredentialStore.canonicalOrigin(for: model.popupCommittedURL) {
                 let _ = appModel.autoLoginSettingsRevision
-                let offered = SiteCredentialStore.offeredAccounts(forPageOrigin: pageOrigin)
-                if offered.count == 1, let account = offered.first {
-                    Toggle(isOn: Binding(
-                        get: {
-                            SiteCredentialStore.isAutoLoginEnabled(
-                                origin: account.storageOrigin,
-                                username: account.username
-                            )
-                        },
-                        set: { enabled in
-                            appModel.setAutoLoginEnabled(
-                                enabled,
-                                origin: account.storageOrigin,
-                                username: account.username
-                            )
-                        }
-                    )) {
-                        Label(
-                            "이 사이트 자동 로그인 (\(account.username))",
-                            systemImage: "person.badge.key"
-                        )
-                    }
-                } else if offered.count > 1 {
-                    Menu {
-                        ForEach(offered, id: \.username) { account in
-                            Toggle(isOn: Binding(
-                                get: {
-                                    SiteCredentialStore.isAutoLoginEnabled(
-                                        origin: account.storageOrigin,
-                                        username: account.username
-                                    )
-                                },
-                                set: { enabled in
-                                    appModel.setAutoLoginEnabled(
-                                        enabled,
-                                        origin: account.storageOrigin,
-                                        username: account.username
-                                    )
-                                }
-                            )) {
-                                Text(account.username)
-                            }
-                        }
-                    } label: {
-                        Label("이 사이트 자동 로그인", systemImage: "person.badge.key")
-                    }
+                ForEach(SiteCredentialStore.offeredAccounts(forPageOrigin: pageOrigin), id: \.username) { account in
+                    Toggle("이 사이트 자동 로그인 (\(account.username))", isOn: Binding(
+                        get: { SiteCredentialStore.isAutoLoginEnabled(origin: account.storageOrigin, username: account.username) },
+                        set: { appModel.setAutoLoginEnabled($0, origin: account.storageOrigin, username: account.username) }
+                    ))
+                    .modifier(MenuSwitchRow())
                 }
             }
-
-            let revisionBinding = $siteLoginPolicyRevision
-            let _ = PageRefreshMenuMarker.configure(
-                tabID: model.tabID,
-                coordinator: PageRefreshCoordinator.coordinator(for: model),
-                isLoginEnabled: { [weak model] in
-                    guard let model, isSiteLoginEligible, let siteURL else { return false }
-                    let currentURL = model.webView?.url ?? model.currentURL
-                    guard let currentURL,
-                          currentURL.scheme?.lowercased() == siteURL.scheme?.lowercased(),
-                          currentURL.host?.lowercased() == siteURL.host?.lowercased(),
-                          currentURL.port == siteURL.port else {
-                        return false
-                    }
-                    return SiteLoginPolicy.isEnabled(siteURL)
-                },
-                isLoginEligible: { isSiteLoginEligible },
-                toggleLogin: { [weak model, weak appModel] in
-                    guard let model, let appModel, isSiteLoginEligible, let siteURL else { return }
-                    let currentURL = model.webView?.url ?? model.currentURL
-                    guard let currentURL,
-                          currentURL.scheme?.lowercased() == siteURL.scheme?.lowercased(),
-                          currentURL.host?.lowercased() == siteURL.host?.lowercased(),
-                          currentURL.port == siteURL.port else {
-                        return
-                    }
-                    appModel.setSiteLoginKeepEnabled(!SiteLoginPolicy.isEnabled(siteURL), for: model)
-                    revisionBinding.wrappedValue &+= 1
+            let _ = siteLoginPolicyRevision
+            Toggle("탭을 열어 둔 동안 로그인 유지", isOn: Binding(
+                get: { isSiteLoginEligible && siteURL.map { SiteLoginPolicy.isEnabled($0) } == true },
+                set: { enabled in
+                    // 메뉴를 연 뒤 페이지가 바뀌었으면 바꾸지 않는다.
+                    guard isSiteLoginEligible, let siteURL,
+                          let current = model.webView?.url ?? model.currentURL,
+                          current.scheme?.lowercased() == siteURL.scheme?.lowercased(),
+                          current.host?.lowercased() == siteURL.host?.lowercased(),
+                          current.port == siteURL.port else { return }
+                    appModel.setSiteLoginKeepEnabled(enabled, for: model)
+                    siteLoginPolicyRevision &+= 1
                 }
-            )
-
-            Button {
-            } label: {
-                Text(PageRefreshMenuMarker.markerTitle(for: model.tabID))
-            }
-            .help("반복 새로고침 간격 설정")
-            if let siteLoginDisabledReason {
-                Text(siteLoginDisabledReason)
-            }
+            ))
+            .modifier(MenuSwitchRow())
+            .disabled(!isSiteLoginEligible)
+            if let siteLoginDisabledReason { menuReason(siteLoginDisabledReason) }
 
             // Login continuity snapshots belong to the primary store only (nothing is copied between route stores).
-            Toggle(isOn: Binding(
+            Toggle("앱 재시작 시 로그인 복원", isOn: Binding(
                 get: {
                     guard let continuityHost else { return false }
                     return session.isLoginContinuityEnabled(forHost: continuityHost)
@@ -2359,87 +2522,149 @@ struct BrowserPane: View {
                         return
                     }
                     session.setLoginContinuityEnabled(newValue, forHost: continuityHost)
+                    siteLoginPolicyRevision &+= 1
                 }
-            )) {
-                Label("앱 재시작 시 로그인 복원", systemImage: "arrow.clockwise.circle")
-            }
+            ))
+            .modifier(MenuSwitchRow())
             .disabled(continuityHost == nil)
             .help("한툴을 다시 열 때 이 사이트의 저장된 로그인 상태를 불러옵니다.")
-            if let continuityDisabledReason {
-                Text(continuityDisabledReason)
-            }
+            if let continuityDisabledReason { menuReason(continuityDisabledReason) }
 
             Button(role: .destructive) {
-                appModel.clearLoginSession()
-                model.notice = "로그인 세션을 지웠습니다. 주소를 다시 열면 새 세션으로 시작합니다."
+                closeMenu {
+                    appModel.clearLoginSession()
+                    model.notice = "로그인 세션을 지웠습니다. 주소를 다시 열면 새 세션으로 시작합니다."
+                }
             } label: {
                 Label("로그인 세션 지우기", systemImage: "trash")
             }
-        } label: {
-            Image(systemName: "ellipsis.circle")
-                .frame(width: 22, height: 22)
+            .buttonStyle(BrowserMenuRowStyle())
         }
-        .menuStyle(.borderlessButton)
-        .fixedSize()
-        .help("더보기 (즐겨찾기, Google 자동 입력, 번역 진단, 세션 관리 등)")
-        .accessibilityLabel("브라우저 추가 기능 및 설정 더보기")
-        .id("\(model.tabID)|\(model.usesPrimaryStore)|\(isPersistentStore)|\(model.isShowingHome)|\(siteURL?.absoluteString ?? "-")|\(committedURL?.absoluteString ?? "-")|\(siteLoginPolicyRevision)|\(appModel.autoLoginSettingsRevision)|\(isSiteLoginEligible)|\(continuityHost ?? "-")")
+    }
+
+    private func menuReason(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 11))
+            .foregroundColor(palette.mutedColor)
+            .padding(.horizontal, 8)
+    }
+
+    private struct MenuSwitchRow: ViewModifier {
+        func body(content: Content) -> some View {
+            content
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .font(.system(size: 13))
+                .padding(.horizontal, 8)
+                .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder
+    private var translationItems: some View {
+        Text("확장 상태: \(extensions.statusText)")
+        if !extensions.issues.isEmpty {
+            Text("확장 문제: \(extensions.issues.prefix(2).joined(separator: ", "))")
+        }
+        Divider()
+        if extensions.isSupported {
+            if extensions.isConnected {
+                Button("한툴 번역 (바로 번역)") { extensions.performAction() }
+                    .disabled(!extensions.canPerformAction)
+                Button("원문 보기") { extensions.performOriginalAction() }
+                    .disabled(!extensions.canPerformAction)
+                Button("번역 상세 설정 및 메뉴") { extensions.openSettingsMenu() }
+                    .disabled(!extensions.canPerformAction)
+                Divider()
+                Button("업데이트 다시 불러오기") { extensions.reload() }
+                Button(extensions.isEnabled ? "연결 끄기" : "연결 켜기") {
+                    extensions.setEnabled(!extensions.isEnabled)
+                }
+            } else if extensions.registeredAppPath != nil {
+                Button("업데이트 다시 불러오기") { extensions.reload() }
+                    .disabled(extensions.status == .loading)
+                Button(extensions.isEnabled ? "연결 끄기" : "연결 켜기") {
+                    extensions.setEnabled(!extensions.isEnabled)
+                }
+            }
+            if !extensions.isInsideHTT {
+                Button("한툴 번역 확장 연결") { extensions.chooseAppAndConnect() }
+                    .disabled(extensions.status == .loading)
+                if extensions.installedAppAvailable {
+                    Button("설치된 한툴 연결 (\(BrowserExtensionManager.installedAppPath))") {
+                        extensions.connectInstalledApp()
+                    }
+                    .disabled(extensions.status == .loading)
+                }
+            }
+            if extensions.registeredAppPath != nil && !extensions.isInsideHTT {
+                Divider()
+                Button("확장 등록 제거") { extensions.removeRegistration() }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var mobileModeItems: some View {
+        let currentMode = appModel.mobileMode(for: model.tabID)
+        if let mode = currentMode {
+            Text("\(mode.profile.displayName) · \(mode.orientation.displayName)")
+            Button {
+                appModel.setMobileMode(
+                    TabMobileMode(profile: mode.profile, orientation: .portrait),
+                    for: model
+                )
+            } label: {
+                Label("세로 화면", systemImage: mode.orientation == .portrait ? "checkmark" : "rectangle.portrait")
+            }
+            Button {
+                appModel.setMobileMode(
+                    TabMobileMode(profile: mode.profile, orientation: .landscape),
+                    for: model
+                )
+            } label: {
+                Label("가로 화면", systemImage: mode.orientation == .landscape ? "checkmark" : "rectangle")
+            }
+            Divider()
+        }
+
+        ForEach(MobileProfile.allCases) { profile in
+            let isSelected = currentMode?.profile == profile
+            Button {
+                let orientation = currentMode?.orientation ?? .portrait
+                appModel.setMobileMode(
+                    TabMobileMode(profile: profile, orientation: orientation),
+                    for: model
+                )
+            } label: {
+                Label(
+                    "\(profile.displayName) (\(profile.width)×\(profile.height))",
+                    systemImage: isSelected ? "checkmark" : profile.systemImageName
+                )
+            }
+        }
+
+        if currentMode != nil {
+            Divider()
+            Button {
+                appModel.setMobileMode(nil, for: model)
+            } label: {
+                Label("데스크톱으로 돌아가기", systemImage: "desktopcomputer")
+            }
+        }
     }
 
     private var mobileModeMenu: some View {
         let currentMode = appModel.mobileMode(for: model.tabID)
         return Menu {
-            if let mode = currentMode {
-                Text("\(mode.profile.displayName) · \(mode.orientation.displayName)")
-                Button {
-                    appModel.setMobileMode(
-                        TabMobileMode(profile: mode.profile, orientation: .portrait),
-                        for: model
-                    )
-                } label: {
-                    Label("세로 화면", systemImage: mode.orientation == .portrait ? "checkmark" : "rectangle.portrait")
-                }
-                Button {
-                    appModel.setMobileMode(
-                        TabMobileMode(profile: mode.profile, orientation: .landscape),
-                        for: model
-                    )
-                } label: {
-                    Label("가로 화면", systemImage: mode.orientation == .landscape ? "checkmark" : "rectangle")
-                }
-                Divider()
-            }
-
-            ForEach(MobileProfile.allCases) { profile in
-                let isSelected = currentMode?.profile == profile
-                Button {
-                    let orientation = currentMode?.orientation ?? .portrait
-                    appModel.setMobileMode(
-                        TabMobileMode(profile: profile, orientation: orientation),
-                        for: model
-                    )
-                } label: {
-                    Label(
-                        "\(profile.displayName) (\(profile.width)×\(profile.height))",
-                        systemImage: isSelected ? "checkmark" : profile.systemImageName
-                    )
-                }
-            }
-
-            if currentMode != nil {
-                Divider()
-                Button {
-                    appModel.setMobileMode(nil, for: model)
-                } label: {
-                    Label("데스크톱으로 돌아가기", systemImage: "desktopcomputer")
-                }
-            }
+            mobileModeItems
         } label: {
             Image(systemName: currentMode?.profile.systemImageName ?? "iphone")
                 .foregroundColor(currentMode != nil ? palette.accentColor : palette.textColor)
                 .frame(width: 22, height: 22)
         }
         .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
         .fixedSize()
         .help(currentMode.map { "모바일 보기: \($0.profile.displayName) (\($0.orientation.displayName))" } ?? "모바일 보기 전환")
         .accessibilityLabel("모바일 보기")
@@ -2496,7 +2721,7 @@ struct BrowserPane: View {
                         .foregroundStyle(.secondary)
                     Text("영상을 재생하면 '이 페이지의 영상' 목록에 나타나고, 'MP4로 저장'으로 받을 수 있습니다.")
                         .font(.caption).foregroundStyle(.secondary)
-                    Text("로그인은 사이트 화면에서 직접 진행하세요. 로그인 상태는 이 앱 전용 세션으로 보관됩니다. (Google 계정 비밀번호 자동 입력은 더보기 메뉴에서 설정할 수 있습니다.)")
+                    Text("로그인은 사이트 화면에서 직접 진행하세요. 로그인 상태는 이 앱 전용 세션으로 보관됩니다. (Google 계정 비밀번호 자동 입력은 ☰ 메뉴에서 설정할 수 있습니다.)")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -2962,595 +3187,6 @@ struct BrowserPane: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 4)
             .background(palette.warnSoftColor)
-        }
-    }
-}
-
-/// Side list of video candidates found on the current page.
-import SwiftUI
-import AppKit
-
-struct MediaCandidatePanel: View {
-    @ObservedObject var appModel: AppModel
-    @ObservedObject var model: LoginBrowserModel
-    @Environment(\.bkPalette) var palette
-    let onClose: () -> Void
-
-    enum PanelSize: String, CaseIterable, Identifiable {
-        case small = "작게"
-        case medium = "보통"
-        case large = "크게"
-
-        var id: String { rawValue }
-
-        var dimensions: (width: CGFloat, height: CGFloat, thumbWidth: CGFloat, thumbHeight: CGFloat) {
-            switch self {
-            case .small:
-                return (350, 460, 64, 44)
-            case .medium:
-                return (450, 560, 84, 56)
-            case .large:
-                return (560, 680, 110, 72)
-            }
-        }
-    }
-
-    @AppStorage("hanTool_mediaPicker_size") private var pickerSize: String = PanelSize.small.rawValue
-    @AppStorage("hanTool_mediaPicker_customHeight_small") private var customHeightSmall: Double = 0
-    @AppStorage("hanTool_mediaPicker_customHeight_medium") private var customHeightMedium: Double = 0
-    @AppStorage("hanTool_mediaPicker_customHeight_large") private var customHeightLarge: Double = 0
-    @State private var dragStartHeight: CGFloat? = nil
-    @State private var showSecondaryCandidates: Bool = false
-
-    private var currentSize: PanelSize {
-        PanelSize(rawValue: pickerSize) ?? .small
-    }
-
-    private var effectiveHeight: CGFloat {
-        let stored: Double
-        switch currentSize {
-        case .small: stored = customHeightSmall
-        case .medium: stored = customHeightMedium
-        case .large: stored = customHeightLarge
-        }
-        if stored > 0 {
-            return CGFloat(stored)
-        }
-        return currentSize.dimensions.height
-    }
-
-    private func setEffectiveHeight(_ height: CGFloat) {
-        let clamped = clampHeight(height)
-        switch currentSize {
-        case .small: customHeightSmall = Double(clamped)
-        case .medium: customHeightMedium = Double(clamped)
-        case .large: customHeightLarge = Double(clamped)
-        }
-    }
-
-    private func clampHeight(_ targetHeight: CGFloat) -> CGFloat {
-        let minHeight: CGFloat = 260
-        let visibleHeight = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame.height ?? 800
-        let maxHeight = max(minHeight, visibleHeight - 80)
-        return min(max(targetHeight, minHeight), maxHeight)
-    }
-
-    private var ordered: [MediaCandidate] {
-        let base = model.primaryCandidates
-        var supported = base.filter { $0.supported }
-        // The suggested video (verified HLS master / largest known file / playing video) goes first; the rest keep their order.
-        if let rec = model.recommendedCandidate?.id, let i = supported.firstIndex(where: { $0.id == rec }), i > 0 {
-            supported.insert(supported.remove(at: i), at: 0)
-        }
-        return supported + base.filter { !$0.supported }
-    }
-
-    private var activeQueueCount: Int {
-        appModel.jobs.filter {
-            switch $0.state {
-            case .queued, .extracting, .awaitingSelection, .downloading, .recording, .processing, .verifying, .publishing: return true
-            default: return false
-            }
-        }.count
-    }
-
-    private var activePageTitle: String {
-        if model.isShowingHome || model.webView == nil {
-            return "시작 화면 (웹페이지 없음)"
-        }
-        return model.pageTitle.isEmpty ? (model.currentURL?.host ?? "웹 페이지") : model.pageTitle
-    }
-
-    private var activePageURLString: String {
-        if model.isShowingHome || model.webView == nil {
-            return "한툴 시작 화면"
-        }
-        return model.currentURL?.absoluteString ?? ""
-    }
-
-    /// Shown while the only clue is a player hint (no address yet): searching vs. manual next step, never a failure.
-    private var waitingNote: some View {
-        let searching = model.discoveryPhase == .searching
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                if searching { ProgressView().controlSize(.small) }
-                Text(searching ? "영상 주소를 찾는 중입니다..." : "아직 받을 수 있는 주소를 찾지 못했습니다.")
-                    .font(.caption.bold())
-            }
-            Text(searching
-                 ? "플레이어를 재생하면 목록이 자동으로 갱신됩니다. 준비에 시간이 걸릴 수 있습니다."
-                 : "재생 후 '다시 찾기'(위 버튼)를 누르거나 위 '영상 찾아받기'를 눌러 보세요. 재생하면 목록은 계속 자동 갱신됩니다.")
-                .font(.caption2).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            // Header: Title, URL, and Close Button
-            HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(activePageTitle)
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundColor(palette.textColor)
-                        .lineLimit(1)
-                    Text(activePageURLString)
-                        .font(.system(size: 11))
-                        .foregroundColor(palette.mutedColor)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-                Spacer()
-                Button(action: onClose) {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 16))
-                        .foregroundColor(palette.mutedColor)
-                }
-                .buttonStyle(.plain)
-                .keyboardShortcut(.cancelAction)
-                .help("닫기 (Esc)")
-                .accessibilityLabel("후보 패널 닫기")
-            }
-            .padding(10)
-
-            Divider()
-
-            // Actions row: analyze, save all, rescan
-            HStack(spacing: 6) {
-                // Picker size selector
-                Picker("목록 크기", selection: $pickerSize) {
-                    ForEach(PanelSize.allCases) { size in
-                        Text(size.rawValue).tag(size.rawValue)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .controlSize(.small)
-                .frame(width: 140)
-                .accessibilityLabel("후보 목록 크기 조절")
-
-                if appModel.nextBatchMediaTarget(for: model) != nil {
-                    Button("다음 영상") {
-                        appModel.advanceNextBatchMediaTab(for: model)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .help("배치로 열린 다음 영상 탭으로 이동합니다.")
-                    .accessibilityLabel("배치 목록의 다음 영상 탭으로 이동")
-                }
-
-                Button("영상 찾아받기") { model.analyzePage() }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(model.isShowingHome || model.currentURL == nil || !["http", "https"].contains(model.currentURL?.scheme?.lowercased() ?? ""))
-                    .help("이 페이지 전체를 분석한 뒤 기본 화질로 바로 다운로드합니다. 목록에 영상이 없을 때 써 보세요. 진행은 다운로드 > 진행 중 화면에서 봅니다.")
-                    .accessibilityLabel("현재 페이지를 분석해 즉시 다운로드 시작")
-
-                Spacer()
-
-                if activeQueueCount > 0 {
-                    Button("대기열 \(activeQueueCount)건") { appModel.selectedTab = .queue }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .help("진행 중이거나 대기 중인 다운로드를 봅니다.")
-                        .accessibilityLabel("대기열 \(activeQueueCount)건 보기")
-                }
-
-                Button("전체를 다운로드로 보내기") { model.saveAllCandidates() }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(model.webView == nil || model.isShowingHome || model.bulkSendableCandidates.isEmpty)
-                    .help("지원되는 현재 목록의 영상을 하나씩 '대기열'로 보냅니다. 이미 추가한 영상과 받을 수 없는 항목은 제외됩니다.")
-                    .accessibilityLabel("현재 목록의 영상을 모두 다운로드로 보내기")
-
-                Button { model.rescan() } label: { Image(systemName: "arrow.triangle.2.circlepath") }
-                    .buttonStyle(.borderless)
-                    .disabled(model.webView == nil || model.isShowingHome)
-                    .help("목록을 비우고 다시 찾기")
-                    .accessibilityLabel("영상 목록 다시 찾기")
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-
-            Divider()
-
-            if model.isShowingHome || model.webView == nil || model.currentURL == nil {
-                VStack(spacing: 10) {
-                    Image(systemName: "house")
-                        .font(.system(size: 28))
-                        .foregroundColor(palette.mutedColor)
-                    Text("현재 화면은 웹페이지가 아닙니다.")
-                        .font(.subheadline.bold())
-                        .foregroundColor(palette.textColor)
-                    Text("웹페이지를 탐색 중일 때 이 화면에서 영상 후보를 확인하고 다운로드할 수 있습니다.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-
-                    HStack(spacing: 8) {
-                        Button("주소창으로 이동") {
-                            onClose()
-                            appModel.requestAddressFocus(for: model, isExplicit: true)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-
-                        Button("다운로드 관리 이동") {
-                            onClose()
-                            UnifiedNavigationModel.shared.navigateTo(
-                                destination: .downloads,
-                                appModel: appModel,
-                                selectTool: { _ in },
-                                clearTool: {}
-                            )
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                    .padding(.top, 4)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .padding(16)
-            } else {
-                if let problem = model.discoveryProblem {
-                    Text(problem).font(.caption).foregroundColor(palette.warnColor).padding(10)
-                }
-                if let note = model.mediaNote {
-                    // What the content rules listed, hid or refused on this page and why.
-                    Text(note)
-                        .font(.caption)
-                        .foregroundColor(palette.textColor)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(8)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(palette.accentSoftColor))
-                        .padding(.horizontal, 10)
-                        .padding(.top, 6)
-                        .accessibilityLabel("목록 안내: \(note)")
-                }
-                if model.primaryCandidates.isEmpty {
-                    VStack(spacing: 8) {
-                        if model.isLoading {
-                            ProgressView().controlSize(.small)
-                            Text("페이지를 불러오는 중입니다...").font(.caption).foregroundStyle(.secondary)
-                        } else if model.discoveryPhase == .searching {
-                            ProgressView().controlSize(.small)
-                            Text("영상 주소를 찾는 중입니다...").font(.caption).foregroundStyle(.secondary)
-                            Text("플레이어를 재생하면 목록이 자동으로 갱신됩니다. 준비에 시간이 걸릴 수 있습니다.")
-                                .font(.caption2).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                        } else {
-                            Image(systemName: "film").font(.system(size: 26)).foregroundStyle(.secondary)
-                            Text("아직 받을 수 있는 영상 주소를 찾지 못했습니다.")
-                                .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                            Text("영상을 재생하면 목록이 자동으로 갱신됩니다. 재생 후 '다시 찾기'(위 버튼)를 누르거나 위 '영상 찾아받기'를 눌러 보세요.")
-                                .font(.caption2).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .padding(10)
-                } else {
-                    ScrollView {
-                        LazyVStack(spacing: 8) {
-                            if !model.primaryCandidates.contains(where: { $0.supported }) {
-                                waitingNote
-                            }
-                            ForEach(ordered) { c in
-                                MediaCandidateRow(candidate: c, appModel: appModel, model: model, thumbWidth: currentSize.dimensions.thumbWidth, thumbHeight: currentSize.dimensions.thumbHeight)
-                            }
-
-                            if !model.secondaryCandidates.isEmpty {
-                                Divider().padding(.vertical, 4)
-                                Button(action: {
-                                    showSecondaryCandidates.toggle()
-                                }) {
-                                    HStack {
-                                        Text(showSecondaryCandidates ? "기타 화질/형식 접기" : "기타 화질/형식 보기 (\(model.secondaryCandidates.count)개)")
-                                            .font(.caption)
-                                            .foregroundColor(palette.accentColor)
-                                        Spacer()
-                                        Image(systemName: showSecondaryCandidates ? "chevron.up" : "chevron.down")
-                                            .font(.caption2)
-                                            .foregroundColor(palette.accentColor)
-                                    }
-                                    .padding(.horizontal, 4)
-                                }
-                                .buttonStyle(.plain)
-
-                                if showSecondaryCandidates {
-                                    ForEach(model.secondaryCandidates) { c in
-                                        MediaCandidateRow(candidate: c, appModel: appModel, model: model, thumbWidth: currentSize.dimensions.thumbWidth, thumbHeight: currentSize.dimensions.thumbHeight)
-                                            .opacity(0.85)
-                                    }
-                                }
-                            }
-                        }
-                        .padding(10)
-                    }
-                }
-            }
-
-            Divider()
-            Text("목록은 페이지에서 찾은 영상 주소 '후보'입니다. 실제로 받을 수 있는지는 받은 뒤 파일을 검사해 확인합니다. 영상은 MP4로, '음원만 저장'은 원본 음성 형식(MP3 변환 아님)으로 저장합니다. 크기와 화질은 서버·플레이어가 알려 준 경우에만 표시합니다. DRM으로 보호된 영상은 받을 수 없습니다.")
-                .font(.caption2).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(10)
-
-            // Bottom edge vertical resize handle
-            Divider()
-            HStack(spacing: 0) {
-                Spacer()
-                Capsule()
-                    .fill(palette.mutedColor.opacity(0.6))
-                    .frame(width: 36, height: 4)
-                Spacer()
-            }
-            .frame(maxWidth: .infinity)
-            .frame(height: 12)
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 1, coordinateSpace: .global)
-                    .onChanged { value in
-                        let start = dragStartHeight ?? effectiveHeight
-                        if dragStartHeight == nil {
-                            dragStartHeight = start
-                        }
-                        let target = start + value.translation.height
-                        setEffectiveHeight(target)
-                    }
-                    .onEnded { _ in
-                        dragStartHeight = nil
-                    }
-            )
-            .help("아래로 드래그하여 패널 높이를 조절합니다")
-            .accessibilityLabel("패널 높이 조절 핸들")
-            .accessibilityHint("위아래로 드래그하여 창 높이를 늘리거나 줄입니다")
-        }
-        .frame(width: currentSize.dimensions.width, height: effectiveHeight)
-    }
-}
-
-import AppKit
-
-struct MediaCandidateRow: View {
-    let candidate: MediaCandidate
-    @ObservedObject var appModel: AppModel
-    @ObservedObject var model: LoginBrowserModel
-    var thumbWidth: CGFloat = 64
-    var thumbHeight: CGFloat = 44
-    @Environment(\.bkPalette) var palette
-
-    private var queuedJob: JobRecord? {
-        guard let id = model.queuedJobs[candidate.id], let job = appModel.jobs.first(where: { $0.id == id }) else { return nil }
-        // A failed or cancelled direct page download cannot be retried from the queue: the video can be chosen again here.
-        if appModel.isFileDownload(job), job.state == .failed || job.state == .cancelled { return nil }
-        return job
-    }
-
-    /// A player hint without an address stays neutral ("찾는 중" → "주소 미확인"); it is never labelled as a failure.
-    private var typeText: String {
-        guard candidate.kind == .blob, model.discoveryPhase == .settled else { return candidate.typeLabel }
-        return "주소 미확인"
-    }
-
-    private var recommendation: String? {
-        guard let rec = model.recommendedCandidate, rec.id == candidate.id else { return nil }
-        return rec.reason
-    }
-
-    /// Two separate controls under the video: a plain button that saves the best quality as MP4 (as before), and an
-    /// independent "화질·음원" menu (no default action) with the resolution choices and the audio-only choice.
-    /// Everything ends in the same queue (analysis → verified file).
-    private var saveMenu: some View {
-        HStack(spacing: 8) {
-            Button("MP4로 저장") { model.saveCandidate(candidate) }
-                .buttonStyle(.bkProminent)
-                .controlSize(.small)
-                .help("누르면 최고 화질 MP4로 저장합니다. 선택한 영상은 다운로드 대기열에 추가됩니다.")
-                .accessibilityLabel("\(candidate.title) 최고 화질 MP4로 저장")
-            qualityMenu
-        }
-    }
-
-    private var qualityMenu: some View {
-        let choices = MediaDiscovery.qualityChoices(known: model.knownHeights(for: candidate))
-        return Menu {
-            Button("최고 화질 · MP4로 저장") { model.saveCandidate(candidate) }
-            Section(choices.isCap ? "화질 상한 (분석 뒤 그 이하 중 가장 좋은 화질)" : "화질 선택") {
-                ForEach(choices.heights, id: \.self) { h in
-                    Button(choices.isCap ? "최대 \(h)p · MP4" : "\(h)p · MP4") { model.saveCandidate(candidate, maxHeight: h) }
-                }
-            }
-            Divider()
-            Button("음원만 저장 (원본 음성 형식 · MP3 변환 아님)") { model.saveCandidate(candidate, audioOnly: true) }
-            Section("이 페이지에서 바로") {
-                if case .refused = DirectPageDownload.plan(kind: candidate.kind.rawValue, url: candidate.url) {
-                    Button("열린 페이지에서 직접 받기 (불가: 이 영상은 파일 한 개로 제공되지 않음)") {}
-                        .disabled(true)
-                } else {
-                    Button("열린 페이지에서 직접 받기 (파일로 제공되는 영상)") { model.directSaveCandidate(candidate) }
-                }
-            }
-        } label: {
-            HStack(spacing: 4) {
-                Text("화질·음원")
-                Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
-            }
-            .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(palette.accentColor)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 2)
-            .background(RoundedRectangle(cornerRadius: 5).fill(palette.accentSoftColor))
-            .overlay(RoundedRectangle(cornerRadius: 5).stroke(palette.accentColor, lineWidth: 1))
-        }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .id("save|\(candidate.id)|\(choices.heights)|\(choices.isCap)")
-        .help("화질을 고르거나 음원만 저장합니다. '열린 페이지에서 직접 받기'는 지금 열려 있는 이 페이지가 파일로 제공하는 영상만 같은 탭에서 바로 받습니다. 고르기 전에는 저장되지 않으며, 선택한 영상은 다운로드 목록에 추가됩니다.")
-        .accessibilityLabel("\(candidate.title) 화질·음원 선택 메뉴")
-    }
-
-    private var thumbnailImage: NSImage? {
-        guard let raw = candidate.thumbnailDataURL,
-              let commaIndex = raw.firstIndex(of: ",") else { return nil }
-        let base64 = String(raw[raw.index(after: commaIndex)...])
-        guard let data = Data(base64Encoded: base64) else { return nil }
-        return NSImage(data: data)
-    }
-
-    private var isSyntheticTitle: Bool {
-        let t = candidate.title
-        guard t.hasPrefix("영상 ") else { return false }
-        let suffix = t.dropFirst(3)
-        return !suffix.isEmpty && suffix.allSatisfy { $0.isNumber }
-    }
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            // Thumbnail preview with fallback icon
-            ZStack {
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(palette.surface2Color)
-                    .frame(width: thumbWidth, height: thumbHeight)
-                if let nsImg = thumbnailImage {
-                    Image(nsImage: nsImg)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                        .frame(width: thumbWidth, height: thumbHeight)
-                        .clipped()
-                        .cornerRadius(6)
-                } else {
-                    Image(systemName: candidate.supported ? "video.fill" : "play.slash.fill")
-                        .font(.system(size: max(16, thumbHeight * 0.45)))
-                        .foregroundColor(palette.text2Color)
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 5) {
-                if !isSyntheticTitle {
-                    Text(candidate.title).font(.caption.bold()).lineLimit(2)
-                }
-                HStack(spacing: 5) {
-                    Text(typeText)
-                        .font(.caption2.bold())
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2)
-                        .background(Capsule().fill(candidate.supported ? palette.accentSoftColor : palette.surface2Color))
-                        .foregroundColor(candidate.supported ? palette.accentColor : palette.text2Color)
-                    if let size = candidate.sizeLabel {
-                        Text(size)
-                            .font(.caption2.bold())
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
-                            .background(Capsule().fill(palette.surface2Color))
-                            .foregroundColor(palette.text2Color)
-                            .help("서버가 알려 준 파일 크기입니다. 추정값이 아닙니다.")
-                    }
-                    if recommendation != nil {
-                        Text("추천")
-                            .font(.caption2.bold())
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
-                            .background(Capsule().fill(palette.accentColor))
-                            .foregroundColor(palette.onAccentColor)
-                    }
-                    Text(candidate.frameLabel).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                }
-                if let reason = recommendation {
-                    Text("추천 이유: \(reason)")
-                        .font(.caption2).foregroundStyle(.secondary).lineLimit(2)
-                }
-                if candidate.supported, candidate.isMasterPlaylist, !candidate.variantHeights.isEmpty {
-                    Text("선언된 화질: " + candidate.variantHeights.map { "\($0)p" }.joined(separator: " · "))
-                        .font(.caption2).foregroundStyle(.secondary).lineLimit(2)
-                }
-
-                // Origin / Provenance information
-                Text(candidate.provenanceLabel)
-                    .font(.caption2)
-                    .foregroundColor(palette.textColor)
-                    .lineLimit(1)
-
-                if candidate.supported {
-                    HStack {
-                        if candidate.canHighlightOnPage {
-                            Button("페이지에서 보기") {
-                                model.highlightCandidateOnPage(candidate)
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .help("이 영상 또는 이미지가 위치한 웹페이지 위치로 스크롤하여 강조 표시합니다.")
-                            .accessibilityLabel("\(candidate.title) 페이지에서 위치 보기")
-                        }
-
-                        if let job = queuedJob {
-                            StateBadgeView(state: job.state)
-                        }
-                        Spacer()
-                        if queuedJob != nil {
-                            Button("대기열 보기") { appModel.selectedTab = .queue }
-                                .buttonStyle(.bkProminent)
-                                .controlSize(.small)
-                                .accessibilityLabel("대기열에서 진행 상황 보기")
-                        }
-                    }
-                    if queuedJob == nil {
-                        if let why = model.mediaRefusal(for: candidate) {
-                            // The content rules refuse this one (intro, preview, a different video): no save controls.
-                            Text(why)
-                                .font(.caption2).foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .accessibilityLabel("저장할 수 없는 이유: \(why)")
-                        } else {
-                            // Own row so the two save controls never share (or overlap) space with the other buttons.
-                            HStack {
-                                Spacer()
-                                saveMenu
-                            }
-                        }
-                    }
-                } else {
-                    Text(model.discoveryPhase == .searching
-                         ? "플레이어가 준비되는 중입니다. 재생하면 받을 수 있는 주소가 목록에 자동으로 추가됩니다."
-                         : "이 플레이어에서 받을 수 있는 주소는 아직 찾지 못했습니다. 이 영상은 페이지 안에서 조각을 이어 붙여 재생하는 방식(blob)으로 보입니다. 받을 수 있는 공개 파일 주소가 없어 이 항목에는 저장 버튼과 '화질·음원' 메뉴('열린 페이지에서 직접 받기' 포함)가 나타나지 않습니다. 재생 후 '다시 찾기'나 '현재 페이지 분석'을 써 보세요.")
-                        .font(.caption2).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-        }
-        .padding(8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 8).fill(palette.surfaceColor))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.borderColor, lineWidth: 1))
-        .contentShape(Rectangle())
-        .onTapGesture {
-            if candidate.supported {
-                if queuedJob == nil {
-                    model.saveCandidate(candidate)
-                } else {
-                    appModel.selectedTab = .queue
-                }
-            }
         }
     }
 }

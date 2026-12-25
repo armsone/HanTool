@@ -1761,6 +1761,11 @@ final class ExtensionToolbarButton: NSButton {
     var leftAction: Selector?
     var rightAction: Selector?
 
+    override var intrinsicContentSize: NSSize {
+        let base = super.intrinsicContentSize
+        return NSSize(width: max(base.width, 24), height: max(base.height, 26))
+    }
+
     override func rightMouseDown(with event: NSEvent) {
         guard isEnabled else {
             super.rightMouseDown(with: event)
@@ -1795,7 +1800,11 @@ struct ExtensionActionButton: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSButton {
         let button = ExtensionToolbarButton()
-        button.bezelStyle = .rounded
+        button.isBordered = false
+        button.bezelStyle = .regularSquare
+        button.wantsLayer = true
+        button.layer?.backgroundColor = NSColor.clear.cgColor
+        button.imageScaling = .scaleProportionallyDown
         button.imagePosition = .imageOnly
         button.imageHugsTitle = false
         button.title = ""
@@ -1818,14 +1827,30 @@ struct ExtensionActionButton: NSViewRepresentable {
         }
         manager.setAnchor(button)
         let isConn = manager.isConnected
+        button.isBordered = false
         button.attributedTitle = NSAttributedString(string: "", attributes: [.foregroundColor: NSColor(palette.textColor)])
         button.title = ""
-        button.image = (isConn ? manager.toolbarIcon() : nil)
-            ?? NSImage(systemSymbolName: "character.bubble", accessibilityDescription: "번역")
+        button.imageScaling = .scaleProportionallyDown
         button.imagePosition = .imageOnly
         button.imageHugsTitle = false
+
+        let label = manager.toolbarLabel
+        let isTranslating = isConn && label.contains("번역 중")
+        let tintColor: NSColor
+        if !isConn {
+            tintColor = .secondaryLabelColor
+        } else if isTranslating {
+            tintColor = .systemBlue
+        } else if label.contains("한툴 웹 번역 — 자동") || label.contains("자동") {
+            tintColor = .systemOrange
+        } else {
+            tintColor = ToolbarArtwork.dominantRedOrBlue(in: manager.toolbarIcon()) ?? .systemRed
+        }
+
+        button.image = ToolbarArtwork.image(for: .translate, height: 18, tint: tintColor)
+        updateRotation(on: button, isRotating: isTranslating)
+
         if isConn {
-            let label = manager.toolbarLabel
             let tip = label.isEmpty ? "한툴 번역 (클릭: 자동 번역 및 팝업 열기, 우클릭: 원문 보기)" : "\(label) (클릭: 자동 번역 및 팝업 열기, 우클릭: 원문 보기)"
             button.toolTip = tip
             button.setAccessibilityLabel(tip)
@@ -1835,6 +1860,63 @@ struct ExtensionActionButton: NSViewRepresentable {
             button.toolTip = tip
             button.setAccessibilityLabel(tip)
             button.isEnabled = manager.isSupported
+        }
+    }
+
+    private func updateRotation(on button: NSButton, isRotating: Bool) {
+        button.wantsLayer = true
+        guard let rootLayer = button.layer else { return }
+        let badgeName = "toolbarTranslateSpinnerBadge"
+        let animKey = "toolbarTranslateSpin"
+
+        if isRotating {
+            let spinnerLayer: CAShapeLayer
+            if let existing = rootLayer.sublayers?.first(where: { $0.name == badgeName }) as? CAShapeLayer {
+                spinnerLayer = existing
+            } else {
+                let badge = CAShapeLayer()
+                badge.name = badgeName
+                let size: CGFloat = 9
+                badge.bounds = CGRect(x: 0, y: 0, width: size, height: size)
+                badge.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+                badge.fillColor = NSColor.clear.cgColor
+                badge.strokeColor = NSColor.systemBlue.cgColor
+                badge.lineWidth = 1.4
+                badge.lineCap = .round
+
+                let path = CGMutablePath()
+                let center = CGPoint(x: size / 2, y: size / 2)
+                let radius: CGFloat = 3.2
+                path.addArc(center: center, radius: radius, startAngle: 0.25 * .pi, endAngle: 1.75 * .pi, clockwise: false)
+                // Small arrowhead at the end of the arc (1.75 * pi)
+                let endAngle: CGFloat = 1.75 * .pi
+                let tip = CGPoint(x: center.x + radius * cos(endAngle), y: center.y + radius * sin(endAngle))
+                path.move(to: CGPoint(x: tip.x - 2.0, y: tip.y - 0.3))
+                path.addLine(to: tip)
+                path.addLine(to: CGPoint(x: tip.x + 0.3, y: tip.y + 2.0))
+                badge.path = path
+
+                rootLayer.addSublayer(badge)
+                spinnerLayer = badge
+            }
+
+            let w = button.bounds.width > 0 ? button.bounds.width : 24
+            let yPos: CGFloat = button.isFlipped ? 5.5 : ((button.bounds.height > 0 ? button.bounds.height : 26) - 5.5)
+            spinnerLayer.position = CGPoint(x: w - 5.5, y: yPos)
+
+            if spinnerLayer.animation(forKey: animKey) == nil {
+                let anim = CABasicAnimation(keyPath: "transform.rotation.z")
+                anim.fromValue = 0
+                anim.toValue = -Double.pi * 2
+                anim.duration = 1.2
+                anim.repeatCount = .infinity
+                spinnerLayer.add(anim, forKey: animKey)
+            }
+        } else {
+            if let existing = rootLayer.sublayers?.first(where: { $0.name == badgeName }) {
+                existing.removeAllAnimations()
+                existing.removeFromSuperlayer()
+            }
         }
     }
 }

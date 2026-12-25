@@ -15,6 +15,8 @@ public struct EngineTaskResult {
     public var readyHandshake = false
     public var stderrBytes = 0
     public var spawnError: String? = nil
+    /// System error number of a failed start (diagnostics only).
+    public var spawnErrno: Int32? = nil
 }
 
 /// One engine subprocess owned by us.
@@ -252,6 +254,7 @@ public final class EngineTaskHandle {
 
         var inP: [Int32] = [-1, -1], outP: [Int32] = [-1, -1], errP: [Int32] = [-1, -1]
         guard pipe(&inP) == 0, pipe(&outP) == 0, pipe(&errP) == 0 else {
+            result.spawnErrno = errno
             result.spawnError = "pipe 생성 실패 (errno \(errno))"
             return result
         }
@@ -270,6 +273,7 @@ public final class EngineTaskHandle {
                 close(inP[0]); close(inP[1])
                 close(outP[0]); close(outP[1])
                 close(errP[0]); close(errP[1])
+                result.spawnErrno = chdirRes
                 result.spawnError = "chdir failed (\(chdirRes))"
                 return result
             }
@@ -289,6 +293,7 @@ public final class EngineTaskHandle {
                 close(inP[0]); close(inP[1])
                 close(outP[0]); close(outP[1])
                 close(errP[0]); close(errP[1])
+                result.spawnErrno = inheritRes
                 result.spawnError = "addinherit failed (\(inheritRes))"
                 return result
             }
@@ -322,6 +327,7 @@ public final class EngineTaskHandle {
 
         guard rc == 0 else {
             close(inP[1]); close(outP[0]); close(errP[0])
+            result.spawnErrno = rc
             result.spawnError = "엔진 프로세스 실행 실패 (코드 \(rc))"
             return result
         }

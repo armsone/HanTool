@@ -33,6 +33,7 @@ struct TXProcessResult {
     var stdout: String
     var stderr: String
     var timedOut: Bool
+    var signaled = false
 }
 
 enum TXProcess {
@@ -99,8 +100,10 @@ enum TXProcess {
         errData.append((try? err.fileHandleForReading.readToEnd()) ?? Data())
         lock.unlock()
         if TXCancel.requested { throw TXFailure.cancelled() }
+        TXDiag.toolEnded(exe, status: p.terminationStatus, signaled: p.terminationReason == .uncaughtSignal, timedOut: timedOut)
         return TXProcessResult(status: p.terminationStatus, stdout: String(decoding: outData, as: UTF8.self),
-                               stderr: String(decoding: errData, as: UTF8.self), timedOut: timedOut)
+                               stderr: String(decoding: errData, as: UTF8.self), timedOut: timedOut,
+                               signaled: p.terminationReason == .uncaughtSignal)
     }
 }
 
@@ -251,12 +254,14 @@ enum TXMedia {
         if !audioOnly { args += ["-movflags", "+faststart"] }
         args += ["-f", audioOnly ? "ipod" : "mp4", dst]
         var lastPct = -1.0
+        let began = Date()
         let r = try TXProcess.run(tools.ffmpeg, args, timeout: 3600, captureStdout: false) { line in
             guard let total = totalDuration, total > 0, line.hasPrefix("out_time_us="),
                   let us = Double(line.dropFirst("out_time_us=".count)) else { return }
             let pct = min(99, max(0, us / 1_000_000 / total * 100))
             if pct - lastPct >= 2 { lastPct = pct; TXEmit.progress(phase: phase, percent: pct, message: "MP4로 정리하는 중입니다...") }
         }
+        TXDiag.merge(inputs: inputs.count, op: "copy", status: r.status, signaled: r.signaled, timedOut: r.timedOut, since: began)
         if r.status != 0 {
             try? FileManager.default.removeItem(atPath: dst)
             throw TXFailure.verification("MP4로 정리하지 못했습니다. 이 방식으로는 저장하지 않았습니다.")

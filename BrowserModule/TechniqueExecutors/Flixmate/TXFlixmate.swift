@@ -143,7 +143,8 @@ struct FlixmateTech: TXTechnique {
         var lastPct = -1.0
         let started = Date()
         func runFF(transcode: Bool) throws -> TXProcessResult {
-            try TXProcess.run(tools.ffmpeg, buildArgs(transcode: transcode), timeout: 6 * 3600, captureStdout: false) { line in
+            let began = Date()
+            let result = try TXProcess.run(tools.ffmpeg, buildArgs(transcode: transcode), timeout: 6 * 3600, captureStdout: false) { line in
                 if line.hasPrefix("out_time_us="), let us = Double(line.dropFirst("out_time_us=".count)), let d = duration, d > 0 {
                     let sec = us / 1_000_000
                     let pct = min(97, max(1, sec / d * 100))
@@ -155,6 +156,9 @@ struct FlixmateTech: TXTechnique {
                     }
                 }
             }
+            TXDiag.merge(inputs: item.inputs.count, op: transcode ? "transcode" : "copy", status: result.status,
+                         signaled: result.signaled, timedOut: result.timedOut, since: began)
+            return result
         }
         var r = try runFF(transcode: false)
         if r.status != 0, !o.audioOnly, r.stderr.lowercased().contains("not currently supported in container")

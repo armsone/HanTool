@@ -15,6 +15,9 @@ import Darwin
 struct TXFinding {
     var code: String        // fixed vocabulary, never an address or a path
     var message: String     // short Korean sentence for the user
+    var numbers: [String: Int] = [:]     // whole seconds behind the message (diagnostics only)
+
+    static func whole(_ v: Double) -> Int { v.isFinite ? Int(max(0, min(v, 10_000_000))) : 0 }
 }
 
 struct TXInspection {
@@ -107,7 +110,8 @@ enum TXInspect {
             result.checks.append("expected_duration")
             if d < expected * 0.95 - 1 {
                 result.findings.append(TXFinding(code: "short_duration",
-                    message: "영상 길이(\(Int(d))초)가 예상 길이(\(Int(expected))초)보다 짧아 끝부분이 빠진 것으로 보입니다."))
+                    message: "영상 길이(\(Int(d))초)가 예상 길이(\(Int(expected))초)보다 짧아 끝부분이 빠진 것으로 보입니다.",
+                    numbers: ["expectedSec": TXFinding.whole(expected), "actualSec": TXFinding.whole(d)]))
             }
         }
 
@@ -143,7 +147,8 @@ enum TXInspect {
                 let tol = max(2.5, declaredEnd * 0.02)
                 if last == nil || last! + tol < declaredEnd {
                     result.findings.append(TXFinding(code: "tail_truncated_" + s.kind,
-                        message: (s.kind == "video" ? "영상" : "음성") + " 트랙의 끝부분이 빠져 있습니다. (선언 \(Int(declaredEnd))초, 실제 \(Int(last ?? 0))초)"))
+                        message: (s.kind == "video" ? "영상" : "음성") + " 트랙의 끝부분이 빠져 있습니다. (선언 \(Int(declaredEnd))초, 실제 \(Int(last ?? 0))초)",
+                        numbers: ["expectedSec": TXFinding.whole(declaredEnd), "actualSec": TXFinding.whole(last ?? 0)]))
                 }
             }
         }
@@ -153,7 +158,8 @@ enum TXInspect {
             if let best = lastEnds.max(), best + max(2.5, total * 0.02) < total,
                !result.findings.contains(where: { $0.code.hasPrefix("tail_truncated_") }) {
                 result.findings.append(TXFinding(code: "tail_truncated_media",
-                    message: "파일이 알리는 길이(\(Int(total))초)의 끝까지 내용이 이어지지 않습니다. (실제 \(Int(best))초)"))
+                    message: "파일이 알리는 길이(\(Int(total))초)의 끝까지 내용이 이어지지 않습니다. (실제 \(Int(best))초)",
+                    numbers: ["expectedSec": TXFinding.whole(total), "actualSec": TXFinding.whole(best)]))
             }
         }
 
@@ -185,7 +191,8 @@ enum TXInspect {
                     }
                     if missing > 0 {
                         result.findings.append(TXFinding(code: "timeline_gap",
-                            message: "음성이 이어지지 않는 빈 구간이 모두 약 \(Int(missing.rounded()))초 있어 중간 구간이 빠진 것으로 보입니다. (첫 빈 구간 \(Int(firstGap ?? 0))초 근처)"))
+                            message: "음성이 이어지지 않는 빈 구간이 모두 약 \(Int(missing.rounded()))초 있어 중간 구간이 빠진 것으로 보입니다. (첫 빈 구간 \(Int(firstGap ?? 0))초 근처)",
+                            numbers: ["gapSec": TXFinding.whole(missing), "atSec": TXFinding.whole(firstGap ?? 0)]))
                     }
                 }
             }
@@ -214,6 +221,7 @@ enum TXInspect {
         let probe = try TXMedia.verify(path: path, workDir: workDir, audioOnly: audioOnly, tools: tools)
         var r = inspect(path: path, expectDuration: expectDuration, audioOnly: audioOnly, tools: tools)
         if !audioOnly { TXTailCheck.apply(to: &r, path: path, tools: tools) }   // content check: a cut-off delivery is not fixed by receiving it again
+        TXDiag.inspected(verdict: r.verdict, findings: r.findings.map { ["code": $0.code, "numbers": $0.numbers] }, checks: r.checks, tracks: r.tracks)
         if r.verdict == "defect" {
             let why = r.findings.map { $0.message }.joined(separator: " ")
             throw TXFailure.incomplete("받은 파일 검사에서 문제가 확인되어 저장하지 않았습니다. " + why)
@@ -224,7 +232,7 @@ enum TXInspect {
     static func emit(_ r: TXInspection) {
         var payload: [String: Any] = [
             "verdict": r.verdict,
-            "findings": r.findings.map { ["code": $0.code, "message": $0.message] },
+            "findings": r.findings.map { ["code": $0.code, "message": $0.message, "numbers": $0.numbers] },
             "tracks": r.tracks,
             "checks": r.checks,
         ]

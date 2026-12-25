@@ -20,18 +20,21 @@ extension AppModel {
         let args = DirectFileCheck.arguments(path: path, workDirectory: workDirectory, jobId: jobId, generation: generation, toolsDir: tools,
                                              expectation: expectation)
         var inspected: [String: Any]?
+        var measured: [String: Any]?   // diagnostics only
         let handle = EngineBridge.shared.launch(
             jobId: jobId, generation: generation, executable: exe, arguments: args,
             workingDirectory: workDirectory, timeout: 3600,
             onLine: { line in
                 guard let data = line.data(using: .utf8),
                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      (json["jobID"] as? String) == jobId, (json["event"] as? String) == "inspected" else { return }
+                      (json["jobID"] as? String) == jobId, let event = json["event"] as? String,
+                      event == "inspected" || event == "diagnostic" else { return }
                 let payload = json["payload"] as? [String: Any]
-                DispatchQueue.main.async { MainActor.assumeIsolated { inspected = payload } }
+                DispatchQueue.main.async { MainActor.assumeIsolated { if event == "inspected" { inspected = payload } else { measured = payload } } }
             },
-            onExit: { result in
+            onExit: { [weak self] result in
                 MainActor.assumeIsolated {
+                    self?.noteDirectCheck(jobId: jobId, inspected: inspected, metrics: measured)
                     let clean = !result.cancelled && result.exitCode == 0 && result.readyHandshake && result.groupClean && result.pipesDrained
                     completion(DirectFileCheck.verdict(event: inspected, cleanExit: clean, cancelled: result.cancelled && !result.timedOut))
                 }

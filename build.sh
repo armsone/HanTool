@@ -87,7 +87,7 @@ fi
 
 # 독립 안정판 브라우저 엔진 런타임(StableEngineRuntime, 1.71.10) 사전 검증
 # 현재 소스와의 비교(verify_artifact)는 제외하고, 기존 코드서명·팀·아키텍처·고정 SHA256만 검증한다.
-STABLE_EXPECTED_SHA256="cf3523800bdd5b61b6f3b5ab5d60573f8726084cd3eb3694b2e879b5f054b802"
+STABLE_EXPECTED_SHA256="549ecfa63af4d08a50e8ae6e41f5ebc3bf50288abbb89b94cd69a478f776591f"
 if [ -n "${STABLE_BROWSER_RUNTIME_SOURCE:-}" ]; then
   if [ ! -d "$STABLE_BROWSER_RUNTIME_SOURCE" ]; then
     echo "오류: 지정된 안정판 브라우저 엔진 런타임(STABLE_BROWSER_RUNTIME_SOURCE)을 찾을 수 없습니다: $STABLE_BROWSER_RUNTIME_SOURCE" >&2
@@ -306,6 +306,20 @@ xcrun swiftc \
   -o "$APP_BUNDLE/Contents/Helpers/SMTBrowserHost" \
   "$BROWSER_DIR/NativeHost/main.swift" \
   "$ROOT_DIR/Sources/BrowserProtocol.swift"
+
+echo "==> 웹 앱 실행기 컴파일 (HanToolWebAppRunner, '앱으로 설치'용)"
+xcrun swiftc \
+  -O \
+  -swift-version 5 \
+  -target "$SWIFT_TARGET" \
+  -sdk "$SDK_PATH" \
+  -module-name HanToolWebAppRunner \
+  -framework AppKit \
+  -framework WebKit \
+  -o "$APP_BUNDLE/Contents/Helpers/HanToolWebAppRunner" \
+  "$ROOT_DIR/WebAppRunner/main.swift" \
+  "$ROOT_DIR/BrowserModule/Sources/WebAppIcon.swift" \
+  "$ROOT_DIR/Sources/HTTThemeCore/SystemSafariVersion.swift"
 
 echo "==> 받아쓰기 도우미 복사 (whisper-cli)"
 HANDY_DIR="$ROOT_DIR/ThirdParty/HandyDictation"
@@ -634,6 +648,7 @@ if [ -d "$OVERLAY_RUNTIME" ]; then
   done < <(find "$OVERLAY_RUNTIME" -type f \( -name '*.so' -o -name '*.dylib' \) -print0)
   codesign "${SIGN_ARGS[@]}" --identifier "com.local.screentranslator.volunteer-overlay" "$OVERLAY_RUNTIME/HanToolOverlay"
 fi
+codesign "${SIGN_ARGS[@]}" --identifier "com.local.screentranslator.webapp-runner" "$APP_BUNDLE/Contents/Helpers/HanToolWebAppRunner"
 codesign "${SIGN_ARGS[@]}" --identifier "com.local.screentranslator.whisper-cli" "$APP_BUNDLE/Contents/Helpers/whisper-cli"
 # 독립 기법 실행기: 권한 없음(hardened runtime), 각각 자기 식별자로 서명
 for tech_bin in "$APP_BUNDLE/Contents/Helpers/TechniqueExecutors"/htd-tech-*; do
