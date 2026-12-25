@@ -163,7 +163,9 @@ public final class ClipboardPasteCoordinator: ObservableObject {
         var frontPID: pid_t?
         var targetPID: pid_t
         var windowMatches = false
+        var hasFocusedElement = true
         var elementMatches = false
+        var unexpectedFocusedElement = false
         var secure = false
         var editable = false
         var caretMatches = true
@@ -184,10 +186,16 @@ public final class ClipboardPasteCoordinator: ObservableObject {
         if s.terminated { return .skip(.targetTerminated) }
         if !s.changeCountMatches { return .skip(.clipboardChanged) }
         if s.secure { return .skip(.secureInputDetected) }
-        if s.frontPID != s.targetPID || !s.windowMatches || !s.elementMatches || !s.caretMatches {
+        if s.unexpectedFocusedElement { return .skip(.targetNotEditable) }
+        if s.frontPID != s.targetPID || !s.windowMatches {
             return .retry
         }
-        if !s.editable { return .skip(.targetNotEditable) }
+        if s.hasFocusedElement {
+            if !s.elementMatches || !s.caretMatches {
+                return .retry
+            }
+            if !s.editable { return .skip(.targetNotEditable) }
+        }
         if s.modifiersHeld { return .retry }
         return .proceed
     }
@@ -207,8 +215,12 @@ public final class ClipboardPasteCoordinator: ObservableObject {
             setSkipped(.targetTerminated)
             return
         }
-        // 창/입력요소를 캡처하지 못한 대상에는 PID만으로 붙여넣지 않음
-        guard target.windowElement != nil, target.focusedElement != nil else {
+        // 창 미확보 시 무조건 거부; 창 단위 폴백은 com.openai.codex(ChatGPT)에서만 허용
+        guard target.windowElement != nil else {
+            setSkipped(.noTargetCaptured)
+            return
+        }
+        if target.focusedElement == nil && target.bundleIdentifier != "com.openai.codex" {
             setSkipped(.noTargetCaptured)
             return
         }
@@ -239,28 +251,38 @@ public final class ClipboardPasteCoordinator: ObservableObject {
             let snap = self.makeSnapshot(target: target, front: front, expectedChangeCount: expectedChangeCount)
             switch Self.decide(snap) {
             case .proceed:
-                switch self.postPasteEventToPid(target.processIdentifier, expectedChangeCount: expectedChangeCount) {
+                switch self.postPasteEvent(targetPID: target.processIdentifier, expectedChangeCount: expectedChangeCount) {
                 case .clipboardChanged:
                     self.setSkipped(.clipboardChanged)
+                case .secureInput:
+                    self.setSkipped(.secureInputDetected)
                 case .posted:
+                    self.logger.notice("Auto-paste completed: stage=posted")
                     self.lastStatus = .pasteCompleted(pid: target.processIdentifier)
                     self.lastStatusMessage = "붙여넣기 완료"
+                case .targetChanged:
+                    self.logger.notice("Auto-paste aborted: stage=target_changed")
+                    self.lastStatus = .pasteFailed(reason: .targetAppNotActive(expectedPID: target.processIdentifier, actualPID: NSWorkspace.shared.frontmostApplication?.processIdentifier))
+                    self.lastStatusMessage = "대상 앱이 바뀌어 붙여넣지 않았습니다. (클립보드 복사 완료)"
                 case .failed:
-                    self.logger.error("Auto-paste failed: stage=event_post_failed")
+                    self.logger.notice("Auto-paste failed: stage=event_post_failed")
                     self.lastStatus = .pasteFailed(reason: .eventPostFailed)
                     self.lastStatusMessage = "붙여넣기 이벤트 전송 실패 (클립보드 복사 완료)"
                 }
             case .skip(let reason):
                 self.setSkipped(reason)
             case .fail(let reason):
-                self.logger.error("Auto-paste failed: stage=target_changed")
+                self.logger.notice("Auto-paste failed: stage=target_changed")
                 self.lastStatus = .pasteFailed(reason: reason)
                 self.lastStatusMessage = "붙여넣기를 중단했습니다. (클립보드 복사 완료)"
             case .retry:
+                let focusLost = snap.frontPID != target.processIdentifier
+                    || !snap.windowMatches
+                    || (snap.hasFocusedElement && (!snap.elementMatches || !snap.caretMatches))
                 if attempt + 1 < Self.maxPasteAttempts {
                     self.attemptPaste(target: target, expectedChangeCount: expectedChangeCount, attempt: attempt + 1, restored: didRestore, generation: generation)
-                } else if snap.frontPID != target.processIdentifier || !snap.windowMatches || !snap.elementMatches || !snap.caretMatches {
-                    self.logger.error("Auto-paste failed: stage=target_changed")
+                } else if focusLost {
+                    self.logger.notice("Auto-paste failed: stage=target_changed")
                     self.lastStatus = .pasteFailed(reason: .targetAppNotActive(expectedPID: target.processIdentifier, actualPID: snap.frontPID))
                     self.lastStatusMessage = "대상 입력 위치 복원 실패: 붙여넣지 않고 중단했습니다. (클립보드 복사 완료)"
                 } else {
@@ -274,25 +296,25 @@ public final class ClipboardPasteCoordinator: ObservableObject {
         lastStatus = .copiedOnly(reason: reason)
         switch reason {
         case .accessibilityPermissionDenied:
-            logger.error("Auto-paste failed: stage=permission_denied")
+            logger.notice("Auto-paste skipped: stage=permission_denied")
             lastStatusMessage = "손쉬운 사용 권한이 필요합니다. (클립보드 복사 완료)"
         case .targetTerminated:
-            logger.error("Auto-paste failed: stage=target_terminated")
+            logger.notice("Auto-paste skipped: stage=target_terminated")
             lastStatusMessage = "대상 앱이 종료되었습니다. (클립보드 복사 완료)"
         case .secureInputDetected:
-            logger.error("Auto-paste failed: stage=secure_input")
+            logger.notice("Auto-paste skipped: stage=secure_input")
             lastStatusMessage = "보안 입력 필드에서는 자동 붙여넣기가 제한됩니다. (클립보드 복사 완료)"
         case .noTargetCaptured:
-            logger.error("Auto-paste failed: stage=focus_unavailable")
+            logger.notice("Auto-paste skipped: stage=focus_unavailable")
             lastStatusMessage = "붙여넣을 입력 위치를 확인하지 못했습니다. (클립보드 복사 완료)"
         case .clipboardChanged:
-            logger.error("Auto-paste failed: stage=clipboard_changed")
+            logger.notice("Auto-paste skipped: stage=clipboard_changed")
             lastStatusMessage = "클립보드가 바뀌어 붙여넣지 않았습니다."
         case .targetNotEditable:
-            logger.error("Auto-paste failed: stage=not_editable")
+            logger.notice("Auto-paste skipped: stage=not_editable")
             lastStatusMessage = "편집할 수 없는 위치라 붙여넣지 않았습니다. (클립보드 복사 완료)"
         case .modifiersHeld:
-            logger.error("Auto-paste failed: stage=modifiers_held")
+            logger.notice("Auto-paste skipped: stage=modifiers_held")
             lastStatusMessage = "수정키가 눌려 있어 붙여넣지 않았습니다. (클립보드 복사 완료)"
         }
     }
@@ -322,20 +344,28 @@ public final class ClipboardPasteCoordinator: ObservableObject {
         AXUIElementSetMessagingTimeout(app, 0.25)
         let win = copyAttributeElement(element: app, attribute: kAXFocusedWindowAttribute as CFString)
         let focused = copyFocusedElement(appElement: app, pid: target.processIdentifier)
-        if let win = win, let want = target.windowElement { s.windowMatches = CFEqual(win, want) }
-        if let focused = focused, let want = target.focusedElement {
-            s.elementMatches = CFEqual(focused, want)
-            if s.elementMatches {
-                if checkIsSecure(element: focused) { s.secure = true }
-                s.editable = isEditable(focused)
-                if let wantRange = target.caretRange {
-                    if let now = copyCaretRange(focused) {
-                        s.caretMatches = now.location == wantRange.location && now.length == wantRange.length
-                    } else {
-                        s.caretMatches = false
+        if let want = target.windowElement {
+            if let win = win { s.windowMatches = CFEqual(win, want) }
+        }
+        s.hasFocusedElement = (target.focusedElement != nil)
+        if let want = target.focusedElement {
+            if let focused = focused {
+                s.elementMatches = CFEqual(focused, want)
+                if s.elementMatches {
+                    if checkIsSecure(element: focused) { s.secure = true }
+                    s.editable = isEditable(focused)
+                    if let wantRange = target.caretRange {
+                        if let now = copyCaretRange(focused) {
+                            s.caretMatches = now.location == wantRange.location && now.length == wantRange.length
+                        } else {
+                            s.caretMatches = false
+                        }
                     }
                 }
             }
+        } else if let focused = focused {
+            if checkIsSecure(element: focused) { s.secure = true }
+            s.unexpectedFocusedElement = true
         }
         // 블로킹될 수 있는 AX 질의가 모두 끝난 뒤 판정 (질의 중 외부 복사 포착)
         s.changeCountMatches = ClipboardHistoryStore.shared.pasteboardChangeCount == expectedChangeCount
@@ -344,9 +374,9 @@ public final class ClipboardPasteCoordinator: ObservableObject {
 
     // MARK: - Synthetic Paste Event
 
-    private enum PostResult { case posted, clipboardChanged, failed }
+    private enum PostResult { case posted, clipboardChanged, targetChanged, secureInput, failed }
 
-    private func postPasteEventToPid(_ pid: pid_t, expectedChangeCount: Int) -> PostResult {
+    private func postPasteEvent(targetPID: pid_t, expectedChangeCount: Int) -> PostResult {
         // privateState: 물리 수정키 상태가 합성 이벤트에 섞이지 않도록 격리, 플래그는 ⌘ 하나로 명시
         let source = CGEventSource(stateID: .privateState)
         // 0x09: kVK_ANSI_V
@@ -356,12 +386,14 @@ public final class ClipboardPasteCoordinator: ObservableObject {
         }
 
         keyDown.flags = .maskCommand
-        keyUp.flags = .maskCommand
+        keyUp.flags = []
 
-        // 전송 직전 최종 재확인: 이후 외부 복사가 끼어들 틈 없이 바로 post (불일치 시 덮어쓰기/재시도 없음)
+        // 전송 직전 최종 재확인: 보안 입력, 전면 앱 및 클립보드 변경 여부 확인 후 HID 탭으로 안전하게 전송
+        guard !IsSecureEventInputEnabled() else { return .secureInput }
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID else { return .targetChanged }
         guard ClipboardHistoryStore.shared.pasteboardChangeCount == expectedChangeCount else { return .clipboardChanged }
-        keyDown.postToPid(pid)
-        keyUp.postToPid(pid)
+        keyDown.post(tap: .cghidEventTap)
+        keyUp.post(tap: .cghidEventTap)
         return .posted
     }
 

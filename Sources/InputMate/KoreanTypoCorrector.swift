@@ -29,6 +29,7 @@ final class KoreanTypoCorrector {
         generation &+= 1
         asyncSelection?.aborted = true
         asyncSelection = nil
+        fallbackSelectionGuard = nil
         uncertainSelection = nil
         pendingCorrection = nil
         lastCorrection = nil
@@ -176,20 +177,23 @@ final class KoreanTypoCorrector {
         func matches(_ character: Character) -> Bool {
             switch self {
             case .apostrophe: return KoreanTypoCorrector.isApostropheLike(character)
-            case .backslash: return character == "\\"
+            case .backslash: return KoreanTypoCorrector.isBackslashLike(character)
             }
         }
     }
-    // 수동 변환 트리거의 첫 키 입력 시점의 입력창·커서. 변환 대상 단어는 두 번째 키가 화면에 확정된 뒤에 읽는다.
+    // 수동 변환 트리거의 첫 키 입력 시점의 입력 대상. 직접 AX 읽기·쓰기가 가능하면 요소를, 아니면 창 기반 복사/붙여넣기 폴백을 쓴다.
+    private enum ManualQuoteTarget {
+        case direct(element: AXUIElement, caret: Int)
+        case clipboardFallback(window: AXUIElement)
+    }
+
     private struct PendingManualQuote {
-        let element: AXUIElement
+        let target: ManualQuoteTarget
         let pid: pid_t
         let sourceID: String
         let generation: Int
         let keystrokeAt: Date
         let trigger: ManualTrigger
-        // 첫 키가 들어가기 전의 접힌 커서 위치
-        let caret: Int
     }
 
     // 비동기로 선택이 반영되는 앱에서 우리가 선택을 만든 구간의 보호 상태. 이 구간에는 선택을 지울 수 있는 키를 막는다.
@@ -208,7 +212,42 @@ final class KoreanTypoCorrector {
             self.caret = caret
         }
     }
+    private final class FallbackSelectionGuard {
+        let pid: pid_t
+        let window: AXUIElement
+        var queued: [CGEvent] = []
+        init(pid: pid_t, window: AXUIElement) {
+            self.pid = pid
+            self.window = window
+        }
+    }
+
+    private final class PasteboardPasteProvider: NSObject, NSPasteboardItemDataProvider {
+        private let text: String
+        private var onProvided: (() -> Void)?
+
+        init(text: String, onProvided: @escaping () -> Void) {
+            self.text = text
+            self.onProvided = onProvided
+        }
+
+        func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+            item.setString(text, forType: type)
+            let callback = onProvided
+            onProvided = nil
+            DispatchQueue.main.async {
+                callback?()
+            }
+        }
+
+        func pasteboardFinishedWithDataProvider(_ pasteboard: NSPasteboard) {
+            onProvided = nil
+        }
+    }
+
     private var asyncSelection: AsyncSelectionGuard?
+    private var fallbackSelectionGuard: FallbackSelectionGuard?
+    private var activePasteboardProvider: PasteboardPasteProvider?
     private var pendingManualQuote: PendingManualQuote?
     // 비동기 번역은 한 번에 하나만 둔다. 새 입력·초기화·앱 변경 때 requestID가 바뀌고 작업이 취소된다.
     private var manualRequestID = 0
@@ -229,6 +268,7 @@ final class KoreanTypoCorrector {
     private var lastReplayedKeyCount = 0
     private var lastLostKeyCount = 0
     private var asyncUndoStarted = false
+    private var lastFocusAXError: AXError = .success
     private let logger = Logger(subsystem: "com.armsone.TrackpadGuard", category: "KoreanCorrection")
 
     private static let syntheticMarker: Int64 = 0x5447_4B54
@@ -366,9 +406,39 @@ final class KoreanTypoCorrector {
         uncertainSelection = nil
         asyncSelection?.aborted = true
         asyncSelection = nil
+        fallbackSelectionGuard = nil
         selfWKFocusCache = nil
         reset()
         prefetchSelfWKFocusIfNeeded()
+    }
+
+    private func blocksForFallbackSelection(_ event: CGEvent) -> Bool {
+        guard let state = fallbackSelectionGuard else { return false }
+        let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+        if Self.navigationKeyCodes.contains(keyCode)
+            || !event.flags.intersection([.maskCommand, .maskControl, .maskAlternate]).isEmpty
+            || frontmostPID() != state.pid {
+            fallbackSelectionGuard = nil
+            invalidateManual()
+            return false
+        }
+        guard let currentWindow = focusedWindow(for: state.pid),
+              CFEqual(currentWindow, state.window) else {
+            fallbackSelectionGuard = nil
+            invalidateManual()
+            return false
+        }
+        if state.queued.count < 64, let copy = event.copy() {
+            state.queued.append(copy)
+        }
+        let queued = state.queued
+        fallbackSelectionGuard = nil
+        invalidateManual()
+        collapseFallbackSelectionIfSameWindow(pid: state.pid, expectedWindow: state.window)
+        for keyEvent in queued {
+            keyEvent.post(tap: .cghidEventTap)
+        }
+        return true
     }
 
     // 비동기 선택 교체 중에는 읽기 값이 늦게 갱신될 수 있어 읽기로 판단하지 않고, 선택을 지울 수 있는 키를 그대로 막는다.
@@ -472,8 +542,9 @@ final class KoreanTypoCorrector {
         guard event.getIntegerValueField(.eventSourceUserData) != Self.syntheticMarker else { return false }
         let typedChar = typedCharacter(of: event)
         let hasCommandModifier = !event.flags.intersection([.maskCommand, .maskControl, .maskAlternate]).isEmpty
-        let isQuoteKey = !hasCommandModifier && typedChar.map { Self.isApostropheLike($0) || $0 == "\\" } == true
+        let isQuoteKey = !hasCommandModifier && typedChar.map { Self.isApostropheLike($0) || Self.isBackslashLike($0) } == true
         // 두 번째 어포스트로피가 아닌 모든 새 입력은 대기 중인 수동 변환과 진행 중인 번역을 무효로 한다.
+        if blocksForFallbackSelection(event) { return true }
         if blocksForAsyncSelection(event) { return true }
         if !(isQuoteKey && pendingManualQuote != nil) { invalidateManual() }
         if blocksForUncertainSelection(event) { return true }
@@ -506,7 +577,7 @@ final class KoreanTypoCorrector {
         // 같은 종류의 두 번째 키일 때만 변환을 예약하며, 종류가 다르면 새 첫 키로 본다.
         if isQuoteKey, let ch = typedChar {
             let isApostrophe = Self.isApostropheLike(ch)
-            let isBackslash = ch == "\\"
+            let isBackslash = Self.isBackslashLike(ch)
             if (isApostrophe && !isManualWordConversionEnabled) || (isBackslash && !isSentenceTranslationEnabled) {
                 // 해당 수동 변환 옵션이 꺼져 있으면 일반 키로 통과시킨다
                 return false
@@ -517,7 +588,7 @@ final class KoreanTypoCorrector {
                 return false
             }
             // 첫 키도 기존 자동 엔진으로 넘기지 않는다. 지원하지 않으면 상태를 비우고 그대로 통과시킨다.
-            if !recordPendingManualQuote(trigger: ch == "\\" ? .backslash : .apostrophe) { reset() }
+            if !recordPendingManualQuote(trigger: isBackslash ? .backslash : .apostrophe) { reset() }
             lastKeystrokeAt = Date()
             return false
         }
@@ -661,9 +732,13 @@ final class KoreanTypoCorrector {
         return ManualTextConversion.convertPrecedingWord(word)
     }
 
+    private static func isBackslashLike(_ character: Character) -> Bool {
+        character == "\\" || character == "\u{20A9}"
+    }
+
     private static func isManualWordBreak(_ character: Character) -> Bool {
         isWordBoundary(character) || punctuationDelimiters.contains(character) || isApostropheLike(character)
-            || ["\"", "'", "“", "”", "/", "\\", "@", "#", "$"].contains(character)
+            || ["\"", "'", "“", "”", "/", "\\", "\u{20A9}", "@", "#", "$"].contains(character)
     }
 
     // 커서 바로 앞의 완성된 한 단어만 돌려준다. 읽기는 65 UTF-16 단위로 제한하고, 경계를 찾지 못한 채
@@ -686,14 +761,14 @@ final class KoreanTypoCorrector {
         return word
     }
 
-    // 첫 트리거 키 입력 시점: 입력창·커서를 기록한다. 이전 엔진 상태를 먼저 비운 뒤 기록하며, true면 이 키는 그대로 통과시킨다.
+    // 첫 트리거 키 입력 시점: 입력창·커서를 기록한다. 직접 읽기·쓰기가 불가능해도 보안 입력·암호칸이 아니고
+    // 다른 앱의 실제 창이 확인되면 복사/붙여넣기 폴백으로 첫 키를 기록한다.
     private func recordPendingManualQuote(trigger: ManualTrigger) -> Bool {
         guard !IsSecureEventInputEnabled(),
               let pid = frontmostPID(),
-              currentInputSourceID != nil else { return false }
+              let sourceID = currentInputSourceID else { return false }
         if isOwnWKContext(pid: pid), verifiedSelfWKFocusedElement() == nil {
-            guard let sourceID = currentInputSourceID,
-                  let window = NSApp.keyWindow,
+            guard let window = NSApp.keyWindow,
                   let responder = window.firstResponder else { return false }
             reset()
             pendingSelfWKManualTrigger = PendingSelfWKManualTrigger(
@@ -703,21 +778,28 @@ final class KoreanTypoCorrector {
             prefetchSelfWKFocusIfNeeded()
             return true
         }
-        guard let element = checkedCorrectionFocus(), belongs(element, to: pid),
-              let sourceID = currentInputSourceID else { return false }
-        guard isEditableTextElement(element), isMutable(element, pid: pid, sourceID: sourceID) else {
-            logger.error("Manual trigger start failed: stage=not_editable")
-            return false
+        if let element = checkedCorrectionFocus(), belongs(element, to: pid),
+           isMutable(element, pid: pid, sourceID: sourceID),
+           let caret = collapsedCaret(of: element) {
+            reset()
+            pendingManualQuote = PendingManualQuote(
+                target: .direct(element: element, caret: caret),
+                pid: pid, sourceID: sourceID, generation: generation,
+                keystrokeAt: Date(), trigger: trigger
+            )
+            return true
         }
-        guard let caret = collapsedCaret(of: element) else {
-            logger.error("Manual trigger start failed: stage=caret_unavailable")
-            return false
-        }
+        guard pid != ProcessInfo.processInfo.processIdentifier,
+              !IsSecureEventInputEnabled(),
+              !isConfirmedSecureFocus(for: pid),
+              let window = focusedWindow(for: pid) else { return false }
         reset()
         pendingManualQuote = PendingManualQuote(
-            element: element, pid: pid, sourceID: sourceID, generation: generation,
-            keystrokeAt: Date(), trigger: trigger, caret: caret
+            target: .clipboardFallback(window: window),
+            pid: pid, sourceID: sourceID, generation: generation,
+            keystrokeAt: Date(), trigger: trigger
         )
+        logger.notice("Manual conversion armed: mode=clipboardFallback, trigger=\(trigger == .backslash ? "backslash" : "apostrophe", privacy: .public), pid=\(pid, privacy: .public)")
         return true
     }
 
@@ -730,17 +812,18 @@ final class KoreanTypoCorrector {
               Date().timeIntervalSince(pending.keystrokeAt) <= 2.5,
               generation == pending.generation,
               frontmostPID() == pending.pid,
-              belongs(pending.element, to: pending.pid),
-              currentInputSourceID == pending.sourceID else {
-            logger.error("Manual trigger second failed: stage=target_changed")
-            return
-        }
-        guard let current = checkedCorrectionFocus() else { return }
-        guard CFEqual(current, pending.element),
-              isMutable(pending.element, pid: pending.pid, sourceID: pending.sourceID)
-        else {
-            logger.error("Manual trigger second failed: stage=focus_or_mutable_failed")
-            return
+              currentInputSourceID == pending.sourceID,
+              !IsSecureEventInputEnabled()
+        else { return }
+
+        switch pending.target {
+        case .direct(let element, _):
+            guard belongs(element, to: pending.pid),
+                  isMutable(element, pid: pending.pid, sourceID: pending.sourceID) else { return }
+        case .clipboardFallback(let window):
+            guard !isConfirmedSecureFocus(for: pending.pid),
+                  let currentWindow = focusedWindow(for: pending.pid),
+                  CFEqual(currentWindow, window) else { return }
         }
 
         manualTask?.cancel()
@@ -754,12 +837,21 @@ final class KoreanTypoCorrector {
     // 커서가 첫 키 직전 위치에서 정확히 트리거 두 개만큼(조합 글자 확정 시 한 글자 더) 이동했고, 바로 앞 두 글자가
     // 같은 종류의 트리거이며 그 앞이 완성된 한 단어일 때만 변환한다. 다른 위치의 쌍·경로·이스케이프 조각은 변환하지 않는다.
     private func runDeferredManualConversion(_ pending: PendingManualQuote, requestID: Int) async {
-        // 역슬래시 두 개는 단어가 아니라 현재 줄 문장 번역이다. 어포스트로피 단어 흐름과 독립으로 처리한다.
-        if pending.trigger == .backslash {
-            await runDeferredLineConversion(pending, requestID: requestID)
+        let element: AXUIElement
+        let initialCaret: Int
+        switch pending.target {
+        case .direct(let directElement, let directCaret):
+            element = directElement
+            initialCaret = directCaret
+        case .clipboardFallback(let window):
+            await runClipboardFallbackManualConversion(pending, expectedWindow: window, requestID: requestID)
             return
         }
-        let element = pending.element
+        // 역슬래시 두 개는 단어가 아니라 현재 줄 문장 번역이다. 어포스트로피 단어 흐름과 독립으로 처리한다.
+        if pending.trigger == .backslash {
+            await runDeferredLineConversion(pending, element: element, initialCaret: initialCaret, requestID: requestID)
+            return
+        }
         let pid = pending.pid
         let sourceID = pending.sourceID
         var stable: (caret: Int, word: String)?
@@ -767,9 +859,8 @@ final class KoreanTypoCorrector {
         for _ in 0..<24 {
             if Task.isCancelled || requestID != manualRequestID { return }
             guard isEnabled, frontmostPID() == pid, belongs(element, to: pid), currentInputSourceID == sourceID,
-                  !IsSecureEventInputEnabled(), !focusedElementIsSecureTextField,
-                  hasSameFocus(as: element) else { return }
-            if let caret = collapsedCaret(of: element), (2...3).contains(caret - pending.caret),
+                  !IsSecureEventInputEnabled(), !focusedElementIsSecureTextField, hasSameFocus(as: element) else { return }
+            if let caret = collapsedCaret(of: element), (2...3).contains(caret - initialCaret),
                let markers = precedingText(of: element, caret: caret, length: 2),
                markers.count == 2, markers.allSatisfy({ pending.trigger.matches($0) }),
                let word = precedingManualWord(of: element, caret: caret - 2),
@@ -786,10 +877,7 @@ final class KoreanTypoCorrector {
             }
             try? await Task.sleep(nanoseconds: 25_000_000)
         }
-        guard let snapshot else {
-            logger.error("Manual conversion failed: stage=snapshot_timeout")
-            return
-        }
+        guard let snapshot else { return }
 
         guard let tail = precedingText(
             of: element, caret: snapshot.caret, length: snapshot.word.utf16.count + 2
@@ -809,6 +897,503 @@ final class KoreanTypoCorrector {
         }
     }
 
+    // MARK: - 수동 번역 복사/붙여넣기 폴백 (AX 포커스 미지원 앱)
+
+    private func focusedWindow(for pid: pid_t) -> AXUIElement? {
+        guard pid > 0 else { return nil }
+        let appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElement, Self.liveAXTimeout)
+        var winRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
+              let winRef, CFGetTypeID(winRef) == AXUIElementGetTypeID() else { return nil }
+        let win = winRef as! AXUIElement
+        AXUIElementSetMessagingTimeout(win, Self.liveAXTimeout)
+        var winPID: pid_t = 0
+        guard AXUIElementGetPid(win, &winPID) == .success, winPID == pid else { return nil }
+        return win
+    }
+
+    private func isConfirmedSecureFocus(for pid: pid_t) -> Bool {
+        if IsSecureEventInputEnabled() { return true }
+        guard let element = focusedElement(of: pid, requireSamePID: false) else { return false }
+        return focusSecurityState(of: element) == .secure
+    }
+
+    private func isClipboardFallbackTargetCurrent(
+        pid: pid_t, sourceID: String, expectedWindow: AXUIElement, requestID: Int
+    ) -> Bool {
+        guard !Task.isCancelled,
+              requestID == manualRequestID,
+              isEnabled,
+              frontmostPID() == pid,
+              currentInputSourceID == sourceID,
+              !IsSecureEventInputEnabled(),
+              !isConfirmedSecureFocus(for: pid),
+              let currentWindow = focusedWindow(for: pid),
+              CFEqual(currentWindow, expectedWindow) else { return false }
+        return true
+    }
+
+    private func arePhysicalModifiersClear() -> Bool {
+        CGEventSource.flagsState(.hidSystemState)
+            .intersection([.maskCommand, .maskShift, .maskAlternate, .maskControl]).isEmpty
+    }
+
+    private func waitForPhysicalModifiersClear(requestID: Int) async -> Bool {
+        if arePhysicalModifiersClear() { return true }
+        for _ in 0..<8 {
+            if Task.isCancelled || requestID != manualRequestID { return false }
+            try? await Task.sleep(nanoseconds: 15_000_000)
+            if arePhysicalModifiersClear() { return true }
+        }
+        return false
+    }
+
+    @discardableResult
+    private func postSyntheticKeyToPid(_ keyCode: CGKeyCode, flags: CGEventFlags, pid: pid_t) -> Bool {
+        guard frontmostPID() == pid else { return false }
+        let source = CGEventSource(stateID: .hidSystemState)
+        guard let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) else { return false }
+        down.flags = flags
+        up.flags = []
+        down.setIntegerValueField(.eventSourceUserData, value: Self.syntheticMarker)
+        up.setIntegerValueField(.eventSourceUserData, value: Self.syntheticMarker)
+        down.post(tap: .cghidEventTap)
+        up.post(tap: .cghidEventTap)
+        return true
+    }
+
+    private static func snapshotPasteboard(_ pasteboard: NSPasteboard) -> [[NSPasteboard.PasteboardType: Data]] {
+        (pasteboard.pasteboardItems ?? []).compactMap { item in
+            var dict: [NSPasteboard.PasteboardType: Data] = [:]
+            for type in item.types {
+                if let data = item.data(forType: type) {
+                    dict[type] = data
+                }
+            }
+            return dict.isEmpty ? nil : dict
+        }
+    }
+
+    private static func restorePasteboard(_ pasteboard: NSPasteboard, items: [[NSPasteboard.PasteboardType: Data]]) {
+        pasteboard.clearContents()
+        guard !items.isEmpty else { return }
+        let restored: [NSPasteboardItem] = items.map { dict in
+            let item = NSPasteboardItem()
+            for (type, data) in dict {
+                item.setData(data, forType: type)
+            }
+            return item
+        }
+        pasteboard.writeObjects(restored)
+    }
+
+    private static func writeTransientString(_ text: String, to pasteboard: NSPasteboard) -> Bool {
+        pasteboard.clearContents()
+        let item = NSPasteboardItem()
+        item.setString(text, forType: .string)
+        item.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+        return pasteboard.writeObjects([item])
+    }
+
+    private func collapseFallbackSelectionIfSameWindow(pid: pid_t, expectedWindow: AXUIElement) {
+        guard !IsSecureEventInputEnabled(),
+              frontmostPID() == pid,
+              let currentWindow = focusedWindow(for: pid),
+              CFEqual(currentWindow, expectedWindow) else { return }
+        // 124: kVK_RightArrow (선택을 줄 끝 커서로 접음)
+        _ = postSyntheticKeyToPid(124, flags: [], pid: pid)
+    }
+
+    private func scheduleLateCopyCleanup(
+        pasteboard: NSPasteboard, beforeCopyCount: Int, savedItems: [[NSPasteboard.PasteboardType: Data]],
+        pid: pid_t, expectedWindow: AXUIElement, requestID: Int,
+        trigger: ManualTrigger, expectedExactText: String?
+    ) {
+        Task { @MainActor [weak self] in
+            defer { ClipboardHistoryStore.shared.endTemporarySuppression() }
+            for _ in 0..<20 {
+                if pasteboard.changeCount != beforeCopyCount { break }
+                if Task.isCancelled || self == nil || self?.manualRequestID != requestID { break }
+                try? await Task.sleep(nanoseconds: 25_000_000)
+            }
+            guard let self,
+                  !Task.isCancelled,
+                  self.manualRequestID == requestID,
+                  self.isEnabled,
+                  self.frontmostPID() == pid,
+                  let currentWindow = self.focusedWindow(for: pid),
+                  CFEqual(currentWindow, expectedWindow) else { return }
+            let currentCount = pasteboard.changeCount
+            guard currentCount == beforeCopyCount + 1,
+                  let lateCopied = pasteboard.string(forType: .string) else { return }
+            let matchesExpected: Bool
+            if let expectedExactText {
+                matchesExpected = lateCopied == expectedExactText
+            } else {
+                matchesExpected = lateCopied.count >= 2
+                    && !lateCopied.contains("\n")
+                    && !lateCopied.contains("\r")
+                    && lateCopied.suffix(2).allSatisfy { trigger.matches($0) }
+            }
+            guard matchesExpected, pasteboard.changeCount == currentCount else { return }
+            Self.restorePasteboard(pasteboard, items: savedItems)
+            ClipboardHistoryStore.shared.suppressCurrentPasteboardChange()
+        }
+    }
+
+    /// 현재 커서에서 줄 시작까지 선택(⌘⇧←) 후 복사(⌘C)로 원문을 읽는다. 전체 선택(⌘A)은 사용하지 않는다.
+    /// collapseAfterCopy가 false이면 호출자가 재검증·붙여넣기·복원·억제 해제를 끝까지 책임진다.
+    private func selectLinePrefixAndCopy(
+        pid: pid_t, sourceID: String, expectedWindow: AXUIElement, requestID: Int,
+        trigger: ManualTrigger, expectedExactText: String? = nil, collapseAfterCopy: Bool
+    ) async -> (text: String, savedItems: [[NSPasteboard.PasteboardType: Data]], copyChangeCount: Int)? {
+        guard isClipboardFallbackTargetCurrent(pid: pid, sourceID: sourceID, expectedWindow: expectedWindow, requestID: requestID) else {
+            logger.notice("ClipboardFallback copy skipped: stage=pre_select_target_not_current")
+            return nil
+        }
+        guard await waitForPhysicalModifiersClear(requestID: requestID) else {
+            logger.notice("ClipboardFallback copy skipped: stage=pre_select_modifiers_not_clear")
+            return nil
+        }
+
+        let pasteboard = NSPasteboard.general
+        let savedItems = Self.snapshotPasteboard(pasteboard)
+        let beforeCopyCount = pasteboard.changeCount
+        ClipboardHistoryStore.shared.beginTemporarySuppression()
+        fallbackSelectionGuard = FallbackSelectionGuard(pid: pid, window: expectedWindow)
+
+        // 123: kVK_LeftArrow, ⌘⇧← 로 현재 줄 시작까지만 선택
+        guard postSyntheticKeyToPid(123, flags: [.maskCommand, .maskShift], pid: pid) else {
+            logger.notice("ClipboardFallback copy failed: stage=select_post_failed")
+            fallbackSelectionGuard = nil
+            ClipboardHistoryStore.shared.endTemporarySuppression()
+            return nil
+        }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        guard isClipboardFallbackTargetCurrent(pid: pid, sourceID: sourceID, expectedWindow: expectedWindow, requestID: requestID) else {
+            logger.notice("ClipboardFallback copy aborted: stage=post_select_target_not_current")
+            if fallbackSelectionGuard != nil {
+                fallbackSelectionGuard = nil
+                collapseFallbackSelectionIfSameWindow(pid: pid, expectedWindow: expectedWindow)
+            }
+            ClipboardHistoryStore.shared.endTemporarySuppression()
+            return nil
+        }
+        guard await waitForPhysicalModifiersClear(requestID: requestID) else {
+            logger.notice("ClipboardFallback copy aborted: stage=post_select_modifiers_not_clear")
+            if fallbackSelectionGuard != nil {
+                fallbackSelectionGuard = nil
+                collapseFallbackSelectionIfSameWindow(pid: pid, expectedWindow: expectedWindow)
+            }
+            ClipboardHistoryStore.shared.endTemporarySuppression()
+            return nil
+        }
+
+        // 8: kVK_ANSI_C (⌘C)
+        guard postSyntheticKeyToPid(8, flags: .maskCommand, pid: pid) else {
+            logger.notice("ClipboardFallback copy failed: stage=copy_post_failed")
+            if fallbackSelectionGuard != nil {
+                fallbackSelectionGuard = nil
+                collapseFallbackSelectionIfSameWindow(pid: pid, expectedWindow: expectedWindow)
+            }
+            ClipboardHistoryStore.shared.endTemporarySuppression()
+            return nil
+        }
+
+        for _ in 0..<10 {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+            if pasteboard.changeCount != beforeCopyCount { break }
+            if Task.isCancelled || requestID != manualRequestID { break }
+        }
+
+        let copyChangeCount = pasteboard.changeCount
+        guard copyChangeCount != beforeCopyCount,
+              let copied = pasteboard.string(forType: .string) else {
+            logger.notice("ClipboardFallback copy failed: stage=copy_no_change")
+            if fallbackSelectionGuard != nil {
+                fallbackSelectionGuard = nil
+                collapseFallbackSelectionIfSameWindow(pid: pid, expectedWindow: expectedWindow)
+            }
+            if copyChangeCount == beforeCopyCount {
+                scheduleLateCopyCleanup(
+                    pasteboard: pasteboard, beforeCopyCount: beforeCopyCount, savedItems: savedItems,
+                    pid: pid, expectedWindow: expectedWindow, requestID: requestID,
+                    trigger: trigger, expectedExactText: expectedExactText
+                )
+            } else {
+                if pasteboard.changeCount == copyChangeCount {
+                    Self.restorePasteboard(pasteboard, items: savedItems)
+                }
+                ClipboardHistoryStore.shared.endTemporarySuppression()
+            }
+            return nil
+        }
+
+        if collapseAfterCopy {
+            if fallbackSelectionGuard != nil {
+                fallbackSelectionGuard = nil
+                collapseFallbackSelectionIfSameWindow(pid: pid, expectedWindow: expectedWindow)
+            }
+            if pasteboard.changeCount == copyChangeCount {
+                Self.restorePasteboard(pasteboard, items: savedItems)
+            }
+            ClipboardHistoryStore.shared.endTemporarySuppression()
+        }
+        return (copied, savedItems, copyChangeCount)
+    }
+
+    private func translateManualWord(sourceWord: String, direction: ManualTextConversion.LineDirection) async -> String? {
+        var translated: String?
+        var failed = false
+        #if canImport(Translation)
+        if #available(macOS 26.0, *) {
+            let (source, target) = direction == .koreanToEnglish ? ("ko", "en") : ("en", "ko")
+            if await TranslationEngine.isInstalled(source: source, target: target) {
+                do {
+                    translated = try await TranslationEngine.translate(text: sourceWord, source: source, target: target)
+                } catch {
+                    failed = true
+                }
+            } else {
+                failed = true
+            }
+        } else {
+            failed = true
+        }
+        #else
+        failed = true
+        #endif
+        guard !failed else { return nil }
+        let trimmed = (translated ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasHangul = trimmed.unicodeScalars.contains { (0xAC00...0xD7A3).contains($0.value) }
+        switch direction {
+        case .koreanToEnglish:
+            if !trimmed.isEmpty, !hasHangul, trimmed != sourceWord, !trimmed.contains("\n"), !trimmed.contains("\r") {
+                return trimmed
+            }
+            let romanized = ManualTextConversion.romanizeGeneral(sourceWord)
+            if !romanized.isEmpty, !romanized.unicodeScalars.contains(where: { (0xAC00...0xD7A3).contains($0.value) }) {
+                return romanized
+            }
+            return nil
+        case .englishToKorean:
+            if !trimmed.isEmpty, hasHangul, trimmed != sourceWord, !trimmed.contains("\n"), !trimmed.contains("\r") {
+                return trimmed
+            }
+            return nil
+        }
+    }
+
+    private func runClipboardFallbackManualConversion(
+        _ pending: PendingManualQuote, expectedWindow: AXUIElement, requestID: Int
+    ) async {
+        let pid = pending.pid
+        let sourceID = pending.sourceID
+
+        // 두 번째 트리거 키가 입력창에 반영될 시간을 준다.
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        guard isClipboardFallbackTargetCurrent(pid: pid, sourceID: sourceID, expectedWindow: expectedWindow, requestID: requestID) else { return }
+
+        guard let initial = await selectLinePrefixAndCopy(
+            pid: pid, sourceID: sourceID, expectedWindow: expectedWindow, requestID: requestID,
+            trigger: pending.trigger, collapseAfterCopy: true
+        ) else {
+            logger.notice("ClipboardFallback aborted: stage=initial_copy_failed")
+            return
+        }
+
+        let copiedLine = initial.text
+        guard copiedLine.count >= 2,
+              !copiedLine.contains("\n"), !copiedLine.contains("\r") else {
+            logger.notice("ClipboardFallback aborted: stage=invalid_line_shape")
+            return
+        }
+        let markers = String(copiedLine.suffix(2))
+        guard markers.allSatisfy({ pending.trigger.matches($0) }) else {
+            logger.notice("ClipboardFallback aborted: stage=marker_mismatch, length=\(copiedLine.count, privacy: .public)")
+            return
+        }
+        let prefixBeforeMarkers = String(copiedLine.dropLast(2))
+
+        let replacementForLine: String
+        var learnedWord: (source: String, replacement: String)? = nil
+
+        switch pending.trigger {
+        case .backslash:
+            if prefixBeforeMarkers.utf16.count > ManualTextConversion.maxLinePrefixUTF16 {
+                if isClipboardFallbackTargetCurrent(pid: pid, sourceID: sourceID, expectedWindow: expectedWindow, requestID: requestID) {
+                    onManualConversionMessage?("한 줄이 너무 길어 변환하지 않고 그대로 두었습니다. 줄을 나누거나 짧게 줄여 다시 시도해 주세요.")
+                }
+                return
+            }
+            guard !prefixBeforeMarkers.hasSuffix("\\"),
+                  !prefixBeforeMarkers.hasSuffix("\u{20A9}"),
+                  let request = ManualTextConversion.lineTranslationRequest(for: prefixBeforeMarkers) else { return }
+
+            var accepted = ManualTextConversion.exactLineTranslation(for: request)
+            #if canImport(Translation)
+            if accepted == nil, #available(macOS 26.0, *) {
+                let (source, target) = request.direction == .koreanToEnglish ? ("ko", "en") : ("en", "ko")
+                if await TranslationEngine.isInstalled(source: source, target: target),
+                   let translated = try? await TranslationEngine.translate(text: request.text, source: source, target: target) {
+                    accepted = ManualTextConversion.acceptedLineTranslation(translated, for: request, originalLine: prefixBeforeMarkers)
+                }
+            }
+            #endif
+            guard !Task.isCancelled, requestID == manualRequestID else { return }
+            guard let accepted else {
+                if isClipboardFallbackTargetCurrent(pid: pid, sourceID: sourceID, expectedWindow: expectedWindow, requestID: requestID) {
+                    onManualConversionMessage?("문장을 번역하지 못해 입력한 내용을 그대로 두었습니다. macOS 26 이상에서 설정 → 한글 교정 → 번역 준비로 한국어-영어 모델을 준비한 뒤 다시 시도해 주세요.")
+                }
+                return
+            }
+            replacementForLine = accepted
+
+        case .apostrophe:
+            var characters: [Character] = []
+            for character in prefixBeforeMarkers.reversed() {
+                if Self.isManualWordBreak(character) { break }
+                characters.append(character)
+            }
+            let word = String(characters.reversed())
+            guard !word.isEmpty, word.utf16.count <= 32 else { return }
+            let leadingText = String(prefixBeforeMarkers.dropLast(word.count))
+            if let charBeforeWord = leadingText.last,
+               ["/", "\\", "@", "#", "$"].contains(charBeforeWord) {
+                return
+            }
+            guard let conversion = manualConversion(for: word) else { return }
+
+            let finalWord: String
+            switch conversion {
+            case .synchronous(let replacement):
+                finalWord = replacement
+            case .needsAsyncTranslation(let sourceWord, let direction):
+                guard let translated = await translateManualWord(sourceWord: sourceWord, direction: direction) else {
+                    guard !Task.isCancelled, requestID == manualRequestID else { return }
+                    if isClipboardFallbackTargetCurrent(pid: pid, sourceID: sourceID, expectedWindow: expectedWindow, requestID: requestID) {
+                        onManualConversionMessage?("번역하지 못해 입력한 내용을 그대로 두었습니다. 설정 → 한글 교정 → 번역 준비에서 한국어-영어 번역 모델을 준비한 뒤 다시 시도해 주세요.")
+                    }
+                    return
+                }
+                guard !Task.isCancelled, requestID == manualRequestID else { return }
+                finalWord = translated
+            }
+            replacementForLine = leadingText + finalWord
+            learnedWord = (word, finalWord)
+        }
+
+        // 첫 복사 직후 오른쪽 화살표로 접은 선택이 앱에 반영될 때까지 잠시 안정화한 뒤 재선택한다.
+        try? await Task.sleep(nanoseconds: 40_000_000)
+
+        // 붙여넣기 직전: 줄 시작까지 다시 선택+복사해 원문이 조금이라도 바뀌었으면 절대 덮지 않는다.
+        guard let verify = await selectLinePrefixAndCopy(
+            pid: pid, sourceID: sourceID, expectedWindow: expectedWindow, requestID: requestID,
+            trigger: pending.trigger, expectedExactText: copiedLine, collapseAfterCopy: false
+        ) else {
+            logger.notice("ClipboardFallback aborted: stage=verify_copy_failed")
+            return
+        }
+
+        let pasteboard = NSPasteboard.general
+        guard verify.text == copiedLine,
+              isClipboardFallbackTargetCurrent(pid: pid, sourceID: sourceID, expectedWindow: expectedWindow, requestID: requestID),
+              arePhysicalModifiersClear() else {
+            logger.notice("ClipboardFallback aborted: stage=verify_mismatch")
+            if fallbackSelectionGuard != nil {
+                fallbackSelectionGuard = nil
+                collapseFallbackSelectionIfSameWindow(pid: pid, expectedWindow: expectedWindow)
+            }
+            if pasteboard.changeCount == verify.copyChangeCount {
+                Self.restorePasteboard(pasteboard, items: verify.savedItems)
+            }
+            ClipboardHistoryStore.shared.endTemporarySuppression()
+            return
+        }
+
+        var pasteChangeCount = 0
+        var providerID: ObjectIdentifier?
+        let savedItems = verify.savedItems
+        let restorePasteboardIfUnchanged: @MainActor () -> Void = { [weak self] in
+            if let self,
+               let providerID,
+               let active = self.activePasteboardProvider,
+               ObjectIdentifier(active) == providerID {
+                self.activePasteboardProvider = nil
+            }
+            guard pasteboard.changeCount == pasteChangeCount else { return }
+            Self.restorePasteboard(pasteboard, items: savedItems)
+            ClipboardHistoryStore.shared.suppressCurrentPasteboardChange()
+        }
+
+        let provider = PasteboardPasteProvider(text: replacementForLine) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                restorePasteboardIfUnchanged()
+            }
+        }
+        providerID = ObjectIdentifier(provider)
+        activePasteboardProvider = provider
+        pasteboard.clearContents()
+        let pasteItem = NSPasteboardItem()
+        pasteItem.setDataProvider(provider, forTypes: [.string])
+        pasteItem.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+        guard pasteboard.writeObjects([pasteItem]) else {
+            logger.notice("ClipboardFallback aborted: stage=pasteboard_write_failed")
+            activePasteboardProvider = nil
+            if fallbackSelectionGuard != nil {
+                fallbackSelectionGuard = nil
+                collapseFallbackSelectionIfSameWindow(pid: pid, expectedWindow: expectedWindow)
+            }
+            Self.restorePasteboard(pasteboard, items: savedItems)
+            ClipboardHistoryStore.shared.endTemporarySuppression()
+            return
+        }
+        pasteChangeCount = pasteboard.changeCount
+        guard isClipboardFallbackTargetCurrent(pid: pid, sourceID: sourceID, expectedWindow: expectedWindow, requestID: requestID),
+              arePhysicalModifiersClear(),
+              pasteboard.changeCount == pasteChangeCount else {
+            logger.notice("ClipboardFallback aborted: stage=pre_paste_check_failed")
+            activePasteboardProvider = nil
+            if fallbackSelectionGuard != nil {
+                fallbackSelectionGuard = nil
+                collapseFallbackSelectionIfSameWindow(pid: pid, expectedWindow: expectedWindow)
+            }
+            if pasteboard.changeCount == pasteChangeCount {
+                Self.restorePasteboard(pasteboard, items: savedItems)
+            }
+            ClipboardHistoryStore.shared.endTemporarySuppression()
+            return
+        }
+
+        // 9: kVK_ANSI_V (⌘V)
+        fallbackSelectionGuard = nil
+        let posted = postSyntheticKeyToPid(9, flags: .maskCommand, pid: pid)
+        ClipboardHistoryStore.shared.suppressCurrentPasteboardChange()
+        ClipboardHistoryStore.shared.endTemporarySuppression()
+
+        if posted {
+            logger.notice("ClipboardFallback completed: stage=paste_posted, trigger=\(pending.trigger == .backslash ? "backslash" : "apostrophe", privacy: .public)")
+            manualTask = nil
+            if let learnedWord, isPersonalDictionaryAutoLearnEnabled {
+                _ = PersonalDictionaryStore.shared.remember(source: learnedWord.source, replacement: learnedWord.replacement)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                restorePasteboardIfUnchanged()
+            }
+        } else {
+            logger.warning("ClipboardFallback failed: stage=paste_post_failed")
+            activePasteboardProvider = nil
+            collapseFallbackSelectionIfSameWindow(pid: pid, expectedWindow: expectedWindow)
+            if pasteboard.changeCount == pasteChangeCount {
+                Self.restorePasteboard(pasteboard, items: savedItems)
+                ClipboardHistoryStore.shared.suppressCurrentPasteboardChange()
+            }
+        }
+    }
+
     // 현재 줄에서 트리거 앞까지의 원문(공백 포함)을 읽는다. 읽기는 상한+경계 확인용 1단위로 제한하며,
     // 줄 경계 없이 상한을 넘는 줄은 .tooLong으로 알린다.
     private func currentLinePrefix(of element: AXUIElement, markerStart: Int) -> ManualTextConversion.LinePrefix? {
@@ -819,8 +1404,9 @@ final class KoreanTypoCorrector {
     }
 
     // 두 번째 역슬래시가 화면에 확정된 뒤, 현재 줄 앞부분(트리거 제외)을 안정적으로 읽어 번역 요청을 만든다.
-    private func runDeferredLineConversion(_ pending: PendingManualQuote, requestID: Int) async {
-        let element = pending.element
+    private func runDeferredLineConversion(
+        _ pending: PendingManualQuote, element: AXUIElement, initialCaret: Int, requestID: Int
+    ) async {
         let pid = pending.pid
         let sourceID = pending.sourceID
         var stable: (caret: Int, prefix: ManualTextConversion.LinePrefix)?
@@ -828,9 +1414,8 @@ final class KoreanTypoCorrector {
         for _ in 0..<24 {
             if Task.isCancelled || requestID != manualRequestID { return }
             guard isEnabled, frontmostPID() == pid, belongs(element, to: pid), currentInputSourceID == sourceID,
-                  !IsSecureEventInputEnabled(), !focusedElementIsSecureTextField,
-                  hasSameFocus(as: element) else { return }
-            if let caret = collapsedCaret(of: element), (2...3).contains(caret - pending.caret),
+                  !IsSecureEventInputEnabled(), !focusedElementIsSecureTextField, hasSameFocus(as: element) else { return }
+            if let caret = collapsedCaret(of: element), (2...3).contains(caret - initialCaret),
                let markers = precedingText(of: element, caret: caret, length: 2),
                markers.count == 2, markers.allSatisfy({ pending.trigger.matches($0) }),
                let prefix = currentLinePrefix(of: element, markerStart: caret - 2),
@@ -845,10 +1430,7 @@ final class KoreanTypoCorrector {
             }
             try? await Task.sleep(nanoseconds: 25_000_000)
         }
-        guard let snapshot else {
-            logger.error("Line conversion failed: stage=snapshot_timeout")
-            return
-        }
+        guard let snapshot else { return }
 
         switch snapshot.prefix {
         case .tooLong:
@@ -1097,7 +1679,7 @@ final class KoreanTypoCorrector {
             return nil
         }
         guard let element = currentFocusedElement() else {
-            logger.error("Correction failed: stage=focus_unavailable")
+            logger.error("Correction failed: stage=focus_unavailable axError=\(self.lastFocusAXError.rawValue, privacy: .public)")
             return nil
         }
         switch focusSecurityState(of: element) {
@@ -2812,8 +3394,9 @@ extension KoreanTypoCorrector {
               let lastChar = precedingText(of: element, caret: caret, length: 1)?.first,
               pending.trigger.matches(lastChar) else { return }
         pendingManualQuote = PendingManualQuote(
-            element: element, pid: pending.pid, sourceID: pending.sourceID, generation: pending.generation,
-            keystrokeAt: pending.keystrokeAt, trigger: pending.trigger, caret: caret - 1
+            target: .direct(element: element, caret: caret - 1),
+            pid: pending.pid, sourceID: pending.sourceID, generation: pending.generation,
+            keystrokeAt: pending.keystrokeAt, trigger: pending.trigger
         )
     }
 
@@ -2847,30 +3430,28 @@ extension KoreanTypoCorrector {
     }
 
     // 앱 요소에서 포커스를 묻고 응답 대기 시간을 제한해 이벤트 탭이 오래 멈추지 않게 한다.
-    // 앱 요소 조회가 일시 실패하면 같은 전면 앱(pid) 검증 하에 시스템 전역 포커스로 안전하게 대체 조회한다.
     private func focusedElement(of pid: pid_t, requireSamePID: Bool = true) -> AXUIElement? {
         if isOwnWKContext(pid: pid) {
-            guard let element = verifiedSelfWKFocusedElement() else { return nil }
+            guard let element = verifiedSelfWKFocusedElement() else {
+                lastFocusAXError = .noValue
+                return nil
+            }
+            lastFocusAXError = .success
             return !requireSamePID || belongs(element, to: pid) ? element : nil
         }
         let application = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(application, Self.liveAXTimeout)
         var focused: CFTypeRef?
-        if AXUIElementCopyAttributeValue(application, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
-           let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() {
-            let element = focused as! AXUIElement
-            AXUIElementSetMessagingTimeout(element, Self.liveAXTimeout)
-            return !requireSamePID || belongs(element, to: pid) ? element : nil
+        let status = AXUIElementCopyAttributeValue(application, kAXFocusedUIElementAttribute as CFString, &focused)
+        guard status == .success,
+              let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else {
+            lastFocusAXError = status
+            return nil
         }
-        guard frontmostPID() == pid else { return nil }
-        let systemWide = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(systemWide, Self.liveAXTimeout)
-        var systemFocused: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &systemFocused) == .success,
-              let systemFocused, CFGetTypeID(systemFocused) == AXUIElementGetTypeID() else { return nil }
-        let element = systemFocused as! AXUIElement
+        lastFocusAXError = .success
+        let element = focused as! AXUIElement
         AXUIElementSetMessagingTimeout(element, Self.liveAXTimeout)
-        return belongs(element, to: pid) ? element : nil
+        return !requireSamePID || belongs(element, to: pid) ? element : nil
     }
 
     private static func isWordBoundary(_ character: Character) -> Bool {

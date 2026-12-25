@@ -146,6 +146,7 @@ public final class ClipboardHistoryStore: ObservableObject {
     private var pollTimer: Timer?
     private var workspaceObserver: NSObjectProtocol?
     private var suppressedChangeCount: Int? = nil
+    private var temporarySuppressionDepth: Int = 0
     private var metadataLoadedSuccessfully: Bool = false
 
     // 썸네일 인메모리 캐시 (UUID -> NSImage)
@@ -246,9 +247,37 @@ public final class ClipboardHistoryStore: ObservableObject {
     }
 
     // MARK: - Pasteboard Polling
+    /// 내부 임시 복사/붙여넣기 동안 클립보드 히스토리 수집을 일시 중지한다.
+    public func beginTemporarySuppression() {
+        temporarySuppressionDepth += 1
+        lastObservedChangeCount = pasteboard.changeCount
+    }
+
+    /// 내부 임시 복사/붙여넣기 종료 후 현재 changeCount를 기준점으로 맞춰 수집을 재개한다.
+    public func endTemporarySuppression() {
+        guard temporarySuppressionDepth > 0 else { return }
+        temporarySuppressionDepth -= 1
+        lastObservedChangeCount = pasteboard.changeCount
+        if temporarySuppressionDepth == 0 {
+            suppressedChangeCount = nil
+        }
+    }
+
+    /// 현재 클립보드 changeCount를 한툴 내부 변경으로 표시해 히스토리에 남기지 않는다.
+    public func suppressCurrentPasteboardChange() {
+        let currentCount = pasteboard.changeCount
+        lastObservedChangeCount = currentCount
+        suppressedChangeCount = currentCount
+    }
+
     internal func checkForPasteboardChanges() {
         let pasteboard = self.pasteboard
         let currentCount = pasteboard.changeCount
+
+        if temporarySuppressionDepth > 0 {
+            lastObservedChangeCount = currentCount
+            return
+        }
 
         guard currentCount != lastObservedChangeCount else { return }
         lastObservedChangeCount = currentCount
