@@ -54,6 +54,7 @@ _TRACE_IDS = frozenset({
     "fetchv.hls.master", "fetchv.hls.none", "flixmate.finalize.apply",
     "verify.fc2.apply", "verify.fc2.skip",
     "integrated.engine.enter", "integrated.engine.confirmed", "integrated.engine.delegate",
+    "download.aes_key_retry",
 })
 
 
@@ -214,6 +215,51 @@ def install_ccma_https_compat(ydl, url):
     ie._download_json = _download_json   # this instance only
     ie._ccma_https_compat = True
     return True
+
+
+# ----------------------------------------------------------------------------
+# HLS AES-128 key retry
+# ----------------------------------------------------------------------------
+
+# Some video servers transiently answer an AES-128 key request with a wrong-length body (an
+# error page instead of the 16-byte key); PyCryptodome then raises "Incorrect AES key length".
+# The condition is transient, so the key fetch is retried a few times with growing delays
+# before the error is allowed to reach the normal download-failure path.
+_AES_KEY_RETRY_DELAYS = (5, 15, 45)
+
+
+def _install_aes_key_retry():
+    """Wrap FragmentFD.decrypter once per process so a bad AES-128 key response is refetched."""
+    try:
+        from yt_dlp.downloader import fragment as fragment_module
+    except Exception:
+        return
+    cls = fragment_module.FragmentFD
+    if getattr(cls, "_han_aes_key_retry", False):
+        return
+    original_decrypter = cls.decrypter
+
+    def decrypter(self, info_dict):
+        decrypt_fragment = original_decrypter(self, info_dict)
+
+        def retry_decrypt_fragment(fragment, frag_content):
+            nonlocal decrypt_fragment
+            for attempt in range(len(_AES_KEY_RETRY_DELAYS) + 1):
+                try:
+                    return decrypt_fragment(fragment, frag_content)
+                except Exception as exc:
+                    if "aes key length" not in str(exc).lower() or attempt >= len(_AES_KEY_RETRY_DELAYS):
+                        raise
+                    _trace("download.aes_key_retry")
+                    decrypt_info = fragment.get("decrypt_info") if isinstance(fragment, dict) else None
+                    if isinstance(decrypt_info, dict):
+                        decrypt_info.pop("KEY", None)   # drop the bad key so the fresh cache refetches
+                    time.sleep(_AES_KEY_RETRY_DELAYS[attempt])
+                    decrypt_fragment = original_decrypter(self, info_dict)   # a fresh key cache
+        return retry_decrypt_fragment
+
+    cls.decrypter = decrypter
+    cls._han_aes_key_retry = True
 
 
 # ----------------------------------------------------------------------------
@@ -1820,6 +1866,7 @@ def run_download(job_id, generation, request):
 
     info_out = None
     import progressive
+    _install_aes_key_retry()   # refetch a transiently wrong-length HLS AES-128 key before it aborts the download
     hook = fragments.ScopedAdaptiveHook(frag_controller)
     prog_hook = None if sequential_mode else progressive.ScopedProgressiveHook(frag_controller)
 

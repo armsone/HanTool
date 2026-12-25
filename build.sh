@@ -576,6 +576,8 @@ after = (manifest(run_a), manifest(run_b))
 if before != after:
     raise SystemExit("오류: 하드링크 공유 전후 런타임 파일 목록 또는 내용이 달라져 빌드를 중단합니다.")
 for rel, entry in after[0].items():
+    if entry[0] == "f" and not os.path.lexists(os.path.join(run_b, rel)):
+        continue   # 파일이 한 런타임에만 있으면(예: 새 빌드만 있는 표시 파일) 공유 대상이 아니므로 확인하지 않는다
     if entry[0] == "f" and os.lstat(os.path.join(run_a, rel)).st_ino == os.lstat(os.path.join(run_b, rel)).st_ino:
         continue
     # 공유되지 않은 파일은 각자 독립 파일이어야 한다(다른 런타임과 inode를 섞지 않는다)
