@@ -245,7 +245,6 @@ final class HTFetch: NSObject, URLSessionDataDelegate {
         if a.redirects > 8 { completionHandler(nil); return }
         let host = url.host?.lowercased() ?? ""
         if TXSafety.isPrivateHost(host), !TXSafety.isPrivateHost(a.originHost) { completionHandler(nil); return }
-        if TXSafety.protectedTargetName(host: host) != nil { completionHandler(nil); return }
         completionHandler(request)
     }
 

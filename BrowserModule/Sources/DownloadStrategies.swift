@@ -232,83 +232,23 @@ public final class DownloadStrategyRegistry {
                                                 message: String?,
                                                 detail: String? = nil,
                                                 httpStatus: Int? = nil) -> Bool {
-        if let status = httpStatus, [401, 403, 429].contains(status) {
-            return true
-        }
-        let code = (errorCode ?? "").lowercased()
-        let blockedCodes: Set<String> = [
-            "auth_required", "login_required", "session_mismatch", "permission_denied",
-            "drm", "drm_protected", "key_error", "tls_error", "certificate_error", "proxy_error",
-            "disk_full", "no_space", "cancelled", "user_cancelled",
-            "verificationfailed", "verificationincomplete", "selectionchanged",
-            "assist_http_unsupported", "bad_request", "security_blocked", "blocked"
-        ]
-        if blockedCodes.contains(code) {
-            return true
-        }
-        let combined = ((message ?? "") + " " + (detail ?? "")).lowercased()
-        if ["401", "403", "429"].contains(where: { containsStandaloneStatusToken($0, in: combined) }) {
-            return true
-        }
-        let blockedKeywords = [
-            "로그인", "인증", "권한", "보호", "drm", "암호화",
-            "키 오류", "key error", "인증서", "certificate", "tls", "ssl", "프록시", "proxy",
-            "저장 공간", "용량 부족", "취소", "검증", "변조", "선택 변경", "차단", "보안",
-            "login", "sign in", "sign-in", "auth", "forbidden", "unauthorized",
-            "too many requests", "permission"
-        ]
-        return blockedKeywords.contains(where: { combined.contains($0) })
-    }
-
-    private static func containsStandaloneStatusToken(_ token: String, in text: String) -> Bool {
-        var searchStart = text.startIndex
-        while searchStart < text.endIndex,
-              let range = text.range(of: token, range: searchStart..<text.endIndex) {
-            let hasLeadingDigit = range.lowerBound > text.startIndex &&
-                isASCIIDigit(text[text.index(before: range.lowerBound)])
-            let hasTrailingDigit = range.upperBound < text.endIndex &&
-                isASCIIDigit(text[range.upperBound])
-            if !hasLeadingDigit && !hasTrailingDigit {
-                return true
-            }
-            searchStart = range.upperBound
-        }
+        // The fail-fast "is this failure blocked?" classifier is intentionally disabled: an ordinary network error
+        // must not stop the download chain. Content protection is decided separately, on what is actually fetched
+        // (see TXSafety manifest / MP4 checks), never from an error message. Every caller now reads "not blocked".
         return false
     }
 
-    private static func isASCIIDigit(_ character: Character) -> Bool {
-        character.isASCII && character.isNumber
-    }
-
-    /// Strict fail-fast check: only explicit transient/analysis errors are allowed; unknown errors return false.
+    /// Whether the chain may auto-switch to the next strategy after a failure. Content protection and an explicit
+    /// cancel are the only stops; every ordinary failure (network, TLS, auth, proxy, disk, unknown ...) is allowed so
+    /// free content is retried. Protection is decided separately from what is actually fetched (TXSafety), never from
+    /// an error message, a category label or an HTTP status here.
     public static func isAutoSwitchAllowed(errorCode: String?,
                                            category: String? = nil,
                                            message: String?,
                                            detail: String? = nil,
                                            httpStatus: Int? = nil) -> Bool {
-        if hasBlockedFailureSignals(errorCode: errorCode, message: message, detail: detail, httpStatus: httpStatus) {
-            return false
-        }
         let cat = (category ?? "").lowercased()
-        let blockedCategories: Set<String> = [
-            "tls", "proxy", "filesystem", "resource", "auth", "permission", "drm", "cancelled", "verification", "other"
-        ]
-        if blockedCategories.contains(cat) {
-            return false
-        }
-        if let status = httpStatus {
-            return (500...599).contains(status)
-        }
-        if ["network", "timeout", "incomplete", "unsupported", "no_formats"].contains(cat) {
-            return true
-        }
-        let code = (errorCode ?? "").lowercased()
-        let allowedCodes: Set<String> = [
-            "unsupported", "no_formats", "network_error", "timeout", "incomplete"
-        ]
-        if allowedCodes.contains(code) {
-            return true
-        }
-        return false
+        if cat == "drm" || cat == "cancelled" { return false }
+        return true
     }
 }

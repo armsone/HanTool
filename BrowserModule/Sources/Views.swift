@@ -2857,6 +2857,14 @@ struct JobCardView: View {
                         .buttonStyle(.bkProminent)
                     }
 
+                    if appModel.canRetryWithoutAssist(job) {
+                        Button("연결 도움 없이 다시 받기") {
+                            appModel.retryJobWithoutAssist(jobId: job.id)
+                        }
+                        .buttonStyle(.bordered)
+                        .help("이 작업만 직접 연결로 받습니다. 연결 도움 설정은 바뀌지 않습니다.")
+                    }
+
                     Button("삭제") {
                         appModel.deleteJob(jobId: job.id, removeFile: false)
                     }

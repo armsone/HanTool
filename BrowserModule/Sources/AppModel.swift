@@ -491,6 +491,11 @@ public final class AppModel: ObservableObject, FileDownloadHosting {
         /// Proxy client tag of this run ("j<n>"), so the helper's refusals are bound to this run only.
         var proxyClient = ""
         var helperGeneration = 0
+        /// Set only for one probe of a parallel assist analysis: its coordinating run, forced route and failure sink.
+        var parent: ActiveRun?
+        var forcedRoute: BrowsingRoute?
+        var abort: ((String) -> Void)?
+        var probeDone = false
         /// Diagnostics only: what this run asked for, and what the exact context submitted to the engine carried.
         var requestedContext: DiagAttachment?
         var attachedContext: DiagAttachment?
@@ -526,6 +531,12 @@ public final class AppModel: ObservableObject, FileDownloadHosting {
     private var jobTransportRoutes: [String: BrowsingRoute] = [:]
     private var jobStoreIsAlternate: [String: Bool] = [:]
     private var jobDirectRetried: [String: Bool] = [:]
+    /// Memory only. Jobs whose running attempt used connection assist: every automatic retry keeps it.
+    private var assistPinnedJobs: Set<String> = []
+    /// Memory only. The generation at which an assist job failed with nothing left to try automatically.
+    private var assistExhausted: [String: Int] = [:]
+    /// Memory only. Jobs the user explicitly asked to receive without assist, with the route to restore afterwards.
+    private var directChosenJobs: [String: BrowsingRoute?] = [:]
     /// FC2 content page only: delayed retries already used per job and stage ("<jobId>:extract" / "<jobId>:download").
     /// Bounded by `fc2ResetRetryDelays`; cleared by a genuinely new user attempt (`resetAutoRecovery`).
     private var fc2ResetRetryCounts: [String: Int] = [:]
@@ -3709,7 +3720,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
               dependencyPlans[job.id] == nil,
               resolvedBeegOrAv19cPageURL(for: job) == nil, resolvedPrimaryVideoPageURL(for: job) == nil,
               !isFC2Job(job), !isFileDownload(job),
-              (jobTransportRoutes[job.id] ?? job.sourceRoute.flatMap(BrowsingRoute.init(rawValue:)) ?? defaultRoute) != .assist,
+              !usesAssist(job),
               let url = URL(string: job.sourceURL), let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https", url.host?.isEmpty == false,
               url.user == nil, url.password == nil,
@@ -3782,6 +3793,16 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         activeRuns[job.id] = run
         persistJobs()
 
+        let analysisRoute = jobTransportRoutes[job.id]
+            ?? job.sourceRoute.flatMap(BrowsingRoute.init(rawValue:))
+            ?? (resolvedPageURL ?? primaryPageURL).map { self.route(forHost: $0.host) }
+            ?? defaultRoute
+        if usesAssist(job) || (analysisRoute == .assist && directChosenJobs[job.id] == nil) {
+            startAssistAnalysis(job: job, run: run, preferred: analysisStrategy,
+                                dedicatedPage: resolvedPageURL, primaryPage: primaryPageURL)
+            return
+        }
+
         var browserPage: (url: URL, mode: LinkMediaResolver.Mode)?
         if analysisStrategy == .browserDiscovery, let url = resolvedPageURL {
             browserPage = (url: url, mode: LinkMediaResolver.Mode.dedicated)
@@ -3804,6 +3825,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                 }
                 let helper = self.connectionManager(for: route)
                 if route == .assist {
+                    self.assistPinnedJobs.insert(job.id)
                     guard let helper = helper, helper.isReady, helper.webProxyConfiguration() != nil else {
                         self.abortRun(run, message: "연결 도움이 준비되지 않아 시작할 수 없습니다.")
                         return
@@ -3849,7 +3871,10 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                         } else {
                             isKnownRetryableResolverError = false
                         }
-                        if isKnownRetryableResolverError,
+                        let isResolverCancel: Bool
+                        if case .cancelled? = error as? LinkMediaResolver.ResolverError { isResolverCancel = true }
+                        else { isResolverCancel = false }
+                        if isKnownRetryableResolverError || (route == .assist && !isResolverCancel),
                            !DownloadStrategyRegistry.hasBlockedFailureSignals(
                                errorCode: nil, message: error.localizedDescription, detail: nil, httpStatus: nil),
                            var state = self.jobStrategies[job.id],
@@ -3878,6 +3903,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                             StrategyTrace.emit(.stopBlocked)
                         }
                         self.jobStrategies[job.id] = nil
+                        if route == .assist, !isResolverCancel { self.assistExhausted[job.id] = run.generation }
                         self.abortRun(run, message: error.localizedDescription)
                     case .success(let resolved):
                         guard let index = self.jobs.firstIndex(where: { $0.id == job.id && $0.generation == run.generation }) else {
@@ -3904,9 +3930,11 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                         }
                         self.jobs[index].sourceURL = resolved.mediaURL.absoluteString
                         self.jobs[index].fromBrowser = true
-                        self.jobs[index].sourceRoute = route.rawValue
-                        self.jobs[index].originStoreIsAlternate = !self.isPrimaryRoute(route)
-                        self.jobStoreIsAlternate[job.id] = !self.isPrimaryRoute(route)
+                        if self.directChosenJobs[job.id] == nil {   // a one-time direct choice is never saved
+                            self.jobs[index].sourceRoute = route.rawValue
+                            self.jobs[index].originStoreIsAlternate = !self.isPrimaryRoute(route)
+                            self.jobStoreIsAlternate[job.id] = !self.isPrimaryRoute(route)
+                        }
                         self.jobTransportRoutes[job.id] = route
                         self.jobs[index].pageReferer = MediaDiscovery.referer(page: resolved.refererURL ?? resolved.pageURL, media: resolved.mediaURL)
                         self.jobs[index].pageHost = DiagSanitize.host(resolved.pageURL.host)
@@ -3980,6 +4008,393 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         }
     }
 
+    // MARK: Assist analysis: two assist probes at a time, then (only if all failed) direct probes
+
+    private func isCurrent(_ run: ActiveRun) -> Bool {
+        guard let parent = run.parent else { return activeRuns[run.jobId] === run }
+        return !run.probeDone && activeRuns[run.jobId] === parent
+    }
+
+    private func dropStoppedRun(_ run: ActiveRun) {
+        if run.parent != nil { run.abort?(""); return }
+        activeRuns.removeValue(forKey: run.jobId)
+        persistJobs()
+        processQueue()
+    }
+
+    private final class AnalysisProbe {
+        let run: ActiveRun
+        let strategy: AnalysisStrategy
+        var job: JobRecord
+        var started = false
+        var result: EngineTaskResult?
+        var message = ""
+        init(run: ActiveRun, strategy: AnalysisStrategy, job: JobRecord) {
+            self.run = run
+            self.strategy = strategy
+            self.job = job
+        }
+    }
+
+    private final class AnalysisRace {
+        let parent: ActiveRun
+        let job: JobRecord
+        let strategies: [AnalysisStrategy]
+        let dedicatedPage: URL?
+        let primaryPage: URL?
+        var route = BrowsingRoute.assist
+        var pending: [AnalysisStrategy]
+        var running: [AnalysisProbe] = []
+        var failed: [AnalysisProbe] = []
+        var winner: AnalysisProbe?
+        var protected: AnalysisProbe?
+        var unclean = false
+        var finished = false
+        init(parent: ActiveRun, job: JobRecord, strategies: [AnalysisStrategy], dedicatedPage: URL?, primaryPage: URL?) {
+            self.parent = parent
+            self.job = job
+            self.strategies = strategies
+            self.pending = strategies
+            self.dedicatedPage = dedicatedPage
+            self.primaryPage = primaryPage
+        }
+    }
+
+    private func startAssistAnalysis(job: JobRecord, run: ActiveRun, preferred: AnalysisStrategy,
+                                     dedicatedPage: URL?, primaryPage: URL?) {
+        var chain = DownloadStrategyRegistry.shared.availableAnalysisChain(
+            supportsBrowserDiscovery: dedicatedPage != nil, stableAvailable: isStableRuntimeAvailable,
+            supportsPrimaryVideo: primaryPage != nil)
+        if let i = chain.firstIndex(of: preferred) { chain.insert(chain.remove(at: i), at: 0) }
+        let race = AnalysisRace(parent: run, job: job, strategies: chain,
+                                dedicatedPage: dedicatedPage, primaryPage: primaryPage)
+        bindRaceCancel(race)
+        advanceAnalysis(race)
+    }
+
+    /// Pause/cancel/delete: stop every probe; late answers are ignored because the parent is stopped.
+    private func bindRaceCancel(_ race: AnalysisRace) {
+        race.parent.onCancel = { [weak self] in
+            race.parent.userStopped = true
+            self?.stopProbes(race)
+            Task { @MainActor [weak self] in self?.advanceAnalysis(race) }
+        }
+    }
+
+    private func stopProbes(_ race: AnalysisRace) {
+        race.pending = []
+        for probe in race.running { probe.run.userStopped = true }
+        for probe in race.running {
+            probe.run.onCancel?()
+            if let handle = probe.run.handle {
+                handle.cancel()   // leaves `running` when the process has exited
+            } else {
+                endProbe(race, probe)
+            }
+        }
+    }
+
+    private func endProbe(_ race: AnalysisRace, _ probe: AnalysisProbe) {
+        probe.run.probeDone = true
+        probe.run.abort = nil
+        probe.run.onCancel = nil
+        race.running.removeAll { $0 === probe }
+    }
+
+    private func probeFailed(_ race: AnalysisRace, _ probe: AnalysisProbe, message: String) {
+        guard !probe.run.probeDone else { return }
+        endProbe(race, probe)
+        probe.message = message
+        if !probe.run.userStopped, race.winner == nil { race.failed.append(probe) }
+        // Deferred: a probe can fail synchronously while the free places are still being filled.
+        Task { @MainActor [weak self] in self?.advanceAnalysis(race) }
+    }
+
+    /// Fills the free probe places, or settles the analysis once nothing runs any more.
+    private func advanceAnalysis(_ race: AnalysisRace) {
+        guard !race.finished, activeRuns[race.job.id] === race.parent else { return }
+        if race.parent.userStopped {
+            guard race.running.isEmpty else { return }
+            finishRace(race)
+            activeRuns.removeValue(forKey: race.job.id)
+            persistJobs()
+            processQueue()
+            return
+        }
+        if race.winner == nil, race.protected == nil, !race.unclean {
+            let limit = race.route == .assist ? 2 : 1
+            while race.running.count < limit, !race.pending.isEmpty {
+                startProbe(race, race.pending.removeFirst())
+            }
+        }
+        guard race.running.isEmpty else { return }
+        settleAnalysis(race)
+    }
+
+    private func finishRace(_ race: AnalysisRace) {
+        race.finished = true
+        race.parent.onCancel = nil
+    }
+
+    private func startProbe(_ race: AnalysisRace, _ strategy: AnalysisStrategy) {
+        let child = ActiveRun(jobId: race.job.id, generation: race.job.generation, kind: .extract)
+        child.parent = race.parent
+        child.forcedRoute = race.route
+        let probe = AnalysisProbe(run: child, strategy: strategy, job: race.job)
+        race.running.append(probe)
+        child.abort = { [weak self] message in self?.probeFailed(race, probe, message: message) }
+
+        let page: (url: URL, mode: LinkMediaResolver.Mode)?
+        switch strategy {
+        case .browserDiscovery: page = race.dedicatedPage.map { ($0, .dedicated) }
+        case .browserPrimaryVideo: page = race.primaryPage.map { ($0, .primaryPlaying) }
+        case .ytdlpDefault, .ytdlpStable: page = nil
+        }
+        guard let browserPage = page else {
+            guard let path = DownieExtractionEngine.shared.path(for: strategy) else {
+                probeFailed(race, probe, message: "이 확인 방식은 사용할 수 없습니다.")
+                return
+            }
+            prepareContext(for: probe.job, run: child) { [weak self] context in
+                guard let self = self, self.isCurrent(child), !child.userStopped else { return }
+                probe.started = true
+                if child.forcedRoute == .assist { self.assistPinnedJobs.insert(race.job.id) }
+                child.handle = DownieExtractionEngine.shared.execute(
+                    path, jobId: child.jobId, generation: child.generation, sourceURL: probe.job.sourceURL, context: context,
+                    onEvent: { [weak self] event, payload in
+                        MainActor.assumeIsolated { self?.handleProbeEvent(child, event: event, payload: payload) }
+                    },
+                    onExit: { [weak self] result in
+                        MainActor.assumeIsolated { self?.handleProbeExit(race, probe, result) }
+                    })
+            }
+            return
+        }
+
+        let route = race.route
+        let helper: ConnectionManager? = route == .assist ? prepareAssistRoute() : nil
+        Task { @MainActor [weak self] in
+            var waited = 0
+            while let helper = helper, !helper.isReady, !helper.isFailed, waited < 160, !child.userStopped, !child.probeDone {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                waited += 1
+            }
+            guard let self = self, self.isCurrent(child), !child.userStopped else { return }
+            if let helper = helper, !helper.isReady || helper.webProxyConfiguration() == nil {
+                self.probeFailed(race, probe, message: "HTTPS 연결 도움이 준비되지 않아 시작하지 않았습니다. 위의 연결 도움 상태를 확인해 주세요.")
+                return
+            }
+            let proxy = helper?.webProxyConfiguration()
+            let expected: Int? = proxy == nil ? nil : helper?.generation
+            let primary = self.isPrimaryRoute(route)
+            let mismatch = primary
+                ? self.session.dataStore != nil && self.session.proxyGeneration != expected
+                : self.session.alternateStore != nil && self.session.alternateProxyGeneration != expected
+            if mismatch {
+                self.probeFailed(race, probe, message: "브라우저 세션 저장소 상태가 현재 연결 경로와 맞지 않아 시작할 수 없습니다.")
+                return
+            }
+            let store = primary ? self.session.ensureStore(proxy: proxy, generation: expected)
+                : self.session.ensureAlternateStore(proxy: proxy, generation: expected)
+            probe.started = true
+            if route == .assist { self.assistPinnedJobs.insert(race.job.id) }
+            let resolver = LinkMediaResolver(pageURL: browserPage.url, mode: browserPage.mode)
+            child.onCancel = { resolver.cancel() }
+            resolver.start(dataStore: store) { [weak self] result in
+                guard let self = self, self.isCurrent(child) else { return }
+                child.onCancel = nil
+                switch result {
+                case .failure(let error):
+                    self.probeFailed(race, probe, message: error.localizedDescription)
+                case .success(let resolved):
+                    self.extractResolved(race, probe, resolved)
+                }
+            }
+        }
+    }
+
+    /// The browser found the media address: analyse it on a private copy of the job (applied only if this probe wins).
+    private func extractResolved(_ race: AnalysisRace, _ probe: AnalysisProbe, _ resolved: LinkMediaResolver.ResolvedMedia) {
+        let child = probe.run
+        var job = probe.job
+        if job.useLoginSession {
+            guard let originalSite = job.loginSite, let mediaHost = resolved.mediaURL.host,
+                  let mediaSite = siteDomain(forHost: mediaHost) else {
+                probeFailed(race, probe, message: "이 영상 주소에는 로그인 사이트를 확인할 수 없어 시작하지 않았습니다.")
+                return
+            }
+            if originalSite == resolved.pageURL.host.flatMap({ siteDomain(forHost: $0) }), mediaSite != originalSite,
+               resolved.mediaURL.scheme?.lowercased() == "https" {
+                job.useLoginSession = false
+                job.loginSite = nil
+            }
+        }
+        job.sourceURL = resolved.mediaURL.absoluteString
+        job.fromBrowser = true
+        // The job keeps the assist route and its session store even when this address was confirmed directly.
+        job.sourceRoute = BrowsingRoute.assist.rawValue
+        job.originStoreIsAlternate = !isPrimaryRoute(.assist)
+        job.pageReferer = MediaDiscovery.referer(page: resolved.refererURL ?? resolved.pageURL, media: resolved.mediaURL)
+        job.pageHost = DiagSanitize.host(resolved.pageURL.host)
+        job.frameHost = DiagSanitize.host(resolved.refererURL?.host)
+        if job.browserPageReference == nil,
+           let safe = validateSafeRetryPageURL(resolved.pageURL.absoluteString, fromBrowser: false, hasPageProvenance: true) {
+            job.browserPageReference = safe
+        }
+        if !resolved.title.isEmpty { job.title = resolved.title }
+        probe.job = job
+        prepareContext(for: job, run: child) { [weak self] context in
+            guard let self = self, self.isCurrent(child), !child.userStopped else { return }
+            child.handle = EngineBridge.shared.extractInfo(
+                jobId: child.jobId, generation: child.generation, url: job.sourceURL, context: context,
+                onEvent: { [weak self] event, payload in
+                    MainActor.assumeIsolated { self?.handleProbeEvent(child, event: event, payload: payload) }
+                },
+                onExit: { [weak self] result in
+                    MainActor.assumeIsolated { self?.handleProbeExit(race, probe, result) }
+                })
+        }
+    }
+
+    private func handleProbeEvent(_ child: ActiveRun, event: String, payload: [String: Any]) {
+        guard isCurrent(child), !child.userStopped else { return }
+        switch event {
+        case "formatsExtracted":
+            child.extractPayload = payload
+        case "extractCompleted", "selectionChanged", "verificationIncomplete", "verificationFailed", "error":
+            child.terminal = event
+            child.terminalPayload = payload
+        default:
+            break
+        }
+    }
+
+    private func handleProbeExit(_ race: AnalysisRace, _ probe: AnalysisProbe, _ result: EngineTaskResult) {
+        let child = probe.run
+        guard !child.probeDone else { return }
+        if !result.groupClean {
+            recordUncleanProcess(child.handle)
+            race.unclean = true
+        }
+        endProbe(race, probe)
+        probe.result = result
+        if !child.userStopped, race.winner == nil, race.protected == nil {
+            let clean = !result.cancelled && result.exitCode == 0 && result.readyHandshake && result.groupClean && result.pipesDrained
+            let category = (child.terminalPayload["diag"] as? [String: Any])?["category"] as? String
+            if clean, child.terminal == "extractCompleted", child.extractPayload != nil {
+                race.winner = probe
+                stopProbes(race)
+            } else if category?.lowercased() == "drm" || child.terminalPayload["code"] as? String == "drm" {
+                race.protected = probe
+                stopProbes(race)
+            } else {
+                race.failed.append(probe)
+                if race.unclean { stopProbes(race) }
+            }
+        }
+        advanceAnalysis(race)
+    }
+
+    private func settleAnalysis(_ race: AnalysisRace) {
+        let jobId = race.job.id
+        guard let index = jobs.firstIndex(where: { $0.id == jobId && $0.generation == race.job.generation }) else {
+            finishRace(race)
+            activeRuns.removeValue(forKey: jobId)
+            persistJobs()
+            processQueue()
+            return
+        }
+        if var state = jobStrategies[jobId] {
+            state.triedAnalysis = race.strategies   // every way is covered here: no sequential switch afterwards
+            if let winner = race.winner { state.currentAnalysis = winner.strategy }
+            jobStrategies[jobId] = state
+        }
+
+        if let winner = race.winner, let result = winner.result {
+            finishRace(race)
+            let found = winner.job
+            if found.sourceURL != race.job.sourceURL {
+                jobs[index].sourceURL = found.sourceURL
+                jobs[index].fromBrowser = true
+                jobs[index].useLoginSession = found.useLoginSession
+                jobs[index].loginSite = found.loginSite
+                jobs[index].sourceRoute = found.sourceRoute
+                jobs[index].originStoreIsAlternate = found.originStoreIsAlternate
+                jobStoreIsAlternate[jobId] = found.originStoreIsAlternate
+                jobs[index].pageReferer = found.pageReferer
+                jobs[index].pageHost = found.pageHost
+                jobs[index].frameHost = found.frameHost
+                jobs[index].browserPageReference = found.browserPageReference
+                jobs[index].title = found.title
+            }
+            jobTransportRoutes[jobId] = .assist   // the transfer follows the connection-assist setting
+            activeRuns[jobId] = winner.run
+            handleExit(run: winner.run, result: result)
+            if race.route == .direct, let i = jobs.firstIndex(where: { $0.id == jobId }) {
+                jobs[i].stateMessage = (jobs[i].stateMessage.map { $0 + " " } ?? "") + "(영상 확인만 직접 연결로 했습니다.)"
+                persistJobs()
+            }
+            return
+        }
+
+        let engineProbe = race.failed.last { $0.result != nil }
+        // Direct probes only after assist probes really ran and all of them failed.
+        if race.route == .assist, race.protected == nil, !race.unclean, race.failed.contains(where: { $0.started }) {
+            // Assist ways first: allow the extra servers the helper refused, or the FC2 delayed retry.
+            if connection.enabled {
+                let refused = race.failed.filter { !$0.run.proxyClient.isEmpty && $0.run.helperGeneration == connection.generation }
+                    .flatMap { connection.refusals(forClient: $0.run.proxyClient) }
+                if !refused.isEmpty, let probe = race.failed.last(where: { $0.result != nil && $0.run.terminal == "error" }),
+                   let result = probe.result {
+                    activeRuns.removeValue(forKey: jobId)
+                    if startAutoRecovery(index: index, run: probe.run, result: result, refused: refused) {
+                        finishRace(race)
+                        persistJobs()
+                        processQueue()
+                        return
+                    }
+                    activeRuns[jobId] = race.parent
+                }
+            }
+            if let probe = engineProbe, let result = probe.result {
+                activeRuns.removeValue(forKey: jobId)
+                if startFC2ResetRetry(index: index, run: probe.run, result: result) {
+                    finishRace(race)
+                    return
+                }
+                activeRuns[jobId] = race.parent
+            }
+            race.route = .direct
+            race.pending = race.strategies
+            race.failed = []
+            jobs[index].stateMessage = "연결 도움으로 확인하지 못해 직접 연결로 확인하는 중입니다 (이번 확인에만 적용)..."
+            jobs[index].updatedAt = Date()
+            persistJobs()
+            advanceAnalysis(race)
+            return
+        }
+
+        finishRace(race)
+        activeRuns.removeValue(forKey: jobId)
+        jobStrategies[jobId] = nil
+        jobDirectRetried[jobId] = true
+        if let probe = race.protected ?? engineProbe, let result = probe.result {
+            failJob(index, run: probe.run, result: result, defaultMessage: "영상 정보를 분석하지 못했습니다.")
+        } else {
+            jobs[index].state = .failed
+            jobs[index].stateMessage = redactPersistedText(race.failed.last?.message ?? "영상 정보를 분석하지 못했습니다.")
+            jobs[index].pendingDownload = false
+            jobs[index].autoConfirm = false
+        }
+        // The explicit direct retry is offered only when assist really ran and this is not a protection stop.
+        if race.protected == nil, !race.unclean, race.route == .direct, jobs[index].state == .failed {
+            assistExhausted[jobId] = jobs[index].generation
+        }
+        jobs[index].updatedAt = Date()
+        persistJobs()
+        processQueue()
+    }
+
     /// Builds the per-run engine context (memory only, delivered through stdin):
     ///  * connection assist on → the proxy URL with this session's credentials (no direct fallback); the job's site
     ///    and its known dependencies are allowed because the user explicitly asked for this address
@@ -3987,7 +4402,9 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
     /// Fails the run visibly instead of silently running on another path or logged out.
     private func prepareContext(for job: JobRecord, run: ActiveRun, launch: @escaping ([String: Any]) -> Void) {
         var route = jobTransportRoutes[job.id] ?? (job.sourceRoute.flatMap(BrowsingRoute.init(rawValue:)) ?? defaultRoute)
-        if route != .assist, dependencyPlans[job.id] != nil {
+        if assistPinnedJobs.contains(job.id) { route = .assist }
+        if let forced = run.forcedRoute { route = forced }
+        if run.forcedRoute == nil, route != .assist, dependencyPlans[job.id] != nil {
             route = .assist
             jobTransportRoutes[job.id] = .assist
         }
@@ -3995,6 +4412,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             prepareSessionContext(for: job, run: run, base: [:], launch: launch)
             return
         }
+        if run.parent == nil { assistPinnedJobs.insert(job.id) }
 
         let helper = prepareAssistRoute()
         if !helper.isReady {
@@ -4003,11 +4421,9 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                 return
             }
             Task { @MainActor [weak self] in
-                guard let self = self, self.activeRuns[job.id] === run else { return }
+                guard let self = self, self.isCurrent(run) else { return }
                 if run.userStopped {
-                    self.activeRuns.removeValue(forKey: job.id)
-                    self.persistJobs()
-                    self.processQueue()
+                    self.dropStoppedRun(run)
                     return
                 }
                 var waited = 0
@@ -4015,7 +4431,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                     try? await Task.sleep(nanoseconds: 50_000_000)
                     waited += 1
                 }
-                guard self.activeRuns[job.id] === run else { return }
+                guard self.isCurrent(run) else { return }
                 guard helper.isReady else {
                     self.abortRun(run, message: "HTTPS 연결 도움이 준비되지 않아 시작하지 않았습니다. 위의 연결 도움 상태를 확인해 주세요.")
                     return
@@ -4082,11 +4498,9 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         helper.allowSite(forURL: job.sourceURL)
         // The engine may only start once the helper confirmed this site's policy (no first-request race).
         helper.awaitPolicyApplied { [weak self] problem in
-            guard let self = self, self.activeRuns[run.jobId] === run else { return }
+            guard let self = self, self.isCurrent(run) else { return }
             if run.userStopped {
-                self.activeRuns.removeValue(forKey: run.jobId)
-                self.persistJobs()
-                self.processQueue()
+                self.dropStoppedRun(run)
                 return
             }
             if let problem = problem {
@@ -4141,11 +4555,9 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         }
         Task { @MainActor [weak self] in
             let exported = await self?.session.cookiePayload(site: site, fromAlternate: fromAlternate)
-            guard let self = self, self.activeRuns[run.jobId] === run else { return }
+            guard let self = self, self.isCurrent(run) else { return }
             if run.userStopped {
-                self.activeRuns.removeValue(forKey: run.jobId)
-                self.persistJobs()
-                self.processQueue()
+                self.dropStoppedRun(run)
                 return
             }
             guard let exported = exported else {
@@ -4160,6 +4572,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
 
     /// Ends a run that never started an engine process.
     private func abortRun(_ run: ActiveRun, message: String) {
+        if run.parent != nil { run.abort?(message); return }
         guard activeRuns[run.jobId] === run else { return }
         activeRuns.removeValue(forKey: run.jobId)
         if !run.userStopped, let index = jobs.firstIndex(where: { $0.id == run.jobId && $0.generation == run.generation }) {
@@ -4379,6 +4792,8 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
 
     private func startDownload(job: JobRecord, integrated: Bool = false) {
         guard activeRuns[job.id] == nil else { return }
+        // Assist turned on after the chain was planned: drop the chain, the general procedure carries assist.
+        if usesAssist(job) { executorChains[job.id] = nil }
         if !integrated, let chain = executorChains[job.id], chain.current != nil {
             startExecutorRun(job: job, chain: chain)
             return
@@ -4535,23 +4950,95 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
 
     // MARK: Independent technique executors (htd-tech-*): automatic, ordered recovery
 
-    /// Job-level gate: only what the executors can really serve. Judged by the actual request state, never by a site
-    /// name, a brand, an address prefix, the fact that a page has its own dedicated handling, or where the job came from:
-    /// live recordings, audio-only choices, FC2 content (its freeze+silence verification lives only in the engine),
-    /// connection-assist routes (the executors cannot carry that route) and redacted addresses never enter the chain.
-    /// The executors are started with the address (and a validated page referer) only: never cookies, user agent, proxy
+    /// Job-level gate: judged by the actual request state, never by a site name, a brand or an address prefix. The
+    /// executors are started with the address (and a validated page referer) only: never cookies, user agent, proxy
     /// or any login data (see `TechniqueExecutorChain.arguments` and `executorReferer`). The protection of the CONTENT
     /// itself is checked on what is fetched (encrypted/DRM-marked manifests and encrypted MP4 boxes are refused by every
-    /// executor), and the known paid DRM services stay refused by `TechniqueExecutorChain.isProtectedTarget`.
+    /// executor); no job type is excluded up front.
     private func executorAllowed(_ job: JobRecord) -> Bool {
-        guard job.runMode == .full, !job.isLive, !job.requestedAudioOnly, !job.urlWasRedacted,
-              !isFileDownload(job), !isFC2Job(job), job.publishedMediaPath == nil, !job.pendingPublish,
-              (jobTransportRoutes[job.id] ?? job.sourceRoute.flatMap(BrowsingRoute.init(rawValue:)) ?? defaultRoute) != .assist,
+        // The executors cannot carry the connection-assist route: they are skipped, never run directly instead.
+        guard !usesAssist(job), job.runMode == .full, job.publishedMediaPath == nil, !job.pendingPublish,
               let url = URL(string: job.sourceURL), TechniqueExecutorChain.addressAllowed(url) else { return false }
-        for raw in [job.pageReferer, job.browserPageReference, job.retryPageURL, job.pageHost] {
-            if let raw, TechniqueExecutorChain.isProtectedTarget(host: URL(string: raw)?.host ?? raw) { return false }
-        }
         return true
+    }
+
+    /// Whether this job's traffic must go through connection assist.
+    private func usesAssist(_ job: JobRecord) -> Bool {
+        if directChosenJobs[job.id] != nil { return false }
+        if assistPinnedJobs.contains(job.id) || dependencyPlans[job.id] != nil { return true }
+        return (jobTransportRoutes[job.id] ?? job.sourceRoute.flatMap(BrowsingRoute.init(rawValue:)) ?? defaultRoute) == .assist
+    }
+
+    /// An assist run that ended with no error event (timeout, crash) still has the other ways left to try.
+    private func continueAssistAfterSilentExit(index: Int, run: ActiveRun, result: EngineTaskResult) -> Bool {
+        guard usesAssist(jobs[index]), !run.proxyClient.isEmpty, run.executor == nil, run.terminal == nil,
+              run.restoreStateOnStop == nil, !run.userStopped, !result.cancelled || result.timedOut,
+              result.groupClean, result.pipesDrained else { return false }
+        return switchToNextAssistStrategy(index: index, kind: run.kind)
+    }
+
+    /// Requeues the job on the next untried engine way (all of them carry assist). False when none is left.
+    private func switchToNextAssistStrategy(index: Int, kind: RunKind) -> Bool {
+        let job = jobs[index]
+        guard job.runMode == .full, var state = jobStrategies[job.id] else { return false }
+        let name: String
+        if kind == .extract {
+            let capabilities = analysisCapabilities(for: job)
+            guard let next = DownloadStrategyRegistry.shared.nextAnalysisStrategy(
+                after: state.triedAnalysis, supportsBrowserDiscovery: capabilities.dedicatedBrowser,
+                stableAvailable: isStableRuntimeAvailable, supportsPrimaryVideo: capabilities.primaryVideo) else { return false }
+            state.triedAnalysis.append(next)
+            state.currentAnalysis = next
+            name = "분석 방식 전환 중: \(next.displayName)..."
+        } else if kind == .download {
+            guard let next = DownloadStrategyRegistry.shared.nextTransferStrategy(
+                after: state.triedTransfer, stableAvailable: isFC2Job(job) ? false : isStableRuntimeAvailable) else { return false }
+            state.triedTransfer.append(next)
+            state.currentTransfer = next
+            removeWorkDirectory(for: job)
+            name = "전송 방식 전환 중: \(next.displayName)..."
+        } else {
+            return false
+        }
+        jobStrategies[job.id] = state
+        jobs[index].generation += 1
+        jobs[index].workDirectory = nil
+        jobs[index].state = .queued
+        jobs[index].pendingDownload = (kind == .download)
+        jobs[index].stateMessage = name
+        jobs[index].updatedAt = Date()
+        persistJobs()
+        processQueue()
+        return true
+    }
+
+    /// Offered only after an assist job failed and no assist way is left ("허용 후 다시 시도" counts as a way).
+    public func canRetryWithoutAssist(_ job: JobRecord) -> Bool {
+        job.state == .failed && assistExhausted[job.id] == job.generation && job.runMode == .full
+            && !job.pendingPublish && job.publishedMediaPath == nil && !isFileDownload(job)
+            && (connectionRecoveries[job.id]?.allowable.isEmpty ?? true)
+    }
+
+    /// The user's explicit choice: this job only is received directly. The global setting is not changed.
+    public func retryJobWithoutAssist(jobId: String) {
+        guard activeRuns[jobId] == nil, let index = jobs.firstIndex(where: { $0.id == jobId }),
+              canRetryWithoutAssist(jobs[index]) else { return }
+        let previous = jobTransportRoutes[jobId]
+        // A plan bound to the assist session cannot be used directly: analyse again.
+        if dependencyPlans[jobId] != nil {
+            dependencyPlans[jobId] = nil
+            jobs[index].availableFormats = []
+        }
+        assistPinnedJobs.remove(jobId)
+        jobTransportRoutes[jobId] = .direct
+        directChosenJobs[jobId] = .some(previous)
+        restartJob(jobId: jobId)
+    }
+
+    /// A new user action follows the job's usual route again.
+    private func clearAssistChoice(_ jobId: String) {
+        assistPinnedJobs.remove(jobId)
+        if let previous = directChosenJobs.removeValue(forKey: jobId) { jobTransportRoutes[jobId] = previous }
     }
 
     /// The referer an executor may receive. A job that used the login session sends the page referer only when the
@@ -4883,6 +5370,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                     return
                 }
                 if startExecutorChain(index: index, run: run, result: result) { return }
+                if continueAssistAfterSilentExit(index: index, run: run, result: result) { return }
                 if !isAutoSwitchAllowed(run: run, result: result) { StrategyTrace.emit(.stopBlocked) }
                 jobStrategies[run.jobId] = nil
                 failJob(index, run: run, result: result, defaultMessage: "영상 정보를 분석하지 못했습니다.")
@@ -4935,6 +5423,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                     return
                 }
                 if run.kind == .download, run.executor == nil, startExecutorChain(index: index, run: run, result: result) { return }
+                if continueAssistAfterSilentExit(index: index, run: run, result: result) { return }
                 if run.kind == .download && !isAutoSwitchAllowed(run: run, result: result) { StrategyTrace.emit(.stopBlocked) }
                 jobStrategies[run.jobId] = nil
                 executorChains[run.jobId] = nil
@@ -5005,7 +5494,8 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
            FileManager.default.fileExists(atPath: tools) { args += ["--tools-dir", tools] }
         if job.requestedAudioOnly { args.append("--audio-only") }
         // A finished public HLS playlist knows how long the result must be: skipped fragments then cannot go unnoticed.
-        if !job.useLoginSession, !job.urlWasRedacted, let url = URL(string: job.sourceURL),
+        // Assist jobs: the file is still inspected, but the playlist is not fetched outside the assist route.
+        if !usesAssist(job), !job.useLoginSession, !job.urlWasRedacted, let url = URL(string: job.sourceURL),
            TechniqueExecutorChain.addressAllowed(url), TechniqueExecutorChain.addressKind(url) == .hls {
             args += ["--expect-playlist", job.sourceURL]
             if let r = job.pageReferer, let u = URL(string: r), u.scheme?.hasPrefix("http") == true { args += ["--referer", r] }
@@ -5091,6 +5581,10 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             // The damaged result is dropped (its own work folder is removed by the requeue); nothing from it is kept or published.
             requeueForExecutor(index: index, message: "받은 영상을 검사했더니 문제가 있어 저장하지 않고 복구 엔진으로 다시 받습니다. \(safeReason)")
             return
+        }
+        if usesAssist(job), !contentDefect {
+            if switchToNextAssistStrategy(index: index, kind: .download) { return }
+            assistExhausted[job.id] = jobs[index].generation
         }
         jobStrategies[job.id] = nil
         executorChains[job.id] = nil
@@ -5612,6 +6106,13 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             }
         }
         if startDirectFallbackRetry(index: index, run: run, result: result) { return }
+        // Only after the engine really ran over assist and ended cleanly; protected content is not a connection matter.
+        if usesAssist(jobs[index]), !run.proxyClient.isEmpty, !run.userStopped,
+           result.groupClean, result.pipesDrained,
+           ((run.terminalPayload["diag"] as? [String: Any])?["category"] as? String)?.lowercased() != "drm",
+           run.terminalPayload["code"] as? String != "drm" {
+            assistExhausted[run.jobId] = jobs[index].generation
+        }
         if run.kind == .extract, jobs[index].browserPageReference != nil {
             message += " ('페이지 열기'로 페이지에서 다시 선택해 보세요.)"
         }
@@ -5628,7 +6129,8 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
               (!result.cancelled || result.timedOut),
               result.terminatedBySignal == nil,
               run.proxyClient.isEmpty,
-              jobDirectRetried[job.id] != true else {
+              jobDirectRetried[job.id] != true,
+              directChosenJobs[job.id] == nil else {
             return false
         }
         let isTimeout = result.timedOut
@@ -5927,6 +6429,12 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
 
     public func retryJob(jobId: String) {
         guard activeRuns[jobId] == nil else { return }
+        clearAssistChoice(jobId)
+        restartJob(jobId: jobId)
+    }
+
+    private func restartJob(jobId: String) {
+        guard activeRuns[jobId] == nil else { return }
         guard let index = jobs.firstIndex(where: { $0.id == jobId }), !isFileDownload(jobs[index]) else { return }
         connectionRecoveries[jobId] = nil
         jobStrategies[jobId] = nil
@@ -6016,6 +6524,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
     /// Re-fetches only the chosen subtitle; the already published video is neither downloaded nor touched.
     public func retrySubtitleOnly(jobId: String) {
         guard activeRuns[jobId] == nil else { return }
+        clearAssistChoice(jobId)
         guard let index = jobs.firstIndex(where: { $0.id == jobId }),
               jobs[index].state == .completedWithSubtitleFailure,
               jobs[index].publishedMediaPath != nil else { return }

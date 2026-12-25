@@ -88,26 +88,13 @@ enum TechniqueExecutorChain {
         }
     }
 
-    /// Subscription DRM services (their content is encrypted and licence-bound): never handled by any executor.
-    /// Only real DRM services are listed; an ordinary public site is never excluded by its name, whether its own
-    /// content is protected is decided from what is actually fetched (see TXSafety manifest / MP4 checks).
-    private static let protectedHostSuffixes: [String] = [
-        "netflix.com", "nflxvideo.net", "primevideo.com", "disneyplus.com", "hulu.com", "max.com", "hbomax.com",
-        "peacocktv.com", "paramountplus.com", "tving.com", "wavve.com", "watcha.com", "coupangplay.com",
-        "laftel.net", "tv.apple.com", "crunchyroll.com", "viki.com", "iq.com", "hotstar.com", "jiocinema.com",
-        "sonyliv.com", "zee5.com", "spotify.com", "music.apple.com",
-    ]
-
-    static func isProtectedTarget(host: String?) -> Bool {
-        guard let h = host?.lowercased(), !h.isEmpty else { return false }
-        return protectedHostSuffixes.contains { h == $0 || h.hasSuffix("." + $0) }
-    }
-
-    /// Address checks only (the job-level checks live in AppModel, which knows the job).
+    /// Address checks only (the job-level checks live in AppModel, which knows the job). No site is excluded by
+    /// its name: whether content is protected is decided from what is actually fetched (see TXSafety manifest / MP4
+    /// checks), never from a host name.
     static func addressAllowed(_ url: URL) -> Bool {
         guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
               url.host?.isEmpty == false, url.user == nil, url.password == nil else { return false }
-        return !isProtectedTarget(host: url.host)
+        return true
     }
 
     /// Every installed executor in the one fixed order. Nothing here looks at the address, the host or any earlier
@@ -120,29 +107,14 @@ enum TechniqueExecutorChain {
 
     // MARK: Failure vocabulary (shared with the executables and the existing classifier)
 
-    /// May the chain start after the existing procedure gave up? Only plain "cannot / not now" failures: never anything
-    /// the existing classifier treats as blocked (login, permission, protection, TLS, proxy, cancel, verification ...).
+    /// May the chain start after the previous procedure gave up? Only content protection and an explicit cancel stop
+    /// the chain; every ordinary failure (network, TLS, auth, proxy, disk, unknown ...) hands over to the next
+    /// executor so free content is retried. Whether content is actually protected is decided separately from what is
+    /// fetched (see TXSafety manifest / MP4 checks), never from an error message or a category label here.
     static func mayStart(code: String?, category: String?, message: String?, detail: String?, httpStatus: Int?) -> Bool {
-        if DownloadStrategyRegistry.hasBlockedFailureSignals(errorCode: code, message: message, detail: detail, httpStatus: httpStatus) {
-            return false
-        }
         let cat = (category ?? "").lowercased()
-        let c = (code ?? "").lowercased()
-        if ["tls", "proxy", "filesystem", "resource", "auth", "permission", "drm", "cancelled", "verification"].contains(cat) { return false }
-        if let s = httpStatus { return [404, 410].contains(s) || (500...599).contains(s) }
-        if ["network", "timeout", "incomplete", "unsupported", "no_formats", "dns"].contains(cat) { return true }
-        // A downloader that gave up after receiving only PART of a file: its own typed wording (ContentTooShort /
-        // IncompleteRead), no HTTP status and nothing blocked above. The engine may leave it untyped ("other"); it is
-        // the recovery engine's own case, so the chain may start (the chain's safety gates are unchanged).
-        if (c == "download_failed" || c == "extract_failed"), isPartialTransfer(message: message, detail: detail) { return true }
-        return ["unsupported", "no_formats", "network_error", "timeout", "incomplete", "playlist_unsupported"].contains(c)
-    }
-
-    /// The wording of an interrupted, partial transfer (never of a refusal): bytes arrived, fewer than announced.
-    static func isPartialTransfer(message: String?, detail: String?) -> Bool {
-        let text = ((message ?? "") + " " + (detail ?? "")).lowercased()
-        if text.contains("bytes read") && text.contains("more expected") { return true }
-        return ["incompleteread", "incomplete read", "contenttooshort", "content too short", "connection broken"].contains { text.contains($0) }
+        if cat == "drm" || cat == "cancelled" { return false }
+        return true
     }
 
     enum Decision: Equatable {

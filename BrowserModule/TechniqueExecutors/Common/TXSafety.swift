@@ -1,28 +1,11 @@
 import Foundation
 
 // Scope guard shared by every executor: public, unprotected media only.
-//  * known subscription DRM services are refused before any request is made
 //  * encrypted/DRM-marked manifests are refused as `protected` (no key is fetched, nothing is decrypted)
 //  * encrypted MP4 boxes in a downloaded file are refused as `protected`
-// This never weakens the app's own blocking: it only ever adds refusals.
+// No site is refused by its name: whether content is protected is decided from what is actually fetched.
 
 enum TXSafety {
-    /// Subscription DRM services (encrypted, licence-bound content). No ordinary public site is excluded by its name:
-    /// whether content is protected is decided below from what is actually fetched (manifest keys, ContentProtection,
-    /// encrypted MP4 boxes), which stays unchanged.
-    private static let protectedHostSuffixes: [String] = [
-        "netflix.com", "nflxvideo.net", "primevideo.com", "disneyplus.com", "hulu.com", "max.com", "hbomax.com",
-        "peacocktv.com", "paramountplus.com", "tving.com", "wavve.com", "watcha.com", "coupangplay.com",
-        "laftel.net", "tv.apple.com", "crunchyroll.com", "viki.com", "iq.com", "hotstar.com", "jiocinema.com",
-        "sonyliv.com", "zee5.com", "spotify.com", "music.apple.com",
-    ]
-
-    static func protectedTargetName(host: String) -> String? {
-        let h = host.lowercased()
-        for s in protectedHostSuffixes where h == s || h.hasSuffix("." + s) { return s }
-        return nil
-    }
-
     static func isPrivateHost(_ host: String) -> Bool {
         let h = host.lowercased()
         if h == "localhost" || h.hasSuffix(".local") || h.hasSuffix(".localhost") { return true }
@@ -45,9 +28,6 @@ enum TXSafety {
         }
         guard url.user == nil, url.password == nil else {
             throw TXFailure.auth("주소에 계정 정보가 들어 있어 사용하지 않습니다.")
-        }
-        if let name = protectedTargetName(host: host) {
-            throw TXFailure.protected("보호된 서비스(\(name))의 영상은 이 방식으로 받지 않습니다.")
         }
         return url
     }

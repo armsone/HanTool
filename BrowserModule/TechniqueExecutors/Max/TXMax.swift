@@ -114,10 +114,6 @@ struct MaxTech: TXTechnique {
             guard let u = navigationAction.request.url, let s = u.scheme?.lowercased(), s == "http" || s == "https" || s == "about" else {
                 decisionHandler(.cancel); return
             }
-            if let host = u.host, let name = TXSafety.protectedTargetName(host: host) {
-                failure = TXFailure.protected("보호된 서비스(\(name))의 영상은 이 방식으로 받지 않습니다.")
-                decisionHandler(.cancel); return
-            }
             decisionHandler(.allow)
         }
 
