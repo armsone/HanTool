@@ -632,6 +632,50 @@ else
   SIGN_ARGS+=(--timestamp=none)
 fi
 
+echo "==> 엔진 런타임 사본 재서명 (타임스탬프 통일)"
+# 공증(apple)이 요구하는 secure timestamp는 이 단계에서 번들 사본에 한 번에 붙인다.
+# 원본 소스 런타임(BROWSER_RUNTIME_SOURCE)은 ditto 복사본이라 영향을 받지 않는다.
+RUNTIME_COPY="$APP_BUNDLE/Contents/Resources/EngineRuntime"
+if [ -d "$RUNTIME_COPY" ]; then
+  RT_SIGN_IDENTITY="$SIGN_IDENTITY" RT_SIGN_DIR="$RUNTIME_COPY" RT_SIGN_TIMESTAMP="$SIGN_TIMESTAMP" python3 -I - <<'PY'
+import os, subprocess, sys
+
+root = os.path.realpath(os.environ["RT_SIGN_DIR"])
+identity = os.environ["RT_SIGN_IDENTITY"]
+sign_args = ["codesign", "--force", "--sign", identity, "--options", "runtime"]
+if os.environ.get("RT_SIGN_TIMESTAMP") == "1":
+    sign_args.append("--timestamp")
+
+seen_inodes = set()
+count = 0
+for dirpath, _, files in os.walk(root):
+    for name in sorted(files):
+        path = os.path.join(dirpath, name)
+        if os.path.islink(path):
+            continue
+        try:
+            with open(path, "rb") as f:
+                magic = f.read(4)
+        except OSError:
+            continue
+        if magic not in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"):
+            continue
+        st = os.stat(path)
+        inode_key = (st.st_dev, st.st_ino)
+        if inode_key in seen_inodes:
+            continue
+        seen_inodes.add(inode_key)
+        r = subprocess.run(sign_args + [path], capture_output=True, text=True)
+        if r.returncode != 0:
+            print(f"오류: 엔진 런타임 재서명 실패: {path}\n{r.stderr}", file=sys.stderr)
+            sys.exit(1)
+        count += 1
+print(f"엔진 런타임 사본 {count}개 파일 재서명 완료")
+PY
+else
+  echo "경고: Resources/EngineRuntime 없음 — 재서명 생략" >&2
+fi
+
 echo "==> Sparkle 내부 구성요소 서명 (안쪽부터)"
 FW="$APP_BUNDLE/Contents/Frameworks/Sparkle.framework"
 codesign "${SIGN_ARGS[@]}" "$FW/Versions/B/XPCServices/Installer.xpc"
