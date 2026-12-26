@@ -356,6 +356,85 @@ public enum ToolbarArtwork {
         return image
     }
 
+    /// Draws an 18pt-height non-template NSImage for the interaction-unlock toolbar button
+    /// so SwiftUI `Menu` renders it at the exact same visual height as `camera` (18pt).
+    public static func interactionUnlockImage(
+        mode: InteractionUnlockMode,
+        height: CGFloat = 18,
+        tint: NSColor
+    ) -> NSImage {
+        let size = NSSize(width: height, height: height)
+        let image = NSImage(size: size, flipped: false) { _ in
+            let scale = height / 18.0
+            if let ctx = NSGraphicsContext.current?.cgContext {
+                ctx.saveGState()
+                ctx.scaleBy(x: scale, y: scale)
+            }
+            defer {
+                NSGraphicsContext.current?.cgContext.restoreGState()
+            }
+
+            tint.setStroke()
+            tint.setFill()
+
+            switch mode {
+            case .auto:
+                let circle = NSBezierPath(ovalIn: NSRect(x: 1.5, y: 1.5, width: 15.0, height: 15.0))
+                circle.lineWidth = 1.6
+                circle.stroke()
+
+                let pointer = NSBezierPath()
+                pointer.move(to: NSPoint(x: 6.4, y: 13.0))
+                pointer.line(to: NSPoint(x: 6.4, y: 5.4))
+                pointer.line(to: NSPoint(x: 8.6, y: 7.3))
+                pointer.line(to: NSPoint(x: 10.2, y: 4.6))
+                pointer.line(to: NSPoint(x: 11.6, y: 5.3))
+                pointer.line(to: NSPoint(x: 10.0, y: 8.0))
+                pointer.line(to: NSPoint(x: 12.7, y: 8.3))
+                pointer.close()
+                pointer.fill()
+
+            case .force:
+                let body = NSBezierPath(roundedRect: NSRect(x: 3.5, y: 2.0, width: 11.0, height: 8.5), xRadius: 2.0, yRadius: 2.0)
+                body.fill()
+
+                let shackle = NSBezierPath()
+                shackle.lineWidth = 1.8
+                shackle.lineCapStyle = .round
+                shackle.move(to: NSPoint(x: 5.5, y: 10.5))
+                shackle.line(to: NSPoint(x: 5.5, y: 12.8))
+                shackle.curve(
+                    to: NSPoint(x: 12.5, y: 12.8),
+                    controlPoint1: NSPoint(x: 5.5, y: 16.0),
+                    controlPoint2: NSPoint(x: 12.5, y: 16.0)
+                )
+                shackle.line(to: NSPoint(x: 12.5, y: 12.2))
+                shackle.stroke()
+
+            case .off:
+                let body = NSBezierPath(roundedRect: NSRect(x: 3.5, y: 2.0, width: 11.0, height: 8.5), xRadius: 2.0, yRadius: 2.0)
+                body.fill()
+
+                let shackle = NSBezierPath()
+                shackle.lineWidth = 1.8
+                shackle.lineCapStyle = .round
+                shackle.move(to: NSPoint(x: 5.5, y: 10.5))
+                shackle.line(to: NSPoint(x: 5.5, y: 12.8))
+                shackle.curve(
+                    to: NSPoint(x: 12.5, y: 12.8),
+                    controlPoint1: NSPoint(x: 5.5, y: 16.0),
+                    controlPoint2: NSPoint(x: 12.5, y: 16.0)
+                )
+                shackle.line(to: NSPoint(x: 12.5, y: 10.5))
+                shackle.stroke()
+            }
+
+            return true
+        }
+        image.isTemplate = false
+        return image
+    }
+
     private static func fallbackSymbol(for kind: Kind, height: CGFloat, tint: NSColor?) -> NSImage {
         let name: String
         switch kind {

@@ -390,6 +390,7 @@ struct BrowserPane: View {
     @EnvironmentObject private var appearance: AppearanceStore
     @Environment(\.bkPalette) private var palette
     @ObservedObject private var screenshotManager = BrowserScreenshotManager.shared
+    @ObservedObject private var interactionUnlock = BrowserInteractionUnlock.shared
     @State private var bookmarkTarget: BookmarkItem?
     @State private var showingHomeSettings = false
     @State private var showingCacheSettings = false
@@ -402,6 +403,7 @@ struct BrowserPane: View {
     @AppStorage("browserToolbarPinShortLink", store: HTDBrowserDefaults.standard) private var pinShortLink = false
     @AppStorage("browserToolbarPinSiteRoute", store: HTDBrowserDefaults.standard) private var pinSiteRoute = false
     @AppStorage("browserToolbarPinMobile", store: HTDBrowserDefaults.standard) private var pinMobile = false
+    @AppStorage("browserToolbarPinInteractionUnlock", store: HTDBrowserDefaults.standard) private var pinInteractionUnlock = false
     @AppStorage("browserToolbarPinCapture", store: HTDBrowserDefaults.standard) private var pinCapture = true
     @State private var siteLoginPolicyRevision = 0
     @AppStorage(AutoShorts.storageKey, store: HTDBrowserDefaults.standard) private var autoShortsEnabled = true
@@ -679,8 +681,23 @@ struct BrowserPane: View {
             }
         }
         .onChange(of: model.isLoading) { _, loading in
-            if !loading, plannerSession == nil {
-                appModel.captureTabThumbnail(for: model, force: true)
+            if !loading {
+                if !model.isShowingHome {
+                    interactionUnlock.apply(to: model.webView, url: model.webView?.url ?? model.currentURL)
+                }
+                if plannerSession == nil {
+                    appModel.captureTabThumbnail(for: model, force: true)
+                }
+            }
+        }
+        .onChange(of: model.tabID) { _, _ in
+            if !model.isShowingHome {
+                interactionUnlock.apply(to: model.webView, url: model.webView?.url ?? model.currentURL)
+            }
+        }
+        .onChange(of: model.currentURL) { _, newURL in
+            if !model.isShowingHome {
+                interactionUnlock.apply(to: model.webView, url: model.webView?.url ?? newURL)
             }
         }
         .onDisappear {
@@ -763,6 +780,7 @@ struct BrowserPane: View {
         Toggle("단축 주소 고정", isOn: $pinShortLink)
         Toggle("연결 도움 고정", isOn: $pinSiteRoute)
         Toggle("모바일 보기 고정", isOn: $pinMobile)
+        Toggle("우클릭 해제 고정", isOn: $pinInteractionUnlock)
         Toggle("화면 캡처 고정", isOn: $pinCapture)
     }
 
@@ -2107,6 +2125,10 @@ struct BrowserPane: View {
                 mobileModeMenu
             }
 
+            if pinInteractionUnlock {
+                interactionUnlockMenu
+            }
+
             ExtensionActionButton(manager: extensions)
                 .fixedSize()
                 .foregroundStyle(palette.textColor)
@@ -2179,7 +2201,7 @@ struct BrowserPane: View {
     }
 
     private enum BrowserMenuPage: Equatable {
-        case grid, bookmarks, mobile, refresh, addressBar, settings
+        case grid, bookmarks, mobile, refresh, interactionUnlock, addressBar, settings
 
         var title: String {
             switch self {
@@ -2187,6 +2209,7 @@ struct BrowserPane: View {
             case .bookmarks: return "즐겨찾기"
             case .mobile: return "모바일 보기"
             case .refresh: return "자동 새로고침"
+            case .interactionUnlock: return "우클릭 해제"
             case .addressBar: return "주소줄 설정"
             case .settings: return "브라우저 설정"
             }
@@ -2242,6 +2265,9 @@ struct BrowserPane: View {
                         menuPage = .grid
                     }
                     .frame(maxWidth: .infinity)
+                case .interactionUnlock:
+                    VStack(alignment: .leading, spacing: 2) { interactionUnlockPopoverItems }
+                        .buttonStyle(BrowserMenuRowStyle())
                 case .addressBar:
                     VStack(alignment: .leading, spacing: 8) { toolbarPinItems }
                         .toggleStyle(.switch)
@@ -2253,7 +2279,7 @@ struct BrowserPane: View {
             }
         }
         .padding(14)
-        .frame(width: 452)
+        .frame(width: menuPage == .grid ? 344 : 452)
         .background(palette.cardColor)
         .foregroundColor(palette.textColor)
     }
@@ -2266,11 +2292,12 @@ struct BrowserPane: View {
 
     @ViewBuilder
     private var browserMenuGrid: some View {
-        let siteURL = model.webView?.url ?? model.currentURL
+        let siteURL = interactionUnlockSiteURL
         let canInstall = !model.isShowingHome && ["http", "https"].contains(siteURL?.scheme?.lowercased() ?? "")
         let refresh = PageRefreshCoordinator.coordinator(for: model)
         let interval = refresh.isTimerActive ? refresh.displayInterval.map { Int($0.rounded()) } : nil
         let mobile = appModel.mobileMode(for: model.tabID)
+        let unlockMode = interactionUnlock.effectiveMode(for: siteURL)
         VStack(spacing: 8) {
             HStack(spacing: 8) {
                 BrowserMenuTile(title: "즐겨찾기", symbol: isCurrentURLBookmarked ? "star.fill" : "star",
@@ -2278,12 +2305,17 @@ struct BrowserPane: View {
                                 onTogglePin: { pinBookmark.toggle() }) {
                     menuPage = .bookmarks
                 }
-                BrowserMenuTile(title: "단축 주소", symbol: "link", subtitle: shortLinkFeedback?.label,
-                                iconColor: BrowserBlue.ink(palette), isPinned: pinShortLink,
-                                isEnabled: !isShorteningLink && shortLinkCandidateURL != nil,
-                                onTogglePin: { pinShortLink.toggle() }) {
-                    copyShortLink()
+                BrowserMenuTile(title: "앱으로 설치", symbol: "plus.app", isEnabled: canInstall) {
+                    closeMenu {
+                        guard let webView = model.webView, let url = webView.url else { return }
+                        Task { @MainActor in await WebAppInstaller.present(webView: webView, url: url) }
+                    }
                 }
+                BrowserMenuTile(title: "설치한 앱", symbol: "square.grid.2x2") {
+                    closeMenu { showingInstalledApps = true }
+                }
+            }
+            HStack(spacing: 8) {
                 BrowserMenuTile(title: "모바일 보기", symbol: mobile?.profile.systemImageName ?? "iphone",
                                 subtitle: mobile?.profile.displayName, isOn: mobile != nil, isPinned: pinMobile,
                                 onTogglePin: { pinMobile.toggle() }) {
@@ -2295,16 +2327,20 @@ struct BrowserPane: View {
                                 isEnabled: !model.isShowingHome && model.webView != nil) {
                     menuPage = .refresh
                 }
+                BrowserMenuTile(title: "우클릭 해제", symbol: unlockMode.symbolName,
+                                subtitle: unlockMode.shortLabel,
+                                iconColor: BrowserBlue.ink(palette), isOn: unlockMode != .off,
+                                isPinned: pinInteractionUnlock,
+                                onTogglePin: { pinInteractionUnlock.toggle() }) {
+                    menuPage = .interactionUnlock
+                }
             }
             HStack(spacing: 8) {
-                BrowserMenuTile(title: "앱으로 설치", symbol: "plus.app", isEnabled: canInstall) {
-                    closeMenu {
-                        guard let webView = model.webView, let url = webView.url else { return }
-                        Task { @MainActor in await WebAppInstaller.present(webView: webView, url: url) }
-                    }
-                }
-                BrowserMenuTile(title: "설치한 앱", symbol: "square.grid.2x2") {
-                    closeMenu { showingInstalledApps = true }
+                BrowserMenuTile(title: "단축 주소", symbol: "link", subtitle: shortLinkFeedback?.label,
+                                iconColor: BrowserBlue.ink(palette), isPinned: pinShortLink,
+                                isEnabled: !isShorteningLink && shortLinkCandidateURL != nil,
+                                onTogglePin: { pinShortLink.toggle() }) {
+                    copyShortLink()
                 }
                 BrowserMenuTile(title: "주소줄 설정", symbol: "pin") { menuPage = .addressBar }
                 BrowserMenuTile(title: "브라우저 설정", symbol: "gearshape") { menuPage = .settings }
@@ -2406,6 +2442,7 @@ struct BrowserPane: View {
             }
             .help("HTTPS 첫 연결 자동 재시도는 기본으로 켜져 있습니다. 연결 도움 안에서만 동작하며, 요청·로그인 정보는 다시 보내지 않습니다.")
             settingsSubmenu("번역 설정", symbol: "character.bubble") { translationItems }
+            settingsSubmenu("우클릭 해제", symbol: "cursorarrow.click.2") { interactionUnlockNativeMenuItems }
             settingsSubmenu("마우스 제스처", symbol: "hand.draw") {
                 Button("제스처 설정") {
                     closeMenu {
@@ -2680,6 +2717,172 @@ struct BrowserPane: View {
         }
     }
 
+    private func interactionUnlockMenuTitle(for mode: InteractionUnlockMode) -> String {
+        switch mode {
+        case .auto: return "자동 해제"
+        case .force: return "강제 해제"
+        case .off: return "사용 안 함"
+        }
+    }
+
+    private var interactionUnlockSiteURL: URL? {
+        guard !model.isShowingHome else { return nil }
+        if let webURL = model.webView?.url,
+           BrowserInteractionUnlock.canonicalHost(for: webURL) != nil {
+            return webURL
+        }
+        if let currentURL = model.currentURL,
+           BrowserInteractionUnlock.canonicalHost(for: currentURL) != nil {
+            return currentURL
+        }
+        return nil
+    }
+
+    private func applyInteractionUnlockGlobalMode(_ mode: InteractionUnlockMode) {
+        interactionUnlock.setGlobalMode(mode)
+        interactionUnlock.applyToAllTabs(appModel.allBrowserTabs)
+    }
+
+    private func applyInteractionUnlockSiteMode(_ mode: InteractionUnlockMode?, for siteURL: URL?) {
+        guard let siteURL else { return }
+        interactionUnlock.setSiteMode(mode, for: siteURL)
+        interactionUnlock.applyToAllTabs(appModel.allBrowserTabs)
+    }
+
+    @ViewBuilder
+    private var interactionUnlockNativeMenuItems: some View {
+        let siteURL = interactionUnlockSiteURL
+        let siteHost = BrowserInteractionUnlock.canonicalHost(for: siteURL)
+        let siteException = interactionUnlock.siteException(for: siteURL)
+        let effectiveMode = interactionUnlock.effectiveMode(for: siteURL)
+
+        Text("현재 적용 · \(interactionUnlockMenuTitle(for: effectiveMode))")
+        Divider()
+
+        Text("모든 사이트 공통 적용")
+        ForEach(InteractionUnlockMode.allCases) { mode in
+            Toggle(interactionUnlockMenuTitle(for: mode), isOn: Binding(
+                get: { interactionUnlock.globalMode == mode },
+                set: { _ in applyInteractionUnlockGlobalMode(mode) }
+            ))
+        }
+
+        Divider()
+        Text(siteHost.map { "이 사이트 별도 적용 (\($0))" } ?? "이 사이트 별도 적용")
+        Toggle("기본 설정 따르기", isOn: Binding(
+            get: { siteHost != nil && siteException == nil },
+            set: { _ in applyInteractionUnlockSiteMode(nil, for: siteURL) }
+        ))
+        .disabled(siteHost == nil)
+        ForEach(InteractionUnlockMode.allCases) { mode in
+            Toggle(interactionUnlockMenuTitle(for: mode), isOn: Binding(
+                get: { siteHost != nil && siteException == mode },
+                set: { _ in applyInteractionUnlockSiteMode(mode, for: siteURL) }
+            ))
+            .disabled(siteHost == nil)
+        }
+        if siteHost == nil {
+            Text("사이트를 열면 설정할 수 있습니다")
+        }
+    }
+
+    @ViewBuilder
+    private var interactionUnlockPopoverItems: some View {
+        let siteURL = interactionUnlockSiteURL
+        let siteHost = BrowserInteractionUnlock.canonicalHost(for: siteURL)
+        let siteException = interactionUnlock.siteException(for: siteURL)
+        let effectiveMode = interactionUnlock.effectiveMode(for: siteURL)
+
+        Text("현재 적용 · \(interactionUnlockMenuTitle(for: effectiveMode))")
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundColor(palette.mutedColor)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+        Divider()
+
+        Text("모든 사이트 공통 적용")
+            .font(.system(size: 11, weight: .medium))
+            .foregroundColor(palette.mutedColor)
+            .padding(.horizontal, 8)
+            .padding(.top, 4)
+        ForEach(InteractionUnlockMode.allCases) { mode in
+            interactionUnlockPopoverRow(
+                title: interactionUnlockMenuTitle(for: mode),
+                isSelected: interactionUnlock.globalMode == mode
+            ) {
+                applyInteractionUnlockGlobalMode(mode)
+            }
+        }
+
+        Divider()
+        Text(siteHost.map { "이 사이트 별도 적용 (\($0))" } ?? "이 사이트 별도 적용")
+            .font(.system(size: 11, weight: .medium))
+            .foregroundColor(palette.mutedColor)
+            .padding(.horizontal, 8)
+            .padding(.top, 4)
+        interactionUnlockPopoverRow(
+            title: "기본 설정 따르기",
+            isSelected: siteHost != nil && siteException == nil
+        ) {
+            applyInteractionUnlockSiteMode(nil, for: siteURL)
+        }
+        .disabled(siteHost == nil)
+        ForEach(InteractionUnlockMode.allCases) { mode in
+            interactionUnlockPopoverRow(
+                title: interactionUnlockMenuTitle(for: mode),
+                isSelected: siteHost != nil && siteException == mode
+            ) {
+                applyInteractionUnlockSiteMode(mode, for: siteURL)
+            }
+            .disabled(siteHost == nil)
+        }
+        if siteHost == nil {
+            menuReason("사이트를 열면 설정할 수 있습니다")
+        }
+    }
+
+    private func interactionUnlockPopoverRow(
+        title: String,
+        isSelected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .frame(width: 14, alignment: .center)
+                    .opacity(isSelected ? 1 : 0)
+                    .accessibilityHidden(true)
+                Text(title)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    private var interactionUnlockMenu: some View {
+        let siteURL = interactionUnlockSiteURL
+        let siteHost = BrowserInteractionUnlock.canonicalHost(for: siteURL)
+        let siteException = interactionUnlock.siteException(for: siteURL)
+        let effectiveMode = interactionUnlock.effectiveMode(for: siteURL)
+        let tintColor = effectiveMode == .off
+            ? NSColor(palette.textColor)
+            : NSColor(BrowserBlue.ink(palette))
+        let menuKey = "\(siteHost ?? "-")|\(interactionUnlock.globalMode.rawValue)|\(siteException?.rawValue ?? "-")|\(effectiveMode.rawValue)"
+        return Menu {
+            interactionUnlockNativeMenuItems
+        } label: {
+            Image(nsImage: ToolbarArtwork.interactionUnlockImage(mode: effectiveMode, height: 18, tint: tintColor))
+                .frame(width: 24, height: 22, alignment: .center)
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("우클릭 해제: \(interactionUnlockMenuTitle(for: effectiveMode))")
+        .accessibilityLabel("우클릭 해제")
+        .id(menuKey)
+    }
+
     private var mobileModeMenu: some View {
         let currentMode = appModel.mobileMode(for: model.tabID)
         return Menu {
@@ -2709,6 +2912,9 @@ struct BrowserPane: View {
                     let targetUA = appModel.mobileMode(for: model.tabID)?.profile.userAgent ?? SessionManager.userAgent
                     if wv.customUserAgent != targetUA {
                         wv.customUserAgent = targetUA
+                    }
+                    if !model.isShowingHome {
+                        interactionUnlock.apply(to: wv, url: wv.url ?? model.currentURL)
                     }
                 }
                 .onChange(of: appearance.systemIsDark) { _, _ in keepSystemAppearance(wv) }
@@ -3273,6 +3479,7 @@ struct BrowserAdManagementSheet: View {
     @ObservedObject var model: LoginBrowserModel
     @ObservedObject var preferences: BrowserPreferences
     @ObservedObject private var screenshotManager = BrowserScreenshotManager.shared
+    @ObservedObject private var interactionUnlock = BrowserInteractionUnlock.shared
     @Environment(\.bkPalette) private var palette
     var onClose: () -> Void
 

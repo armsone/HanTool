@@ -3970,6 +3970,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         appModel?.captureTabThumbnail(for: self, force: true)
         scheduleAdWallChecks(for: webView)
         BrowserAdHideManager.shared.reapply(for: self)
+        BrowserInteractionUnlock.shared.apply(to: webView, url: webView.url ?? currentURL)
         handleMLBPARKPageFinished(webView)
         scheduleBookmarkThumbnailExtraction(for: webView)
         scheduleAutoLoginAfterPageReady(for: webView)
