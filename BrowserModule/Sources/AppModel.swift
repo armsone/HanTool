@@ -6387,6 +6387,44 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         }
     }
 
+    /// '분석용 복사': copies a compact, chat-pasteable summary to the clipboard. Nothing leaves the app;
+    /// the ZIP export ('로그 저장') stays the complete record. Uses cached engine health when available.
+    public func copyDiagnosticsSummary(jobId: String? = nil) {
+        guard !diagnosticsExportBusy else { return }
+        let targetJobId = jobId
+        if let tid = targetJobId {
+            guard jobs.contains(where: { $0.id == tid }) else { return }
+        }
+        let allEvents = diagnostics.snapshot()
+        let events: [DiagEvent]
+        let connectionFailures: [ConnectionManager.BlockedHost]
+        if let tid = targetJobId {
+            connectionFailures = []
+            if let job = jobs.first(where: { $0.id == tid }),
+               let traceId = diagnostics.traceJobId(jobId: job.id, generation: job.generation) {
+                // Same filtering as the ZIP export: every generation of the selected job.
+                events = allEvents.filter { $0.job == traceId }
+            } else {
+                events = []
+            }
+        } else {
+            connectionFailures = Array(connection.blocked)
+            events = allEvents
+        }
+        let queue = captureQueueSnapshot(events: events, jobId: targetJobId)
+        let text = DiagnosticsExporter.summaryText(
+            health: engineHealth, connectionHelp: connection.enabled,
+            runtimeMode: EngineBridge.shared.runtimeModeName,
+            events: events, queue: queue, connectionFailures: connectionFailures)
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        if pasteboard.setString(text, forType: .string) {
+            setDropFeedback("분석용 요약을 클립보드에 복사했습니다. 메신저나 채팅창에 붙여넣기 하세요.")
+        } else {
+            setDropFeedback("클립보드 복사에 실패했습니다. 다시 시도해 주세요.")
+        }
+    }
+
     private func presentDiagnosticsSavePanel(health: EngineHealthStatus, jobId: String? = nil) {
         let targetJobId = jobId
         if let tid = targetJobId, !jobs.contains(where: { $0.id == tid }) {

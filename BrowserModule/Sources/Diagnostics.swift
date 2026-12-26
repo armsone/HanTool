@@ -1626,6 +1626,83 @@ enum DiagnosticsExporter {
         return "HTD-diagnostics-\(f.string(from: Date())).zip"
     }
 
+    /// '분석용 복사' clipboard text: only the core lines, meant for pasting into a chat.
+    /// The ZIP export stays the complete record; this is a compact readable summary.
+    static let summaryMaxFailureRows = 15
+    static let summaryMaxBlockedRows = 10
+
+    static func summaryText(health: EngineHealthStatus, connectionHelp: Bool, runtimeMode: String,
+                            events: [DiagEvent], queue: DiagnosticsQueueSnapshot? = nil,
+                            connectionFailures: [ConnectionManager.BlockedHost] = []) -> String {
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        let info = Bundle.main.infoDictionary
+        #if arch(arm64)
+        let arch = "arm64"
+        #elseif arch(x86_64)
+        let arch = "x86_64"
+        #else
+        let arch = "other"
+        #endif
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+
+        let appVersion = DiagSanitize.version(info?["CFBundleShortVersionString"] as? String) ?? "미확인"
+        let build = DiagSanitize.buildNumber(info?["CFBundleVersion"] as? String) ?? "미확인"
+        var lines: [String] = []
+        lines.append("[한툴 진단 요약]")
+        lines.append("생성: \(f.string(from: Date())) · 앱 \(appVersion)(빌드 \(build)) · macOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion) · \(arch)")
+        if health.checked {
+            lines.append("엔진: 파이썬 \(DiagSanitize.version(health.pythonVersion) ?? "미확인") · yt-dlp \(DiagSanitize.version(health.ytdlpVersion) ?? "미확인") · ffmpeg \(DiagSanitize.version(health.ffmpegVersion) ?? "미확인") · deno \(DiagSanitize.version(health.denoVersion) ?? "미확인") · 정상 \(health.healthy ? "예" : "아니오")")
+        } else {
+            lines.append("엔진: 상태 확인 전")
+        }
+        lines.append("연결 도움: \(connectionHelp ? "켜짐" : "꺼짐") · 실행 모드: \(["bundled", "development", "invalid"].contains(runtimeMode) ? runtimeMode : "invalid")")
+        lines.append("추적 기록: \(events.count)건 (여기에는 핵심만 요약, 원본 전체는 '로그 저장' ZIP)")
+
+        if let q = queue, q.totalCount > 0 || !q.items.isEmpty {
+            lines.append("")
+            lines.append("[대기열 \(q.totalCount)건]")
+            for item in q.items {
+                var parts: [String] = ["상태 \(item.state)", "\(item.generation)세대"]
+                if let sh = item.sourceHost { parts.append("등록 \(sh)") }
+                if let ph = item.pageHost ?? (item.fromBrowser ? "브라우저" : nil) { parts.append("방문 \(ph)") }
+                if let ref = item.safeBrowserPageReference { parts.append("페이지 \(ref)") }
+                if let status = item.latestFailureHttpStatus {
+                    let codePart = item.latestFailureCode.map { " (\($0))" } ?? ""
+                    let stagePart = item.latestFailureStage.map { " [\($0)]" } ?? ""
+                    parts.append("최근 실패 HTTP \(status)\(codePart)\(stagePart)")
+                } else if let cat = item.latestFailureCategory {
+                    parts.append("최근 실패 오류 (\(cat))")
+                }
+                lines.append("- " + parts.joined(separator: " · "))
+            }
+        }
+
+        let failureTotal = events.filter { $0.kind == .failure }.count
+        if failureTotal > 0 {
+            let failures = events.filter { $0.kind == .failure }.suffix(summaryMaxFailureRows).reversed()
+            lines.append("")
+            lines.append("[실패 요약 \(failureTotal)건 중 \(failures.count)건 표시, 최신순]")
+            for e in failures {
+                lines.append("- \(f.string(from: Date(timeIntervalSince1970: TimeInterval(e.time)))) · \(stageLabel(e.stage)) 시도 \(e.attempt)"
+                    + (e.pageHost.map { " · 방문 \($0)" } ?? "")
+                    + " · " + errorText(e))
+            }
+        }
+
+        if !connectionFailures.isEmpty {
+            lines.append("")
+            lines.append("[연결 도움이 막은 호스트 \(connectionFailures.count)곳]")
+            for raw in connectionFailures.sorted(by: { $0.count > $1.count }).prefix(summaryMaxBlockedRows) {
+                guard let host = DiagSanitize.dnsHost(raw.host) else { continue }
+                let code = DiagRefusalCode(rawValue: raw.code)?.rawValue ?? "other"
+                lines.append("- \(host) (\(code) \(raw.count)회)")
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+
     static func traceData(_ events: [DiagEvent]) -> Data {
         var out = Data()
         for e in events.suffix(DiagnosticsStore.maxEvents) {

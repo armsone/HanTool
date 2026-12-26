@@ -2611,6 +2611,14 @@ struct QueueListView: View {
                 .disabled(appModel.diagnosticsExportBusy)
                 .help("최근 전체 작업의 진단 기록을 ZIP 하나로 저장")
                 .accessibilityLabel("진단 로그를 ZIP 파일로 저장")
+
+                Button("분석용 복사") {
+                    appModel.copyDiagnosticsSummary()
+                }
+                .buttonStyle(.bordered)
+                .disabled(appModel.diagnosticsExportBusy)
+                .help("실패 원인 파악에 필요한 핵심 요약만 클립보드에 복사")
+                .accessibilityLabel("분석용 요약 클립보드 복사")
             }
             .padding(.horizontal, 16)
             .padding(.top, 10)
@@ -2774,6 +2782,14 @@ struct JobCardView: View {
                 .disabled(appModel.diagnosticsExportBusy)
                 .help("이 작업의 진단 기록만 ZIP 하나로 저장")
                 .accessibilityLabel("선택한 작업의 진단 로그만 저장")
+
+                Button("분석용 복사") {
+                    appModel.copyDiagnosticsSummary(jobId: job.id)
+                }
+                .buttonStyle(.bordered)
+                .disabled(appModel.diagnosticsExportBusy)
+                .help("이 작업의 실패 원인 파악에 필요한 핵심 요약만 클립보드에 복사")
+                .accessibilityLabel("선택한 작업의 분석용 요약 복사")
 
                 if appModel.canOpenJobStartPage(job) {
                     Button("페이지 열기") {
@@ -3249,6 +3265,14 @@ struct HistoryCardView: View {
                 .disabled(appModel.diagnosticsExportBusy)
                 .help("이 작업의 진단 기록만 ZIP 하나로 저장")
                 .accessibilityLabel("선택한 작업의 진단 로그만 저장")
+
+                Button("분석용 복사") {
+                    appModel.copyDiagnosticsSummary(jobId: job.id)
+                }
+                .buttonStyle(.bordered)
+                .disabled(appModel.diagnosticsExportBusy)
+                .help("이 작업의 실패 원인 파악에 필요한 핵심 요약만 클립보드에 복사")
+                .accessibilityLabel("선택한 작업의 분석용 요약 복사")
 
                 if appModel.canOpenJobStartPage(job) {
                     Button("페이지 열기") {
