@@ -1,0 +1,41 @@
+[
+  {
+    "phase": "before_fix",
+    "case": "returns_project_root_via_var_private_alias",
+    "script_sha256": "7c5d8efcad2c26b193563b701d4fc7c125934b1b5dcc82bb0c47b7939e2742a4",
+    "exit_code": 1,
+    "sentinel_preserved": false,
+    "actual_product_files_touched": false,
+    "finding": "ROOT_DIR logical path versus STAGE_DIR physical path bypassed same-root comparison in isolated temporary fixture. Standalone mktemp denial guard itself passed."
+  },
+  {
+    "phase": "after_fix",
+    "case": "creation_denied",
+    "script_sha256": "c4a4e443147544be4518aec43e30bd54125bc9a49c1ffa68a65b476987a6e50b",
+    "exit_code": 1,
+    "sentinel_preserved": true,
+    "root_exists": true,
+    "stdout": "",
+    "stderr": ""
+  },
+  {
+    "phase": "after_fix",
+    "case": "returns_project_root",
+    "script_sha256": "c4a4e443147544be4518aec43e30bd54125bc9a49c1ffa68a65b476987a6e50b",
+    "exit_code": 1,
+    "sentinel_preserved": true,
+    "root_exists": true,
+    "stdout": "",
+    "stderr": "Unsafe build staging directory\n"
+  },
+  {
+    "phase": "after_fix",
+    "case": "returns_empty_success",
+    "script_sha256": "c4a4e443147544be4518aec43e30bd54125bc9a49c1ffa68a65b476987a6e50b",
+    "exit_code": 1,
+    "sentinel_preserved": true,
+    "root_exists": true,
+    "stdout": "",
+    "stderr": ""
+  }
+]

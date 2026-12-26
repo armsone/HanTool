@@ -37,7 +37,7 @@ MANIFEST_NAME = "portable-manifest.json"
 TOOLS = ("ffmpeg", "ffprobe", "deno")
 MIN_PYINSTALLER = (6, 21)
 
-ENGINE_MODULES = ("engine", "fragments", "keys", "connection", "session", "live", "mp4", "speed", "discovery", "progressive")
+ENGINE_MODULES = ("engine", "fragments", "keys", "connection", "session", "live", "mp4", "speed", "discovery", "progressive", "kxgate")
 SOURCE_FILES = tuple(
     [os.path.join("Engine", m + ".py") for m in ENGINE_MODULES]
     + [os.path.join("Engine", "portable_entry.py"), os.path.join("Engine", "keydecode.mjs"),
@@ -45,7 +45,7 @@ SOURCE_FILES = tuple(
 
 LICENSE_DISTRIBUTIONS = ("yt-dlp", "yt-dlp-ejs", "pycryptodomex", "pyinstaller", "pyinstaller-hooks-contrib", "brotli",
                          "brotlicffi", "certifi", "mutagen", "requests", "urllib3", "websockets", "idna",
-                         "charset-normalizer")
+                         "charset-normalizer", "curl_cffi", "cffi", "cryptography")
 SOURCE_URLS = {
     "yt-dlp": "https://github.com/yt-dlp/yt-dlp",
     "yt-dlp-ejs": "https://github.com/yt-dlp/ejs",
@@ -54,6 +54,9 @@ SOURCE_URLS = {
     "FFmpeg": "https://ffmpeg.org/download.html",
     "Deno": "https://github.com/denoland/deno",
     "PyCryptodome": "https://github.com/Legrandin/pycryptodome",
+    "curl_cffi": "https://github.com/lexiforest/curl_cffi",
+    "cffi": "https://github.com/python-cffi/cffi",
+    "cryptography": "https://github.com/pyca/cryptography",
 }
 
 PUBLIC_DOC_EXTENSIONS = (".html", ".json", ".csv", ".md", ".txt")
@@ -183,7 +186,7 @@ def resolve_tool(name, explicit):
 
 
 def require_modules():
-    for mod in ("PyInstaller", "yt_dlp", "yt_dlp_ejs", "Cryptodome"):
+    for mod in ("PyInstaller", "yt_dlp", "yt_dlp_ejs", "Cryptodome", "curl_cffi", "cryptography"):
         if importlib.util.find_spec(mod) is None:
             fail(f"python module missing in this interpreter: {mod} (use the prepared portable-engine venv)")
     import PyInstaller
@@ -222,7 +225,8 @@ def run_pyinstaller(tools, epoch):
            "--specpath", os.path.join(stage, "spec"),
            "--paths", ENGINE_DIR, "--paths", COLLECTOR_DIR,
            "--collect-all", "yt_dlp", "--collect-all", "yt_dlp_ejs", "--collect-all", "Cryptodome",
-           "--collect-all", "certifi"]
+           "--collect-all", "certifi", "--collect-all", "curl_cffi", "--collect-all", "cffi",
+           "--collect-all", "cryptography"]
     for module in ENGINE_MODULES + ("collector",):
         cmd += ["--hidden-import", module]
     for name in TOOLS:

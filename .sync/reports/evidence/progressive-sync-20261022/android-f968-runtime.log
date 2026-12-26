@@ -1,0 +1,20 @@
+--------- beginning of main
+10-22 16:59:01.391 11562 11562 I BKPROG  : base first applied ms=205 batch=3
+10-22 16:59:01.391 11562 11612 I BKPROG  : seg applied 1 of 3
+10-22 16:59:01.480 11562 11611 I BKPROG  : seg applied 2 of 3
+10-22 16:59:01.549 11562 11562 I BKPROG  : base last applied ms=363 count=3
+10-22 16:59:01.549 11562 11611 I BKPROG  : seg applied 3 of 3
+10-22 17:01:40.853 14056 14056 I BKPROG  : base first applied ms=170 batch=3
+10-22 17:01:40.853 14056 14158 I BKPROG  : seg applied 1 of 3
+10-22 17:01:40.909 14056 14158 I BKPROG  : seg applied 2 of 3
+10-22 17:01:40.967 14056 14056 I BKPROG  : base last applied ms=284 count=3
+10-22 17:01:40.967 14056 14158 I BKPROG  : seg applied 3 of 3
+10-22 17:01:42.550 14056 14056 I BKPROG  : refine first completed ms=1697 baseApplied=3 baseRequested=3
+10-22 17:01:42.550 14056 14056 I BKPROG  : refine completed event ms=1697 applied=0 unchanged=1 cached=0 failed=0
+10-22 17:01:43.012 14056 14056 I BKPROG  : refine completed event ms=2159 applied=0 unchanged=2 cached=0 failed=0
+10-22 17:01:43.322 14056 14056 I BKPROG  : refine completed event ms=2468 applied=0 unchanged=3 cached=0 failed=0
+10-22 17:06:55.506 14056 14056 I BKPROG  : base first applied ms=37 batch=3
+10-22 17:06:55.507 14056 14155 I BKPROG  : seg applied 1 of 3
+10-22 17:06:55.529 14056 14155 I BKPROG  : seg applied 2 of 3
+10-22 17:06:55.542 14056 14056 I BKPROG  : base last applied ms=73 count=3
+10-22 17:06:55.542 14056 14155 I BKPROG  : seg applied 3 of 3

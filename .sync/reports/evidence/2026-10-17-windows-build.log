@@ -1,0 +1,21 @@
+==> 바로보기 웹 번역 0.4.0 빌드 검증
+==> 1) JavaScript 문법 검사(node --check)
+   모든 .js/.mjs 파일 문법 검사 통과
+==> 2~3) 참조 자원·원격 코드·모델 명세 확인
+   참조 자원 41개 확인, 원격 실행 코드 없음, 모델 명세 확인(총 639977588바이트)
+==> 4~5) 브라우저별 패키지
+   Chrome manifest: version=0.4.0 permissions=storage,unlimitedStorage,activeTab,scripting,offscreen minimum_chrome_version=116
+   생성됨: /Users/armsone/git/Barobogi-Win/output/Barobogi-Windows-Chrome-0.4.0.zip (23933296 바이트, 파일 67개)
+   SHA-256: beee634024a29e043133093e5f74ffc67391a81413100916613f5f7f707f772f
+   Whale manifest: version=0.4.0 permissions=storage,unlimitedStorage,activeTab,scripting,offscreen minimum_chrome_version=없음
+   생성됨: /Users/armsone/git/Barobogi-Win/output/Barobogi-Windows-Whale-0.4.0.zip (23933283 바이트, 파일 67개)
+   SHA-256: 7d95f061af6edf69acca59f74ca901f29a47db6ad513d20069223370d13820d2
+Release metadata: 2 artifact(s), /Users/armsone/git/Barobogi-Win/output/release.json
+==> 다른 버전 ZIP(지우지 않음)
+   보존: Barobogi-Windows-Chrome-0.1.0.zip SHA-256 c41682253f5e0be2585b69794b5b5ffafe1dd4e1d26f38e1bd15bee6136d3549
+   보존: Barobogi-Windows-Chrome-0.2.0.zip SHA-256 ed6720bd83aed9787ba3fdb196d60008dcde4cdf6e01e2811da1124861d54c7a
+   보존: Barobogi-Windows-Chrome-0.3.0.zip SHA-256 3bd5e8ee37885879eb4072739826eb6745e40d3530460a8ab58afb34ba181d5d
+   보존: Barobogi-Windows-Whale-0.1.0.zip SHA-256 da21447059aaa58de155c9ef04293bd1fe31d76fa75f520e86f4d1f438c91eec
+   보존: Barobogi-Windows-Whale-0.2.0.zip SHA-256 eb9b2cfb794a2e3634cfcdb27a329b6b75bb8355c3d6595932c02b85658b6960
+   보존: Barobogi-Windows-Whale-0.3.0.zip SHA-256 7616944c2d25c69afc38a65604c84e8cf44032c92c8b8878b2d2f66bbf39b9fa
+==> 빌드 검증 완료

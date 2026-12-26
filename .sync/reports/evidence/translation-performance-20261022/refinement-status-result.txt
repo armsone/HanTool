@@ -1,0 +1,16 @@
+Barobogi Mac 0.8.7 다듬기 상태 구분 (2026-10-22 16:12 KST, 모델 claude-sonnet-5-5)
+
+원인: 0.0초는 파이프라인 고장이 아니라 BrowserEngineCore.refineItems의 항목별 캐시(바뀌지 않음 nil 포함) 전부 적중 시
+모델 호출 없이 즉시 반환한 정상 재사용 경로였을 수 있음. 0.8.6 이전 요청은 메타데이터가 없어 소급 증명 불가.
+변경 (0.8.6 스트리밍 코드는 건드리지 않음):
+- Sources/BrowserEngineCore.swift: refineItems가 RefineOutcome(items/selected/cacheHit/fresh/ms/outcome) 반환.
+  refine 응답에 meta{sel,hit,fresh,changed,ms,out} 추가(옛 클라이언트는 무시). 기존 비공개 로그
+  ~/Library/Logs/ScreenTranslator/onboard-performance.jsonl 에 event=refine {selected,cacheHit,fresh,changed,outcome,totalMs} 기록(원문/주소 없음).
+  outcome: ran_changed / ran_nochange / all_cached / unavailable / unsupported_language / failed_<코드>. 실패는 캐시하지 않음.
+- background.js: meta 검증(정수/코드 패턴)만 통과.
+- content.js: 묶음별 결과·실패 코드를 현재 세대 action.refineStat에 집계(기존 catch가 삼키던 오류 포함), snapshot에 포함.
+- popup.js: 다듬기 줄 한 줄 유지. 전부 재사용=다듬기 재사용 / 실행=다듬기 N.N초 / 일부 실패=… · 일부 실패 / 전부 실패=다듬기 실패 또는 사용불가 / 요청 없음=기존대로 생략. 툴팁에 선택·AI 처리·재사용·바뀜 개수.
+- 버전 0.8.7 (Info.plist, SafariExtension/Info.plist).
+검증: node --check 3개 통과, build.sh 1회 exit 0, 기존 PID 80274 종료 확인 후 rsync 설치·재실행(새 PID), 백업 /tmp/barobogi-diag/app-0.8.6-backup.
+codesign static 통과, Team T7B4EPLHPK, CDHash aea79281…(동적 PID 조회값 일치), hello 0.8.7 ok(origin 통과).
+사용자 도우미(Whale)는 건드리지 않음. 테스트·하네스·모델 호출·Git 작업 없음.

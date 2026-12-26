@@ -152,6 +152,7 @@ final class HanaPanelHost: ObservableObject {
     private var navigationDelegateHandler: HanaNavigationDelegate?
     private var uiDelegateHandler: HanaUIDelegate?
     private var locationHandler: HanaLocationScriptMessageHandler?
+    private var siteReadHandler: HanaSiteReadScriptMessageHandler?
     private var storeCancellable: AnyCancellable?
 
     // Trusted typed delegation (isolated world, this panel's own configuration only).
@@ -171,7 +172,14 @@ final class HanaPanelHost: ObservableObject {
     private var completedDeliveryRunIDs: [UUID] = []
     private var completionWatching = false
 
-    private var pendingQueue: [String] = []
+    private struct PendingItem {
+        let text: String
+        let isMax: Bool
+    }
+
+    static let maxQuestionLength = 32_000
+
+    private var pendingQueue: [PendingItem] = []
     private var protectedEntry: HanaProtectedEntry?
     private var isDispatching: Bool = false
     private var navigationGeneration: Int = 0
@@ -179,6 +187,35 @@ final class HanaPanelHost: ObservableObject {
     private var readinessPollCount: Int = 0
 
     var onOpenExternalURL: ((URL) -> Void)?
+    weak var appModel: AppModel?
+    private var activeBrowserWebViewProvider: (() -> WKWebView?)?
+    private var browserBookmarksProvider: (() -> [BookmarkItem])?
+
+    var activeBrowserWebView: WKWebView? {
+        activeBrowserWebViewProvider?() ?? appModel?.displayedBrowser.webView
+    }
+
+    var browserBookmarks: [BookmarkItem] {
+        browserBookmarksProvider?() ?? appModel?.preferences.bookmarks ?? []
+    }
+
+    var currentNavigationGeneration: Int {
+        navigationGeneration
+    }
+
+    func attachAppModel(
+        _ appModel: AppModel,
+        activeWebView: (() -> WKWebView?)? = nil,
+        bookmarks: (() -> [BookmarkItem])? = nil
+    ) {
+        self.appModel = appModel
+        if let activeWebView {
+            self.activeBrowserWebViewProvider = activeWebView
+        }
+        if let bookmarks {
+            self.browserBookmarksProvider = bookmarks
+        }
+    }
 
     /// Common assistant planner session of the Hana panel (same entry as every other service). While it is attached the
     /// private typed-delegation trigger below stays off, so exactly one component owns the control sentence.
@@ -201,12 +238,15 @@ final class HanaPanelHost: ObservableObject {
     private init() {
         let initialStore = HanstreePlaygroundStore.shared.activeStore
         let delegationHandler = HanaDelegationMessageHandler()
+        let siteReadHandler = HanaSiteReadScriptMessageHandler()
         self.delegationHandler = delegationHandler
+        self.siteReadHandler = siteReadHandler
 
         let wv = Self.makeWebView(
             store: initialStore,
             themeSync: themeSync,
-            delegationHandler: delegationHandler
+            delegationHandler: delegationHandler,
+            siteReadHandler: siteReadHandler
         )
         self.webView = wv
         widthObserver = AssistantPanelWidth.shared.objectWillChange.sink { [weak self] _ in
@@ -214,6 +254,7 @@ final class HanaPanelHost: ObservableObject {
         }
 
         delegationHandler.host = self
+        siteReadHandler.host = self
         self.locationHandler = HanaLocationScriptMessageHandler(host: self)
         self.navigationDelegateHandler = HanaNavigationDelegate(host: self)
         self.uiDelegateHandler = HanaUIDelegate(host: self)
@@ -231,7 +272,8 @@ final class HanaPanelHost: ObservableObject {
     private static func makeWebView(
         store: WKWebsiteDataStore,
         themeSync: HanaThemeSync,
-        delegationHandler: HanaDelegationMessageHandler
+        delegationHandler: HanaDelegationMessageHandler,
+        siteReadHandler: HanaSiteReadScriptMessageHandler
     ) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = store
@@ -242,6 +284,7 @@ final class HanaPanelHost: ObservableObject {
         config.userContentController.addUserScript(WKUserScript(
             source: Self.delegationScript, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: Self.delegationWorld))
         config.userContentController.add(delegationHandler, contentWorld: Self.delegationWorld, name: Self.delegationHandlerName)
+        config.userContentController.addScriptMessageHandler(siteReadHandler, contentWorld: .page, name: HanaSiteReadScriptMessageHandler.handlerName)
         ScrollGestureWeb.prepare(config)
         return WKWebView(frame: .zero, configuration: config)
     }
@@ -258,18 +301,21 @@ final class HanaPanelHost: ObservableObject {
 
     func rebindStore(_ store: WKWebsiteDataStore) {
         guard webView.configuration.websiteDataStore !== store else { return }
+        siteReadHandler?.cancelPending()
         let oldWebView = webView
         oldWebView.stopLoading()
         oldWebView.navigationDelegate = nil
         oldWebView.uiDelegate = nil
         oldWebView.configuration.userContentController.removeScriptMessageHandler(forName: "hloc", contentWorld: .page)
+        oldWebView.configuration.userContentController.removeScriptMessageHandler(forName: HanaSiteReadScriptMessageHandler.handlerName, contentWorld: .page)
         oldWebView.configuration.userContentController.removeScriptMessageHandler(forName: Self.delegationHandlerName, contentWorld: Self.delegationWorld)
 
-        guard let delegationHandler else { return }
+        guard let delegationHandler, let siteReadHandler else { return }
         let newWebView = Self.makeWebView(
             store: store,
             themeSync: themeSync,
-            delegationHandler: delegationHandler
+            delegationHandler: delegationHandler,
+            siteReadHandler: siteReadHandler
         )
         isBridgeReady = false
         navigationGeneration &+= 1
@@ -337,20 +383,34 @@ final class HanaPanelHost: ObservableObject {
         let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
         if fresh {
             let text = trimmed.isEmpty ? Self.freshEnvelope : (Self.freshEnvelope + trimmed)
-            pendingQueue.append(text)
+            pendingQueue.append(PendingItem(text: text, isMax: false))
             pendingQueueCount = pendingQueue.count
             if isBridgeReady {
                 drainQueue()
             }
         } else {
             if !trimmed.isEmpty {
-                pendingQueue.append(trimmed)
+                pendingQueue.append(PendingItem(text: trimmed, isMax: false))
                 pendingQueueCount = pendingQueue.count
                 if isBridgeReady {
                     drainQueue()
                 }
             }
             // Empty existing invocation only opens panel without submitting
+        }
+    }
+
+    func submitMaxAddressCommand(question: String) {
+        isPanelOpen = true
+        let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.utf16.count > Self.maxQuestionLength {
+            statusMessage = "맥스 질문이 너무 깁니다. 32,000자 이하로 줄여 주세요."
+            return
+        }
+        pendingQueue.append(PendingItem(text: trimmed, isMax: true))
+        pendingQueueCount = pendingQueue.count
+        if isBridgeReady {
+            drainQueue()
         }
     }
 
@@ -666,6 +726,7 @@ final class HanaPanelHost: ObservableObject {
     func handleDidStartProvisionalNavigation() {
         themeSync.pageWillChange()
         locationHandler?.cancelPending()
+        siteReadHandler?.cancelPending()
         uiDelegateHandler?.dismissActiveAlert()
         if isDispatching {
             hasAmbiguousError = true
@@ -885,7 +946,7 @@ final class HanaPanelHost: ObservableObject {
                                        originLive: originLive, release: release)
             return
         }
-        pendingQueue.append(payload)
+        pendingQueue.append(PendingItem(text: payload, isMax: false))
         pendingQueueCount = pendingQueue.count
         entry.enqueued = true
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -1113,7 +1174,7 @@ final class HanaPanelHost: ObservableObject {
             failProtected(entry, message: "프로젝트나 하나 대화가 바뀌어 질문을 보내지 않았습니다.", ambiguous: false)
             return
         }
-        guard let data = try? JSONSerialization.data(withJSONObject: [pendingQueue[0]], options: []),
+        guard let data = try? JSONSerialization.data(withJSONObject: [pendingQueue[0].text], options: []),
               let jsonArgs = String(data: data, encoding: .utf8) else {
             failProtected(entry, message: "질문 인코딩 오류로 보내지 않았습니다.", ambiguous: false)
             return
@@ -1279,10 +1340,15 @@ final class HanaPanelHost: ObservableObject {
             return
         }
 
-        let question = pendingQueue[0]
+        let item = pendingQueue[0]
         let currentGen = self.navigationGeneration
 
-        guard let data = try? JSONSerialization.data(withJSONObject: [question], options: []),
+        if item.isMax {
+            dispatchMax(item, generation: currentGen)
+            return
+        }
+
+        guard let data = try? JSONSerialization.data(withJSONObject: [item.text], options: []),
               let jsonArgs = String(data: data, encoding: .utf8) else {
             statusMessage = "질문 인코딩 오류"
             return
@@ -1319,6 +1385,122 @@ final class HanaPanelHost: ObservableObject {
                     }
                 } else {
                     self.statusMessage = "질문이 아직 접수되지 않았습니다. 다시 시도해 주세요."
+                }
+            }
+        }
+    }
+
+    private func dispatchMax(_ item: PendingItem, generation currentGen: Int) {
+        guard let data = try? JSONSerialization.data(withJSONObject: [item.text], options: []),
+              let jsonArgs = String(data: data, encoding: .utf8) else {
+            if !pendingQueue.isEmpty {
+                pendingQueue.removeFirst()
+                pendingQueueCount = pendingQueue.count
+            }
+            statusMessage = "질문 인코딩 오류"
+            return
+        }
+
+        isDispatching = true
+        if !item.text.isEmpty {
+            siteReadHandler?.authorizeQuestion(item.text, generation: currentGen)
+        }
+        let script = """
+        (() => {
+            try {
+                const q = (\(jsonArgs))[0];
+                const login = document.querySelector('#afLogin');
+                if (login) {
+                    const cs = window.getComputedStyle(login);
+                    const r = login.getBoundingClientRect();
+                    if (cs.display !== 'none' && cs.visibility !== 'hidden' && r.width > 0 && r.height > 0) {
+                        return 'login';
+                    }
+                }
+                if (typeof S !== 'object' || S === null || !S.bootReady) return 'notBootReady';
+                if (typeof maxOnline === 'undefined' || typeof maxSendInFlight === 'undefined' || typeof maxImagesInFlight === 'undefined' || typeof maxModelsInFlight === 'undefined') return 'unavailable';
+                if (!maxOnline) return 'offline';
+                if (typeof setChatMode !== 'function' || typeof isMaxMode !== 'function') return 'unavailable';
+                if (!isMaxMode()) {
+                    setChatMode('max');
+                }
+                if (!isMaxMode()) return 'modeFailed';
+                if (!q) return 'switched';
+                if (q.length > \(Self.maxQuestionLength)) return 'tooLong';
+                if (maxSendInFlight || maxImagesInFlight || maxModelsInFlight) return 'busy';
+                if (typeof handleMaxSend !== 'function') return 'unavailable';
+                const p = handleMaxSend(q, q);
+                if (p && typeof p.catch === 'function') p.catch(() => {});
+                return maxSendInFlight ? 'accepted' : 'rejected';
+            } catch (e) {
+                return 'error';
+            }
+        })()
+        """
+
+        webView.evaluateJavaScript(script) { [weak self] result, error in
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                guard self.navigationGeneration == currentGen else {
+                    self.isDispatching = false
+                    return
+                }
+                self.isDispatching = false
+
+                let dropHead = {
+                    if !self.pendingQueue.isEmpty {
+                        self.pendingQueue.removeFirst()
+                        self.pendingQueueCount = self.pendingQueue.count
+                    }
+                }
+
+                if error != nil {
+                    dropHead()
+                    self.hasAmbiguousError = true
+                    self.statusMessage = "맥스 전송 결과를 확인할 수 없습니다. 대화를 확인한 뒤 다시 시도해 주세요. 중복될 수 있습니다."
+                    return
+                }
+
+                switch result as? String {
+                case "accepted", "switched":
+                    self.hasAmbiguousError = false
+                    self.statusMessage = nil
+                    dropHead()
+                    if !self.pendingQueue.isEmpty {
+                        self.drainQueue()
+                    }
+                case "tooLong":
+                    self.siteReadHandler?.revokeAuthorization()
+                    dropHead()
+                    self.statusMessage = "맥스 질문이 너무 깁니다. 32,000자 이하로 줄여 주세요."
+                case "login":
+                    self.siteReadHandler?.revokeAuthorization()
+                    dropHead()
+                    self.statusMessage = "하나 로그인이 필요합니다. 로그인 후 다시 시도해 주세요."
+                case "notBootReady":
+                    self.siteReadHandler?.revokeAuthorization()
+                    dropHead()
+                    self.statusMessage = "하나 대화창이 아직 준비되지 않았습니다. 잠시 후 다시 시도해 주세요."
+                case "offline":
+                    self.siteReadHandler?.revokeAuthorization()
+                    dropHead()
+                    self.statusMessage = "맥스가 현재 오프라인 상태라 질문을 보내지 않았습니다."
+                case "busy":
+                    self.siteReadHandler?.revokeAuthorization()
+                    dropHead()
+                    self.statusMessage = "맥스가 다른 요청을 처리 중이라 질문을 보내지 않았습니다. 잠시 후 다시 시도해 주세요."
+                case "modeFailed", "unavailable":
+                    self.siteReadHandler?.revokeAuthorization()
+                    dropHead()
+                    self.statusMessage = "맥스 모드로 전환하지 못해 질문을 보내지 않았습니다."
+                case "rejected":
+                    self.siteReadHandler?.revokeAuthorization()
+                    dropHead()
+                    self.statusMessage = "맥스가 질문을 접수하지 않았습니다. 다시 시도해 주세요."
+                default:
+                    dropHead()
+                    self.hasAmbiguousError = true
+                    self.statusMessage = "맥스 전송 결과를 확인할 수 없습니다. 대화를 확인한 뒤 다시 시도해 주세요. 중복될 수 있습니다."
                 }
             }
         }
@@ -1458,7 +1640,14 @@ extension HanaPanelHost {
         };
         const attempt = (e, ta) => {
             const kind = kindOf(ta.value);
-            if (!kind) return;
+            if (!kind) {
+                const raw = String(ta.value || '').trim();
+                const send = document.getElementById('afSend');
+                if (raw && send && send.tagName === 'BUTTON' && !send.disabled) {
+                    post({ type: 'siteReadQuestion', docID: docID, nonce: nonce || '', text: raw });
+                }
+                return;
+            }
             // An attachment is never dropped or re-sent here: native refuses the page question and keeps everything.
             const hasAttachment = kind === 'pageContext' && attached(ta);
             e.preventDefault();
@@ -1804,6 +1993,21 @@ extension HanaPanelHost {
             plannerSession?.resetPageModeForNewChat()
         case "stateChanged":
             attemptPendingCompletions()
+        case "siteReadQuestion":
+            if let text = body["text"] as? String {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty && trimmed.utf16.count <= Self.maxQuestionLength {
+                    let currentGen = navigationGeneration
+                    webView.evaluateJavaScript("typeof isMaxMode === 'function' && isMaxMode() === true") { [weak self] result, _ in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.navigationGeneration == currentGen else { return }
+                            if let isMax = result as? Bool, isMax {
+                                self.siteReadHandler?.authorizeQuestion(trimmed, generation: currentGen)
+                            }
+                        }
+                    }
+                }
+            }
         case "pageContext":
             guard let requestID = requestUUID else { return }
             guard activeDelegation == nil, activePageContext == nil, !isCapturingPlannerHandoff, protectedEntry == nil else {

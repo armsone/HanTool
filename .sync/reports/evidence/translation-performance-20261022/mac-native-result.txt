@@ -1,0 +1,5 @@
+Mac 0.8.2 PID55989 backend replay via installed SMTBrowserHost, allowlisted own origin, 2026-10-22 15:06:53
+BACKEND REPLAY (5 public paragraphs, 921 UTF16), not Whale viewport/UI
+[{"run": 1, "id": "replay082r1", "type": "error", "ok": false, "code": "language_not_installed", "timing": null, "wallMs": 360, "n": 0, "nonempty": 0, "missing": null, "warning": null}, {"run": 2, "id": "replay082r2", "type": "error", "ok": false, "code": "language_not_installed", "timing": null, "wallMs": 31, "n": 0, "nonempty": 0, "missing": null, "warning": null}]
+JSONL: r1 request d6ea7b83 outcome=language_not_installed fastPackInstalled=false firstAttemptFailed prepareMs=152 inferenceMs=17; r2 request 6de2a334 outcome=prepare_failed prepareMs=4
+No natural 0.8.2 UI click in JSONL (last pre-run entry 0.8.1 14:43)

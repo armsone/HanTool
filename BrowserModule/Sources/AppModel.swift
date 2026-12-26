@@ -4389,7 +4389,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         }
         endProbe(race, probe)
         probe.result = result
-        if !child.userStopped, race.winner == nil, race.protected == nil {
+        if !child.userStopped, race.winner == nil {
             let clean = !result.cancelled && result.exitCode == 0 && result.readyHandshake && result.groupClean && result.pipesDrained
             let category = (child.terminalPayload["diag"] as? [String: Any])?["category"] as? String
             if clean, child.terminal == "extractCompleted", child.extractPayload != nil {
@@ -4397,9 +4397,16 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
                 captureProbeExit(probe.run, result: result)
                 stopProbes(race, reason: .raceWon)
             } else if category?.lowercased() == "drm" || child.terminalPayload["code"] as? String == "drm" {
+                // Like DRM: a definitive protection stop the direct re-run must not overwrite with a generic failure.
                 race.protected = probe
                 captureProbeExit(probe.run, result: result)
                 stopProbes(race, reason: .raceProtected)
+            } else if child.terminalPayload["code"] as? String == "browser_required" {
+                // Protection the app browser must answer, but a check still running may extract it itself
+                // (for example a newer engine's own gate helper). No new checks start afterwards; if none
+                // of the running ones wins, this stop still decides the outcome as a protection failure.
+                race.protected = probe
+                captureProbeExit(probe.run, result: result)
             } else {
                 race.failed.append(probe)
                 captureProbeExit(probe.run, result: result)
@@ -6683,7 +6690,8 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         if usesAssist(jobs[index]), !run.proxyClient.isEmpty, !run.userStopped,
            result.groupClean, result.pipesDrained,
            ((run.terminalPayload["diag"] as? [String: Any])?["category"] as? String)?.lowercased() != "drm",
-           run.terminalPayload["code"] as? String != "drm" {
+           run.terminalPayload["code"] as? String != "drm",
+           run.terminalPayload["code"] as? String != "browser_required" {
             assistExhausted[run.jobId] = jobs[index].generation
         }
         if run.kind == .extract, jobs[index].browserPageReference != nil {

@@ -597,6 +597,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
                 return false
             }
         }
+        // 캡처 스튜디오를 띄우거나 캡처 결과의 포커스를 되찾는 중에는 이 활성화가
+        // 사용자가 Dock을 클릭한 것으로 오인될 수 있다. 이 전환 중에는 본창을 다시
+        // 열지 않고 스튜디오가 앞에 남도록 한다. (일반 Dock 클릭은 아래에서 그대로 열린다.)
+        if HanCaptureStudio.shared.isCaptureUIActive {
+            return false
+        }
         showDockIconForBrowser()
         MailWindowCoordinator.shared.openBrowserMain()
         return true

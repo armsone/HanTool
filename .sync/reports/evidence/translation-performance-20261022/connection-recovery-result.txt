@@ -1,0 +1,15 @@
+[2026-10-22 15:22 KST, date 명령 기준] connection-recovery-result (Claude Sonnet 5.5)
+증상: 팝업 "연결 안 됨 / untrusted_engine". 확장 0.8.3.
+원인(증거 확정): 실행 중이던 PID 64539(시작 15:17:04)는 디스크의 0.8.3이 아니라 이전 0.8.2 바이너리 이미지였음.
+ - 동적(PID) CDHash 4cfdb9dc216c328da87cec492e65626a268cab2c = /tmp/barobogi-diag/app-0.8.2-pretiming-backup 의 CDHash
+ - 정적(디스크 /Applications) CDHash acbfc047c04269625bc5f4f9eee77897827a6e8b = build 산출물 0.8.3, codesign --verify --deep --strict 통과
+ - codesign --verify +64539 → "invalid Info.plist (plist or signature have been modified)" : 메모리 속 이미지와 디스크 번들 불일치로 동적 요구사항(SecCodeCheckValidity) 실패 → NativeHost의 peerIsTrusted가 거부(untrusted_engine). 코드 서명/팀/식별자/사용자 검사는 의도대로 동작한 것(정상 차단).
+ - 팀 T7B4EPLHPK, identifier com.local.screentranslator 는 양쪽 동일. 소켓 소유자는 PID 64539 하나(중복 없음).
+불확실: 15:16:57 교체 후 15:17:04에 왜 옛 이미지가 떠 있었는지(이전 프로세스 종료 직후 재실행 경합 등)는 확정 못함. 제품 소스/보안 설정은 변경하지 않음.
+복구: kill -TERM 64539 → 종료 확인(exited) → open -g /Applications/Barobogi.app --args --browser-engine → 새 PID 65858(15:21:31).
+ - 새 PID 동적 CDHash acbfc047…(디스크와 일치), codesign --verify +65858 "dynamically valid", 요구사항 anchor apple generic and leaf OU=T7B4EPLHPK and identifier com.local.screentranslator 동적 검증 "dynamically valid"
+ - 소켓 smt-browser-engine.sock 소유 PID 65858 단독.
+네이티브 연결 증명: 설치된 /Applications/Barobogi.app/Contents/Helpers/SMTBrowserHost + 허용 출처 chrome-extension://gnadnpjfjkipjbapbnhakfebncdkidai/ 로 hello 프레임 → {type:hello, ok:true, engine:apple-local, version:0.8.3}, helper exit 0. (untrusted_engine 없음; 모델 호출 없음; ping 스크립트 /tmp/barobogi-diag/recovery/ping.py)
+UI 검증: 하지 않음(Whale UI 접근 불가, 조작이나 결과 위조 안 함). 번역/다듬기 시간 표시의 실제 화면 확인은 미수행.
+사용자 최소 조치: Whale에서 확장 팝업을 닫았다 다시 열거나 "새로고침" 클릭(이미 열린 페이지는 새 content.js 반영 위해 페이지 재로드) 후 번역 1회 실행하면 "번역 N.N초 / 다듬기 N.N초" 줄이 보여야 함.
+금지 준수: osascript/--version/브라우저 종료/권한·키체인 변경/빌드/커밋/푸시/테스트 없음. 기존 데이터·작업 변경 없음.

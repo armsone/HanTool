@@ -1,0 +1,17 @@
+scenario=A_supported_default_installed INPUT=synthetic40 pid=53543 (주입 전제는 INJECTED, 자연 재현 아님)
+warmup(no injection): ms=921 outcome=ok diag.outcome=ok diag.strategy=lowLatency cacheHit=false
+   pre[no-session]
+   post[actual=lowLatency label=lowLatency reason=macOS>=26.4, installed]
+call1(INJECTED precondition): ms=23798 outcome=ok diag.outcome=ok diag.strategy=default cacheHit=false
+   pre[no-session]
+   post[actual=highFidelity(default) label=default reason=lowLatency_status_supported_default_installed]
+   injected: INJECTED status(lowLatency)=supported
+call2(precondition removed, cache reuse): ms=22599 outcome=ok diag.outcome=ok diag.strategy=default cacheHit=true
+   pre[actual=highFidelity(default) label=default reason=lowLatency_status_supported_default_installed]
+   post[actual=highFidelity(default) label=default reason=lowLatency_status_supported_default_installed]
+call3(repeat): ms=22578 outcome=ok diag.outcome=ok diag.strategy=default cacheHit=true
+   pre[actual=highFidelity(default) label=default reason=lowLatency_status_supported_default_installed]
+   post[actual=highFidelity(default) label=default reason=lowLatency_status_supported_default_installed]
+call4(after cache reset, no injection): ms=1851 outcome=ok diag.outcome=ok diag.strategy=lowLatency cacheHit=false
+   pre[no-session]
+   post[actual=lowLatency label=lowLatency reason=macOS>=26.4, installed]

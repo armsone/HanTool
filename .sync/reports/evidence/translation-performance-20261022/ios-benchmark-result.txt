@@ -1,0 +1,9 @@
+iOS 실기기 실측 (BK_iPhone17pro, iPhone18,1, iOS 27.0.1 Build 24A446, 앱 0.9.0(45) + TEMPDIAG)
+입력: 합성 영어 40개, UTF-16 1600자, en->ko. 원문/사용자 이미지 기록 없음.
+가용성: default/lowLatency/highFidelity 모두 installed
+Configuration(source:target:) 기본 preferredStrategy = highFidelity
+run1 요청 default    -> 실제 highFidelity: 첫결과 1548ms, 총 12612ms, 40/40
+run2 요청 lowLatency -> 실제 lowLatency:  첫결과  430ms, 총  1058ms, 40/40
+run3 요청 default    -> 실제 highFidelity: 첫결과  933ms, 총 12502ms, 40/40
+결론: iOS 기본값은 highFidelity이며 같은 입력에서 lowLatency가 약 12배 빠름(원인 확정). 앱 경로는 기본 구성 사용 -> 수정 진행.
+원본 로그: ios-launch-diag.log, ios-device-diag-file.txt

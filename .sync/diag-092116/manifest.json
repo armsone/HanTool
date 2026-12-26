@@ -1,0 +1,66 @@
+{
+  "app" : {
+    "arch" : "arm64",
+    "version" : "1.75.32"
+  },
+  "config" : {
+    "connectionHelp" : false,
+    "runtimeMode" : "bundled"
+  },
+  "connectionFailures" : {
+    "includedCount" : 0,
+    "invalidCount" : 0,
+    "isTruncated" : false,
+    "items" : [
+
+    ],
+    "suppressedCount" : 0,
+    "totalCount" : 0,
+    "truncatedCount" : 0
+  },
+  "generatedAt" : 1798158082,
+  "queue" : {
+    "includedCount" : 1,
+    "isTruncated" : false,
+    "items" : [
+      {
+        "downloadedBytes" : 0,
+        "fromBrowser" : false,
+        "generation" : 4,
+        "helperEnabled" : false,
+        "isLive" : false,
+        "jobId" : "70ebcb9e-f6bf-4615-ba54-855c4eddffdb",
+        "pendingDownload" : false,
+        "pendingPublish" : false,
+        "pendingRetry" : false,
+        "progressPercent" : 0,
+        "selectedFormatIds" : [
+
+        ],
+        "sourceHost" : "av19c.com",
+        "speedBytesPerSec" : 0,
+        "state" : "failed",
+        "totalBytes" : 0,
+        "traceLinked" : false
+      }
+    ],
+    "totalCount" : 1,
+    "truncatedCount" : 0
+  },
+  "reportFile" : "report.html",
+  "runtime" : {
+    "deno" : "2.9.8",
+    "ffmpeg" : "9.0.2",
+    "healthChecked" : true,
+    "healthy" : true,
+    "python" : "3.13.18",
+    "ytdlp" : "2026.10.21"
+  },
+  "schema" : 1,
+  "system" : {
+    "osVersion" : "27.3.0"
+  },
+  "traceEventLimit" : 500,
+  "traceEvents" : 0,
+  "traceFile" : "trace.jsonl"
+}

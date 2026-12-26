@@ -1,0 +1,15 @@
+==> 바로보기 웹 번역 0.4.1 빌드 검증
+==> 1) JavaScript 문법 검사(node --check)
+   모든 .js/.mjs 파일 문법 검사 통과
+==> 2~3) 참조 자원·원격 코드·모델 명세 확인
+   참조 자원 41개 확인, 원격 실행 코드 없음, 모델 명세 확인(총 639977588바이트)
+==> 4~5) 브라우저별 패키지
+   Chrome manifest: version=0.4.1 permissions=storage,unlimitedStorage,activeTab,scripting,offscreen minimum_chrome_version=116
+   생성됨: /Users/armsone/git/Barobogi-Win/output/Barobogi-Windows-Chrome-0.4.1.zip (23936983 바이트, 파일 67개)
+   SHA-256: 64f8c558657e1706e3a48c651d3753bfcaa6fbb446aca2e071a899a6e803dbb5
+   Whale manifest: version=0.4.1 permissions=storage,unlimitedStorage,activeTab,scripting,offscreen minimum_chrome_version=없음
+   생성됨: /Users/armsone/git/Barobogi-Win/output/Barobogi-Windows-Whale-0.4.1.zip (23936971 바이트, 파일 67개)
+   SHA-256: 9c56446fdb72994a33c29614d8a755da8fc952c822366cc740a58344761a697a
+Release metadata: 2 artifact(s), /Users/armsone/git/Barobogi-Win/output/release.json
+==> 다른 버전 ZIP(지우지 않음)
+==> 빌드 검증 완료

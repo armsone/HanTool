@@ -363,7 +363,7 @@ final class AddressSearchStore: ObservableObject {
         if a.split(separator: " ").first.map({ String($0) }) == AddressText.fold(AddressText.reservedDirections) {
             return "'\(AddressText.reservedDirections)'는 길찾기 전용입니다."
         }
-        let reserved = ["인공지능", "ai", "하나", "하나야", "하나씨", "하나 새창", "새대화", "새하나"]
+        let reserved = ["인공지능", "ai", "하나", "하나야", "하나씨", "하나 새창", "새대화", "새하나", "맥스"]
         if reserved.contains(a) {
             return "'\(alias)'는 예약된 명령어입니다."
         }
@@ -1007,6 +1007,7 @@ enum AddressCommand: Equatable {
     case open(String)
     case openURL(URL)
     case hana(question: String, fresh: Bool)
+    case maxQuestion(String)
     case hanaWindow
     case openAI
     case openApp(AppShortcut)
@@ -1036,6 +1037,11 @@ enum AddressCommandResolver {
             case .success:
                 return .invalid("마그넷 주소는 토렌트 다운로드로 연결됩니다.")
             }
+        }
+
+        // Reserved Max mode invocation inside Hana panel (exact first word `맥스`) ahead of URL classification
+        if let maxQuestion = HanaAddressCommand.parseMax(raw) {
+            return .maxQuestion(maxQuestion)
         }
 
         if AddressInput.classify(text) == .url {
@@ -1154,6 +1160,9 @@ enum AddressCommandResolver {
         }
         if matches(["새대화", "새하나"]) {
             out.append(SlashChoice(id: "hana-fresh", name: "새대화", hint: "새 대화", icon: .symbol("plus.bubble")))
+        }
+        if matches(["맥스"]) {
+            out.append(SlashChoice(id: "hana-max", name: "맥스", hint: "맥스 대화", icon: .symbol("sparkles.rectangle.stack")))
         }
         if matches(["ai", "인공지능"]) {
             out.append(SlashChoice(id: "ai-panel", name: "AI", hint: "AI 대화창 열기", icon: .symbol("sparkles")))

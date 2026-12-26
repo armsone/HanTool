@@ -1,0 +1,82 @@
+==> 빌드 디렉터리 정리
+==> Swift 소스 컴파일 (target: arm64-apple-macos15.0)
+/Users/armsone/git/Barobogi-MacOS/Sources/BrowserBridgeServer.swift:221:32: warning: capture of 'gate' with non-Sendable type 'BrowserBridgeServer.WriterGate' in a '@Sendable' closure [#SendableClosureCaptures]
+219 |                 let response = await engine.handle(frame, scope: scope, emit: { progress in
+220 |                     writer.async {
+221 |                         guard !gate.closed else { return }
+    |                                `- warning: capture of 'gate' with non-Sendable type 'BrowserBridgeServer.WriterGate' in a '@Sendable' closure [#SendableClosureCaptures]
+222 |                         try? BrowserFrameIO.writeFrame(fd, progress)
+223 |                     }
+    :
+242 | 
+243 |     /// 접속 하나의 writer 직렬 큐 위에서만 읽고 쓰는 닫힘 표시. 큐가 FIFO로 직렬화하므로 잠금이 필요 없다.
+244 |     private final class WriterGate {
+    |                         `- note: class 'WriterGate' does not conform to the 'Sendable' protocol
+245 |         var closed = false
+246 |     }
+
+/Users/armsone/git/Barobogi-MacOS/Sources/BrowserBridgeServer.swift:226:28: warning: capture of 'gate' with non-Sendable type 'BrowserBridgeServer.WriterGate' in a '@Sendable' closure [#SendableClosureCaptures]
+224 |                 })
+225 |                 writer.async {
+226 |                     guard !gate.closed else { return }
+    |                            `- warning: capture of 'gate' with non-Sendable type 'BrowserBridgeServer.WriterGate' in a '@Sendable' closure [#SendableClosureCaptures]
+227 |                     try? BrowserFrameIO.writeFrame(fd, response)
+228 |                 }
+    :
+242 | 
+243 |     /// 접속 하나의 writer 직렬 큐 위에서만 읽고 쓰는 닫힘 표시. 큐가 FIFO로 직렬화하므로 잠금이 필요 없다.
+244 |     private final class WriterGate {
+    |                         `- note: class 'WriterGate' does not conform to the 'Sendable' protocol
+245 |         var closed = false
+246 |     }
+
+[#SendableClosureCaptures]: <https://docs.swift.org/compiler/documentation/diagnostics/sendable-closure-captures>
+/Users/armsone/git/Barobogi-MacOS/Sources/BrowserEngineCore.swift:548:75: warning: converting non-Sendable function value to '@Sendable (BrowserProgress) -> Void' may introduce data races
+ 546 |                     if isExternal, let external {
+ 547 |                         let done = doneItems
+ 548 |                         let relay: BrowserProgressHandler? = progress.map { progress in
+     |                                                                           `- warning: converting non-Sendable function value to '@Sendable (BrowserProgress) -> Void' may introduce data races
+ 549 |                             { update in
+ 550 |                                 var counts = update.counts
+/Users/armsone/git/Barobogi-MacOS/Sources/DocumentTextRecognizer.swift:70:65: warning: no calls to throwing functions occur within 'try' expression [#UnnecessaryEffectMarker]
+68 |             let box = paragraph.boundingRegion.normalizedPath.boundingBoxOfPath
+69 |             guard !box.isEmpty else { return nil }
+70 |             let glyphs = glyphBoxes(in: paragraph.transcript) { try? paragraph.boundingRegion(for: $0) }
+   |                                                                 `- warning: no calls to throwing functions occur within 'try' expression [#UnnecessaryEffectMarker]
+71 |             if averageConfidence < 0.3 {
+72 |                 guard glyphs.contains(where: { $0.0.contains(where: { $0.isLetter || $0.isNumber }) }) else { return nil }
+
+[#UnnecessaryEffectMarker]: <https://docs.swift.org/compiler/documentation/diagnostics/unnecessary-effect-marker>
+==> 브라우저 도우미 컴파일 (SMTBrowserHost)
+==> 브라우저 확장 파일 준비 (버전 0.8.0)
+==> Safari 웹 확장(.appex) 컴파일
+/Users/armsone/git/Barobogi-MacOS/Sources/BrowserEngineCore.swift:548:75: warning: converting non-Sendable function value to '@Sendable (BrowserProgress) -> Void' may introduce data races
+ 546 |                     if isExternal, let external {
+ 547 |                         let done = doneItems
+ 548 |                         let relay: BrowserProgressHandler? = progress.map { progress in
+     |                                                                           `- warning: converting non-Sendable function value to '@Sendable (BrowserProgress) -> Void' may introduce data races
+ 549 |                             { update in
+ 550 |                                 var counts = update.counts
+/Users/armsone/git/Barobogi-MacOS/Sources/DocumentTextRecognizer.swift:70:65: warning: no calls to throwing functions occur within 'try' expression [#UnnecessaryEffectMarker]
+68 |             let box = paragraph.boundingRegion.normalizedPath.boundingBoxOfPath
+69 |             guard !box.isEmpty else { return nil }
+70 |             let glyphs = glyphBoxes(in: paragraph.transcript) { try? paragraph.boundingRegion(for: $0) }
+   |                                                                 `- warning: no calls to throwing functions occur within 'try' expression [#UnnecessaryEffectMarker]
+71 |             if averageConfidence < 0.3 {
+72 |                 guard glyphs.contains(where: { $0.0.contains(where: { $0.isLetter || $0.isNumber }) }) else { return nil }
+
+[#UnnecessaryEffectMarker]: <https://docs.swift.org/compiler/documentation/diagnostics/unnecessary-effect-marker>
+==> 리소스/Info.plist/프레임워크 복사
+==> SUPublicEDKey 포함 (공개키)
+==> Sparkle 내부 구성요소 서명 (안쪽부터)
+/Users/armsone/git/Barobogi-MacOS/build/Barobogi.app/Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices/Installer.xpc: replacing existing signature
+/Users/armsone/git/Barobogi-MacOS/build/Barobogi.app/Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices/Downloader.xpc: replacing existing signature
+/Users/armsone/git/Barobogi-MacOS/build/Barobogi.app/Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate: replacing existing signature
+/Users/armsone/git/Barobogi-MacOS/build/Barobogi.app/Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app: replacing existing signature
+/Users/armsone/git/Barobogi-MacOS/build/Barobogi.app/Contents/Frameworks/Sparkle.framework: replacing existing signature
+==> 브라우저 도우미·Safari 확장 서명
+/Users/armsone/git/Barobogi-MacOS/build/Barobogi.app/Contents/Helpers/SMTBrowserHost: replacing existing signature
+/Users/armsone/git/Barobogi-MacOS/build/Barobogi.app/Contents/PlugIns/SMTSafariExtension.appex: replacing existing signature
+==> 앱 서명 (identity: 56C14CF3A623A4C64AF71A3D63C248FEAB4D8DB8, identifier: com.local.screentranslator, entitlements: Apple Events)
+/Users/armsone/git/Barobogi-MacOS/build/Barobogi.app: replacing existing signature
+==> 빌드 완료: /Users/armsone/git/Barobogi-MacOS/build/Barobogi.app

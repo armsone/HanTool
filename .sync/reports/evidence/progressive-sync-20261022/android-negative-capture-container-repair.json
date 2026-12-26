@@ -1,0 +1,18 @@
+[
+  {
+    "file": "android-neg-cancel.png",
+    "removed_ascii_warning_bytes": 347,
+    "width": 822,
+    "height": 1918,
+    "pixel_data_modified": false,
+    "sha256": "25b25f84afb1c6cfb976bb6a93fe3454767c695a688b6225fd24dd8615fdcb70"
+  },
+  {
+    "file": "android-neg-home.png",
+    "removed_ascii_warning_bytes": 347,
+    "width": 822,
+    "height": 1918,
+    "pixel_data_modified": false,
+    "sha256": "282fdf5d2d10eaeb920f1d3a80d6a949c6feac3e313b9faec7b4c4e337171456"
+  }
+]

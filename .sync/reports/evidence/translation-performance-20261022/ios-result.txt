@@ -1,0 +1,13 @@
+iOS 최종 결과 (BK_iPhone17pro 00008150-001E342C3C87801C, iPhone18,1, iOS 27.0.1)
+[측정] ios-benchmark-result.txt 참조. 합성 영어 40개/1600자 en->ko.
+ default(실제 highFidelity) 12612ms / 12502ms, lowLatency 1058ms (첫결과 430ms). 원인 확정: 기본값이 highFidelity로 약 12배 느림.
+[명령/종료코드] xcodebuild Debug iphoneos(진단 빌드) exit=0 -> devicectl install exit=0 -> launch -BKTransDiag --console 성공
+ 수정 빌드 xcodebuild exit=0 (ios-build-final.log, 오류 0) -> devicectl install exit=0 -> launch 성공. 테스트 스위트·Git·네트워크 조사 없음.
+[수정]
+ - Barobogi/TranslationQueue.swift: makeConfiguration(source:)/availability() 추가. iOS 26.4+는 preferredStrategy .lowLatency 명시(Configuration과 LanguageAvailability 동일), 26.4 미만은 기존 기본 API(배포 대상 18.0 유지). 폴백 없음. schedule()의 두 호출부(가용성 조회, configuration 생성)만 교체.
+ - Barobogi.xcodeproj/project.pbxproj: MARKETING_VERSION 0.9.0->0.9.1, CURRENT_PROJECT_VERSION 45->46 (앱·PhotoTranslation 확장 Debug/Release 4곳 모두, 확장 0.9.1 확인).
+ - Barobogi/BarobogiApp.swift: TEMPDIAG 추가 후 제거, 스냅샷(ios-snapshot)과 동일. grep TEMPDIAG 0건.
+ 호출부: 카메라·텍스트·이미지·웹 모두 TranslationQueue(.translationTask 한 곳, 657행)를 공유하므로 추가 수정 없음. PhotoTranslation 확장은 Translation 미사용. UI 변경 없음.
+[설치 확인] 기기 앱 목록: 바로보기 com.hanstree.barobogi 0.9.1 (46), 정상 실행. 제거 없이 교체 설치(사용자 데이터 유지).
+[정리] 기기 Documents의 진단 파일 bk-trans-diag.txt는 내 파일만 있던 폴더(1개 확인)를 빈 디렉터리로 교체해 삭제, 현재 0 files. 증거는 로컬에 복사: ios-device-diag-file.txt, ios-launch-diag.log. 테스트용 UI·알림·사용자 기록 추가 없음.
+[한계] 수정 후 실제 앱 화면(카메라·웹)에서의 체감 속도는 미측정(단, 동일 API 경로의 lowLatency 40개 1.06초는 측정됨). 13:55 원래 45초 이벤트가 기본 전략 때문이었음은 이 측정이 가능한 원인으로 뒷받침하지만 당시 실제 전략 기록은 없음. 육안 UI 확인은 수행하지 않음. 빌드는 Debug 구성이며 TestFlight/릴리스 없음.

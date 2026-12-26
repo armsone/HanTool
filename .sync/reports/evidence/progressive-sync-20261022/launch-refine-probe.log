@@ -1,0 +1,15 @@
+Launched application with com.hanstree.barobogi bundle identifier.
+Waiting for the application to terminate…
+BKREF progress base=0 requested=0 changed=0 same=0 cache=0 failed=0 baseFirst=-1 baseLast=-1 refineFirst=-1 refineLast=-1
+BKREF progress base=1 requested=1 changed=0 same=0 cache=0 failed=0 baseFirst=422 baseLast=422 refineFirst=-1 refineLast=-1
+BKREF progress base=2 requested=2 changed=0 same=0 cache=0 failed=0 baseFirst=422 baseLast=467 refineFirst=-1 refineLast=-1
+BKREF progress base=3 requested=3 changed=0 same=0 cache=0 failed=0 baseFirst=422 baseLast=517 refineFirst=-1 refineLast=-1
+BKREF progress base=4 requested=4 changed=0 same=0 cache=0 failed=0 baseFirst=422 baseLast=599 refineFirst=-1 refineLast=-1
+BKREF progress base=4 requested=4 changed=0 same=1 cache=0 failed=0 baseFirst=422 baseLast=599 refineFirst=2148 refineLast=2148
+BKREF progress base=4 requested=4 changed=0 same=2 cache=0 failed=0 baseFirst=422 baseLast=599 refineFirst=2148 refineLast=2767
+BKREF progress base=4 requested=4 changed=1 same=2 cache=0 failed=0 baseFirst=422 baseLast=599 refineFirst=2148 refineLast=3328
+BKREF progress base=4 requested=4 changed=2 same=2 cache=0 failed=0 baseFirst=422 baseLast=599 refineFirst=2148 refineLast=3850
+BKREF first-complete status=completed changed=2 same=2 failures=0
+BKREF progress base=0 requested=0 changed=0 same=0 cache=4 failed=0 baseFirst=-1 baseLast=-1 refineFirst=-1 refineLast=-1
+BKREF replay cache=4 requested=0 failed=0
+App terminated due to signal 9.

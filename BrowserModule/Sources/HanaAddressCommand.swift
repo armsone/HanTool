@@ -15,10 +15,28 @@ enum HanaAddressCommand {
         "새대화"
     ]
 
+    private static let maxPrefix = "맥스"
+
     /// Matches exact bare command `하나 새창` (trimmed NFC and whitespace folded).
     /// Kept strictly as the only route to the external Hana companion window.
     static func isExternalWindowCommand(_ raw: String) -> Bool {
         AddressText.fold(raw) == "하나 새창"
+    }
+
+    /// Matches the exact first whitespace-delimited token `맥스`.
+    /// Returns the trimmed remainder after `맥스` (empty string for bare `맥스`), or nil if not matched.
+    static func parseMax(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let words = AddressText.words(trimmed)
+        guard let firstWord = words.first else { return nil }
+
+        let token = firstWord.word.precomposedStringWithCanonicalMapping
+        guard token == maxPrefix else { return nil }
+
+        let remainderStartIndex = firstWord.range.upperBound
+        return String(trimmed[remainderStartIndex...]).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Matches the first whitespace-delimited token against Hana reserved keywords.

@@ -1,0 +1,381 @@
+{
+  "product": "Barobogi-Win",
+  "version": "0.4.2",
+  "createdAt": "2026-10-22T17:43:30.012891+09:00",
+  "sourceRoot": "/Users/armsone/git/Barobogi-Win",
+  "fileCount": 73,
+  "excluded": [
+    "output/ generated ZIPs/release metadata",
+    "browser/model caches",
+    "command temp directories",
+    "nested archives",
+    "build logs and unrelated .sync references"
+  ],
+  "files": [
+    {
+      "path": ".sync/helper-recovery-evidence.json",
+      "size": 1512,
+      "sha256": "bc177fb0cb45a305e26ae6659ca666ab0db31cc7d10d38914c1bdb5b0a7a6aef"
+    },
+    {
+      "path": ".sync/progressive-sync-scope.md",
+      "size": 1966,
+      "sha256": "0fd56c082334f80b22c495c2f8aed47504325a221c4175510382224954e4558d"
+    },
+    {
+      "path": ".sync/restored-asset-hashes.json",
+      "size": 2963,
+      "sha256": "6a82f24ba3a7b5098b5248d78178172b280f1a5065bdb8af7b58c66a0963614c"
+    },
+    {
+      "path": ".sync/verification-controls.js",
+      "size": 5759,
+      "sha256": "17785e784d6c2928ae22c03c5f24dc8111ed242bc3521318ed06ab0626bbead0"
+    },
+    {
+      "path": ".sync/verification-runtime.html",
+      "size": 2218,
+      "sha256": "4a2dae624a19fcd777ca791d9bee8a46129379ac55ae46903cffceae7bec129d"
+    },
+    {
+      "path": ".sync/verification-runtime.js",
+      "size": 4599,
+      "sha256": "e1deafe5152d313e29409440e12483fdeea88dca8841d211ba9bf58f3ad6919f"
+    },
+    {
+      "path": ".sync/verification-server.py",
+      "size": 729,
+      "sha256": "b0763d5ff2aa6e7ed85c6f5011ac6fa8e95b59eeb3ef7b4f189d197d27b06324"
+    },
+    {
+      "path": ".sync/windows-extension-check.html",
+      "size": 759,
+      "sha256": "0038b24cabc9bbd492d2611566a172c017014848739ca2d011fe3d867bc95bac"
+    },
+    {
+      "path": ".sync/windows-extension-check.js",
+      "size": 649,
+      "sha256": "6096e0a0965fc2519b2e5fae9ba618ba4b2de39c0909e7f44db1047ee6ec9f7f"
+    },
+    {
+      "path": ".sync/windows-manual-verification.md",
+      "size": 7903,
+      "sha256": "fcc8e82936d67da182a8ae750915fb8fc356a7fa4cd19c9e66d3b1284d1c0746"
+    },
+    {
+      "path": ".sync/windows-runtime-evidence.json",
+      "size": 464,
+      "sha256": "ba4b1cb79eb38f4d53c2dd74045dc484df95983abb98af7e273108a54563ae45"
+    },
+    {
+      "path": "FX-IMPLEMENTATION.md",
+      "size": 8278,
+      "sha256": "844851a8336fe2b4761720e05fb260030fe3d6a150545c762b044edf15cde755"
+    },
+    {
+      "path": "README.md",
+      "size": 42190,
+      "sha256": "ae4957e6c8e99fad05ef7e3c908080f92b98807e18e5933e1bbd57a276a1040a"
+    },
+    {
+      "path": "extension/background.js",
+      "size": 62063,
+      "sha256": "5b03ee083dcd3a69a8a1ed7729fa7047a3c266e56be4a2306e5071e0f7957240"
+    },
+    {
+      "path": "extension/content.js",
+      "size": 103921,
+      "sha256": "56ae3fd00177ab98919f7c8e67fbd3a74655a47f82b69dbdcdc5dce3660956c5"
+    },
+    {
+      "path": "extension/currency.js",
+      "size": 37821,
+      "sha256": "42b3569b699ac4c3c69519c838baf296715678865b42eef5e3429ee3afe76035"
+    },
+    {
+      "path": "extension/engine/download-worker.js",
+      "size": 9797,
+      "sha256": "88f5d3da716f334fc2436c75bb86feec6ce406caf7082871a1e0853cc3d3a330"
+    },
+    {
+      "path": "extension/engine/langdetect.js",
+      "size": 3664,
+      "sha256": "833a3f5f9b50eab62a155d27ae0752f7b17ab962b4f3342a9861be3f16c4c632"
+    },
+    {
+      "path": "extension/engine/local-model.js",
+      "size": 29996,
+      "sha256": "e2f8c29564939fd41ecdcbdb7201cea4b7f8a368c80c5cb8238b73046bd84892"
+    },
+    {
+      "path": "extension/engine/model-spec.js",
+      "size": 2342,
+      "sha256": "b111f3de6cd233fc39c356cbca6de4b0ad7d4b7c0d816a90e6efcca033a1662a"
+    },
+    {
+      "path": "extension/engine/model-status.js",
+      "size": 5920,
+      "sha256": "014651036148c258e8126565ed6f397e918fce6e6ec61c917aea6d2d178de87d"
+    },
+    {
+      "path": "extension/engine/model-worker.js",
+      "size": 5039,
+      "sha256": "291148daeee2617344005a2d762578ba6ba7b3c7b94c8459f59d72600992ed1f"
+    },
+    {
+      "path": "extension/engine/ocr.js",
+      "size": 48328,
+      "sha256": "ea14a21c64b57a19b2f4e514f0eacdb7ff2d88a2a48e1b8029a774ed75a15800"
+    },
+    {
+      "path": "extension/engine/page.js",
+      "size": 17151,
+      "sha256": "1cf9c103c5a6482869ffe0afd82633e78c9d7f3c81604f721893387b61302889"
+    },
+    {
+      "path": "extension/engine/sha256.js",
+      "size": 4117,
+      "sha256": "3096ea48ca16dca41c310346d1ce91fec8db0aab4fd3d01d5662eb1b6d14eff3"
+    },
+    {
+      "path": "extension/engine/translate.js",
+      "size": 9165,
+      "sha256": "b298acc2644cade503a58edc1185cd9995cb263c74aea086eb94d00b04480263"
+    },
+    {
+      "path": "extension/engine.html",
+      "size": 681,
+      "sha256": "2e76dfc92869dff020b859de728ea0b8f284f0bb2858216dafd6a0bbaaf5c5f7"
+    },
+    {
+      "path": "extension/fonts/ChosunGs-LICENSE.txt",
+      "size": 716,
+      "sha256": "2c27d3fbc30b6d699da473a642687424c30e2900a29ed9cc0fa571325547c765"
+    },
+    {
+      "path": "extension/fonts/ChosunGs.ttf",
+      "size": 9260104,
+      "sha256": "4e191bc30d23ce34797dcaf7a0965dedd67a2d85cc5dd87325ee96626cba7bea"
+    },
+    {
+      "path": "extension/fonts/NanumGothic-OFL.txt",
+      "size": 4534,
+      "sha256": "eeacf16032901d0ed0456876ec77b8f0fda6b3fecec7d972f8543eb602e6c30f"
+    },
+    {
+      "path": "extension/fonts/NanumGothic-Regular.ttf",
+      "size": 2054744,
+      "sha256": "76f45ef4a6bcff344c837c95a7dcc26e017e38b5846d5ae0cdcb5b86be2e2d31"
+    },
+    {
+      "path": "extension/fonts/NanumMyeongjo-OFL.txt",
+      "size": 4497,
+      "sha256": "8eb1c1019fe7fe6d0b6e7d7bbbba1d9cbdd969d8c5f26455708f6cfb8a77284c"
+    },
+    {
+      "path": "extension/fonts/NanumMyeongjo-Regular.ttf",
+      "size": 3058408,
+      "sha256": "7ed9e8653a8ed04285d51dc343ffea6eb3d9c73afc27383ea8929ee4ffd03205"
+    },
+    {
+      "path": "extension/fonts/NanumPenScript-OFL.txt",
+      "size": 4534,
+      "sha256": "eeacf16032901d0ed0456876ec77b8f0fda6b3fecec7d972f8543eb602e6c30f"
+    },
+    {
+      "path": "extension/fonts/NanumPenScript-Regular.ttf",
+      "size": 3201664,
+      "sha256": "6f0d1ab29c7894010dc88831fb7a0a51edb79136e450344183de5b1a8b52bd43"
+    },
+    {
+      "path": "extension/help.css",
+      "size": 936,
+      "sha256": "bbdd4d8fb9ad5db8e59f40369bc99f8dcec783b3ed807635ed9a3f7f2022a1a5"
+    },
+    {
+      "path": "extension/help.html",
+      "size": 8152,
+      "sha256": "df4ad2272a7ed708330682f2621fc8d93acd503edca66d6950eecf4442d4bf8a"
+    },
+    {
+      "path": "extension/icons/icon128.png",
+      "size": 28279,
+      "sha256": "e5d77ced276fbbfe57c40c60e865fcd8f93438dd38916380dd4c590288c6d9ff"
+    },
+    {
+      "path": "extension/icons/icon16.png",
+      "size": 1021,
+      "sha256": "657b176241f776ffdfd5368a9b6c62acb33123658bbb3a619f2762f28e64b747"
+    },
+    {
+      "path": "extension/icons/icon32.png",
+      "size": 2858,
+      "sha256": "0132e33186fcfe5ef6d2ce2daf0f33e6238ea9b3adb1bff5ef887e023afe780d"
+    },
+    {
+      "path": "extension/icons/icon48.png",
+      "size": 5508,
+      "sha256": "1215d9952286bdfc546ed22245a5a646fe51c176e532b1ac49572291a56680d8"
+    },
+    {
+      "path": "extension/manifest.json",
+      "size": 1389,
+      "sha256": "76eb1275de3b0c1aa45c33fb7196314c190def3616728ba59335d1aa5dbc006d"
+    },
+    {
+      "path": "extension/ocr/lang/LICENSE-traineddata.txt",
+      "size": 689,
+      "sha256": "5fe939f53e974d9e48eec582dc42e525f7fd1141cb65bf0dcb7a2f5fdae73217"
+    },
+    {
+      "path": "extension/ocr/lang/chi_sim.traineddata.gz",
+      "size": 1718768,
+      "sha256": "b8a23f10c7de500891eb458a8adc9cc58ab7f242f08b7d149f5e9aea4ad5db7c"
+    },
+    {
+      "path": "extension/ocr/lang/eng.traineddata.gz",
+      "size": 2952873,
+      "sha256": "45b4cb346724ac1774f1c36f42f182b887bcdb28ebe63e6fff90ac41f3fcff91"
+    },
+    {
+      "path": "extension/ocr/lang/jpn.traineddata.gz",
+      "size": 2030256,
+      "sha256": "2b63ebfbf1484de4a08ce53b29ef98a1c17658a93cbd38acb665d7d316d0be88"
+    },
+    {
+      "path": "extension/ocr/lang/jpn_vert.traineddata.gz",
+      "size": 2022755,
+      "sha256": "3a4f4df8df8f50f3389fe0da10502effced38faef763d8e540142bdc9b770308"
+    },
+    {
+      "path": "extension/ocr/lang/kor.traineddata.gz",
+      "size": 1572336,
+      "sha256": "78c21276ab14c9bb734d83be1055d9fe5469a4e7e977c51ad385be5737e61126"
+    },
+    {
+      "path": "extension/ocr/tesseract-core-simd-lstm.wasm.js",
+      "size": 3899472,
+      "sha256": "c58b46a4c796c0b8afccf77591d5b875b6896b45d402bbce8caa6f5362447b38"
+    },
+    {
+      "path": "extension/ocr/tesseract.js-LICENSE.md",
+      "size": 11357,
+      "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1"
+    },
+    {
+      "path": "extension/ocr/tesseract.js-core-LICENSE.txt",
+      "size": 11358,
+      "sha256": "c6596eb7be8581c18be736c846fb9173b69eccf6ef94c5135893ec56bd92ba08"
+    },
+    {
+      "path": "extension/ocr/tesseract.min.js",
+      "size": 62961,
+      "sha256": "000c27d9cd0def655f77b36c72a389c0ab13793aa31cb4d7aab56d09c0afbc7e"
+    },
+    {
+      "path": "extension/ocr/worker.min.js",
+      "size": 111307,
+      "sha256": "576b7df7e3393e137e51849357c9adb53fe7ac1bb69bfa06cf3d61520f182c6d"
+    },
+    {
+      "path": "extension/popup.css",
+      "size": 4912,
+      "sha256": "4271c163bef2c5e645e6f2fc5ccb18f99e4c9f6b54d7f1f71361ec38639661fe"
+    },
+    {
+      "path": "extension/popup.html",
+      "size": 4875,
+      "sha256": "b3c70179c3a0b9b7999eabab11b40063c72a6e5a2f6475fb2cae8bb2e2f9c979"
+    },
+    {
+      "path": "extension/popup.js",
+      "size": 17003,
+      "sha256": "bad830725445f3180b5659625560971cd0c7a6c381f9931e710ae3573cd05444"
+    },
+    {
+      "path": "extension/vendor/franc/VERSION",
+      "size": 16,
+      "sha256": "b880217b476c3f7e925daa476588dfdd6975859cb45a1e8cbf9fc2e24dd81d69"
+    },
+    {
+      "path": "extension/vendor/franc/franc-min.js",
+      "size": 174866,
+      "sha256": "92e1e6924ec5304d261d56ae3d03eed513dac6d14169332edef66076cd6b5e20"
+    },
+    {
+      "path": "extension/vendor/licenses/collapse-white-space-LICENSE.txt",
+      "size": 1099,
+      "sha256": "63cb98b3f6abfb3c3592c16f88253c1bdc834087bf52671e8ce5609e4eb693cf"
+    },
+    {
+      "path": "extension/vendor/licenses/franc-min-LICENSE.txt",
+      "size": 1227,
+      "sha256": "f5e0c5c44706ddda7ac2f9096f848222f1e0e90f88643955041c2735be84592b"
+    },
+    {
+      "path": "extension/vendor/licenses/m2m100-fairseq-LICENSE.txt",
+      "size": 1086,
+      "sha256": "52412d7bc7ce4157ea628bbaacb8829e0a9cb3c58f57f99176126bc8cf2bfc85"
+    },
+    {
+      "path": "extension/vendor/licenses/n-gram-LICENSE.txt",
+      "size": 1099,
+      "sha256": "9966260ba3ea9d6a5f839297dca80ddc99735a34b4ae82811cac7b956d2e3afd"
+    },
+    {
+      "path": "extension/vendor/licenses/onnxruntime-ThirdPartyNotices.txt",
+      "size": 326866,
+      "sha256": "e9e90971a8e75a9a8ac0c6412e29c1202d079998389915aa485f46c816c3b4cc"
+    },
+    {
+      "path": "extension/vendor/licenses/onnxruntime-web-LICENSE.txt",
+      "size": 1073,
+      "sha256": "2f07c72751aed99790b8a4869cf2311df85a860b22ded05fa22803587a48922c"
+    },
+    {
+      "path": "extension/vendor/licenses/transformers.js-LICENSE.txt",
+      "size": 11358,
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    {
+      "path": "extension/vendor/licenses/trigram-utils-LICENSE.txt",
+      "size": 1099,
+      "sha256": "9966260ba3ea9d6a5f839297dca80ddc99735a34b4ae82811cac7b956d2e3afd"
+    },
+    {
+      "path": "extension/vendor/transformers/VERSION",
+      "size": 53,
+      "sha256": "0b054a5e3f5e1d54d0dc3e682d3a125fd6cd4416d3fc9327d672760d7bf1319c"
+    },
+    {
+      "path": "extension/vendor/transformers/ort-wasm-simd-threaded.jsep.mjs",
+      "size": 44484,
+      "sha256": "08fb86ec433c78bfb032c5d84a68b8e8e5a8d81268fa39e24314179a5767a5b9"
+    },
+    {
+      "path": "extension/vendor/transformers/ort-wasm-simd-threaded.jsep.wasm",
+      "size": 21596019,
+      "sha256": "c46655e8a94afc45338d4cb2b840475f88e5012d524509916e505079c00bfa39"
+    },
+    {
+      "path": "extension/vendor/transformers/transformers.min.js",
+      "size": 888129,
+      "sha256": "92d9448b16b928cd53e23d2b7d09b78cd91631cee890e7c6664a459b184f0f03"
+    },
+    {
+      "path": "scripts/build.sh",
+      "size": 24877,
+      "sha256": "c4a4e443147544be4518aec43e30bd54125bc9a49c1ffa68a65b476987a6e50b"
+    },
+    {
+      "path": "scripts/fetch-local-engine-assets.sh",
+      "size": 4397,
+      "sha256": "9282f2c667454d2951afe3bf7006421151b02a1dd163ec051f2fa1af8d2d9ce4"
+    },
+    {
+      "path": "scripts/fetch-ocr-assets.sh",
+      "size": 3897,
+      "sha256": "de8aeef64722b0cc02a7280ca98fbf937da9700eef43fc6d7be44fa9ae40180e"
+    }
+  ]
+}

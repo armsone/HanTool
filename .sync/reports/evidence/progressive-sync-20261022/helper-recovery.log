@@ -1,0 +1,41 @@
+Initial isolated recovery invocation: exit 1. Cause: cached archive guard used implicit return status 1 under set -e after the first asset. Fixed to return 0. Isolated directory removed; project assets untouched.
+$ bash fetch-local-engine-assets.sh [isolated empty assets]
+Recovered: extension/vendor/franc/VERSION
+Recovered: extension/vendor/franc/franc-min.js
+Recovered: extension/vendor/licenses/collapse-white-space-LICENSE.txt
+Recovered: extension/vendor/licenses/franc-min-LICENSE.txt
+Recovered: extension/vendor/licenses/m2m100-fairseq-LICENSE.txt
+Recovered: extension/vendor/licenses/n-gram-LICENSE.txt
+Recovered: extension/vendor/licenses/onnxruntime-ThirdPartyNotices.txt
+Recovered: extension/vendor/licenses/onnxruntime-web-LICENSE.txt
+Recovered: extension/vendor/licenses/transformers.js-LICENSE.txt
+Recovered: extension/vendor/licenses/trigram-utils-LICENSE.txt
+Recovered: extension/vendor/transformers/VERSION
+Recovered: extension/vendor/transformers/ort-wasm-simd-threaded.jsep.mjs
+Recovered: extension/vendor/transformers/ort-wasm-simd-threaded.jsep.wasm
+Recovered: extension/vendor/transformers/transformers.min.js
+Pinned release asset recovery/verification complete; no model weights downloaded.
+
+exit=0
+
+$ bash fetch-ocr-assets.sh [isolated empty assets]
+Recovered: extension/ocr/lang/LICENSE-traineddata.txt
+Recovered: extension/ocr/lang/chi_sim.traineddata.gz
+Recovered: extension/ocr/lang/eng.traineddata.gz
+Recovered: extension/ocr/lang/jpn.traineddata.gz
+Recovered: extension/ocr/lang/jpn_vert.traineddata.gz
+Recovered: extension/ocr/lang/kor.traineddata.gz
+Recovered: extension/ocr/tesseract-core-simd-lstm.wasm.js
+Recovered: extension/ocr/tesseract.js-LICENSE.md
+Recovered: extension/ocr/tesseract.js-core-LICENSE.txt
+Recovered: extension/ocr/tesseract.min.js
+Recovered: extension/ocr/worker.min.js
+Pinned release asset recovery/verification complete; no model weights downloaded.
+
+exit=0
+
+$ bash fetch-local-engine-assets.sh [isolated changed asset]
+Preserved changed asset; hash mismatch: extension/vendor/franc/VERSION
+
+exit=1; sentinel preserved
+

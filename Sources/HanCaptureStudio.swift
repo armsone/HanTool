@@ -429,7 +429,20 @@ final class HanCaptureStudio: NSObject, NSWindowDelegate {
     private var studioViewModel: HanCaptureStudioViewModel?
     private var recordingPicker: HanRecordingModePickerController?
     private var presentationGeneration: Int = 0
+    /// 스튜디오 창을 띄우거나 캡처 결과의 포커스를 되찾는 동안의 표시.
+    /// 이 전환 중에 발생하는 앱 활성화는 사용자 Dock 클릭이 아니므로 본창을 다시 열지 않는다.
+    private var isPresentingCaptureUI = false
     @MainActor var isSelectingScreenshot: Bool { studioViewModel?.isSelectingScreenshot ?? false }
+
+    /// 캡처·녹화 UI가 전환 중이거나 캡처/영역 선택이 진행 중인지.
+    /// 이 동안의 앱 활성화는 사용자 Dock 클릭으로 오인하지 않는다. 스튜디오 창이 단순히
+    /// 열려 있는 상태는 포함하지 않아, 캡처가 끝난 뒤의 일반 Dock 동작은 그대로 둔다.
+    @MainActor var isCaptureUIActive: Bool {
+        if isPresentingCaptureUI { return true }
+        if recordingPicker?.isVisible == true { return true }
+        if studioViewModel?.isCapturePendingOrSelecting == true { return true }
+        return false
+    }
 
     private override init() {
         super.init()
@@ -583,6 +596,7 @@ final class HanCaptureStudio: NSObject, NSWindowDelegate {
 
     func hideFromDragSave() {
         presentationGeneration &+= 1
+        isPresentingCaptureUI = false
         windowController?.window?.orderOut(nil)
     }
 
@@ -597,6 +611,7 @@ final class HanCaptureStudio: NSObject, NSWindowDelegate {
         }
         vm.onHideWindowForCapture = { [weak self] in
             self?.presentationGeneration &+= 1
+            self?.isPresentingCaptureUI = false
             self?.windowController?.window?.orderOut(nil)
         }
         vm.onRestoreWindowAfterCapture = { [weak self] in
@@ -608,6 +623,7 @@ final class HanCaptureStudio: NSObject, NSWindowDelegate {
 
     @MainActor
     private func presentStudioWindowOnMain() {
+        isPresentingCaptureUI = true
         presentationGeneration &+= 1
         let generation = presentationGeneration
 
@@ -652,6 +668,10 @@ final class HanCaptureStudio: NSObject, NSWindowDelegate {
         guard generation == presentationGeneration,
               windowController?.window === window,
               window.attachedSheet == nil else {
+            // 새 표시 전환이 진행 중이면 그 전환의 표시를 유지한다.
+            if generation == presentationGeneration {
+                isPresentingCaptureUI = false
+            }
             return
         }
         let vm = studioViewModel
@@ -663,8 +683,14 @@ final class HanCaptureStudio: NSObject, NSWindowDelegate {
         let focused = isFrontmost && NSApp.isActive && window.isKeyWindow && canvasReady
 
         if attempt > 0 {
-            guard window.isVisible, !window.isMiniaturized else { return }
-            if focused { return }
+            guard window.isVisible, !window.isMiniaturized else {
+                isPresentingCaptureUI = false
+                return
+            }
+            if focused {
+                isPresentingCaptureUI = false
+                return
+            }
         }
         if !focused {
             if !isFrontmost || !NSApp.isActive {
@@ -679,7 +705,10 @@ final class HanCaptureStudio: NSObject, NSWindowDelegate {
         // The system region picker can restore the previous app after its process exits.
         // Recheck the first handoff even when it initially appears to have succeeded.
         let maxAttempts = 7
-        guard attempt < maxAttempts else { return }
+        guard attempt < maxAttempts else {
+            isPresentingCaptureUI = false
+            return
+        }
         let delay: TimeInterval = attempt == 0 ? 0.18 : 0.08
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak window] in
             guard let self, let window else { return }
@@ -712,6 +741,7 @@ final class HanCaptureStudio: NSObject, NSWindowDelegate {
         }
         // Hide rather than closing/cleaning up so any unsaved recording draft or active video session is preserved.
         presentationGeneration &+= 1
+        isPresentingCaptureUI = false
         windowController?.window?.orderOut(nil)
         return true
     }
@@ -728,6 +758,7 @@ final class HanCaptureStudio: NSObject, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         MainActor.assumeIsolated {
             presentationGeneration &+= 1
+            isPresentingCaptureUI = false
             studioViewModel?.cleanupOnClose()
             studioViewModel = nil
             windowController = nil

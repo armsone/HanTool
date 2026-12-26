@@ -1,0 +1,40 @@
+{
+  "observedAt": "2026-10-22T17:15:36.881429+09:00",
+  "archiveURL": "https://hanstree.com/apps/barobogi/downloads/Barobogi-Windows-Chrome-0.3.0.zip",
+  "httpStatus": 200,
+  "archiveBytes": 23910008,
+  "archiveSHA256": "3bd5e8ee37885879eb4072739826eb6745e40d3530460a8ab58afb34ba181d5d",
+  "matchesPublishedLocalArchive": true,
+  "helperRuns": [
+    {
+      "script": "fetch-local-engine-assets.sh",
+      "exitCode": 0
+    },
+    {
+      "script": "fetch-ocr-assets.sh",
+      "exitCode": 0
+    }
+  ],
+  "restoredAssets": 25,
+  "allRestoredHashesMatch": true,
+  "projectAssetHashesUnchanged": true,
+  "changedAssetGuardExitCode": 1,
+  "changedAssetPreserved": true,
+  "isolatedRoot": "/tmp/barobogi-sync-20261022/windows-helper-recovery-9n6xvugx",
+  "originalHelperTextRecovered": false,
+  "method": "Equivalent fixed public release archive reconstruction, not recovered npm recipe",
+  "recoveredVerificationError": "Initial archive-cache guard implicit return status 1 fixed to explicit return 0; isolated first run only",
+  "isolatedArtifactsCleaned": true,
+  "unchangedPackages": [
+    {
+      "path": "/Users/armsone/git/Barobogi-Win/output/Barobogi-Windows-Chrome-0.4.1.zip",
+      "sha256": "64f8c558657e1706e3a48c651d3753bfcaa6fbb446aca2e071a899a6e803dbb5",
+      "unchanged": true
+    },
+    {
+      "path": "/Users/armsone/git/Barobogi-Win/output/Barobogi-Windows-Whale-0.4.1.zip",
+      "sha256": "9c56446fdb72994a33c29614d8a755da8fc952c822366cc740a58344761a697a",
+      "unchanged": true
+    }
+  ]
+}

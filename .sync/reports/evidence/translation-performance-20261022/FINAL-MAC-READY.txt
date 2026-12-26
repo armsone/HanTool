@@ -1,0 +1,11 @@
+FINAL-MAC-READY 2026-10-22
+설치: Barobogi 0.8.2 (같은 버전, 빌드번호 202610221451 유지) /Applications/Barobogi.app, codesign verify=0, Team T7B4EPLHPK, 새 PID 55989 (이전 54738은 SIGTERM 종료 후 교체)
+빌드: 1회, /tmp/barobogi-diag/build-0.8.2-packfix.log (exit=0). 직전 설치본 백업: /tmp/barobogi-diag/app-0.8.2-prepack-backup, 편집 전 파일: BrowserSetupView.swift.pre-packfix
+이번 변경(Sources/BrowserSetupView.swift:196 한 줄 + 주석 한 줄):
+  - TranslationSession.Configuration(source:target:) -> TranslationBackend.system.makeConfiguration(source:target:)
+    macOS 26.4 이상: preferredStrategy=.lowLatency (BrowserDirectTranslator가 요구하는 빠른 팩과 일치), 26.4 미만: 기존 기본 구성 그대로.
+  - 호출부 확인: LanguagePackDownloadView는 BrowserSetupView에서만 쓰임. BrowserHostedTranslator(26 미만 전용)는 변경하지 않음.
+  - UI 변경 없음, 옵션/리팩터링 없음. 원본 로그(onboard-performance.jsonl, 6줄) 보존.
+검증: 소스 비교(26.4+ 빠른 구성 / 이전 OS 기존 API)와 빌드 컴파일 성공. 팩 미설치 상황은 자연 발생하지 않아 성공을 만들어내지 않았고, 실제 팩 삭제·다운로드·UI 자동화는 하지 않음.
+기존 0.8.2 백엔드 수정(FIX-READY.txt)의 합성 장애 재현 증거는 그대로 유효(재실행 안 함). 새 게이트 기준은 이 파일.
+미확정: 13:55 원래 이벤트(40개=13~23초)가 기본 전략 고착 경로였는지는 여전히 증거 없음. 조건부 결함만 확정.

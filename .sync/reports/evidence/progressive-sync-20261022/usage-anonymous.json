@@ -1,0 +1,44 @@
+[
+  {
+    "role": "primary",
+    "observed_at_kst": "2026-10-22 17:10",
+    "model_groups": [
+      {
+        "group": "Gemini Models",
+        "buckets": [
+          {
+            "remaining_percent": 17.0,
+            "used_percent": 83.0,
+            "resets_at_kst": "2026-10-24 07:29"
+          },
+          {
+            "remaining_percent": 93.6,
+            "used_percent": 6.4,
+            "resets_at_kst": "2026-10-22 21:27"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "role": "secondary",
+    "observed_at_kst": "2026-10-22 17:10",
+    "model_groups": [
+      {
+        "group": "Gemini Models",
+        "buckets": [
+          {
+            "remaining_percent": 36.3,
+            "used_percent": 63.7,
+            "resets_at_kst": "2026-10-24 07:25"
+          },
+          {
+            "remaining_percent": 91.4,
+            "used_percent": 8.6,
+            "resets_at_kst": "2026-10-22 19:35"
+          }
+        ]
+      }
+    ]
+  }
+]

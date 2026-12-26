@@ -1,0 +1,226 @@
+Command line invocation:
+    /Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild -project Barobogi.xcodeproj -scheme Barobogi -configuration Debug -sdk iphoneos -destination id=00008150-001E342C3C87801C -derivedDataPath /private/tmp/Barobogi-DerivedData build
+
+Build settings from command line:
+    SDKROOT = iphoneos27.1
+
+2026-10-22 17:05:37.055 xcodebuild[8938:19654687] [MT] IDERunDestination: Supported platforms for the buildables in the current scheme is empty.
+ComputePackagePrebuildTargetDependencyGraph
+
+Prepare packages
+
+CreateBuildRequest
+
+SendProjectDescription
+
+CreateBuildOperation
+
+ComputeTargetDependencyGraph
+note: Building targets in dependency order
+note: Target dependency graph (2 targets)
+    Target 'Barobogi' in project 'Barobogi'
+        ➜ Explicit dependency on target 'BarobogiPhotoTranslation' in project 'Barobogi'
+    Target 'BarobogiPhotoTranslation' in project 'Barobogi' (no dependencies)
+
+GatherProvisioningInputs
+
+CreateBuildDescription
+
+ExecuteExternalTool /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang -v -E -dM -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS27.1.sdk -x c -c /dev/null
+
+ExecuteExternalTool /Applications/Xcode.app/Contents/Developer/usr/bin/actool --version --output-format xml1
+
+ExecuteExternalTool /Applications/Xcode.app/Contents/Developer/usr/bin/actool --print-asset-tag-combinations --output-format xml1 /Users/armsone/git/Barobogi-iOS/Barobogi/Assets.xcassets
+
+ExecuteExternalTool /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc --version
+
+ExecuteExternalTool /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/ld -version_details
+
+Build description signature: 2fb16bcda49aa4329c62b91ee68c951a
+Build description path: /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/XCBuildData/2fb16bcda49aa4329c62b91ee68c951a.xcbuilddata
+ClangStatCache /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang-stat-cache /Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS27.1.sdk /tmp/Barobogi-DerivedData/SDKStatCaches.noindex/iphoneos27.1-24A94232-7568eff67e6f40c5a98ca4ef40d9005c.sdkstatcache
+    cd /Users/armsone/git/Barobogi-iOS/Barobogi.xcodeproj
+    /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang-stat-cache /Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS27.1.sdk -o /tmp/Barobogi-DerivedData/SDKStatCaches.noindex/iphoneos27.1-24A94232-7568eff67e6f40c5a98ca4ef40d9005c.sdkstatcache
+
+CompileAssetCatalogVariant thinned /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/BarobogiPhotoTranslation.appex /Users/armsone/git/Barobogi-iOS/BarobogiPhotoTranslation/Assets.xcassets (in target 'BarobogiPhotoTranslation' from project 'Barobogi')
+    cd /Users/armsone/git/Barobogi-iOS
+    /Applications/Xcode.app/Contents/Developer/usr/bin/actool /Users/armsone/git/Barobogi-iOS/BarobogiPhotoTranslation/Assets.xcassets --compile /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/BarobogiPhotoTranslation.build/assetcatalog_output/thinned --output-format human-readable-text --notices --warnings --export-dependency-info /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/BarobogiPhotoTranslation.build/assetcatalog_dependencies_thinned --output-partial-info-plist /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/BarobogiPhotoTranslation.build/assetcatalog_generated_info.plist_thinned --app-icon AppIcon --compress-pngs --enable-on-demand-resources NO --standalone-icon-behavior all --filter-for-thinning-device-configuration iPhone18,1 --filter-for-device-os-version 27.0.1 --development-region ko --target-device iphone --target-device ipad --minimum-deployment-target 18.0 --platform iphoneos
+/* com.apple.actool.document.notices */
+/Users/armsone/git/Barobogi-iOS/BarobogiPhotoTranslation/Assets.xcassets:./AppIcon.appiconset/[][ipad][76x76][][][1x][][][][]: notice: 76x76@1x app icons only apply to iPad apps targeting releases of iOS prior to 10.0.
+/* com.apple.actool.compilation-results */
+/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/BarobogiPhotoTranslation.build/assetcatalog_generated_info.plist_thinned
+/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/BarobogiPhotoTranslation.build/assetcatalog_output/thinned/AppIcon20x20@2x.png
+/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/BarobogiPhotoTranslation.build/assetcatalog_output/thinned/AppIcon20x20@2x~ipad.png
+/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/BarobogiPhotoTranslation.build/assetcatalog_output/thinned/AppIcon20x20@3x.png
+/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/BarobogiPhotoTranslation.build/assetcatalog_output/thinned/AppIcon20x20~ipad.png
+/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/BarobogiPhotoTranslation.build/assetcatalog_output/thinned/AppIcon29x29@2x.png
+/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/BarobogiPhotoTranslation.build/assetcatalog_output/thinned/AppIcon29x29@2x~ipad.png
+/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/BarobogiPhotoTranslation.build/assetcatalog_output/thinned/AppIcon29x29@3x.png
+/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/BarobogiPhotoTranslation.build/assetcatalog_output/thinned/AppIcon29x29~ipad.png
+/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/BarobogiPhotoTranslation.build/assetcatalog_output/thinned/AppIcon40x40@2x.png
+/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/BarobogiPhotoTranslation.build/assetcatalog_output/thinned/AppIcon40x40@2x~ipad.png
+/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/BarobogiPhotoTranslation.build/assetcatalog_output/thinned/AppIcon40x40@3x.png
+/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/BarobogiPhotoTranslation.build/assetcatalog_output/thinned/AppIcon40x40~ipad.png
+/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/BarobogiPhotoTranslation.build/assetcatalog_output/thinned/AppIcon60x60@2x.png
+/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/BarobogiPhotoTranslation.build/assetcatalog_output/thinned/AppIcon60x60@3x.png
+/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/BarobogiPhotoTranslation.build/assetcatalog_output/thinned/AppIcon76x76@2x~ipad.png
+/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/BarobogiPhotoTranslation.build/assetcatalog_output/thinned/AppIcon76x76~ipad.png
+/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/BarobogiPhotoTranslation.build/assetcatalog_output/thinned/AppIcon83.5x83.5@2x~ipad.png
+/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/BarobogiPhotoTranslation.build/assetcatalog_output/thinned/Assets.car
+
+
+CompileAssetCatalogVariant thinned /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.app /Users/armsone/git/Barobogi-iOS/Barobogi/Assets.xcassets (in target 'Barobogi' from project 'Barobogi')
+    cd /Users/armsone/git/Barobogi-iOS
+    /Applications/Xcode.app/Contents/Developer/usr/bin/actool /Users/armsone/git/Barobogi-iOS/Barobogi/Assets.xcassets --compile /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/assetcatalog_output/thinned --output-format human-readable-text --notices --warnings --export-dependency-info /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/assetcatalog_dependencies_thinned --output-partial-info-plist /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/assetcatalog_generated_info.plist_thinned --app-icon AppIcon --compress-pngs --enable-on-demand-resources YES --filter-for-thinning-device-configuration iPhone18,1 --filter-for-device-os-version 27.0.1 --development-region ko --target-device iphone --target-device ipad --minimum-deployment-target 18.0 --platform iphoneos
+/* com.apple.actool.compilation-results */
+/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/assetcatalog_generated_info.plist_thinned
+/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/assetcatalog_output/thinned/AppIcon60x60@2x.png
+/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/assetcatalog_output/thinned/AppIcon76x76@2x~ipad.png
+/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/assetcatalog_output/thinned/Assets.car
+
+
+SwiftDriver Barobogi normal arm64 com.apple.xcode.tools.swift.compiler (in target 'Barobogi' from project 'Barobogi')
+    cd /Users/armsone/git/Barobogi-iOS
+    builtin-SwiftDriver -- /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc -module-name Barobogi -Onone @/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Objects-normal/arm64/Barobogi.SwiftFileList -DDEBUG -enable-bare-slash-regex -enable-experimental-feature DebugDescriptionMacro -sdk /Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS27.1.sdk -target arm64-apple-ios18.0 -g -module-cache-path /tmp/Barobogi-DerivedData/ModuleCache.noindex -Xfrontend -serialize-debugging-options -enable-testing -index-store-path /tmp/Barobogi-DerivedData/Index.noindex/DataStore -Xcc -D_LIBCPP_HARDENING_MODE\=_LIBCPP_HARDENING_MODE_DEBUG -swift-version 5 -I /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos -F /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos -emit-localized-strings -emit-localized-strings-path /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Objects-normal/arm64 -c -j12 -enable-batch-mode -incremental -Xcc -ivfsstatcache -Xcc /tmp/Barobogi-DerivedData/SDKStatCaches.noindex/iphoneos27.1-24A94232-7568eff67e6f40c5a98ca4ef40d9005c.sdkstatcache -output-file-map /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Objects-normal/arm64/Barobogi-OutputFileMap.json -save-temps -no-color-diagnostics -explicit-module-build -module-cache-path /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/SwiftExplicitPrecompiledModules -clang-scanner-module-cache-path /tmp/Barobogi-DerivedData/ModuleCache.noindex -sdk-module-cache-path /tmp/Barobogi-DerivedData/SDKExplicitPrecompiledModules -emit-dependencies -emit-module -emit-module-path /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Objects-normal/arm64/Barobogi.swiftmodule -serialize-diagnostics -dependency-scan-serialize-diagnostics-path /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Objects-normal/arm64/Barobogi-dependency-scan.dia -validate-clang-modules-once -clang-build-session-file /tmp/Barobogi-DerivedData/ModuleCache.noindex/Session.modulevalidation -Xcc -fmodules-prune-interval\=86400 -Xcc -fmodules-prune-after\=345600 -emit-const-values -const-gather-protocols-list /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Objects-normal/arm64/Barobogi_const_extract_protocols.json -Xcc -iquote -Xcc /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Barobogi-generated-files.hmap -Xcc -I/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Barobogi-own-target-headers.hmap -Xcc -I/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Barobogi-all-target-headers.hmap -Xcc -iquote -Xcc /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Barobogi-project-headers.hmap -Xcc -I/tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/include -Xcc -I/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/DerivedSources-normal/arm64 -Xcc -I/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/DerivedSources/arm64 -Xcc -I/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/DerivedSources -Xcc -DDEBUG\=1 -emit-objc-header -emit-objc-header-path /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Objects-normal/arm64/Barobogi-Swift.h -working-directory /Users/armsone/git/Barobogi-iOS -experimental-emit-module-separately -disable-cmo
+
+SwiftCompile normal arm64 Compiling\ RootView.swift /Users/armsone/git/Barobogi-iOS/Barobogi/RootView.swift (in target 'Barobogi' from project 'Barobogi')
+
+SwiftCompile normal arm64 /Users/armsone/git/Barobogi-iOS/Barobogi/RootView.swift (in target 'Barobogi' from project 'Barobogi')
+    cd /Users/armsone/git/Barobogi-iOS
+    builtin-SwiftPerFileCompile RootView.swift
+
+SwiftEmitModule normal arm64 Emitting\ module\ for\ Barobogi (in target 'Barobogi' from project 'Barobogi')
+
+SwiftCompile normal arm64 (in target 'Barobogi' from project 'Barobogi')
+    cd /Users/armsone/git/Barobogi-iOS
+    
+
+SwiftDriverJobDiscovery normal arm64 Compiling RootView.swift (in target 'Barobogi' from project 'Barobogi')
+
+SwiftDriver\ Compilation Barobogi normal arm64 com.apple.xcode.tools.swift.compiler (in target 'Barobogi' from project 'Barobogi')
+    cd /Users/armsone/git/Barobogi-iOS
+    builtin-Swift-Compilation -- /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc -module-name Barobogi -Onone @/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Objects-normal/arm64/Barobogi.SwiftFileList -DDEBUG -enable-bare-slash-regex -enable-experimental-feature DebugDescriptionMacro -sdk /Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS27.1.sdk -target arm64-apple-ios18.0 -g -module-cache-path /tmp/Barobogi-DerivedData/ModuleCache.noindex -Xfrontend -serialize-debugging-options -enable-testing -index-store-path /tmp/Barobogi-DerivedData/Index.noindex/DataStore -Xcc -D_LIBCPP_HARDENING_MODE\=_LIBCPP_HARDENING_MODE_DEBUG -swift-version 5 -I /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos -F /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos -emit-localized-strings -emit-localized-strings-path /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Objects-normal/arm64 -c -j12 -enable-batch-mode -incremental -Xcc -ivfsstatcache -Xcc /tmp/Barobogi-DerivedData/SDKStatCaches.noindex/iphoneos27.1-24A94232-7568eff67e6f40c5a98ca4ef40d9005c.sdkstatcache -output-file-map /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Objects-normal/arm64/Barobogi-OutputFileMap.json -save-temps -no-color-diagnostics -explicit-module-build -module-cache-path /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/SwiftExplicitPrecompiledModules -clang-scanner-module-cache-path /tmp/Barobogi-DerivedData/ModuleCache.noindex -sdk-module-cache-path /tmp/Barobogi-DerivedData/SDKExplicitPrecompiledModules -emit-dependencies -emit-module -emit-module-path /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Objects-normal/arm64/Barobogi.swiftmodule -serialize-diagnostics -dependency-scan-serialize-diagnostics-path /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Objects-normal/arm64/Barobogi-dependency-scan.dia -validate-clang-modules-once -clang-build-session-file /tmp/Barobogi-DerivedData/ModuleCache.noindex/Session.modulevalidation -Xcc -fmodules-prune-interval\=86400 -Xcc -fmodules-prune-after\=345600 -emit-const-values -const-gather-protocols-list /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Objects-normal/arm64/Barobogi_const_extract_protocols.json -Xcc -iquote -Xcc /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Barobogi-generated-files.hmap -Xcc -I/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Barobogi-own-target-headers.hmap -Xcc -I/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Barobogi-all-target-headers.hmap -Xcc -iquote -Xcc /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Barobogi-project-headers.hmap -Xcc -I/tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/include -Xcc -I/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/DerivedSources-normal/arm64 -Xcc -I/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/DerivedSources/arm64 -Xcc -I/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/DerivedSources -Xcc -DDEBUG\=1 -emit-objc-header -emit-objc-header-path /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Objects-normal/arm64/Barobogi-Swift.h -working-directory /Users/armsone/git/Barobogi-iOS -experimental-emit-module-separately -disable-cmo
+
+SwiftDriverJobDiscovery normal arm64 Emitting module for Barobogi (in target 'Barobogi' from project 'Barobogi')
+
+SwiftDriver\ Compilation\ Requirements Barobogi normal arm64 com.apple.xcode.tools.swift.compiler (in target 'Barobogi' from project 'Barobogi')
+    cd /Users/armsone/git/Barobogi-iOS
+    builtin-Swift-Compilation-Requirements -- /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc -module-name Barobogi -Onone @/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Objects-normal/arm64/Barobogi.SwiftFileList -DDEBUG -enable-bare-slash-regex -enable-experimental-feature DebugDescriptionMacro -sdk /Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS27.1.sdk -target arm64-apple-ios18.0 -g -module-cache-path /tmp/Barobogi-DerivedData/ModuleCache.noindex -Xfrontend -serialize-debugging-options -enable-testing -index-store-path /tmp/Barobogi-DerivedData/Index.noindex/DataStore -Xcc -D_LIBCPP_HARDENING_MODE\=_LIBCPP_HARDENING_MODE_DEBUG -swift-version 5 -I /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos -F /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos -emit-localized-strings -emit-localized-strings-path /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Objects-normal/arm64 -c -j12 -enable-batch-mode -incremental -Xcc -ivfsstatcache -Xcc /tmp/Barobogi-DerivedData/SDKStatCaches.noindex/iphoneos27.1-24A94232-7568eff67e6f40c5a98ca4ef40d9005c.sdkstatcache -output-file-map /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Objects-normal/arm64/Barobogi-OutputFileMap.json -save-temps -no-color-diagnostics -explicit-module-build -module-cache-path /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/SwiftExplicitPrecompiledModules -clang-scanner-module-cache-path /tmp/Barobogi-DerivedData/ModuleCache.noindex -sdk-module-cache-path /tmp/Barobogi-DerivedData/SDKExplicitPrecompiledModules -emit-dependencies -emit-module -emit-module-path /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Objects-normal/arm64/Barobogi.swiftmodule -serialize-diagnostics -dependency-scan-serialize-diagnostics-path /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Objects-normal/arm64/Barobogi-dependency-scan.dia -validate-clang-modules-once -clang-build-session-file /tmp/Barobogi-DerivedData/ModuleCache.noindex/Session.modulevalidation -Xcc -fmodules-prune-interval\=86400 -Xcc -fmodules-prune-after\=345600 -emit-const-values -const-gather-protocols-list /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Objects-normal/arm64/Barobogi_const_extract_protocols.json -Xcc -iquote -Xcc /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Barobogi-generated-files.hmap -Xcc -I/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Barobogi-own-target-headers.hmap -Xcc -I/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Barobogi-all-target-headers.hmap -Xcc -iquote -Xcc /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Barobogi-project-headers.hmap -Xcc -I/tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/include -Xcc -I/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/DerivedSources-normal/arm64 -Xcc -I/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/DerivedSources/arm64 -Xcc -I/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/DerivedSources -Xcc -DDEBUG\=1 -emit-objc-header -emit-objc-header-path /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Objects-normal/arm64/Barobogi-Swift.h -working-directory /Users/armsone/git/Barobogi-iOS -experimental-emit-module-separately -disable-cmo
+
+LinkAssetCatalog /Users/armsone/git/Barobogi-iOS/Barobogi/Assets.xcassets (in target 'Barobogi' from project 'Barobogi')
+    cd /Users/armsone/git/Barobogi-iOS
+    builtin-linkAssetCatalog --thinned /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/assetcatalog_output/thinned --thinned-dependencies /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/assetcatalog_dependencies_thinned --thinned-info-plist-content /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/assetcatalog_generated_info.plist_thinned --unthinned /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/assetcatalog_output/unthinned --unthinned-dependencies /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/assetcatalog_dependencies_unthinned --unthinned-info-plist-content /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/assetcatalog_generated_info.plist_unthinned --output /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.app --plist-output /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/assetcatalog_generated_info.plist
+note: Emplaced /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.app/AppIcon60x60@2x.png (in target 'Barobogi' from project 'Barobogi')
+note: Emplaced /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.app/Assets.car (in target 'Barobogi' from project 'Barobogi')
+note: Emplaced /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.app/AppIcon76x76@2x~ipad.png (in target 'Barobogi' from project 'Barobogi')
+
+Copy /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.swiftmodule/Project/arm64-apple-ios.swiftsourceinfo /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Objects-normal/arm64/Barobogi.swiftsourceinfo (in target 'Barobogi' from project 'Barobogi')
+    cd /Users/armsone/git/Barobogi-iOS
+    builtin-copy -exclude .DS_Store -exclude CVS -exclude .svn -exclude .git -exclude .hg -resolve-src-symlinks -rename /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Objects-normal/arm64/Barobogi.swiftsourceinfo /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.swiftmodule/Project/arm64-apple-ios.swiftsourceinfo
+
+Copy /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.swiftmodule/arm64-apple-ios.abi.json /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Objects-normal/arm64/Barobogi.abi.json (in target 'Barobogi' from project 'Barobogi')
+    cd /Users/armsone/git/Barobogi-iOS
+    builtin-copy -exclude .DS_Store -exclude CVS -exclude .svn -exclude .git -exclude .hg -resolve-src-symlinks -rename /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Objects-normal/arm64/Barobogi.abi.json /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.swiftmodule/arm64-apple-ios.abi.json
+
+LinkAssetCatalog /Users/armsone/git/Barobogi-iOS/BarobogiPhotoTranslation/Assets.xcassets (in target 'BarobogiPhotoTranslation' from project 'Barobogi')
+    cd /Users/armsone/git/Barobogi-iOS
+    builtin-linkAssetCatalog --thinned /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/BarobogiPhotoTranslation.build/assetcatalog_output/thinned --thinned-dependencies /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/BarobogiPhotoTranslation.build/assetcatalog_dependencies_thinned --thinned-info-plist-content /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/BarobogiPhotoTranslation.build/assetcatalog_generated_info.plist_thinned --unthinned /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/BarobogiPhotoTranslation.build/assetcatalog_output/unthinned --unthinned-dependencies /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/BarobogiPhotoTranslation.build/assetcatalog_dependencies_unthinned --unthinned-info-plist-content /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/BarobogiPhotoTranslation.build/assetcatalog_generated_info.plist_unthinned --output /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/BarobogiPhotoTranslation.appex --plist-output /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/BarobogiPhotoTranslation.build/assetcatalog_generated_info.plist
+note: Emplaced /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/BarobogiPhotoTranslation.appex/AppIcon76x76~ipad.png (in target 'BarobogiPhotoTranslation' from project 'Barobogi')
+note: Emplaced /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/BarobogiPhotoTranslation.appex/AppIcon60x60@2x.png (in target 'BarobogiPhotoTranslation' from project 'Barobogi')
+note: Emplaced /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/BarobogiPhotoTranslation.appex/AppIcon20x20~ipad.png (in target 'BarobogiPhotoTranslation' from project 'Barobogi')
+note: Emplaced /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/BarobogiPhotoTranslation.appex/AppIcon20x20@3x.png (in target 'BarobogiPhotoTranslation' from project 'Barobogi')
+note: Emplaced /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/BarobogiPhotoTranslation.appex/AppIcon29x29~ipad.png (in target 'BarobogiPhotoTranslation' from project 'Barobogi')
+note: Emplaced /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/BarobogiPhotoTranslation.appex/AppIcon60x60@3x.png (in target 'BarobogiPhotoTranslation' from project 'Barobogi')
+note: Emplaced /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/BarobogiPhotoTranslation.appex/AppIcon40x40@3x.png (in target 'BarobogiPhotoTranslation' from project 'Barobogi')
+note: Emplaced /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/BarobogiPhotoTranslation.appex/AppIcon40x40@2x.png (in target 'BarobogiPhotoTranslation' from project 'Barobogi')
+note: Emplaced /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/BarobogiPhotoTranslation.appex/AppIcon29x29@2x~ipad.png (in target 'BarobogiPhotoTranslation' from project 'Barobogi')
+note: Emplaced /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/BarobogiPhotoTranslation.appex/AppIcon29x29@2x.png (in target 'BarobogiPhotoTranslation' from project 'Barobogi')
+note: Emplaced /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/BarobogiPhotoTranslation.appex/AppIcon40x40@2x~ipad.png (in target 'BarobogiPhotoTranslation' from project 'Barobogi')
+note: Emplaced /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/BarobogiPhotoTranslation.appex/AppIcon83.5x83.5@2x~ipad.png (in target 'BarobogiPhotoTranslation' from project 'Barobogi')
+note: Emplaced /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/BarobogiPhotoTranslation.appex/AppIcon40x40~ipad.png (in target 'BarobogiPhotoTranslation' from project 'Barobogi')
+note: Emplaced /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/BarobogiPhotoTranslation.appex/AppIcon20x20@2x.png (in target 'BarobogiPhotoTranslation' from project 'Barobogi')
+note: Emplaced /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/BarobogiPhotoTranslation.appex/Assets.car (in target 'BarobogiPhotoTranslation' from project 'Barobogi')
+note: Emplaced /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/BarobogiPhotoTranslation.appex/AppIcon76x76@2x~ipad.png (in target 'BarobogiPhotoTranslation' from project 'Barobogi')
+note: Emplaced /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/BarobogiPhotoTranslation.appex/AppIcon20x20@2x~ipad.png (in target 'BarobogiPhotoTranslation' from project 'Barobogi')
+note: Emplaced /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/BarobogiPhotoTranslation.appex/AppIcon29x29@3x.png (in target 'BarobogiPhotoTranslation' from project 'Barobogi')
+
+ProcessInfoPlistFile /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/BarobogiPhotoTranslation.appex/Info.plist /Users/armsone/git/Barobogi-iOS/BarobogiPhotoTranslation/Info.plist (in target 'BarobogiPhotoTranslation' from project 'Barobogi')
+    cd /Users/armsone/git/Barobogi-iOS
+    builtin-infoPlistUtility /Users/armsone/git/Barobogi-iOS/BarobogiPhotoTranslation/Info.plist -producttype com.apple.product-type.app-extension -expandbuildsettings -format binary -platform iphoneos -additionalcontentfile /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/BarobogiPhotoTranslation.build/assetcatalog_generated_info.plist -requiredArchitecture arm64 -o /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/BarobogiPhotoTranslation.appex/Info.plist
+
+Ld /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.app/Barobogi.debug.dylib normal (in target 'Barobogi' from project 'Barobogi')
+    cd /Users/armsone/git/Barobogi-iOS
+    /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang -Xlinker -reproducible -target arm64-apple-ios18.0 -dynamiclib -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS27.1.sdk -O0 -Xlinker -no_warn_duplicate_libraries -L/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/EagerLinkingTBDs/Debug-iphoneos -L/tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos -F/tmp/Barobogi-DerivedData/Build/Intermediates.noindex/EagerLinkingTBDs/Debug-iphoneos -F/tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos -filelist /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Objects-normal/arm64/Barobogi.LinkFileList -install_name @rpath/Barobogi.debug.dylib -Xlinker -rpath -Xlinker /usr/lib/swift -Xlinker -rpath -Xlinker @executable_path/Frameworks -Xlinker -dead_strip -Xlinker -object_path_lto -Xlinker /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Objects-normal/arm64/Barobogi_lto.o -rdynamic -Xlinker -no_deduplicate -Xlinker -dependency_info -Xlinker /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Objects-normal/arm64/Barobogi_dependency_info.dat -fobjc-link-runtime -L/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/iphoneos -L/usr/lib/swift -Xlinker -add_ast_path -Xlinker /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Objects-normal/arm64/Barobogi.swiftmodule -Xlinker -alias -Xlinker _main -Xlinker ___debug_main_executable_dylib_entry_point -Xlinker -no_adhoc_codesign -o /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.app/Barobogi.debug.dylib
+
+ConstructStubExecutorLinkFileList /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Barobogi-ExecutorLinkFileList-normal-arm64.txt (in target 'Barobogi' from project 'Barobogi')
+    cd /Users/armsone/git/Barobogi-iOS
+    construct-stub-executor-link-file-list /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.app/Barobogi.debug.dylib /Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/usr/lib/libPreviewsJITStubExecutor_no_swift_entry_point.a /Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/usr/lib/libPreviewsJITStubExecutor.a --output /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Barobogi-ExecutorLinkFileList-normal-arm64.txt
+note: Using stub executor library with Swift entry point. (in target 'Barobogi' from project 'Barobogi')
+
+Ld /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.app/Barobogi normal (in target 'Barobogi' from project 'Barobogi')
+    cd /Users/armsone/git/Barobogi-iOS
+    /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang -Xlinker -reproducible -target arm64-apple-ios18.0 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS27.1.sdk -O0 -Xlinker -no_warn_duplicate_libraries -L/tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos -F/tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos -Xlinker -rpath -Xlinker @executable_path -Xlinker -rpath -Xlinker @executable_path/Frameworks -rdynamic -Xlinker -no_deduplicate -e ___debug_blank_executor_main -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __debug_dylib -Xlinker /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Barobogi-DebugDylibPath-normal-arm64.txt -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __debug_instlnm -Xlinker /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Barobogi-DebugDylibInstallName-normal-arm64.txt -Xlinker -filelist -Xlinker /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Barobogi-ExecutorLinkFileList-normal-arm64.txt /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.app/Barobogi.debug.dylib -Xlinker -no_adhoc_codesign -o /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.app/Barobogi
+
+Copy /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.app/PlugIns/BarobogiPhotoTranslation.appex /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/BarobogiPhotoTranslation.appex (in target 'Barobogi' from project 'Barobogi')
+    cd /Users/armsone/git/Barobogi-iOS
+    builtin-copy -exclude .DS_Store -exclude CVS -exclude .svn -exclude .git -exclude .hg -exclude Headers -exclude PrivateHeaders -exclude Modules -exclude \*.tbd -resolve-src-symlinks -remove-static-executable /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/BarobogiPhotoTranslation.appex /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.app/PlugIns
+
+ExtractAppIntentsMetadata (in target 'Barobogi' from project 'Barobogi')
+    cd /Users/armsone/git/Barobogi-iOS
+    /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/appintentsmetadataprocessor --toolchain-dir /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain --module-name Barobogi --sdk-root /Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS27.1.sdk --xcode-version 27A9275 --platform-family iOS --deployment-target 18.0 --bundle-identifier com.hanstree.barobogi --output /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.app --target-triple arm64-apple-ios18.0 --binary-file /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.app/Barobogi --dependency-file /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Objects-normal/arm64/Barobogi_dependency_info.dat --stringsdata-file /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Objects-normal/arm64/ExtractedAppShortcutsMetadata.stringsdata --source-file-list /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Objects-normal/arm64/Barobogi.SwiftFileList --metadata-file-list /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Barobogi.DependencyMetadataFileList --static-metadata-file-list /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Barobogi.DependencyStaticMetadataFileList --swift-const-vals-list /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Objects-normal/arm64/Barobogi.SwiftConstValuesFileList --compile-time-extraction --deployment-aware-processing --no-app-shortcuts-localization
+2026-10-22 17:05:45.855 appintentsmetadataprocessor[9021:19655175] Starting appintentsmetadataprocessor export
+2026-10-22 17:05:45.940 appintentsmetadataprocessor[9021:19655175] Writing Metadata.appintents
+2026-10-22 17:05:45.940 appintentsmetadataprocessor[9021:19655175] Metadata root: /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.app/Metadata.appintents
+
+ProcessInfoPlistFile /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.app/Info.plist /Users/armsone/git/Barobogi-iOS/Barobogi/Info.plist (in target 'Barobogi' from project 'Barobogi')
+    cd /Users/armsone/git/Barobogi-iOS
+    builtin-infoPlistUtility /Users/armsone/git/Barobogi-iOS/Barobogi/Info.plist -producttype com.apple.product-type.application -genpkginfo /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.app/PkgInfo -expandbuildsettings -format binary -platform iphoneos -additionalcontentfile /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/assetcatalog_generated_info.plist -scanforprivacyfile /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.app/PlugIns/BarobogiPhotoTranslation.appex -requiredArchitecture arm64 -o /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.app/Info.plist
+
+CopySwiftLibs /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.app (in target 'Barobogi' from project 'Barobogi')
+    cd /Users/armsone/git/Barobogi-iOS
+    builtin-swiftStdLibTool --copy --verbose --sign 8FC66573057D4DB753F4A145009B4F033AF10297 --scan-executable /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.app/Barobogi.debug.dylib --scan-folder /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.app/Frameworks --scan-folder /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.app/PlugIns --scan-folder /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.app/SystemExtensions --scan-folder /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.app/Extensions --platform iphoneos --toolchain /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain --destination /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.app/Frameworks --strip-bitcode --strip-bitcode-tool /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/bitcode_strip --emit-dependency-info /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/SwiftStdLibToolInputDependencies.dep --filter-for-swift-os
+
+CodeSign /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.app/Barobogi.debug.dylib (in target 'Barobogi' from project 'Barobogi')
+    cd /Users/armsone/git/Barobogi-iOS
+    
+    Signing Identity:     "Apple Development: BYOUNG KI HAN (4CY34H5F83)"
+    Provisioning Profile: "iOS Team Provisioning Profile: *"
+                          (d9d404f2-8758-47bb-aa6d-e6405d02af33)
+    
+    /usr/bin/codesign --force --sign 8FC66573057D4DB753F4A145009B4F033AF10297 --timestamp\=none --generate-entitlement-der /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.app/Barobogi.debug.dylib
+
+CodeSign /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.app/__preview.dylib (in target 'Barobogi' from project 'Barobogi')
+    cd /Users/armsone/git/Barobogi-iOS
+    
+    Signing Identity:     "Apple Development: BYOUNG KI HAN (4CY34H5F83)"
+    Provisioning Profile: "iOS Team Provisioning Profile: *"
+                          (d9d404f2-8758-47bb-aa6d-e6405d02af33)
+    
+    /usr/bin/codesign --force --sign 8FC66573057D4DB753F4A145009B4F033AF10297 --timestamp\=none --generate-entitlement-der /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.app/__preview.dylib
+/tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.app/__preview.dylib: replacing existing signature
+
+CodeSign /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.app (in target 'Barobogi' from project 'Barobogi')
+    cd /Users/armsone/git/Barobogi-iOS
+    
+    Signing Identity:     "Apple Development: BYOUNG KI HAN (4CY34H5F83)"
+    Provisioning Profile: "iOS Team Provisioning Profile: *"
+                          (d9d404f2-8758-47bb-aa6d-e6405d02af33)
+    
+    /usr/bin/codesign --force --sign 8FC66573057D4DB753F4A145009B4F033AF10297 --entitlements /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/Barobogi.build/Debug-iphoneos/Barobogi.build/Barobogi.app.xcent --timestamp\=none --generate-entitlement-der /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.app
+
+ValidateEmbeddedBinary /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.app/PlugIns/BarobogiPhotoTranslation.appex (in target 'Barobogi' from project 'Barobogi')
+    cd /Users/armsone/git/Barobogi-iOS
+    /Applications/Xcode.app/Contents/Developer/usr/bin/embeddedBinaryValidationUtility /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.app/PlugIns/BarobogiPhotoTranslation.appex -signing-cert 8FC66573057D4DB753F4A145009B4F033AF10297 -info-plist-path /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.app/Info.plist
+
+Validate /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.app (in target 'Barobogi' from project 'Barobogi')
+    cd /Users/armsone/git/Barobogi-iOS
+    builtin-validationUtility /tmp/Barobogi-DerivedData/Build/Products/Debug-iphoneos/Barobogi.app -shallow-bundle -infoplist-subpath Info.plist
+
+PruneExplicitPrecompiledModules /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/SwiftExplicitPrecompiledModules
+
+PruneExplicitPrecompiledModules /tmp/Barobogi-DerivedData/Build/Intermediates.noindex/ExplicitPrecompiledModules
+
+PruneExplicitPrecompiledModules /tmp/Barobogi-DerivedData/SDKExplicitPrecompiledModules
+
+** BUILD SUCCEEDED **
+

@@ -51,6 +51,11 @@ struct BrowserView: View {
         BrowserPane(appModel: appModel, model: appModel.displayedBrowser, isSurfaceActive: isSurfaceActive)
             .background(palette.cardColor)
             .onAppear {
+                HanaPanelHost.shared.attachAppModel(
+                    appModel,
+                    activeWebView: { [weak appModel] in appModel?.displayedBrowser.webView },
+                    bookmarks: { [weak appModel] in appModel?.preferences.bookmarks ?? [] }
+                )
                 SiteCredentialStore.migrateLegacyGoogleCredentialIfNeeded()
                 appModel.siteLoginKeeper.start()
             }
@@ -1100,7 +1105,7 @@ struct BrowserPane: View {
         case .openApp, .openFolder:
             let normalized = AddressText.normalizedInput(model.address)
             return normalized.isEmpty ? nil : normalized
-        case .openAI, .hana, .hanaWindow, .route, .empty, .open, .invalid:
+        case .openAI, .hana, .maxQuestion, .hanaWindow, .route, .empty, .open, .invalid:
             return nil
         }
     }
@@ -1359,6 +1364,27 @@ struct BrowserPane: View {
                 appModel.setAIPanelOpen(true)
                 HanaPanelHost.shared.submitAddressCommand(question: question, fresh: fresh)
                 model.notice = "하나 전용 질문이므로 하나 대화창으로 연결했습니다. (현재 기본 AI: \(appModel.aiServices.selectedService.name))"
+            }
+        case .maxQuestion(let question):
+            if let ps = plannerSession {
+                ps.composerDraft = question
+                ps.showingPlannerSurface = true
+                finishAddressEntry()
+                return
+            }
+            model.address = model.isShowingHome ? "" : (model.currentURL?.absoluteString ?? "")
+            finishAddressEntry()
+            guard HanstreePlaygroundStore.shared.isConnected else {
+                model.notice = "앱 설정의 ‘놀이터’에서 먼저 로그인해 주세요."
+                HTDHostExport.shared.openPlaygroundSettings()
+                return
+            }
+            appModel.temporaryShowHanaPanel = true
+            appModel.setAIPanelOpen(true)
+            HanaPanelHost.shared.attachAppModel(appModel)
+            HanaPanelHost.shared.submitMaxAddressCommand(question: question)
+            if !appModel.aiServices.selectedService.isHana {
+                model.notice = "맥스 전용 질문이므로 하나 대화창(맥스 모드)으로 연결했습니다. (현재 기본 AI: \(appModel.aiServices.selectedService.name))"
             }
         case .hanaWindow:
             model.address = model.isShowingHome ? "" : (model.currentURL?.absoluteString ?? "")

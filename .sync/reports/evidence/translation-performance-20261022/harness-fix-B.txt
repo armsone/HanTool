@@ -1,0 +1,17 @@
+scenario=B_transient_notInstalled INPUT=synthetic40 pid=53876 (주입 전제는 INJECTED, 자연 재현 아님)
+warmup(no injection): ms=968 outcome=ok diag.outcome=ok diag.strategy=lowLatency cacheHit=false
+   pre[no-session]
+   post[actual=lowLatency label=lowLatency reason=macOS>=26.4, installed]
+call1(INJECTED precondition): ms=878 outcome=ok diag.outcome=ok_after_retry diag.strategy=lowLatency cacheHit=false
+   pre[no-session]
+   post[actual=lowLatency label=lowLatency reason=macOS>=26.4, installed]
+   injected: INJECTED notInstalled thrown
+call2(precondition removed, cache reuse): ms=841 outcome=ok diag.outcome=ok diag.strategy=lowLatency cacheHit=true
+   pre[actual=lowLatency label=lowLatency reason=macOS>=26.4, installed]
+   post[actual=lowLatency label=lowLatency reason=macOS>=26.4, installed]
+call3(repeat): ms=841 outcome=ok diag.outcome=ok diag.strategy=lowLatency cacheHit=true
+   pre[actual=lowLatency label=lowLatency reason=macOS>=26.4, installed]
+   post[actual=lowLatency label=lowLatency reason=macOS>=26.4, installed]
+call4(after cache reset, no injection): ms=871 outcome=ok diag.outcome=ok diag.strategy=lowLatency cacheHit=false
+   pre[no-session]
+   post[actual=lowLatency label=lowLatency reason=macOS>=26.4, installed]

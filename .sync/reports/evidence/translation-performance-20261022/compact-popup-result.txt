@@ -1,0 +1,15 @@
+작성 시각: 2026-10-22 15:27:07 +0900
+수정 파일: BrowserExtension/shared/popup.css, Info.plist(0.8.3→0.8.4), SafariExtension/Info.plist(0.8.3→0.8.4)
+  (build.sh가 버전을 루트 Info.plist에서 읽어 manifest에 넣으므로 루트 Info.plist도 함께 올림)
+popup.html: 변경 없음 (id/동작/문구 보존)
+CSS 변경: body padding 12→8, header margin 10→6, h2.groupTitle margin 0/13px, 행·버튼·문단 간격 10→4~6,
+  switchSide padding 12→6 + min-height 28, 전환 바 padding/margin 축소, 오류·FX 줄 overflow-wrap 추가.
+  폭 270px 유지, 글꼴 크기(13/12/10) 유지, 잘림·말줄임·고정 높이 없음, 접힘 요소 확장 방식 그대로.
+전후 치수: 측정하지 않음 (렌더링 미확인)
+UI 렌더 확인: 미확인. CUA/브라우저 렌더링 도구를 쓰지 않았음.
+  정적 미리보기 준비: /tmp/barobogi-diag/compact-preview/completed.html, error.html (details 펼침 포함, 라이트/다크는 시스템 설정)
+빌드: build.sh exit 0 (/tmp/barobogi-diag/build-0.8.4-compact.log), 버전 0.8.4
+설치: 기존 PID 65858 종료·종료 대기 → 복사 전/후 Barobogi 프로세스 없음 확인(경합 없음) → open
+  백업: /tmp/barobogi-diag/app-0.8.3-backup
+동적 서명: 실행 PID 67115 CDHash=355ef61449202f254ed334d39bd0f9363aab5ed0 = 설치본 정적 CDHash (일치), codesign --verify --deep --strict 통과
+네이티브 hello(ping.py): ok=True, engine=apple-local, version=0.8.4

@@ -812,73 +812,85 @@ def run_extract(job_id, generation, url, ctx=None):
 
     import discovery
     dependency_hosts = None
+    # KX gate page (protected relay player): resolve the envelope and segments with the helper, skip yt-dlp.
+    gate_info_out = None
     try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            try:
-                report_cookies(lambda ev, p: emit_event(job_id, generation, ev, p), ctx, apply_context_cookies(ydl, ctx, url))
-            except ValueError as e:
-                emit_error(job_id, generation, "session_mismatch", str(e))
-                return 1
-            install_ccma_https_compat(ydl, url)
-            canon_page = _safe_page_context((ctx or {}).get("pageURL"), url)
-            canon_proxy = discovery.trusted_helper_proxy((ctx or {}).get("proxy"))
-            canon_done = False
-            if canon_page and canon_proxy and urlsplit(url).path.lower().endswith(".m3u8"):
-                # Optional exact-match lookup for a known HLS alias of a canonical page: only a clean result is used;
-                # any reason is ignored and the originally selected address goes through the normal path below.
-                canon_info, canon_hosts, canon_reason = discovery.build_info(
-                    ydl, canon_page, None, canon_proxy, selected_media_url=url)
-                if canon_reason is None:
-                    info, dependency_hosts = canon_info, canon_hosts
-                    info, base_code = ydl.process_ie_result(info, download=False), None
-                    canon_done = True
-            if not canon_done:
+        import kxgate
+        gi = kxgate.gate_info(url, ffprobe=_tool("ffprobe"))
+        if gi:
+            gi.pop("_kx_ctx", None)
+            gate_info_out = gi
+    except Exception:
+        gate_info_out = None
+    info = gate_info_out
+    if gate_info_out is None:
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
                 try:
-                    info, base_code = ydl.extract_info(url, download=False), None
-                except Exception as e:
-                    embed = public_vimeo_embed(url, e, logger.last_error)
-                    if embed:
-                        logger.last_error = ""
-                        logger.last_diag = None
-                        info, base_code = ydl.extract_info(embed, download=False), None
-                    elif not discovery.generic_unsupported(e):
-                        raise
-                    else:
-                        info, base_code = None, "extract_failed"
-            if base_code is None and not canon_done and discovery.eligible(info):
-                base_code = "no_formats" if info.get("_type") not in ("playlist", "multi_video") \
-                    and info.get("entries") is None else "playlist_unsupported"
-            if base_code:
-                # Generic gave up / only page media: bounded embedded-player HLS fallback (see discovery.py)
-                discovery_diag = discovery.DiscoveryDiagnostics()
-                info, dependency_hosts, reason = discovery.build_info(
-                    ydl, url, info, discovery.trusted_helper_proxy((ctx or {}).get("proxy")), diagnostics=discovery_diag)
-                if reason:
-                    # unreachable is retryable via helper auto-recovery; ambiguous/unsafe/assist must not auto-recover
-                    if reason == discovery.REASONS["unreachable"]:
-                        base_code = "extract_failed"
-                    elif reason in (discovery.REASONS["ambiguous"], discovery.REASONS["unbounded"],
-                                    discovery.REASONS["unsafe"], discovery.REASONS["assist"]):
-                        base_code = "playlist_unsupported"
-                    elif reason == discovery.REASONS.get("browser_required"):
-                        base_code = "browser_required"
-                    meta = _extract_meta()
-                    for r_key in ("none", "ambiguous", "unbounded", "unreachable", "unsupported", "unsafe", "assist", "browser_required"):
-                        if reason == discovery.REASONS.get(r_key):
-                            meta["discoveryReason"] = r_key
-                            break
-                    emit_error(job_id, generation, base_code, reason, meta=meta)
+                    report_cookies(lambda ev, p: emit_event(job_id, generation, ev, p), ctx, apply_context_cookies(ydl, ctx, url))
+                except ValueError as e:
+                    emit_error(job_id, generation, "session_mismatch", str(e))
                     return 1
-                info = ydl.process_ie_result(info, download=False)
-            elif not canon_done and _is_direct_hls(info):
-                page = _safe_page_context((ctx or {}).get("pageURL"), url)
-                proxied_now = discovery.trusted_helper_proxy((ctx or {}).get("proxy"))
-                if page and proxied_now:
-                    res = discovery.resolve_direct(ydl, page, url, proxied_now)
-                    discovery.apply_direct(info, res, url)
-    except Exception as e:
-        emit_error(job_id, generation, "extract_failed", "영상 정보를 분석하지 못했습니다.", logger.last_error or str(e), exc=e, meta=_extract_meta())
-        return 1
+                install_ccma_https_compat(ydl, url)
+                canon_page = _safe_page_context((ctx or {}).get("pageURL"), url)
+                canon_proxy = discovery.trusted_helper_proxy((ctx or {}).get("proxy"))
+                canon_done = False
+                if canon_page and canon_proxy and urlsplit(url).path.lower().endswith(".m3u8"):
+                    # Optional exact-match lookup for a known HLS alias of a canonical page: only a clean result is used;
+                    # any reason is ignored and the originally selected address goes through the normal path below.
+                    canon_info, canon_hosts, canon_reason = discovery.build_info(
+                        ydl, canon_page, None, canon_proxy, selected_media_url=url)
+                    if canon_reason is None:
+                        info, dependency_hosts = canon_info, canon_hosts
+                        info, base_code = ydl.process_ie_result(info, download=False), None
+                        canon_done = True
+                if not canon_done:
+                    try:
+                        info, base_code = ydl.extract_info(url, download=False), None
+                    except Exception as e:
+                        embed = public_vimeo_embed(url, e, logger.last_error)
+                        if embed:
+                            logger.last_error = ""
+                            logger.last_diag = None
+                            info, base_code = ydl.extract_info(embed, download=False), None
+                        elif not discovery.generic_unsupported(e):
+                            raise
+                        else:
+                            info, base_code = None, "extract_failed"
+                if base_code is None and not canon_done and discovery.eligible(info):
+                    base_code = "no_formats" if info.get("_type") not in ("playlist", "multi_video") \
+                        and info.get("entries") is None else "playlist_unsupported"
+                if base_code:
+                    # Generic gave up / only page media: bounded embedded-player HLS fallback (see discovery.py)
+                    discovery_diag = discovery.DiscoveryDiagnostics()
+                    info, dependency_hosts, reason = discovery.build_info(
+                        ydl, url, info, discovery.trusted_helper_proxy((ctx or {}).get("proxy")), diagnostics=discovery_diag)
+                    if reason:
+                        # unreachable is retryable via helper auto-recovery; ambiguous/unsafe/assist must not auto-recover
+                        if reason == discovery.REASONS["unreachable"]:
+                            base_code = "extract_failed"
+                        elif reason in (discovery.REASONS["ambiguous"], discovery.REASONS["unbounded"],
+                                        discovery.REASONS["unsafe"], discovery.REASONS["assist"]):
+                            base_code = "playlist_unsupported"
+                        elif reason == discovery.REASONS.get("browser_required"):
+                            base_code = "browser_required"
+                        meta = _extract_meta()
+                        for r_key in ("none", "ambiguous", "unbounded", "unreachable", "unsupported", "unsafe", "assist", "browser_required"):
+                            if reason == discovery.REASONS.get(r_key):
+                                meta["discoveryReason"] = r_key
+                                break
+                        emit_error(job_id, generation, base_code, reason, meta=meta)
+                        return 1
+                    info = ydl.process_ie_result(info, download=False)
+                elif not canon_done and _is_direct_hls(info):
+                    page = _safe_page_context((ctx or {}).get("pageURL"), url)
+                    proxied_now = discovery.trusted_helper_proxy((ctx or {}).get("proxy"))
+                    if page and proxied_now:
+                        res = discovery.resolve_direct(ydl, page, url, proxied_now)
+                        discovery.apply_direct(info, res, url)
+        except Exception as e:
+            emit_error(job_id, generation, "extract_failed", "영상 정보를 분석하지 못했습니다.", logger.last_error or str(e), exc=e, meta=_extract_meta())
+            return 1
 
     if not info:
         emit_error(job_id, generation, "extract_empty", "미디어 정보를 추출하지 못했습니다.")
@@ -1871,125 +1883,201 @@ def run_download(job_id, generation, request):
     prog_hook = None if sequential_mode else progressive.ScopedProgressiveHook(frag_controller)
 
     try:
-        hook.__enter__()
-        if prog_hook is not None:
-            prog_hook.__enter__()
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            try:
-                report_cookies(emit_job_event, ctx, apply_context_cookies(ydl, ctx, url))
-            except ValueError as e:
-                emit_job_error("session_mismatch", str(e))
-                return 1
-            install_ccma_https_compat(ydl, url)
-            ydl.add_post_processor(CapturePP(ydl), when="after_move")
-            direct_page = None if embed_job else _safe_page_context(ctx.get("pageURL"), url)
-            direct_done = False
-            if direct_page and proxied:
-                # Browser-chosen direct media: re-resolve its player context from the canonical page for this attempt.
-                try:
-                    raw = ydl.extract_info(url, download=False, process=False)
-                except Exception:
-                    raw = None
-                if raw is not None and not discovery.eligible(raw) and _is_direct_hls(raw):
-                    direct_ctx = discovery.resolve_direct(ydl, direct_page, url, proxied)
-                    if direct_ctx:
-                        raw_key, raw_id = str(raw.get("extractor_key") or ""), str(raw.get("id") or "")
-                        if not raw_key or not raw_id or not probe_state["ok"]:
-                            # Without the HLS guard (or a stable owner identity) a matched player context must not run.
-                            emit_job_error("download_failed", "내장 플레이어 HLS 검사 준비에 실패해 받지 않았습니다.")
-                            return 1
-                        direct_owner["id"] = (raw_key, raw_id)
-                        install_key_adapter(ydl, direct_ctx)
-                    discovery.apply_direct(raw, direct_ctx, url)
-                    info_out = ydl.process_ie_result(raw, download=True)
-                    direct_done = True
-            canon_page = _safe_page_context(ctx.get("pageURL"), url) if embed_job and proxied else None
-            canonical_done = False
-            if canon_page and not direct_done:
-                # Optional exact-match lookup: only a clean result is used, otherwise the legacy branches below run.
-                key_ctx = {}
-                built, _hosts, reason = discovery.build_info(
-                    ydl, canon_page, None, proxied, key_ctx, selected_media_url=url)
-                if reason is None:
-                    install_key_adapter(ydl, key_ctx)
-                    logger.last_error = ""
-                    logger.last_diag = None
-                    info_out = ydl.process_ie_result(built, download=True)
-                    canonical_done = True
-            if direct_done or canonical_done:
-                pass
-            elif not embed_job:
-                try:
-                    info_out = ydl.extract_info(url, download=True)
-                except Exception as e:
-                    vimeo_embed = public_vimeo_embed(url, e, logger.last_error)
-                    if not vimeo_embed or state["rejection"]:
-                        raise
-                    logger.last_error = ""
-                    logger.last_diag = None
-                    info_out = ydl.extract_info(vimeo_embed, download=True)   # match_filter re-checks identity
-            else:
-                # Same trigger as extraction: only while Generic still cannot use the page. Any other result is
-                # processed normally, so match_filter's strict identity/selection checks decide (selectionChanged).
-                try:
-                    raw = ydl.extract_info(url, download=False, process=False)
-                except Exception as e:
-                    if not discovery.generic_unsupported(e):
-                        raise
-                    raw = None
-                if raw is not None and not discovery.eligible(raw):
-                    info_out = ydl.process_ie_result(raw, download=True)
-                else:
-                    key_ctx = {}
-                    built, _hosts, reason = discovery.build_info(ydl, url, raw, proxied, key_ctx)
-                    if reason:
-                        code = "browser_required" if reason == discovery.REASONS.get("browser_required") else "download_failed"
-                        emit_job_error(code, reason)
-                        return 1
-                    install_key_adapter(ydl, key_ctx)
-                    logger.last_error = ""
-                    logger.last_diag = None
-                    info_out = ydl.process_ie_result(built, download=True)
-    except Exception as e:
-        if state["integrated"]:
-            return report_integrated_gate()
-        with _EMIT_LOCK:
-            job_terminal.set()
-        if state["rejection"]:
-            emit_job_event("selectionChanged", {"reason": state["rejection"]})
-            return 0
-        if key_state["error"]:
-            emit_job_error("download_failed", key_state["error"])
-            return 1
-        if fragments._resource_problem(e):
-            # Native pool creation/submit can fail outside a gated receive; in-flight receives still end by their timeouts.
-            frag_controller.external_resource_failure(e)
-            emit_job_error("download_failed", "맥의 연결 자원 한도에 도달해 다운로드를 중단했습니다. 다른 다운로드나 앱을 줄인 뒤 다시 시도해 주세요.",
-                           type(e).__name__, exc=e)
-            return 1
-        text = (logger.last_error or str(e)).lower()
-        if integrated and "requested format is not available" in text:
-            # No format could be confirmed (nothing was chosen by anyone, nothing was transferred): separated path.
-            _trace("integrated.engine.delegate")
-            emit_job_event("integratedDelegate", {"reason": "format"})
-            return 0
-        if "requested format is not available" in text:
-            # The chosen format ids vanished; never fall back to another format.
-            emit_job_event("selectionChanged", {"reason": "선택한 형식이 서버 응답에서 사라졌습니다. 다시 선택해 주세요."})
-            return 0
-        if "incorrect aes key length" in text:
-            emit_job_error("download_failed", "영상 서버의 암호화 키 응답이 올바르지 않아 다운로드를 중단했습니다. 사이트에서 제공하는 공식 저장 기능을 이용해 주세요.", exc=e)
-            return 1
-        emit_job_error("download_failed", "다운로드 중 오류가 발생했습니다.", logger.last_error or str(e), exc=e)
-        return 1
-    finally:
-        with _EMIT_LOCK:
-            download_done.set()
+        import kxgate
+    except Exception:
+        kxgate = None
+
+    # KX 게이트(yaskorea 계열): 비브라우저 복호화 경로가 있으면 yt_dlp 대신 처리한다.
+    gate_handled = False
+    if (spec.get("mode") or "full") == "full" and not integrated:
+        gate = None
         try:
+            gate = kxgate.detect_gate(url)
+        except Exception as gate_probe_error:
+            gate = None
+        if gate is not None and kxgate._DEPS_OK:
+            gate_out = None
+            try:
+                gate_out = kxgate.gate_info(url, ffprobe=_tool("ffprobe"))
+            except Exception as gate_info_error:
+                gate_out = None
+            if gate_out is not None:
+                gate_handled = True
+                try:
+                    raw_title = str(gate.get("title") or "").strip()
+                    safe_title = re.sub(r"[\x00-\x1f\x2f\x3a]", "", raw_title).strip() or "video"
+                    safe_title = safe_title[:120]
+                    out_path = os.path.join(output_dir, safe_title + ".mp4")
+                    gate_stats = {"size": 0}
+
+                    def gate_progress(done, total, done_bytes):
+                        gate_stats["size"] = int(done_bytes or 0)
+                        if job_terminal.is_set() or download_done.is_set():
+                            return
+                        with _EMIT_LOCK:
+                            emit_job_event("progress", {"phase": "downloading", "percent": round(done * 100.0 / max(total, 1), 2),
+                                                         "downloadedBytes": int(done_bytes or 0),
+                                                         "message": "세그먼트 " + str(done) + "/" + str(total)})
+
+                    try:
+                        stats = kxgate.gate_download(url, out_path, ffmpeg=_tool("ffmpeg"), ffprobe=_tool("ffprobe"),
+                                                     progress=gate_progress)
+                    except RuntimeError as gate_download_error:
+                        gate_stats = None
+                        with _EMIT_LOCK:
+                            emit_job_error("download_failed", str(gate_download_error), type(gate_download_error).__name__,
+                                           exc=gate_download_error)
+                        return 1
+                    final_size = int(stats.get("size") or os.path.getsize(out_path))
+                    gate_stats = {"size": final_size}
+                    cap["filepath"] = out_path
+                    exp_components[str(gate_out.get("format_id") or "0")] = {
+                        "formatId": str(gate_out.get("format_id") or "0"),
+                        "intent": "video",
+                        "protocol": "https",
+                        "vcodec": gate_out.get("vcodec"),
+                        "acodec": gate_out.get("acodec"),
+                        "width": gate_out.get("width"),
+                        "height": gate_out.get("height"),
+                    }
+                    expected.update({"components": list(exp_components.values()), "intent": "video",
+                                     "extractor": "KxGate", "mediaId": str(gate_out.get("id") or "")})
+                    evidence[str(gate_out.get("format_id") or "0")] = {
+                        "format_id": str(gate_out.get("format_id") or "0"),
+                        "protocol": "https",
+                        "finished": True,
+                        "total_bytes": final_size,
+                        "final_downloaded": final_size,
+                        "disk_size": final_size,
+                    }
+                    download_done.set()
+                except Exception as gate_job_error:
+                    with _EMIT_LOCK:
+                        emit_job_error("download_failed", str(gate_job_error), type(gate_job_error).__name__,
+                                       exc=gate_job_error)
+                    return 1
+
+    if not gate_handled:
+        try:
+            hook.__enter__()
             if prog_hook is not None:
-                prog_hook.__exit__(None, None, None)
+                prog_hook.__enter__()
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                try:
+                    report_cookies(emit_job_event, ctx, apply_context_cookies(ydl, ctx, url))
+                except ValueError as e:
+                    emit_job_error("session_mismatch", str(e))
+                    return 1
+                install_ccma_https_compat(ydl, url)
+                ydl.add_post_processor(CapturePP(ydl), when="after_move")
+                direct_page = None if embed_job else _safe_page_context(ctx.get("pageURL"), url)
+                direct_done = False
+                if direct_page and proxied:
+                    # Browser-chosen direct media: re-resolve its player context from the canonical page for this attempt.
+                    try:
+                        raw = ydl.extract_info(url, download=False, process=False)
+                    except Exception:
+                        raw = None
+                    if raw is not None and not discovery.eligible(raw) and _is_direct_hls(raw):
+                        direct_ctx = discovery.resolve_direct(ydl, direct_page, url, proxied)
+                        if direct_ctx:
+                            raw_key, raw_id = str(raw.get("extractor_key") or ""), str(raw.get("id") or "")
+                            if not raw_key or not raw_id or not probe_state["ok"]:
+                                # Without the HLS guard (or a stable owner identity) a matched player context must not run.
+                                emit_job_error("download_failed", "내장 플레이어 HLS 검사 준비에 실패해 받지 않았습니다.")
+                                return 1
+                            direct_owner["id"] = (raw_key, raw_id)
+                            install_key_adapter(ydl, direct_ctx)
+                        discovery.apply_direct(raw, direct_ctx, url)
+                        info_out = ydl.process_ie_result(raw, download=True)
+                        direct_done = True
+                canon_page = _safe_page_context(ctx.get("pageURL"), url) if embed_job and proxied else None
+                canonical_done = False
+                if canon_page and not direct_done:
+                    # Optional exact-match lookup: only a clean result is used, otherwise the legacy branches below run.
+                    key_ctx = {}
+                    built, _hosts, reason = discovery.build_info(
+                        ydl, canon_page, None, proxied, key_ctx, selected_media_url=url)
+                    if reason is None:
+                        install_key_adapter(ydl, key_ctx)
+                        logger.last_error = ""
+                        logger.last_diag = None
+                        info_out = ydl.process_ie_result(built, download=True)
+                        canonical_done = True
+                if direct_done or canonical_done:
+                    pass
+                elif not embed_job:
+                    try:
+                        info_out = ydl.extract_info(url, download=True)
+                    except Exception as e:
+                        vimeo_embed = public_vimeo_embed(url, e, logger.last_error)
+                        if not vimeo_embed or state["rejection"]:
+                            raise
+                        logger.last_error = ""
+                        logger.last_diag = None
+                        info_out = ydl.extract_info(vimeo_embed, download=True)   # match_filter re-checks identity
+                else:
+                    # Same trigger as extraction: only while Generic still cannot use the page. Any other result is
+                    # processed normally, so match_filter's strict identity/selection checks decide (selectionChanged).
+                    try:
+                        raw = ydl.extract_info(url, download=False, process=False)
+                    except Exception as e:
+                        if not discovery.generic_unsupported(e):
+                            raise
+                        raw = None
+                    if raw is not None and not discovery.eligible(raw):
+                        info_out = ydl.process_ie_result(raw, download=True)
+                    else:
+                        key_ctx = {}
+                        built, _hosts, reason = discovery.build_info(ydl, url, raw, proxied, key_ctx)
+                        if reason:
+                            code = "browser_required" if reason == discovery.REASONS.get("browser_required") else "download_failed"
+                            emit_job_error(code, reason)
+                            return 1
+                        install_key_adapter(ydl, key_ctx)
+                        logger.last_error = ""
+                        logger.last_diag = None
+                        info_out = ydl.process_ie_result(built, download=True)
+        except Exception as e:
+            if state["integrated"]:
+                return report_integrated_gate()
+            with _EMIT_LOCK:
+                job_terminal.set()
+            if state["rejection"]:
+                emit_job_event("selectionChanged", {"reason": state["rejection"]})
+                return 0
+            if key_state["error"]:
+                emit_job_error("download_failed", key_state["error"])
+                return 1
+            if fragments._resource_problem(e):
+                # Native pool creation/submit can fail outside a gated receive; in-flight receives still end by their timeouts.
+                frag_controller.external_resource_failure(e)
+                emit_job_error("download_failed", "맥의 연결 자원 한도에 도달해 다운로드를 중단했습니다. 다른 다운로드나 앱을 줄인 뒤 다시 시도해 주세요.",
+                               type(e).__name__, exc=e)
+                return 1
+            text = (logger.last_error or str(e)).lower()
+            if integrated and "requested format is not available" in text:
+                # No format could be confirmed (nothing was chosen by anyone, nothing was transferred): separated path.
+                _trace("integrated.engine.delegate")
+                emit_job_event("integratedDelegate", {"reason": "format"})
+                return 0
+            if "requested format is not available" in text:
+                # The chosen format ids vanished; never fall back to another format.
+                emit_job_event("selectionChanged", {"reason": "선택한 형식이 서버 응답에서 사라졌습니다. 다시 선택해 주세요."})
+                return 0
+            if "incorrect aes key length" in text:
+                emit_job_error("download_failed", "영상 서버의 암호화 키 응답이 올바르지 않아 다운로드를 중단했습니다. 사이트에서 제공하는 공식 저장 기능을 이용해 주세요.", exc=e)
+                return 1
+            emit_job_error("download_failed", "다운로드 중 오류가 발생했습니다.", logger.last_error or str(e), exc=e)
+            return 1
         finally:
-            hook.__exit__(None, None, None)
+            with _EMIT_LOCK:
+                download_done.set()
+            try:
+                if prog_hook is not None:
+                    prog_hook.__exit__(None, None, None)
+            finally:
+                hook.__exit__(None, None, None)
 
     if state["integrated"]:
         return report_integrated_gate()

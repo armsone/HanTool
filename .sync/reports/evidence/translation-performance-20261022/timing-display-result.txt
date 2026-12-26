@@ -1,0 +1,14 @@
+[15:20 Claude Sonnet] timing-display-result (모델: Claude Sonnet 5.5, claude-sonnet-5-5)
+설치: Barobogi 0.8.3 / 빌드 202610221514 (앱·Safari appex·생성된 확장 manifest 0.8.3 일치), /Applications/Barobogi.app, codesign --verify --deep --strict exit=0, Team T7B4EPLHPK
+교체: 이전 PID 55989 정확히 SIGTERM 종료 -> ditto build/Barobogi.app 교체(exit 0) -> open. 새 PID 64539 (--browser-engine 모드). 이전 설치본 백업: /tmp/barobogi-diag/app-0.8.2-pretiming-backup
+빌드: ./build.sh > /tmp/barobogi-diag/build-0.8.3-timing.log, exit=0 (1회). 테스트 러너/커밋/푸시 없음, osascript·--version 미사용.
+수정 파일: BrowserExtension/shared/content.js, popup.js, popup.html, popup.css, Info.plist, SafariExtension/Info.plist (manifest는 __SMT_VERSION__ 치환이라 build.sh가 생성)
+표시: 상태 줄 아래 두 줄 "번역 N.N초" / "다듬기 N.N초". 기존 상태·전체 경과(오른쪽)·처리 상세 유지.
+측정 의미(벽시계):
+ - 번역 = 클릭(동작 시작)부터 첫 AI 다듬기 요청 직전까지. 다듬기가 없으면 동작 종료(완료·중단·시간초과)까지. 검색·OCR·그리기 포함.
+ - 다듬기 = 같은 세대의 첫 다듬기 요청 ~ 마지막 다듬기 종료. 겹친 요청은 한 구간(합산 아님). 추론 시간 자체가 아니라 다듬기 대기 포함 경과.
+ - 진행 중엔 0.1초마다 갱신, 끝나면 고정. 동작 취소/중단 시 열린 다듬기 구간은 그 시각에 닫힘.
+ - 다듬기 미시작: 진행 중엔 "다듬기 –", 끝난 뒤 다듬기가 없었으면 줄 숨김.
+ - content.js: action.refine{a,b} 추가(beginRefine/endRefine/finishAction, 같은 pageGen의 runPass 동작에만 기록). 세대가 지난 동작은 기존대로 actionSnapshot이 걸러냄.
+검증: node --check popup.js/content.js OK. 실제 페이지 UI 동작은 실행해 보지 않음.
+한계: 번역 구간에 다듬기 시작 전 자동 패스 재실행 지연 등이 포함될 수 있음; 현재 열린 페이지는 새 content.js 반영 위해 재로드 필요(이전 스크립트는 refine 값을 주지 않아 다듬기 줄이 "–"/숨김). 기존 성능 로그 미삭제.

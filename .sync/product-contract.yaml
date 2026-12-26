@@ -1,0 +1,2706 @@
+{
+  "contract_version": 1,
+  "product_id": "barobogi",
+  "scope": "Preserve earlier product/FX contract. Scoped 2026-10-22 Mac0.8.7 improvements reconciled into iOS0.9.2(47), Android0.2.3(10), Windows0.4.2. Implementation/build and bounded real-device traces are recorded separately from full runtime/visual parity; group not declared synchronized. User explicitly deferred actual Windows PC runtime verification on 2026-10-22: build artifacts and a runnable verification procedure are the current completion condition. Scoped mandatory iPhone original-toggle/in-refine cancellation/new-generation and normal restart verified on physical device after 19:20 reconnection; no mandatory work remains in this scoped goal; full legacy visual parity is not claimed.",
+  "reference_inventory": {
+    "member": "user approved mockup and all three current codebases",
+    "revision": "working trees with preexisting changes preserved",
+    "scanned_roots": [
+      "Sources",
+      "BrowserExtension",
+      "../Barobogi-iOS/Barobogi",
+      "../Barobogi-iOS/BarobogiPhotoTranslation",
+      "../Barobogi-Win/extension",
+      "/Users/armsone/git/Barobogi-iOS/Barobogi",
+      "/Users/armsone/git/Barobogi-iOS/BarobogiPhotoTranslation"
+    ],
+    "uncovered_source_refs": [
+      "Existing unrelated product capabilities excluded from this scoped change"
+    ]
+  },
+  "capabilities": [
+    {
+      "id": "fx.rates",
+      "purpose": "Fetch latest available indicative currency rates anonymously; cache valid snapshot durably; online refresh and offline retained values with source/date; bounded failover across independent hosts",
+      "source_refs": [
+        "Sources/ExchangeRateStore.swift",
+        "BrowserExtension/shared/fx.js",
+        "Barobogi/CurrencyParser.swift",
+        "Barobogi/CurrencyRates.swift",
+        "extension/currency.js",
+        "extension/background.js"
+      ],
+      "entry_points": [
+        "existing text/image/camera/browser/mail routes as available per platform"
+      ],
+      "preconditions": [
+        "unambiguous foreign currency and valid cached/fetched rate"
+      ],
+      "inputs": [
+        "recognized price text and amount bounds",
+        "anonymous currency-rate JSON"
+      ],
+      "normal_result": "Fetch latest available indicative currency rates anonymously; cache valid snapshot durably; online refresh and offline retained values with source/date; bounded failover across independent hosts",
+      "states": [
+        "no_rates",
+        "cached",
+        "refreshing",
+        "fresh",
+        "unavailable"
+      ],
+      "algorithms_and_thresholds": [
+        "KRW = amount * USD_KRW / USD_currency; USD=1",
+        "15 minute refresh throttle with online failure recovery",
+        "Validate positive finite rates; no fabricated values",
+        "Ambiguous symbols use context; no silent arbitrary peso resolution"
+      ],
+      "data_contracts": [
+        "snapshot rates, source, rate observation date, fetch date stored separately"
+      ],
+      "producer_consumer_routes": [
+        "provider -> snapshot -> persistence -> parser -> inline/bubble presentation"
+      ],
+      "persistence_relaunch": "Retain latest valid FX snapshot through restart and transient fetch failures",
+      "permissions_privacy_security": [
+        "Never send page content, image or visited URL for rates",
+        "Exact provider hosts only; no account/key/payment"
+      ],
+      "background_lifecycle": "Launch/foreground/reconnect/translation-triggered bounded refresh; cache immediate; deduplicate requests",
+      "gestures_accessibility": [
+        "Preserve original/translation toggle, text selection, scroll and zoom",
+        "Add accessible KRW descriptions"
+      ],
+      "supported_devices_layouts": [
+        "Mac and browser extension",
+        "iPhone/iPad and photo action extension",
+        "Windows Chrome/Whale extension"
+      ],
+      "visual_reference": "User-approved small frosted tooltip below original $99 and subtle text parentheses",
+      "platform_adaptations": {
+        "macos": [
+          "AppKit image overlays and formatted mail WKWebView, shared browser JS"
+        ],
+        "ios": [
+          "SwiftUI, WebKit and shared photo action extension source"
+        ],
+        "windows": [
+          "background service worker cache and content-script DOM/image overlays"
+        ]
+      },
+      "intentional_differences": [],
+      "implementations": {
+        "macos": {
+          "status": "implemented_source_build_verified",
+          "source_refs": [
+            "Sources/ExchangeRateStore.swift",
+            "BrowserExtension/shared/fx.js"
+          ],
+          "tests": [],
+          "evidence": [
+            ".sync/reports/2026-10-17-krw-annotations.md",
+            "runtime and rendered verification incomplete"
+          ]
+        },
+        "ios": {
+          "status": "implemented_source_build_verified",
+          "source_refs": [
+            "Barobogi/CurrencyParser.swift",
+            "Barobogi/CurrencyRates.swift"
+          ],
+          "tests": [],
+          "evidence": [
+            ".sync/reports/2026-10-17-krw-annotations.md",
+            "runtime and rendered verification incomplete"
+          ]
+        },
+        "windows": {
+          "status": "implemented_source_build_verified",
+          "source_refs": [
+            "extension/currency.js",
+            "extension/background.js"
+          ],
+          "tests": [],
+          "evidence": [
+            ".sync/reports/2026-10-17-krw-annotations.md",
+            "runtime and rendered verification incomplete"
+          ]
+        },
+        "android": {
+          "status": "specified",
+          "source_refs": [],
+          "tests": [],
+          "evidence": []
+        }
+      },
+      "dependencies": [],
+      "parity_row_ids": []
+    },
+    {
+      "id": "fx.inline",
+      "purpose": "Keep existing translated text and append smaller secondary gray KRW parentheses adjacent to each recognized foreign amount",
+      "source_refs": [
+        "Sources/ContentView.swift",
+        "Sources/FormattedMailView.swift",
+        "BrowserExtension/shared/content.js",
+        "Barobogi/TextResultView.swift",
+        "Barobogi/WebBrowserView.swift",
+        "extension/content.js"
+      ],
+      "entry_points": [
+        "existing text/image/camera/browser/mail routes as available per platform"
+      ],
+      "preconditions": [
+        "unambiguous foreign currency and valid cached/fetched rate"
+      ],
+      "inputs": [
+        "recognized price text and amount bounds",
+        "anonymous currency-rate JSON"
+      ],
+      "normal_result": "Keep existing translated text and append smaller secondary gray KRW parentheses adjacent to each recognized foreign amount",
+      "states": [
+        "no_rates",
+        "cached",
+        "refreshing",
+        "fresh",
+        "unavailable"
+      ],
+      "algorithms_and_thresholds": [
+        "KRW = amount * USD_KRW / USD_currency; USD=1",
+        "15 minute refresh throttle with online failure recovery",
+        "Validate positive finite rates; no fabricated values",
+        "Ambiguous symbols use context; no silent arbitrary peso resolution"
+      ],
+      "data_contracts": [
+        "snapshot rates, source, rate observation date, fetch date stored separately"
+      ],
+      "producer_consumer_routes": [
+        "provider -> snapshot -> persistence -> parser -> inline/bubble presentation"
+      ],
+      "persistence_relaunch": "Retain latest valid FX snapshot through restart and transient fetch failures",
+      "permissions_privacy_security": [
+        "Never send page content, image or visited URL for rates",
+        "Exact provider hosts only; no account/key/payment"
+      ],
+      "background_lifecycle": "Launch/foreground/reconnect/translation-triggered bounded refresh; cache immediate; deduplicate requests",
+      "gestures_accessibility": [
+        "Preserve original/translation toggle, text selection, scroll and zoom",
+        "Add accessible KRW descriptions"
+      ],
+      "supported_devices_layouts": [
+        "Mac and browser extension",
+        "iPhone/iPad and photo action extension",
+        "Windows Chrome/Whale extension"
+      ],
+      "visual_reference": "User-approved small frosted tooltip below original $99 and subtle text parentheses",
+      "platform_adaptations": {
+        "macos": [
+          "AppKit image overlays and formatted mail WKWebView, shared browser JS"
+        ],
+        "ios": [
+          "SwiftUI, WebKit and shared photo action extension source"
+        ],
+        "windows": [
+          "background service worker cache and content-script DOM/image overlays"
+        ]
+      },
+      "intentional_differences": [],
+      "implementations": {
+        "macos": {
+          "status": "implemented_source_build_verified",
+          "source_refs": [
+            "Sources/ContentView.swift",
+            "Sources/FormattedMailView.swift",
+            "BrowserExtension/shared/content.js"
+          ],
+          "tests": [],
+          "evidence": [
+            ".sync/reports/2026-10-17-krw-annotations.md",
+            "runtime and rendered verification incomplete"
+          ]
+        },
+        "ios": {
+          "status": "implemented_source_build_verified",
+          "source_refs": [
+            "Barobogi/TextResultView.swift",
+            "Barobogi/WebBrowserView.swift"
+          ],
+          "tests": [],
+          "evidence": [
+            ".sync/reports/2026-10-17-krw-annotations.md",
+            "runtime and rendered verification incomplete"
+          ]
+        },
+        "windows": {
+          "status": "implemented_source_build_verified",
+          "source_refs": [
+            "extension/content.js"
+          ],
+          "tests": [],
+          "evidence": [
+            ".sync/reports/2026-10-17-krw-annotations.md",
+            "runtime and rendered verification incomplete"
+          ]
+        }
+      },
+      "dependencies": [],
+      "parity_row_ids": []
+    },
+    {
+      "id": "fx.image",
+      "purpose": "Keep existing translation and original price; small translucent floating KRW bubble directly under each price within image; follows scroll/zoom and original toggle",
+      "source_refs": [
+        "Sources/TranslationPatchesView.swift",
+        "Sources/BrowserEngineCore.swift",
+        "BrowserExtension/shared/content.js",
+        "Barobogi/ImageResultView.swift",
+        "Barobogi/CameraScreen.swift",
+        "Barobogi/BarobogiWebView.swift",
+        "extension/content.js"
+      ],
+      "entry_points": [
+        "existing text/image/camera/browser/mail routes as available per platform"
+      ],
+      "preconditions": [
+        "unambiguous foreign currency and valid cached/fetched rate"
+      ],
+      "inputs": [
+        "recognized price text and amount bounds",
+        "anonymous currency-rate JSON"
+      ],
+      "normal_result": "Keep existing translation and original price; small translucent floating KRW bubble directly under each price within image; follows scroll/zoom and original toggle",
+      "states": [
+        "no_rates",
+        "cached",
+        "refreshing",
+        "fresh",
+        "unavailable"
+      ],
+      "algorithms_and_thresholds": [
+        "KRW = amount * USD_KRW / USD_currency; USD=1",
+        "15 minute refresh throttle with online failure recovery",
+        "Validate positive finite rates; no fabricated values",
+        "Ambiguous symbols use context; no silent arbitrary peso resolution"
+      ],
+      "data_contracts": [
+        "snapshot rates, source, rate observation date, fetch date stored separately"
+      ],
+      "producer_consumer_routes": [
+        "provider -> snapshot -> persistence -> parser -> inline/bubble presentation"
+      ],
+      "persistence_relaunch": "Retain latest valid FX snapshot through restart and transient fetch failures",
+      "permissions_privacy_security": [
+        "Never send page content, image or visited URL for rates",
+        "Exact provider hosts only; no account/key/payment"
+      ],
+      "background_lifecycle": "Launch/foreground/reconnect/translation-triggered bounded refresh; cache immediate; deduplicate requests",
+      "gestures_accessibility": [
+        "Preserve original/translation toggle, text selection, scroll and zoom",
+        "Add accessible KRW descriptions"
+      ],
+      "supported_devices_layouts": [
+        "Mac and browser extension",
+        "iPhone/iPad and photo action extension",
+        "Windows Chrome/Whale extension"
+      ],
+      "visual_reference": "User-approved small frosted tooltip below original $99 and subtle text parentheses",
+      "platform_adaptations": {
+        "macos": [
+          "AppKit image overlays and formatted mail WKWebView, shared browser JS"
+        ],
+        "ios": [
+          "SwiftUI, WebKit and shared photo action extension source"
+        ],
+        "windows": [
+          "background service worker cache and content-script DOM/image overlays"
+        ]
+      },
+      "intentional_differences": [],
+      "implementations": {
+        "macos": {
+          "status": "implemented_source_build_verified",
+          "source_refs": [
+            "Sources/TranslationPatchesView.swift",
+            "Sources/BrowserEngineCore.swift",
+            "BrowserExtension/shared/content.js"
+          ],
+          "tests": [],
+          "evidence": [
+            ".sync/reports/2026-10-17-krw-annotations.md",
+            "runtime and rendered verification incomplete"
+          ]
+        },
+        "ios": {
+          "status": "implemented_source_build_verified",
+          "source_refs": [
+            "Barobogi/ImageResultView.swift",
+            "Barobogi/CameraScreen.swift",
+            "Barobogi/BarobogiWebView.swift"
+          ],
+          "tests": [],
+          "evidence": [
+            ".sync/reports/2026-10-17-krw-annotations.md",
+            "runtime and rendered verification incomplete"
+          ]
+        },
+        "windows": {
+          "status": "implemented_source_build_verified",
+          "source_refs": [
+            "extension/content.js"
+          ],
+          "tests": [],
+          "evidence": [
+            ".sync/reports/2026-10-17-krw-annotations.md",
+            "runtime and rendered verification incomplete"
+          ]
+        }
+      },
+      "dependencies": [],
+      "parity_row_ids": []
+    },
+    {
+      "id": "input.home",
+      "purpose": "홈 브랜드,4입력 카드,단축어 안내와 개인정보 문구",
+      "source_refs": [
+        "reference/ios/Barobogi/RootView.swift"
+      ],
+      "entry_points": [
+        "input.home"
+      ],
+      "preconditions": [],
+      "inputs": [],
+      "normal_result": "홈 브랜드,4입력 카드,단축어 안내와 개인정보 문구",
+      "states": [
+        "idle",
+        "working",
+        "completed",
+        "error",
+        "cancelled"
+      ],
+      "algorithms_and_thresholds": [
+        "See exact source-backed IOS-TECHNICAL-SPEC.md"
+      ],
+      "data_contracts": [],
+      "producer_consumer_routes": [],
+      "persistence_relaunch": "Content memory-only; settings/consent/bookmarks/rates only persist",
+      "permissions_privacy_security": [
+        "Preserve originals; provider and scope consent before external text transmission"
+      ],
+      "background_lifecycle": "Invalidate stale operations; no hidden background inference",
+      "gestures_accessibility": [
+        "Match source; native focus and TalkBack"
+      ],
+      "supported_devices_layouts": [
+        "phone",
+        "tablet",
+        "foldable",
+        "TV where hardware available"
+      ],
+      "visual_reference": "reference/ios/Barobogi/RootView.swift",
+      "platform_adaptations": {
+        "ios": [
+          "Reference current source0.9.0(45)"
+        ],
+        "android": [
+          "Native APIs in docs/ANDROID-API-MAPPING.md"
+        ]
+      },
+      "intentional_differences": [],
+      "implementations": {
+        "ios": {
+          "status": "source_inventory",
+          "source_refs": [
+            "reference/ios/Barobogi/RootView.swift"
+          ],
+          "tests": [],
+          "evidence": []
+        },
+        "android": {
+          "status": "in_progress",
+          "source_refs": [],
+          "tests": [],
+          "evidence": []
+        }
+      },
+      "dependencies": [],
+      "parity_row_ids": [
+        "input.home.behavior",
+        "input.home.failure_cancel",
+        "input.home.persistence_relaunch",
+        "input.home.geometry",
+        "input.home.artwork",
+        "input.home.wording"
+      ]
+    },
+    {
+      "id": "input.clipboard",
+      "purpose": "시작/전면 복귀 클립보드의 단일 이미지·텍스트·웹주소와 명시 요청 우선순위",
+      "source_refs": [
+        "reference/ios/Barobogi/AppModel.swift"
+      ],
+      "entry_points": [
+        "input.clipboard"
+      ],
+      "preconditions": [],
+      "inputs": [],
+      "normal_result": "시작/전면 복귀 클립보드의 단일 이미지·텍스트·웹주소와 명시 요청 우선순위",
+      "states": [
+        "idle",
+        "working",
+        "completed",
+        "error",
+        "cancelled"
+      ],
+      "algorithms_and_thresholds": [
+        "See exact source-backed IOS-TECHNICAL-SPEC.md"
+      ],
+      "data_contracts": [],
+      "producer_consumer_routes": [],
+      "persistence_relaunch": "Content memory-only; settings/consent/bookmarks/rates only persist",
+      "permissions_privacy_security": [
+        "Preserve originals; provider and scope consent before external text transmission"
+      ],
+      "background_lifecycle": "Invalidate stale operations; no hidden background inference",
+      "gestures_accessibility": [
+        "Match source; native focus and TalkBack"
+      ],
+      "supported_devices_layouts": [
+        "phone",
+        "tablet",
+        "foldable",
+        "TV where hardware available"
+      ],
+      "visual_reference": "reference/ios/Barobogi/AppModel.swift",
+      "platform_adaptations": {
+        "ios": [
+          "Reference current source0.9.0(45)"
+        ],
+        "android": [
+          "Native APIs in docs/ANDROID-API-MAPPING.md"
+        ]
+      },
+      "intentional_differences": [],
+      "implementations": {
+        "ios": {
+          "status": "source_inventory",
+          "source_refs": [
+            "reference/ios/Barobogi/AppModel.swift"
+          ],
+          "tests": [],
+          "evidence": []
+        },
+        "android": {
+          "status": "in_progress",
+          "source_refs": [],
+          "tests": [],
+          "evidence": []
+        }
+      },
+      "dependencies": [],
+      "parity_row_ids": [
+        "input.clipboard.behavior",
+        "input.clipboard.failure_cancel",
+        "input.clipboard.persistence_relaunch"
+      ]
+    },
+    {
+      "id": "input.photo",
+      "purpose": "사진 선택,안전 디코딩·방향과 원본 보존",
+      "source_refs": [
+        "reference/ios/Barobogi/AppModel.swift"
+      ],
+      "entry_points": [
+        "input.photo"
+      ],
+      "preconditions": [],
+      "inputs": [],
+      "normal_result": "사진 선택,안전 디코딩·방향과 원본 보존",
+      "states": [
+        "idle",
+        "working",
+        "completed",
+        "error",
+        "cancelled"
+      ],
+      "algorithms_and_thresholds": [
+        "See exact source-backed IOS-TECHNICAL-SPEC.md"
+      ],
+      "data_contracts": [],
+      "producer_consumer_routes": [],
+      "persistence_relaunch": "Content memory-only; settings/consent/bookmarks/rates only persist",
+      "permissions_privacy_security": [
+        "Preserve originals; provider and scope consent before external text transmission"
+      ],
+      "background_lifecycle": "Invalidate stale operations; no hidden background inference",
+      "gestures_accessibility": [
+        "Match source; native focus and TalkBack"
+      ],
+      "supported_devices_layouts": [
+        "phone",
+        "tablet",
+        "foldable",
+        "TV where hardware available"
+      ],
+      "visual_reference": "reference/ios/Barobogi/AppModel.swift",
+      "platform_adaptations": {
+        "ios": [
+          "Reference current source0.9.0(45)"
+        ],
+        "android": [
+          "Native APIs in docs/ANDROID-API-MAPPING.md"
+        ]
+      },
+      "intentional_differences": [],
+      "implementations": {
+        "ios": {
+          "status": "source_inventory",
+          "source_refs": [
+            "reference/ios/Barobogi/AppModel.swift"
+          ],
+          "tests": [],
+          "evidence": []
+        },
+        "android": {
+          "status": "in_progress",
+          "source_refs": [],
+          "tests": [],
+          "evidence": []
+        }
+      },
+      "dependencies": [],
+      "parity_row_ids": [
+        "input.photo.behavior",
+        "input.photo.failure_cancel",
+        "input.photo.persistence_relaunch"
+      ]
+    },
+    {
+      "id": "input.share",
+      "purpose": "외부 공유 입력·취소·결과·원본 앱 복귀",
+      "source_refs": [
+        "reference/ios/Barobogi/../BarobogiPhotoTranslation/ActionViewController.swift"
+      ],
+      "entry_points": [
+        "input.share"
+      ],
+      "preconditions": [],
+      "inputs": [],
+      "normal_result": "외부 공유 입력·취소·결과·원본 앱 복귀",
+      "states": [
+        "idle",
+        "working",
+        "completed",
+        "error",
+        "cancelled"
+      ],
+      "algorithms_and_thresholds": [
+        "See exact source-backed IOS-TECHNICAL-SPEC.md"
+      ],
+      "data_contracts": [],
+      "producer_consumer_routes": [],
+      "persistence_relaunch": "Content memory-only; settings/consent/bookmarks/rates only persist",
+      "permissions_privacy_security": [
+        "Preserve originals; provider and scope consent before external text transmission"
+      ],
+      "background_lifecycle": "Invalidate stale operations; no hidden background inference",
+      "gestures_accessibility": [
+        "Match source; native focus and TalkBack"
+      ],
+      "supported_devices_layouts": [
+        "phone",
+        "tablet",
+        "foldable",
+        "TV where hardware available"
+      ],
+      "visual_reference": "reference/ios/Barobogi/../BarobogiPhotoTranslation/ActionViewController.swift",
+      "platform_adaptations": {
+        "ios": [
+          "Reference current source0.9.0(45)"
+        ],
+        "android": [
+          "Native APIs in docs/ANDROID-API-MAPPING.md"
+        ]
+      },
+      "intentional_differences": [],
+      "implementations": {
+        "ios": {
+          "status": "source_inventory",
+          "source_refs": [
+            "reference/ios/Barobogi/../BarobogiPhotoTranslation/ActionViewController.swift"
+          ],
+          "tests": [],
+          "evidence": []
+        },
+        "android": {
+          "status": "in_progress",
+          "source_refs": [],
+          "tests": [],
+          "evidence": []
+        }
+      },
+      "dependencies": [],
+      "parity_row_ids": [
+        "input.share.behavior",
+        "input.share.failure_cancel",
+        "input.share.persistence_relaunch"
+      ]
+    },
+    {
+      "id": "input.shortcuts",
+      "purpose": "이미지·텍스트·카메라 단축 동작",
+      "source_refs": [
+        "reference/ios/Barobogi/Intents.swift"
+      ],
+      "entry_points": [
+        "input.shortcuts"
+      ],
+      "preconditions": [],
+      "inputs": [],
+      "normal_result": "이미지·텍스트·카메라 단축 동작",
+      "states": [
+        "idle",
+        "working",
+        "completed",
+        "error",
+        "cancelled"
+      ],
+      "algorithms_and_thresholds": [
+        "See exact source-backed IOS-TECHNICAL-SPEC.md"
+      ],
+      "data_contracts": [],
+      "producer_consumer_routes": [],
+      "persistence_relaunch": "Content memory-only; settings/consent/bookmarks/rates only persist",
+      "permissions_privacy_security": [
+        "Preserve originals; provider and scope consent before external text transmission"
+      ],
+      "background_lifecycle": "Invalidate stale operations; no hidden background inference",
+      "gestures_accessibility": [
+        "Match source; native focus and TalkBack"
+      ],
+      "supported_devices_layouts": [
+        "phone",
+        "tablet",
+        "foldable",
+        "TV where hardware available"
+      ],
+      "visual_reference": "reference/ios/Barobogi/Intents.swift",
+      "platform_adaptations": {
+        "ios": [
+          "Reference current source0.9.0(45)"
+        ],
+        "android": [
+          "Native APIs in docs/ANDROID-API-MAPPING.md"
+        ]
+      },
+      "intentional_differences": [],
+      "implementations": {
+        "ios": {
+          "status": "source_inventory",
+          "source_refs": [
+            "reference/ios/Barobogi/Intents.swift"
+          ],
+          "tests": [],
+          "evidence": []
+        },
+        "android": {
+          "status": "in_progress",
+          "source_refs": [],
+          "tests": [],
+          "evidence": []
+        }
+      },
+      "dependencies": [],
+      "parity_row_ids": [
+        "input.shortcuts.behavior",
+        "input.shortcuts.failure_cancel",
+        "input.shortcuts.persistence_relaunch"
+      ]
+    },
+    {
+      "id": "input.links",
+      "purpose": "barobogi 허용 동작만 라우팅·잘못된 입력 거부",
+      "source_refs": [
+        "reference/ios/Barobogi/AppRouter.swift"
+      ],
+      "entry_points": [
+        "input.links"
+      ],
+      "preconditions": [],
+      "inputs": [],
+      "normal_result": "barobogi 허용 동작만 라우팅·잘못된 입력 거부",
+      "states": [
+        "idle",
+        "working",
+        "completed",
+        "error",
+        "cancelled"
+      ],
+      "algorithms_and_thresholds": [
+        "See exact source-backed IOS-TECHNICAL-SPEC.md"
+      ],
+      "data_contracts": [],
+      "producer_consumer_routes": [],
+      "persistence_relaunch": "Content memory-only; settings/consent/bookmarks/rates only persist",
+      "permissions_privacy_security": [
+        "Preserve originals; provider and scope consent before external text transmission"
+      ],
+      "background_lifecycle": "Invalidate stale operations; no hidden background inference",
+      "gestures_accessibility": [
+        "Match source; native focus and TalkBack"
+      ],
+      "supported_devices_layouts": [
+        "phone",
+        "tablet",
+        "foldable",
+        "TV where hardware available"
+      ],
+      "visual_reference": "reference/ios/Barobogi/AppRouter.swift",
+      "platform_adaptations": {
+        "ios": [
+          "Reference current source0.9.0(45)"
+        ],
+        "android": [
+          "Native APIs in docs/ANDROID-API-MAPPING.md"
+        ]
+      },
+      "intentional_differences": [],
+      "implementations": {
+        "ios": {
+          "status": "source_inventory",
+          "source_refs": [
+            "reference/ios/Barobogi/AppRouter.swift"
+          ],
+          "tests": [],
+          "evidence": []
+        },
+        "android": {
+          "status": "in_progress",
+          "source_refs": [],
+          "tests": [],
+          "evidence": []
+        }
+      },
+      "dependencies": [],
+      "parity_row_ids": [
+        "input.links.behavior",
+        "input.links.failure_cancel",
+        "input.links.persistence_relaunch"
+      ]
+    },
+    {
+      "id": "ocr.regions",
+      "purpose": "다국어 OCR·문단·세로쓰기·원본 정규화 좌표",
+      "source_refs": [
+        "reference/ios/Barobogi/TextRecognizer.swift"
+      ],
+      "entry_points": [
+        "ocr.regions"
+      ],
+      "preconditions": [],
+      "inputs": [],
+      "normal_result": "다국어 OCR·문단·세로쓰기·원본 정규화 좌표",
+      "states": [
+        "idle",
+        "working",
+        "completed",
+        "error",
+        "cancelled"
+      ],
+      "algorithms_and_thresholds": [
+        "See exact source-backed IOS-TECHNICAL-SPEC.md"
+      ],
+      "data_contracts": [],
+      "producer_consumer_routes": [],
+      "persistence_relaunch": "Content memory-only; settings/consent/bookmarks/rates only persist",
+      "permissions_privacy_security": [
+        "Preserve originals; provider and scope consent before external text transmission"
+      ],
+      "background_lifecycle": "Invalidate stale operations; no hidden background inference",
+      "gestures_accessibility": [
+        "Match source; native focus and TalkBack"
+      ],
+      "supported_devices_layouts": [
+        "phone",
+        "tablet",
+        "foldable",
+        "TV where hardware available"
+      ],
+      "visual_reference": "reference/ios/Barobogi/TextRecognizer.swift",
+      "platform_adaptations": {
+        "ios": [
+          "Reference current source0.9.0(45)"
+        ],
+        "android": [
+          "Native APIs in docs/ANDROID-API-MAPPING.md"
+        ]
+      },
+      "intentional_differences": [],
+      "implementations": {
+        "ios": {
+          "status": "source_inventory",
+          "source_refs": [
+            "reference/ios/Barobogi/TextRecognizer.swift"
+          ],
+          "tests": [],
+          "evidence": []
+        },
+        "android": {
+          "status": "in_progress",
+          "source_refs": [],
+          "tests": [],
+          "evidence": []
+        }
+      },
+      "dependencies": [],
+      "parity_row_ids": [
+        "ocr.regions.behavior",
+        "ocr.regions.failure_cancel",
+        "ocr.regions.persistence_relaunch"
+      ]
+    },
+    {
+      "id": "language.classify",
+      "purpose": "한국어 제외·모호/지원불가·문단별 언어",
+      "source_refs": [
+        "reference/ios/Barobogi/LanguageDetection.swift"
+      ],
+      "entry_points": [
+        "language.classify"
+      ],
+      "preconditions": [],
+      "inputs": [],
+      "normal_result": "한국어 제외·모호/지원불가·문단별 언어",
+      "states": [
+        "idle",
+        "working",
+        "completed",
+        "error",
+        "cancelled"
+      ],
+      "algorithms_and_thresholds": [
+        "See exact source-backed IOS-TECHNICAL-SPEC.md"
+      ],
+      "data_contracts": [],
+      "producer_consumer_routes": [],
+      "persistence_relaunch": "Content memory-only; settings/consent/bookmarks/rates only persist",
+      "permissions_privacy_security": [
+        "Preserve originals; provider and scope consent before external text transmission"
+      ],
+      "background_lifecycle": "Invalidate stale operations; no hidden background inference",
+      "gestures_accessibility": [
+        "Match source; native focus and TalkBack"
+      ],
+      "supported_devices_layouts": [
+        "phone",
+        "tablet",
+        "foldable",
+        "TV where hardware available"
+      ],
+      "visual_reference": "reference/ios/Barobogi/LanguageDetection.swift",
+      "platform_adaptations": {
+        "ios": [
+          "Reference current source0.9.0(45)"
+        ],
+        "android": [
+          "Native APIs in docs/ANDROID-API-MAPPING.md"
+        ]
+      },
+      "intentional_differences": [],
+      "implementations": {
+        "ios": {
+          "status": "source_inventory",
+          "source_refs": [
+            "reference/ios/Barobogi/LanguageDetection.swift"
+          ],
+          "tests": [],
+          "evidence": []
+        },
+        "android": {
+          "status": "in_progress",
+          "source_refs": [],
+          "tests": [],
+          "evidence": []
+        }
+      },
+      "dependencies": [],
+      "parity_row_ids": [
+        "language.classify.behavior",
+        "language.classify.failure_cancel",
+        "language.classify.persistence_relaunch"
+      ]
+    },
+    {
+      "id": "translation.queue",
+      "purpose": "기기 내 순차 번역·메모리 캐시·중단·재시도·부분 실패",
+      "source_refs": [
+        "reference/ios/Barobogi/TranslationQueue.swift"
+      ],
+      "entry_points": [
+        "translation.queue"
+      ],
+      "preconditions": [],
+      "inputs": [],
+      "normal_result": "기기 내 순차 번역·메모리 캐시·중단·재시도·부분 실패",
+      "states": [
+        "idle",
+        "working",
+        "completed",
+        "error",
+        "cancelled"
+      ],
+      "algorithms_and_thresholds": [
+        "See exact source-backed IOS-TECHNICAL-SPEC.md"
+      ],
+      "data_contracts": [],
+      "producer_consumer_routes": [],
+      "persistence_relaunch": "Content memory-only; settings/consent/bookmarks/rates only persist",
+      "permissions_privacy_security": [
+        "Preserve originals; provider and scope consent before external text transmission"
+      ],
+      "background_lifecycle": "Invalidate stale operations; no hidden background inference",
+      "gestures_accessibility": [
+        "Match source; native focus and TalkBack"
+      ],
+      "supported_devices_layouts": [
+        "phone",
+        "tablet",
+        "foldable",
+        "TV where hardware available"
+      ],
+      "visual_reference": "reference/ios/Barobogi/TranslationQueue.swift",
+      "platform_adaptations": {
+        "ios": [
+          "Reference current source0.9.0(45)"
+        ],
+        "android": [
+          "Native APIs in docs/ANDROID-API-MAPPING.md"
+        ]
+      },
+      "intentional_differences": [],
+      "implementations": {
+        "ios": {
+          "status": "source_inventory",
+          "source_refs": [
+            "reference/ios/Barobogi/TranslationQueue.swift"
+          ],
+          "tests": [],
+          "evidence": []
+        },
+        "android": {
+          "status": "in_progress",
+          "source_refs": [],
+          "tests": [],
+          "evidence": []
+        }
+      },
+      "dependencies": [],
+      "parity_row_ids": [
+        "translation.queue.behavior",
+        "translation.queue.failure_cancel",
+        "translation.queue.persistence_relaunch"
+      ]
+    },
+    {
+      "id": "translation.refine",
+      "purpose": "기기 내 한국어 문장 다듬기·기본 번역 보존·미지원/오류 상태",
+      "source_refs": [
+        "reference/ios/Barobogi/TranslationQueue.swift"
+      ],
+      "entry_points": [
+        "translation.refine"
+      ],
+      "preconditions": [],
+      "inputs": [],
+      "normal_result": "기기 내 한국어 문장 다듬기·기본 번역 보존·미지원/오류 상태",
+      "states": [
+        "idle",
+        "working",
+        "completed",
+        "error",
+        "cancelled"
+      ],
+      "algorithms_and_thresholds": [
+        "See exact source-backed IOS-TECHNICAL-SPEC.md"
+      ],
+      "data_contracts": [],
+      "producer_consumer_routes": [],
+      "persistence_relaunch": "Content memory-only; settings/consent/bookmarks/rates only persist",
+      "permissions_privacy_security": [
+        "Preserve originals; provider and scope consent before external text transmission"
+      ],
+      "background_lifecycle": "Invalidate stale operations; no hidden background inference",
+      "gestures_accessibility": [
+        "Match source; native focus and TalkBack"
+      ],
+      "supported_devices_layouts": [
+        "phone",
+        "tablet",
+        "foldable",
+        "TV where hardware available"
+      ],
+      "visual_reference": "reference/ios/Barobogi/TranslationQueue.swift",
+      "platform_adaptations": {
+        "ios": [
+          "Reference current source0.9.0(45)"
+        ],
+        "android": [
+          "Native APIs in docs/ANDROID-API-MAPPING.md"
+        ]
+      },
+      "intentional_differences": [],
+      "implementations": {
+        "ios": {
+          "status": "source_inventory",
+          "source_refs": [
+            "reference/ios/Barobogi/TranslationQueue.swift"
+          ],
+          "tests": [],
+          "evidence": []
+        },
+        "android": {
+          "status": "in_progress",
+          "source_refs": [],
+          "tests": [],
+          "evidence": []
+        }
+      },
+      "dependencies": [],
+      "parity_row_ids": [
+        "translation.refine.behavior",
+        "translation.refine.failure_cancel",
+        "translation.refine.persistence_relaunch"
+      ]
+    },
+    {
+      "id": "result.image",
+      "purpose": "동일 자리 번역·확대·이동·실패 상세·홈 복귀",
+      "source_refs": [
+        "reference/ios/Barobogi/ImageResultView.swift"
+      ],
+      "entry_points": [
+        "result.image"
+      ],
+      "preconditions": [],
+      "inputs": [],
+      "normal_result": "동일 자리 번역·확대·이동·실패 상세·홈 복귀",
+      "states": [
+        "idle",
+        "working",
+        "completed",
+        "error",
+        "cancelled"
+      ],
+      "algorithms_and_thresholds": [
+        "See exact source-backed IOS-TECHNICAL-SPEC.md"
+      ],
+      "data_contracts": [],
+      "producer_consumer_routes": [],
+      "persistence_relaunch": "Content memory-only; settings/consent/bookmarks/rates only persist",
+      "permissions_privacy_security": [
+        "Preserve originals; provider and scope consent before external text transmission"
+      ],
+      "background_lifecycle": "Invalidate stale operations; no hidden background inference",
+      "gestures_accessibility": [
+        "Match source; native focus and TalkBack"
+      ],
+      "supported_devices_layouts": [
+        "phone",
+        "tablet",
+        "foldable",
+        "TV where hardware available"
+      ],
+      "visual_reference": "reference/ios/Barobogi/ImageResultView.swift",
+      "platform_adaptations": {
+        "ios": [
+          "Reference current source0.9.0(45)"
+        ],
+        "android": [
+          "Native APIs in docs/ANDROID-API-MAPPING.md"
+        ]
+      },
+      "intentional_differences": [],
+      "implementations": {
+        "ios": {
+          "status": "source_inventory",
+          "source_refs": [
+            "reference/ios/Barobogi/ImageResultView.swift"
+          ],
+          "tests": [],
+          "evidence": []
+        },
+        "android": {
+          "status": "in_progress",
+          "source_refs": [],
+          "tests": [],
+          "evidence": []
+        }
+      },
+      "dependencies": [],
+      "parity_row_ids": [
+        "result.image.behavior",
+        "result.image.failure_cancel",
+        "result.image.persistence_relaunch",
+        "result.image.geometry",
+        "result.image.artwork",
+        "result.image.wording"
+      ]
+    },
+    {
+      "id": "result.text",
+      "purpose": "문단·구분자 보존·선택·복사·실패 이유",
+      "source_refs": [
+        "reference/ios/Barobogi/TextResultView.swift"
+      ],
+      "entry_points": [
+        "result.text"
+      ],
+      "preconditions": [],
+      "inputs": [],
+      "normal_result": "문단·구분자 보존·선택·복사·실패 이유",
+      "states": [
+        "idle",
+        "working",
+        "completed",
+        "error",
+        "cancelled"
+      ],
+      "algorithms_and_thresholds": [
+        "See exact source-backed IOS-TECHNICAL-SPEC.md"
+      ],
+      "data_contracts": [],
+      "producer_consumer_routes": [],
+      "persistence_relaunch": "Content memory-only; settings/consent/bookmarks/rates only persist",
+      "permissions_privacy_security": [
+        "Preserve originals; provider and scope consent before external text transmission"
+      ],
+      "background_lifecycle": "Invalidate stale operations; no hidden background inference",
+      "gestures_accessibility": [
+        "Match source; native focus and TalkBack"
+      ],
+      "supported_devices_layouts": [
+        "phone",
+        "tablet",
+        "foldable",
+        "TV where hardware available"
+      ],
+      "visual_reference": "reference/ios/Barobogi/TextResultView.swift",
+      "platform_adaptations": {
+        "ios": [
+          "Reference current source0.9.0(45)"
+        ],
+        "android": [
+          "Native APIs in docs/ANDROID-API-MAPPING.md"
+        ]
+      },
+      "intentional_differences": [],
+      "implementations": {
+        "ios": {
+          "status": "source_inventory",
+          "source_refs": [
+            "reference/ios/Barobogi/TextResultView.swift"
+          ],
+          "tests": [],
+          "evidence": []
+        },
+        "android": {
+          "status": "in_progress",
+          "source_refs": [],
+          "tests": [],
+          "evidence": []
+        }
+      },
+      "dependencies": [],
+      "parity_row_ids": [
+        "result.text.behavior",
+        "result.text.failure_cancel",
+        "result.text.persistence_relaunch",
+        "result.text.geometry",
+        "result.text.artwork",
+        "result.text.wording"
+      ]
+    },
+    {
+      "id": "result.provider",
+      "purpose": "결과별 제공사 동의·선택·철회·취소·기본 복원",
+      "source_refs": [
+        "reference/ios/Barobogi/ResultTranslation.swift"
+      ],
+      "entry_points": [
+        "result.provider"
+      ],
+      "preconditions": [],
+      "inputs": [],
+      "normal_result": "결과별 제공사 동의·선택·철회·취소·기본 복원",
+      "states": [
+        "idle",
+        "working",
+        "completed",
+        "error",
+        "cancelled"
+      ],
+      "algorithms_and_thresholds": [
+        "See exact source-backed IOS-TECHNICAL-SPEC.md"
+      ],
+      "data_contracts": [],
+      "producer_consumer_routes": [],
+      "persistence_relaunch": "Content memory-only; settings/consent/bookmarks/rates only persist",
+      "permissions_privacy_security": [
+        "Preserve originals; provider and scope consent before external text transmission"
+      ],
+      "background_lifecycle": "Invalidate stale operations; no hidden background inference",
+      "gestures_accessibility": [
+        "Match source; native focus and TalkBack"
+      ],
+      "supported_devices_layouts": [
+        "phone",
+        "tablet",
+        "foldable",
+        "TV where hardware available"
+      ],
+      "visual_reference": "reference/ios/Barobogi/ResultTranslation.swift",
+      "platform_adaptations": {
+        "ios": [
+          "Reference current source0.9.0(45)"
+        ],
+        "android": [
+          "Native APIs in docs/ANDROID-API-MAPPING.md"
+        ]
+      },
+      "intentional_differences": [],
+      "implementations": {
+        "ios": {
+          "status": "source_inventory",
+          "source_refs": [
+            "reference/ios/Barobogi/ResultTranslation.swift"
+          ],
+          "tests": [],
+          "evidence": []
+        },
+        "android": {
+          "status": "in_progress",
+          "source_refs": [],
+          "tests": [],
+          "evidence": []
+        }
+      },
+      "dependencies": [],
+      "parity_row_ids": [
+        "result.provider.behavior",
+        "result.provider.failure_cancel",
+        "result.provider.persistence_relaunch",
+        "result.provider.geometry",
+        "result.provider.artwork",
+        "result.provider.wording"
+      ]
+    },
+    {
+      "id": "camera.live",
+      "purpose": "카메라 실시간 OCR·안정화·번역·원문·고정·재개·기존 결과 보존",
+      "source_refs": [
+        "reference/ios/Barobogi/CameraScreen.swift"
+      ],
+      "entry_points": [
+        "camera.live"
+      ],
+      "preconditions": [],
+      "inputs": [],
+      "normal_result": "카메라 실시간 OCR·안정화·번역·원문·고정·재개·기존 결과 보존",
+      "states": [
+        "idle",
+        "working",
+        "completed",
+        "error",
+        "cancelled"
+      ],
+      "algorithms_and_thresholds": [
+        "See exact source-backed IOS-TECHNICAL-SPEC.md"
+      ],
+      "data_contracts": [],
+      "producer_consumer_routes": [],
+      "persistence_relaunch": "Content memory-only; settings/consent/bookmarks/rates only persist",
+      "permissions_privacy_security": [
+        "Preserve originals; provider and scope consent before external text transmission"
+      ],
+      "background_lifecycle": "Invalidate stale operations; no hidden background inference",
+      "gestures_accessibility": [
+        "Match source; native focus and TalkBack"
+      ],
+      "supported_devices_layouts": [
+        "phone",
+        "tablet",
+        "foldable",
+        "TV where hardware available"
+      ],
+      "visual_reference": "reference/ios/Barobogi/CameraScreen.swift",
+      "platform_adaptations": {
+        "ios": [
+          "Reference current source0.9.0(45)"
+        ],
+        "android": [
+          "Native APIs in docs/ANDROID-API-MAPPING.md"
+        ]
+      },
+      "intentional_differences": [],
+      "implementations": {
+        "ios": {
+          "status": "source_inventory",
+          "source_refs": [
+            "reference/ios/Barobogi/CameraScreen.swift"
+          ],
+          "tests": [],
+          "evidence": []
+        },
+        "android": {
+          "status": "in_progress",
+          "source_refs": [],
+          "tests": [],
+          "evidence": []
+        }
+      },
+      "dependencies": [],
+      "parity_row_ids": [
+        "camera.live.behavior",
+        "camera.live.failure_cancel",
+        "camera.live.persistence_relaunch",
+        "camera.live.geometry",
+        "camera.live.artwork",
+        "camera.live.wording"
+      ]
+    },
+    {
+      "id": "browser.navigation",
+      "purpose": "주소·탐색·즐겨찾기·팝업·뒤로·오류·상태",
+      "source_refs": [
+        "reference/ios/Barobogi/WebBrowserView.swift"
+      ],
+      "entry_points": [
+        "browser.navigation"
+      ],
+      "preconditions": [],
+      "inputs": [],
+      "normal_result": "주소·탐색·즐겨찾기·팝업·뒤로·오류·상태",
+      "states": [
+        "idle",
+        "working",
+        "completed",
+        "error",
+        "cancelled"
+      ],
+      "algorithms_and_thresholds": [
+        "See exact source-backed IOS-TECHNICAL-SPEC.md"
+      ],
+      "data_contracts": [],
+      "producer_consumer_routes": [],
+      "persistence_relaunch": "Content memory-only; settings/consent/bookmarks/rates only persist",
+      "permissions_privacy_security": [
+        "Preserve originals; provider and scope consent before external text transmission"
+      ],
+      "background_lifecycle": "Invalidate stale operations; no hidden background inference",
+      "gestures_accessibility": [
+        "Match source; native focus and TalkBack"
+      ],
+      "supported_devices_layouts": [
+        "phone",
+        "tablet",
+        "foldable",
+        "TV where hardware available"
+      ],
+      "visual_reference": "reference/ios/Barobogi/WebBrowserView.swift",
+      "platform_adaptations": {
+        "ios": [
+          "Reference current source0.9.0(45)"
+        ],
+        "android": [
+          "Native APIs in docs/ANDROID-API-MAPPING.md"
+        ]
+      },
+      "intentional_differences": [],
+      "implementations": {
+        "ios": {
+          "status": "source_inventory",
+          "source_refs": [
+            "reference/ios/Barobogi/WebBrowserView.swift"
+          ],
+          "tests": [],
+          "evidence": []
+        },
+        "android": {
+          "status": "in_progress",
+          "source_refs": [],
+          "tests": [],
+          "evidence": []
+        }
+      },
+      "dependencies": [],
+      "parity_row_ids": [
+        "browser.navigation.behavior",
+        "browser.navigation.failure_cancel",
+        "browser.navigation.persistence_relaunch",
+        "browser.navigation.geometry",
+        "browser.navigation.artwork",
+        "browser.navigation.wording"
+      ]
+    },
+    {
+      "id": "browser.viewport",
+      "purpose": "DOM/OCR 협력·스크롤 정지·내용변화·오래된 결과 제거",
+      "source_refs": [
+        "reference/ios/Barobogi/BarobogiWebView.swift"
+      ],
+      "entry_points": [
+        "browser.viewport"
+      ],
+      "preconditions": [],
+      "inputs": [],
+      "normal_result": "DOM/OCR 협력·스크롤 정지·내용변화·오래된 결과 제거",
+      "states": [
+        "idle",
+        "working",
+        "completed",
+        "error",
+        "cancelled"
+      ],
+      "algorithms_and_thresholds": [
+        "See exact source-backed IOS-TECHNICAL-SPEC.md"
+      ],
+      "data_contracts": [],
+      "producer_consumer_routes": [],
+      "persistence_relaunch": "Content memory-only; settings/consent/bookmarks/rates only persist",
+      "permissions_privacy_security": [
+        "Preserve originals; provider and scope consent before external text transmission"
+      ],
+      "background_lifecycle": "Invalidate stale operations; no hidden background inference",
+      "gestures_accessibility": [
+        "Match source; native focus and TalkBack"
+      ],
+      "supported_devices_layouts": [
+        "phone",
+        "tablet",
+        "foldable",
+        "TV where hardware available"
+      ],
+      "visual_reference": "reference/ios/Barobogi/BarobogiWebView.swift",
+      "platform_adaptations": {
+        "ios": [
+          "Reference current source0.9.0(45)"
+        ],
+        "android": [
+          "Native APIs in docs/ANDROID-API-MAPPING.md"
+        ]
+      },
+      "intentional_differences": [],
+      "implementations": {
+        "ios": {
+          "status": "source_inventory",
+          "source_refs": [
+            "reference/ios/Barobogi/BarobogiWebView.swift"
+          ],
+          "tests": [],
+          "evidence": []
+        },
+        "android": {
+          "status": "in_progress",
+          "source_refs": [],
+          "tests": [],
+          "evidence": []
+        }
+      },
+      "dependencies": [],
+      "parity_row_ids": [
+        "browser.viewport.behavior",
+        "browser.viewport.failure_cancel",
+        "browser.viewport.persistence_relaunch",
+        "browser.viewport.geometry",
+        "browser.viewport.artwork",
+        "browser.viewport.wording"
+      ]
+    },
+    {
+      "id": "browser.article",
+      "purpose": "기사 추출·번호 묶음·동일 문단 위치·원문 보존",
+      "source_refs": [
+        "reference/ios/Barobogi/ArticleTranslation.swift"
+      ],
+      "entry_points": [
+        "browser.article"
+      ],
+      "preconditions": [],
+      "inputs": [],
+      "normal_result": "기사 추출·번호 묶음·동일 문단 위치·원문 보존",
+      "states": [
+        "idle",
+        "working",
+        "completed",
+        "error",
+        "cancelled"
+      ],
+      "algorithms_and_thresholds": [
+        "See exact source-backed IOS-TECHNICAL-SPEC.md"
+      ],
+      "data_contracts": [],
+      "producer_consumer_routes": [],
+      "persistence_relaunch": "Content memory-only; settings/consent/bookmarks/rates only persist",
+      "permissions_privacy_security": [
+        "Preserve originals; provider and scope consent before external text transmission"
+      ],
+      "background_lifecycle": "Invalidate stale operations; no hidden background inference",
+      "gestures_accessibility": [
+        "Match source; native focus and TalkBack"
+      ],
+      "supported_devices_layouts": [
+        "phone",
+        "tablet",
+        "foldable",
+        "TV where hardware available"
+      ],
+      "visual_reference": "reference/ios/Barobogi/ArticleTranslation.swift",
+      "platform_adaptations": {
+        "ios": [
+          "Reference current source0.9.0(45)"
+        ],
+        "android": [
+          "Native APIs in docs/ANDROID-API-MAPPING.md"
+        ]
+      },
+      "intentional_differences": [],
+      "implementations": {
+        "ios": {
+          "status": "source_inventory",
+          "source_refs": [
+            "reference/ios/Barobogi/ArticleTranslation.swift"
+          ],
+          "tests": [],
+          "evidence": []
+        },
+        "android": {
+          "status": "in_progress",
+          "source_refs": [],
+          "tests": [],
+          "evidence": []
+        }
+      },
+      "dependencies": [],
+      "parity_row_ids": [
+        "browser.article.behavior",
+        "browser.article.failure_cancel",
+        "browser.article.persistence_relaunch",
+        "browser.article.geometry",
+        "browser.article.artwork",
+        "browser.article.wording"
+      ]
+    },
+    {
+      "id": "provider.web",
+      "purpose": "Google/DeepL 공식 웹 어댑터·보안·동의·사용자 인계·완료 검증",
+      "source_refs": [
+        "reference/ios/Barobogi/ArticleTranslation.swift"
+      ],
+      "entry_points": [
+        "provider.web"
+      ],
+      "preconditions": [],
+      "inputs": [],
+      "normal_result": "Google/DeepL 공식 웹 어댑터·보안·동의·사용자 인계·완료 검증",
+      "states": [
+        "idle",
+        "working",
+        "completed",
+        "error",
+        "cancelled"
+      ],
+      "algorithms_and_thresholds": [
+        "See exact source-backed IOS-TECHNICAL-SPEC.md"
+      ],
+      "data_contracts": [],
+      "producer_consumer_routes": [],
+      "persistence_relaunch": "Content memory-only; settings/consent/bookmarks/rates only persist",
+      "permissions_privacy_security": [
+        "Preserve originals; provider and scope consent before external text transmission"
+      ],
+      "background_lifecycle": "Invalidate stale operations; no hidden background inference",
+      "gestures_accessibility": [
+        "Match source; native focus and TalkBack"
+      ],
+      "supported_devices_layouts": [
+        "phone",
+        "tablet",
+        "foldable",
+        "TV where hardware available"
+      ],
+      "visual_reference": "reference/ios/Barobogi/ArticleTranslation.swift",
+      "platform_adaptations": {
+        "ios": [
+          "Reference current source0.9.0(45)"
+        ],
+        "android": [
+          "Native APIs in docs/ANDROID-API-MAPPING.md"
+        ]
+      },
+      "intentional_differences": [],
+      "implementations": {
+        "ios": {
+          "status": "source_inventory",
+          "source_refs": [
+            "reference/ios/Barobogi/ArticleTranslation.swift"
+          ],
+          "tests": [],
+          "evidence": []
+        },
+        "android": {
+          "status": "in_progress",
+          "source_refs": [],
+          "tests": [],
+          "evidence": []
+        }
+      },
+      "dependencies": [],
+      "parity_row_ids": [
+        "provider.web.behavior",
+        "provider.web.failure_cancel",
+        "provider.web.persistence_relaunch"
+      ]
+    },
+    {
+      "id": "fx.parse",
+      "purpose": "통화·숫자·문맥 모호성·중복·원화 제외·원문 금액 대응",
+      "source_refs": [
+        "reference/ios/Barobogi/CurrencyParser.swift"
+      ],
+      "entry_points": [
+        "fx.parse"
+      ],
+      "preconditions": [],
+      "inputs": [],
+      "normal_result": "통화·숫자·문맥 모호성·중복·원화 제외·원문 금액 대응",
+      "states": [
+        "idle",
+        "working",
+        "completed",
+        "error",
+        "cancelled"
+      ],
+      "algorithms_and_thresholds": [
+        "See exact source-backed IOS-TECHNICAL-SPEC.md"
+      ],
+      "data_contracts": [],
+      "producer_consumer_routes": [],
+      "persistence_relaunch": "Content memory-only; settings/consent/bookmarks/rates only persist",
+      "permissions_privacy_security": [
+        "Preserve originals; provider and scope consent before external text transmission"
+      ],
+      "background_lifecycle": "Invalidate stale operations; no hidden background inference",
+      "gestures_accessibility": [
+        "Match source; native focus and TalkBack"
+      ],
+      "supported_devices_layouts": [
+        "phone",
+        "tablet",
+        "foldable",
+        "TV where hardware available"
+      ],
+      "visual_reference": "reference/ios/Barobogi/CurrencyParser.swift",
+      "platform_adaptations": {
+        "ios": [
+          "Reference current source0.9.0(45)"
+        ],
+        "android": [
+          "Native APIs in docs/ANDROID-API-MAPPING.md"
+        ]
+      },
+      "intentional_differences": [],
+      "implementations": {
+        "ios": {
+          "status": "source_inventory",
+          "source_refs": [
+            "reference/ios/Barobogi/CurrencyParser.swift"
+          ],
+          "tests": [],
+          "evidence": []
+        },
+        "android": {
+          "status": "in_progress",
+          "source_refs": [],
+          "tests": [],
+          "evidence": []
+        }
+      },
+      "dependencies": [],
+      "parity_row_ids": [
+        "fx.parse.behavior",
+        "fx.parse.failure_cancel",
+        "fx.parse.persistence_relaunch"
+      ]
+    },
+    {
+      "id": "fx.presentation",
+      "purpose": "텍스트 인라인·금액 말풍선·위치·출처·저장환율 표시",
+      "source_refs": [
+        "reference/ios/Barobogi/CurrencyViews.swift"
+      ],
+      "entry_points": [
+        "fx.presentation"
+      ],
+      "preconditions": [],
+      "inputs": [],
+      "normal_result": "텍스트 인라인·금액 말풍선·위치·출처·저장환율 표시",
+      "states": [
+        "idle",
+        "working",
+        "completed",
+        "error",
+        "cancelled"
+      ],
+      "algorithms_and_thresholds": [
+        "See exact source-backed IOS-TECHNICAL-SPEC.md"
+      ],
+      "data_contracts": [],
+      "producer_consumer_routes": [],
+      "persistence_relaunch": "Content memory-only; settings/consent/bookmarks/rates only persist",
+      "permissions_privacy_security": [
+        "Preserve originals; provider and scope consent before external text transmission"
+      ],
+      "background_lifecycle": "Invalidate stale operations; no hidden background inference",
+      "gestures_accessibility": [
+        "Match source; native focus and TalkBack"
+      ],
+      "supported_devices_layouts": [
+        "phone",
+        "tablet",
+        "foldable",
+        "TV where hardware available"
+      ],
+      "visual_reference": "reference/ios/Barobogi/CurrencyViews.swift",
+      "platform_adaptations": {
+        "ios": [
+          "Reference current source0.9.0(45)"
+        ],
+        "android": [
+          "Native APIs in docs/ANDROID-API-MAPPING.md"
+        ]
+      },
+      "intentional_differences": [],
+      "implementations": {
+        "ios": {
+          "status": "source_inventory",
+          "source_refs": [
+            "reference/ios/Barobogi/CurrencyViews.swift"
+          ],
+          "tests": [],
+          "evidence": []
+        },
+        "android": {
+          "status": "in_progress",
+          "source_refs": [],
+          "tests": [],
+          "evidence": []
+        }
+      },
+      "dependencies": [],
+      "parity_row_ids": [
+        "fx.presentation.behavior",
+        "fx.presentation.failure_cancel",
+        "fx.presentation.persistence_relaunch",
+        "fx.presentation.geometry",
+        "fx.presentation.artwork",
+        "fx.presentation.wording"
+      ]
+    },
+    {
+      "id": "design.appearance",
+      "purpose": "4아이콘팩·3화면모드·원본 자산·진행 표시",
+      "source_refs": [
+        "reference/ios/Barobogi/TranslatingSpinner.swift"
+      ],
+      "entry_points": [
+        "design.appearance"
+      ],
+      "preconditions": [],
+      "inputs": [],
+      "normal_result": "4아이콘팩·3화면모드·원본 자산·진행 표시",
+      "states": [
+        "idle",
+        "working",
+        "completed",
+        "error",
+        "cancelled"
+      ],
+      "algorithms_and_thresholds": [
+        "See exact source-backed IOS-TECHNICAL-SPEC.md"
+      ],
+      "data_contracts": [],
+      "producer_consumer_routes": [],
+      "persistence_relaunch": "Content memory-only; settings/consent/bookmarks/rates only persist",
+      "permissions_privacy_security": [
+        "Preserve originals; provider and scope consent before external text transmission"
+      ],
+      "background_lifecycle": "Invalidate stale operations; no hidden background inference",
+      "gestures_accessibility": [
+        "Match source; native focus and TalkBack"
+      ],
+      "supported_devices_layouts": [
+        "phone",
+        "tablet",
+        "foldable",
+        "TV where hardware available"
+      ],
+      "visual_reference": "reference/ios/Barobogi/TranslatingSpinner.swift",
+      "platform_adaptations": {
+        "ios": [
+          "Reference current source0.9.0(45)"
+        ],
+        "android": [
+          "Native APIs in docs/ANDROID-API-MAPPING.md"
+        ]
+      },
+      "intentional_differences": [],
+      "implementations": {
+        "ios": {
+          "status": "source_inventory",
+          "source_refs": [
+            "reference/ios/Barobogi/TranslatingSpinner.swift"
+          ],
+          "tests": [],
+          "evidence": []
+        },
+        "android": {
+          "status": "in_progress",
+          "source_refs": [],
+          "tests": [],
+          "evidence": []
+        }
+      },
+      "dependencies": [],
+      "parity_row_ids": [
+        "design.appearance.behavior",
+        "design.appearance.failure_cancel",
+        "design.appearance.persistence_relaunch",
+        "design.appearance.geometry",
+        "design.appearance.artwork",
+        "design.appearance.wording"
+      ]
+    },
+    {
+      "id": "interaction.gestures",
+      "purpose": "두손가락 하강·접근성/확대/선택 중 억제",
+      "source_refs": [
+        "reference/ios/Barobogi/SystemControls.swift"
+      ],
+      "entry_points": [
+        "interaction.gestures"
+      ],
+      "preconditions": [],
+      "inputs": [],
+      "normal_result": "두손가락 하강·접근성/확대/선택 중 억제",
+      "states": [
+        "idle",
+        "working",
+        "completed",
+        "error",
+        "cancelled"
+      ],
+      "algorithms_and_thresholds": [
+        "See exact source-backed IOS-TECHNICAL-SPEC.md"
+      ],
+      "data_contracts": [],
+      "producer_consumer_routes": [],
+      "persistence_relaunch": "Content memory-only; settings/consent/bookmarks/rates only persist",
+      "permissions_privacy_security": [
+        "Preserve originals; provider and scope consent before external text transmission"
+      ],
+      "background_lifecycle": "Invalidate stale operations; no hidden background inference",
+      "gestures_accessibility": [
+        "Match source; native focus and TalkBack"
+      ],
+      "supported_devices_layouts": [
+        "phone",
+        "tablet",
+        "foldable",
+        "TV where hardware available"
+      ],
+      "visual_reference": "reference/ios/Barobogi/SystemControls.swift",
+      "platform_adaptations": {
+        "ios": [
+          "Reference current source0.9.0(45)"
+        ],
+        "android": [
+          "Native APIs in docs/ANDROID-API-MAPPING.md"
+        ]
+      },
+      "intentional_differences": [],
+      "implementations": {
+        "ios": {
+          "status": "source_inventory",
+          "source_refs": [
+            "reference/ios/Barobogi/SystemControls.swift"
+          ],
+          "tests": [],
+          "evidence": []
+        },
+        "android": {
+          "status": "in_progress",
+          "source_refs": [],
+          "tests": [],
+          "evidence": []
+        }
+      },
+      "dependencies": [],
+      "parity_row_ids": [
+        "interaction.gestures.behavior",
+        "interaction.gestures.failure_cancel",
+        "interaction.gestures.persistence_relaunch"
+      ]
+    },
+    {
+      "id": "interaction.zoom",
+      "purpose": "사진 스크롤·확대와 번역 레이어 동기화",
+      "source_refs": [
+        "reference/ios/Barobogi/ZoomableView.swift"
+      ],
+      "entry_points": [
+        "interaction.zoom"
+      ],
+      "preconditions": [],
+      "inputs": [],
+      "normal_result": "사진 스크롤·확대와 번역 레이어 동기화",
+      "states": [
+        "idle",
+        "working",
+        "completed",
+        "error",
+        "cancelled"
+      ],
+      "algorithms_and_thresholds": [
+        "See exact source-backed IOS-TECHNICAL-SPEC.md"
+      ],
+      "data_contracts": [],
+      "producer_consumer_routes": [],
+      "persistence_relaunch": "Content memory-only; settings/consent/bookmarks/rates only persist",
+      "permissions_privacy_security": [
+        "Preserve originals; provider and scope consent before external text transmission"
+      ],
+      "background_lifecycle": "Invalidate stale operations; no hidden background inference",
+      "gestures_accessibility": [
+        "Match source; native focus and TalkBack"
+      ],
+      "supported_devices_layouts": [
+        "phone",
+        "tablet",
+        "foldable",
+        "TV where hardware available"
+      ],
+      "visual_reference": "reference/ios/Barobogi/ZoomableView.swift",
+      "platform_adaptations": {
+        "ios": [
+          "Reference current source0.9.0(45)"
+        ],
+        "android": [
+          "Native APIs in docs/ANDROID-API-MAPPING.md"
+        ]
+      },
+      "intentional_differences": [],
+      "implementations": {
+        "ios": {
+          "status": "source_inventory",
+          "source_refs": [
+            "reference/ios/Barobogi/ZoomableView.swift"
+          ],
+          "tests": [],
+          "evidence": []
+        },
+        "android": {
+          "status": "in_progress",
+          "source_refs": [],
+          "tests": [],
+          "evidence": []
+        }
+      },
+      "dependencies": [],
+      "parity_row_ids": [
+        "interaction.zoom.behavior",
+        "interaction.zoom.failure_cancel",
+        "interaction.zoom.persistence_relaunch"
+      ]
+    },
+    {
+      "id": "privacy.lifecycle",
+      "purpose": "메모리 전용 콘텐츠·백그라운드 취소·보호 화면·설정만 저장",
+      "source_refs": [
+        "reference/ios/Barobogi/BarobogiApp.swift"
+      ],
+      "entry_points": [
+        "privacy.lifecycle"
+      ],
+      "preconditions": [],
+      "inputs": [],
+      "normal_result": "메모리 전용 콘텐츠·백그라운드 취소·보호 화면·설정만 저장",
+      "states": [
+        "idle",
+        "working",
+        "completed",
+        "error",
+        "cancelled"
+      ],
+      "algorithms_and_thresholds": [
+        "See exact source-backed IOS-TECHNICAL-SPEC.md"
+      ],
+      "data_contracts": [],
+      "producer_consumer_routes": [],
+      "persistence_relaunch": "Content memory-only; settings/consent/bookmarks/rates only persist",
+      "permissions_privacy_security": [
+        "Preserve originals; provider and scope consent before external text transmission"
+      ],
+      "background_lifecycle": "Invalidate stale operations; no hidden background inference",
+      "gestures_accessibility": [
+        "Match source; native focus and TalkBack"
+      ],
+      "supported_devices_layouts": [
+        "phone",
+        "tablet",
+        "foldable",
+        "TV where hardware available"
+      ],
+      "visual_reference": "reference/ios/Barobogi/BarobogiApp.swift",
+      "platform_adaptations": {
+        "ios": [
+          "Reference current source0.9.0(45)"
+        ],
+        "android": [
+          "Native APIs in docs/ANDROID-API-MAPPING.md"
+        ]
+      },
+      "intentional_differences": [],
+      "implementations": {
+        "ios": {
+          "status": "source_inventory",
+          "source_refs": [
+            "reference/ios/Barobogi/BarobogiApp.swift"
+          ],
+          "tests": [],
+          "evidence": []
+        },
+        "android": {
+          "status": "in_progress",
+          "source_refs": [],
+          "tests": [],
+          "evidence": []
+        }
+      },
+      "dependencies": [],
+      "parity_row_ids": [
+        "privacy.lifecycle.behavior",
+        "privacy.lifecycle.failure_cancel",
+        "privacy.lifecycle.persistence_relaunch"
+      ]
+    },
+    {
+      "id": "translation.fast_system_strategy",
+      "purpose": "Keep user-selected fast on-device translation strategy stable through language availability checks, retries and session reuse; do not silently retain a slower default strategy.",
+      "source_refs": [
+        "Sources/BrowserEngineCore.swift:BrowserDirectTranslator",
+        "Sources/TranslationMethods.swift:TranslationBackend.strategy",
+        "../Barobogi-iOS/Barobogi/TranslationQueue.swift",
+        "../Barobogi-Android/app/src/main/java/com/hanstree/barobogi/TranslationQueue.kt",
+        "../Barobogi-Win/extension/engine/model-worker.js"
+      ],
+      "preconditions": [
+        "Apple strategy APIs available on OS26.4+; installed fast language packs required. Older OS retains supported system API."
+      ],
+      "normal_result": "Fast system mode stays lowLatency on supported Apple OS through retry and cache reuse; missing fast resources receive an accurate recovery path. Different local engines retain their native supported fast configuration.",
+      "scope": "2026-10-22 targeted translation slowdown diagnosis and confirmed-cause repair only; no UI redesign or full product parity claim.",
+      "platform_status": {
+        "macos": "0.8.7 unchanged from verified Mac work: user confirmed natural-page base5.0s/refine6.1s/114 sentences; actual fresh8 changed8. Chromium streaming first400ms before2793ms earlier same core. Original45.9s strategy history not preserved.",
+        "ios": "0.9.2(47) final physical install/normal relaunch; explicit lowLatency retained. Shared queue first422ms,last599ms; actual refinement2changed/2unchanged then cache4. Source/trace evidence does not prove every consumer UI.",
+        "android": "Google ML Kit backend, same Apple default-fallback cache path absent in source. Runtime speed not measured; no speculative changes.",
+        "windows-browser-extension": "Local M2M100 WASM backend, same Apple default-fallback cache path absent in source. Runtime speed not measured; no speculative changes."
+      },
+      "evidence": [
+        "/tmp/barobogi-diag/harness/base-B.txt",
+        "/Users/armsone/Library/Logs/ScreenTranslator/onboard-performance.jsonl",
+        "/tmp/barobogi-diag/ios-default-review.txt"
+      ]
+    },
+    {
+      "id": "translation.progressive_results",
+      "purpose": "Show completed source units before the whole page finishes",
+      "source_refs": [
+        "BrowserExtension/shared/content.js",
+        "BrowserExtension/shared/popup.js",
+        "Sources/BrowserEngineCore.swift",
+        "../Barobogi-iOS/Barobogi/TranslationQueue.swift",
+        "../Barobogi-iOS/Barobogi/RootView.swift",
+        "../Barobogi-iOS/Barobogi/WebBrowserView.swift",
+        "../Barobogi-Android/app/src/main/java/com/hanstree/barobogi/TranslationQueue.kt",
+        "../Barobogi-Android/app/src/main/java/com/hanstree/barobogi/TranslationAttribution.kt",
+        "../Barobogi-Android/app/src/main/java/com/hanstree/barobogi/BrowserScreen.kt",
+        "../Barobogi-Win/extension/engine/local-model.js",
+        "../Barobogi-Win/extension/engine/translate.js",
+        "../Barobogi-Win/extension/engine/page.js",
+        "../Barobogi-Win/extension/background.js",
+        "../Barobogi-Win/extension/content.js",
+        "../Barobogi-Win/extension/popup.js"
+      ],
+      "entry_points": [
+        "existing translation/camera/image/browser flows only"
+      ],
+      "preconditions": [
+        "existing local translation capability and consent"
+      ],
+      "inputs": [
+        "source segments,target language,engine,current generation"
+      ],
+      "normal_result": "Each complete sentence/paragraph appears promptly through the normal renderer; a divided paragraph waits only for its own parts. Refine follows visible base results.",
+      "states": [
+        "idle",
+        "translating",
+        "refining",
+        "reused",
+        "completed",
+        "failed",
+        "cancelled",
+        "unavailable"
+      ],
+      "algorithms_and_thresholds": [
+        "Preserve native batching; publish each completed renderable unit; no total-page wait before base display."
+      ],
+      "data_contracts": [
+        "private text memory-only; metrics contain counts/status/duration only"
+      ],
+      "producer_consumer_routes": [
+        "existing translation engine -> shared queue -> native or browser renderer -> optional refinement -> current-generation renderer"
+      ],
+      "persistence_relaunch": "Discard in-flight data on generation/navigation/cancel; settings retained. Cache state must be explicit.",
+      "permissions_privacy_security": [
+        "No new provider egress or consent/security bypass"
+      ],
+      "background_lifecycle": "stale or cancelled results cannot mutate current view",
+      "gestures_accessibility": [
+        "preserve native input and visible focus/accessibility labels"
+      ],
+      "supported_devices_layouts": [
+        "existing supported layouts; compact controls without clipped labels"
+      ],
+      "visual_reference": "Mac compact popup behavior; existing iOS app-owned corresponding routes reference for Android",
+      "platform_adaptations": {},
+      "intentional_differences": [
+        "Apple models shared with system; iOS retains system Translation preparation UI without inventing unsupported settings deep links. Android uses existing MLKit model management; Windows uses existing local browser model manager.",
+        "Existing iOS/Android refinement is enabled on the web OCR route. Focused debug fixture explicitly enables the same production refiner in the normal text/shared queue to prove execution. No new cloud/provider/heavy model was added.",
+        "Windows has no existing refinement engine: unavailable with null duration, never success/0.0. This is an existing product capability limit, not proof that Windows OS could never support refinement.",
+        "Images render a complete recognized region/image unit where sentence fragments cannot safely preserve whole-image layout. Mac Safari final-response compatibility remains; Chromium normal page stream is the measured path."
+      ],
+      "implementations": {
+        "macos": {
+          "status": "implemented; Chromium real normal-page stream and refinement/user screenshot verified earlier in same work; Safari final-response compatibility path retained",
+          "source_refs": [
+            "BrowserExtension/shared/content.js",
+            "BrowserExtension/shared/popup.js",
+            "Sources/BrowserEngineCore.swift"
+          ],
+          "tests": [],
+          "evidence": [
+            "/Users/armsone/git/Barobogi-MacOS/.sync/reports/2026-10-22-1616-progressive-cross-platform-sync.md",
+            "/Users/armsone/git/Barobogi-MacOS/.sync/reports/evidence/progressive-sync-20261022"
+          ]
+        },
+        "ios": {
+          "status": "implemented_build_installed_0.9.2_47; real production base/refine/cache plus text, Vision OCR image and web consumers captured; late AppModel request discarded after new input/home observed; original-toggle preserves actual3translations and in-refine home cancellation/new1generation plus normal relaunch verified on physical device at19:20-19:23",
+          "source_refs": [
+            "../Barobogi-iOS/Barobogi/TranslationQueue.swift",
+            "../Barobogi-iOS/Barobogi/RootView.swift",
+            "../Barobogi-iOS/Barobogi/WebBrowserView.swift"
+          ],
+          "tests": [],
+          "evidence": [
+            "/Users/armsone/git/Barobogi-MacOS/.sync/reports/2026-10-22-1616-progressive-cross-platform-sync.md",
+            "/Users/armsone/git/Barobogi-MacOS/.sync/reports/evidence/progressive-sync-20261022",
+            "/Users/armsone/git/Barobogi-iOS/.sync/verification-followup-final.md",
+            "/Users/armsone/git/Barobogi-MacOS/.sync/reports/2026-10-22-recovery-verification-followup.md"
+          ]
+        },
+        "android": {
+          "status": "implemented_build_installed_0.2.3_10; real text/shared queue/refine/cache and equivalent 3-sentence normal-text captions verified on F968; real Checking-stage cancel and home/new-generation late-event protection verified; latest DEBUG hook build installed only F968; F956 earlier same product version remains Dozing/unverified",
+          "source_refs": [
+            "../Barobogi-Android/app/src/main/java/com/hanstree/barobogi/TranslationQueue.kt",
+            "../Barobogi-Android/app/src/main/java/com/hanstree/barobogi/TranslationAttribution.kt",
+            "../Barobogi-Android/app/src/main/java/com/hanstree/barobogi/BrowserScreen.kt"
+          ],
+          "tests": [],
+          "evidence": [
+            "/Users/armsone/git/Barobogi-MacOS/.sync/reports/2026-10-22-1616-progressive-cross-platform-sync.md",
+            "/Users/armsone/git/Barobogi-MacOS/.sync/reports/evidence/progressive-sync-20261022",
+            "/Users/armsone/git/Barobogi-iOS/.sync/verification-followup-final.md",
+            "/Users/armsone/git/Barobogi-MacOS/.sync/reports/2026-10-22-recovery-verification-followup.md"
+          ]
+        },
+        "windows-browser-extension": {
+          "status": "implemented_packaged_0.4.2; independent preservation review and build safety fix recorded; real Windows translation/OCR runtime deferred by user until hardware is available; reproducible manual procedure prepared",
+          "source_refs": [
+            "../Barobogi-Win/extension/engine/local-model.js",
+            "../Barobogi-Win/extension/engine/translate.js",
+            "../Barobogi-Win/extension/engine/page.js",
+            "../Barobogi-Win/extension/background.js",
+            "../Barobogi-Win/extension/content.js",
+            "../Barobogi-Win/extension/popup.js"
+          ],
+          "tests": [],
+          "evidence": [
+            "/Users/armsone/git/Barobogi-MacOS/.sync/reports/2026-10-22-1616-progressive-cross-platform-sync.md",
+            "/Users/armsone/git/Barobogi-MacOS/.sync/reports/evidence/progressive-sync-20261022",
+            "/Users/armsone/git/Barobogi-Win/.sync/windows-result.md",
+            "/Users/armsone/git/Barobogi-Win/.sync/windows-manual-verification.md"
+          ]
+        }
+      },
+      "dependencies": [
+        "translation.fast_system_strategy"
+      ],
+      "parity_row_ids": [
+        "translation.queue.behavior",
+        "translation.queue.failure_cancel",
+        "translation.queue.persistence_relaunch",
+        "translation.refine.behavior",
+        "translation.refine.failure_cancel",
+        "translation.refine.persistence_relaunch",
+        "translation_status.metrics.wording"
+      ]
+    },
+    {
+      "id": "translation.refinement_observability",
+      "purpose": "Distinguish refinement running, reused, changed, unchanged, unsupported and failed",
+      "source_refs": [
+        "BrowserExtension/shared/content.js",
+        "BrowserExtension/shared/popup.js",
+        "Sources/BrowserEngineCore.swift",
+        "../Barobogi-iOS/Barobogi/TranslationQueue.swift",
+        "../Barobogi-iOS/Barobogi/RootView.swift",
+        "../Barobogi-iOS/Barobogi/WebBrowserView.swift",
+        "../Barobogi-Android/app/src/main/java/com/hanstree/barobogi/TranslationQueue.kt",
+        "../Barobogi-Android/app/src/main/java/com/hanstree/barobogi/TranslationAttribution.kt",
+        "../Barobogi-Android/app/src/main/java/com/hanstree/barobogi/BrowserScreen.kt",
+        "../Barobogi-Win/extension/engine/local-model.js",
+        "../Barobogi-Win/extension/engine/translate.js",
+        "../Barobogi-Win/extension/engine/page.js",
+        "../Barobogi-Win/extension/background.js",
+        "../Barobogi-Win/extension/content.js",
+        "../Barobogi-Win/extension/popup.js"
+      ],
+      "entry_points": [
+        "existing translation/camera/image/browser flows only"
+      ],
+      "preconditions": [
+        "existing local translation capability and consent"
+      ],
+      "inputs": [
+        "source segments,target language,engine,current generation"
+      ],
+      "normal_result": "Never represent unsupported or failed refinement as successful zero-time execution; same generation tracks durations and outcome/cache counts.",
+      "states": [
+        "idle",
+        "translating",
+        "refining",
+        "reused",
+        "completed",
+        "failed",
+        "cancelled",
+        "unavailable"
+      ],
+      "algorithms_and_thresholds": [
+        "Preserve native batching; publish each completed renderable unit; no total-page wait before base display."
+      ],
+      "data_contracts": [
+        "private text memory-only; metrics contain counts/status/duration only"
+      ],
+      "producer_consumer_routes": [
+        "existing translation engine -> shared queue -> native or browser renderer -> optional refinement -> current-generation renderer"
+      ],
+      "persistence_relaunch": "Discard in-flight data on generation/navigation/cancel; settings retained. Cache state must be explicit.",
+      "permissions_privacy_security": [
+        "No new provider egress or consent/security bypass"
+      ],
+      "background_lifecycle": "stale or cancelled results cannot mutate current view",
+      "gestures_accessibility": [
+        "preserve native input and visible focus/accessibility labels"
+      ],
+      "supported_devices_layouts": [
+        "existing supported layouts; compact controls without clipped labels"
+      ],
+      "visual_reference": "Mac compact popup behavior; existing iOS app-owned corresponding routes reference for Android",
+      "platform_adaptations": {},
+      "intentional_differences": [
+        "Apple models shared with system; iOS retains system Translation preparation UI without inventing unsupported settings deep links. Android uses existing MLKit model management; Windows uses existing local browser model manager.",
+        "Existing iOS/Android refinement is enabled on the web OCR route. Focused debug fixture explicitly enables the same production refiner in the normal text/shared queue to prove execution. No new cloud/provider/heavy model was added.",
+        "Windows has no existing refinement engine: unavailable with null duration, never success/0.0. This is an existing product capability limit, not proof that Windows OS could never support refinement.",
+        "Images render a complete recognized region/image unit where sentence fragments cannot safely preserve whole-image layout. Mac Safari final-response compatibility remains; Chromium normal page stream is the measured path."
+      ],
+      "implementations": {
+        "macos": {
+          "status": "implemented; Chromium real normal-page stream and refinement/user screenshot verified earlier in same work; Safari final-response compatibility path retained",
+          "source_refs": [
+            "BrowserExtension/shared/content.js",
+            "BrowserExtension/shared/popup.js",
+            "Sources/BrowserEngineCore.swift"
+          ],
+          "tests": [],
+          "evidence": [
+            "/Users/armsone/git/Barobogi-MacOS/.sync/reports/2026-10-22-1616-progressive-cross-platform-sync.md",
+            "/Users/armsone/git/Barobogi-MacOS/.sync/reports/evidence/progressive-sync-20261022"
+          ]
+        },
+        "ios": {
+          "status": "implemented_build_installed_0.9.2_47; real production base/refine/cache plus text, Vision OCR image and web consumers captured; late AppModel request discarded after new input/home observed; original-toggle preserves actual3translations and in-refine home cancellation/new1generation plus normal relaunch verified on physical device at19:20-19:23",
+          "source_refs": [
+            "../Barobogi-iOS/Barobogi/TranslationQueue.swift",
+            "../Barobogi-iOS/Barobogi/RootView.swift",
+            "../Barobogi-iOS/Barobogi/WebBrowserView.swift"
+          ],
+          "tests": [],
+          "evidence": [
+            "/Users/armsone/git/Barobogi-MacOS/.sync/reports/2026-10-22-1616-progressive-cross-platform-sync.md",
+            "/Users/armsone/git/Barobogi-MacOS/.sync/reports/evidence/progressive-sync-20261022",
+            "/Users/armsone/git/Barobogi-iOS/.sync/verification-followup-final.md",
+            "/Users/armsone/git/Barobogi-MacOS/.sync/reports/2026-10-22-recovery-verification-followup.md"
+          ]
+        },
+        "android": {
+          "status": "implemented_build_installed_0.2.3_10; real text/shared queue/refine/cache and equivalent 3-sentence normal-text captions verified on F968; real Checking-stage cancel and home/new-generation late-event protection verified; latest DEBUG hook build installed only F968; F956 earlier same product version remains Dozing/unverified",
+          "source_refs": [
+            "../Barobogi-Android/app/src/main/java/com/hanstree/barobogi/TranslationQueue.kt",
+            "../Barobogi-Android/app/src/main/java/com/hanstree/barobogi/TranslationAttribution.kt",
+            "../Barobogi-Android/app/src/main/java/com/hanstree/barobogi/BrowserScreen.kt"
+          ],
+          "tests": [],
+          "evidence": [
+            "/Users/armsone/git/Barobogi-MacOS/.sync/reports/2026-10-22-1616-progressive-cross-platform-sync.md",
+            "/Users/armsone/git/Barobogi-MacOS/.sync/reports/evidence/progressive-sync-20261022",
+            "/Users/armsone/git/Barobogi-iOS/.sync/verification-followup-final.md",
+            "/Users/armsone/git/Barobogi-MacOS/.sync/reports/2026-10-22-recovery-verification-followup.md"
+          ]
+        },
+        "windows-browser-extension": {
+          "status": "implemented_packaged_0.4.2; independent preservation review and build safety fix recorded; real Windows translation/OCR runtime deferred by user until hardware is available; reproducible manual procedure prepared",
+          "source_refs": [
+            "../Barobogi-Win/extension/engine/local-model.js",
+            "../Barobogi-Win/extension/engine/translate.js",
+            "../Barobogi-Win/extension/engine/page.js",
+            "../Barobogi-Win/extension/background.js",
+            "../Barobogi-Win/extension/content.js",
+            "../Barobogi-Win/extension/popup.js"
+          ],
+          "tests": [],
+          "evidence": [
+            "/Users/armsone/git/Barobogi-MacOS/.sync/reports/2026-10-22-1616-progressive-cross-platform-sync.md",
+            "/Users/armsone/git/Barobogi-MacOS/.sync/reports/evidence/progressive-sync-20261022",
+            "/Users/armsone/git/Barobogi-Win/.sync/windows-result.md",
+            "/Users/armsone/git/Barobogi-Win/.sync/windows-manual-verification.md"
+          ]
+        }
+      },
+      "dependencies": [
+        "translation.fast_system_strategy"
+      ],
+      "parity_row_ids": [
+        "translation.queue.behavior",
+        "translation.queue.failure_cancel",
+        "translation.queue.persistence_relaunch",
+        "translation.refine.behavior",
+        "translation.refine.failure_cancel",
+        "translation.refine.persistence_relaunch",
+        "translation_status.metrics.wording"
+      ]
+    },
+    {
+      "id": "translation.compact_status",
+      "purpose": "Compact all applicable existing translation controls and metadata without dropping content",
+      "source_refs": [
+        "BrowserExtension/shared/content.js",
+        "BrowserExtension/shared/popup.js",
+        "Sources/BrowserEngineCore.swift",
+        "../Barobogi-iOS/Barobogi/TranslationQueue.swift",
+        "../Barobogi-iOS/Barobogi/RootView.swift",
+        "../Barobogi-iOS/Barobogi/WebBrowserView.swift",
+        "../Barobogi-Android/app/src/main/java/com/hanstree/barobogi/TranslationQueue.kt",
+        "../Barobogi-Android/app/src/main/java/com/hanstree/barobogi/TranslationAttribution.kt",
+        "../Barobogi-Android/app/src/main/java/com/hanstree/barobogi/BrowserScreen.kt",
+        "../Barobogi-Win/extension/engine/local-model.js",
+        "../Barobogi-Win/extension/engine/translate.js",
+        "../Barobogi-Win/extension/engine/page.js",
+        "../Barobogi-Win/extension/background.js",
+        "../Barobogi-Win/extension/content.js",
+        "../Barobogi-Win/extension/popup.js"
+      ],
+      "entry_points": [
+        "existing translation/camera/image/browser flows only"
+      ],
+      "preconditions": [
+        "existing local translation capability and consent"
+      ],
+      "inputs": [
+        "source segments,target language,engine,current generation"
+      ],
+      "normal_result": "Display language/font compactly, first-result/base translation timing separately from refinement, full provenance with natural wrapping; retain accessible controls.",
+      "states": [
+        "idle",
+        "translating",
+        "refining",
+        "reused",
+        "completed",
+        "failed",
+        "cancelled",
+        "unavailable"
+      ],
+      "algorithms_and_thresholds": [
+        "Preserve native batching; publish each completed renderable unit; no total-page wait before base display."
+      ],
+      "data_contracts": [
+        "private text memory-only; metrics contain counts/status/duration only"
+      ],
+      "producer_consumer_routes": [
+        "existing translation engine -> shared queue -> native or browser renderer -> optional refinement -> current-generation renderer"
+      ],
+      "persistence_relaunch": "Discard in-flight data on generation/navigation/cancel; settings retained. Cache state must be explicit.",
+      "permissions_privacy_security": [
+        "No new provider egress or consent/security bypass"
+      ],
+      "background_lifecycle": "stale or cancelled results cannot mutate current view",
+      "gestures_accessibility": [
+        "preserve native input and visible focus/accessibility labels"
+      ],
+      "supported_devices_layouts": [
+        "existing supported layouts; compact controls without clipped labels"
+      ],
+      "visual_reference": "Mac compact popup behavior; existing iOS app-owned corresponding routes reference for Android",
+      "platform_adaptations": {},
+      "intentional_differences": [
+        "Apple models shared with system; iOS retains system Translation preparation UI without inventing unsupported settings deep links. Android uses existing MLKit model management; Windows uses existing local browser model manager.",
+        "Existing iOS/Android refinement is enabled on the web OCR route. Focused debug fixture explicitly enables the same production refiner in the normal text/shared queue to prove execution. No new cloud/provider/heavy model was added.",
+        "Windows has no existing refinement engine: unavailable with null duration, never success/0.0. This is an existing product capability limit, not proof that Windows OS could never support refinement.",
+        "Images render a complete recognized region/image unit where sentence fragments cannot safely preserve whole-image layout. Mac Safari final-response compatibility remains; Chromium normal page stream is the measured path."
+      ],
+      "implementations": {
+        "macos": {
+          "status": "implemented; Chromium real normal-page stream and refinement/user screenshot verified earlier in same work; Safari final-response compatibility path retained",
+          "source_refs": [
+            "BrowserExtension/shared/content.js",
+            "BrowserExtension/shared/popup.js",
+            "Sources/BrowserEngineCore.swift"
+          ],
+          "tests": [],
+          "evidence": [
+            "/Users/armsone/git/Barobogi-MacOS/.sync/reports/2026-10-22-1616-progressive-cross-platform-sync.md",
+            "/Users/armsone/git/Barobogi-MacOS/.sync/reports/evidence/progressive-sync-20261022"
+          ]
+        },
+        "ios": {
+          "status": "implemented_build_installed_0.9.2_47; real production base/refine/cache plus text, Vision OCR image and web consumers captured; late AppModel request discarded after new input/home observed; original-toggle preserves actual3translations and in-refine home cancellation/new1generation plus normal relaunch verified on physical device at19:20-19:23",
+          "source_refs": [
+            "../Barobogi-iOS/Barobogi/TranslationQueue.swift",
+            "../Barobogi-iOS/Barobogi/RootView.swift",
+            "../Barobogi-iOS/Barobogi/WebBrowserView.swift"
+          ],
+          "tests": [],
+          "evidence": [
+            "/Users/armsone/git/Barobogi-MacOS/.sync/reports/2026-10-22-1616-progressive-cross-platform-sync.md",
+            "/Users/armsone/git/Barobogi-MacOS/.sync/reports/evidence/progressive-sync-20261022",
+            "/Users/armsone/git/Barobogi-iOS/.sync/verification-followup-final.md",
+            "/Users/armsone/git/Barobogi-MacOS/.sync/reports/2026-10-22-recovery-verification-followup.md"
+          ]
+        },
+        "android": {
+          "status": "implemented_build_installed_0.2.3_10; real text/shared queue/refine/cache and equivalent 3-sentence normal-text captions verified on F968; real Checking-stage cancel and home/new-generation late-event protection verified; latest DEBUG hook build installed only F968; F956 earlier same product version remains Dozing/unverified",
+          "source_refs": [
+            "../Barobogi-Android/app/src/main/java/com/hanstree/barobogi/TranslationQueue.kt",
+            "../Barobogi-Android/app/src/main/java/com/hanstree/barobogi/TranslationAttribution.kt",
+            "../Barobogi-Android/app/src/main/java/com/hanstree/barobogi/BrowserScreen.kt"
+          ],
+          "tests": [],
+          "evidence": [
+            "/Users/armsone/git/Barobogi-MacOS/.sync/reports/2026-10-22-1616-progressive-cross-platform-sync.md",
+            "/Users/armsone/git/Barobogi-MacOS/.sync/reports/evidence/progressive-sync-20261022",
+            "/Users/armsone/git/Barobogi-iOS/.sync/verification-followup-final.md",
+            "/Users/armsone/git/Barobogi-MacOS/.sync/reports/2026-10-22-recovery-verification-followup.md"
+          ]
+        },
+        "windows-browser-extension": {
+          "status": "implemented_packaged_0.4.2; independent preservation review and build safety fix recorded; real Windows translation/OCR runtime deferred by user until hardware is available; reproducible manual procedure prepared",
+          "source_refs": [
+            "../Barobogi-Win/extension/engine/local-model.js",
+            "../Barobogi-Win/extension/engine/translate.js",
+            "../Barobogi-Win/extension/engine/page.js",
+            "../Barobogi-Win/extension/background.js",
+            "../Barobogi-Win/extension/content.js",
+            "../Barobogi-Win/extension/popup.js"
+          ],
+          "tests": [],
+          "evidence": [
+            "/Users/armsone/git/Barobogi-MacOS/.sync/reports/2026-10-22-1616-progressive-cross-platform-sync.md",
+            "/Users/armsone/git/Barobogi-MacOS/.sync/reports/evidence/progressive-sync-20261022",
+            "/Users/armsone/git/Barobogi-Win/.sync/windows-result.md",
+            "/Users/armsone/git/Barobogi-Win/.sync/windows-manual-verification.md"
+          ]
+        }
+      },
+      "dependencies": [
+        "translation.fast_system_strategy"
+      ],
+      "parity_row_ids": [
+        "translation.queue.behavior",
+        "translation.queue.failure_cancel",
+        "translation.queue.persistence_relaunch",
+        "translation.refine.behavior",
+        "translation.refine.failure_cancel",
+        "translation.refine.persistence_relaunch",
+        "translation_status.metrics.wording"
+      ]
+    },
+    {
+      "id": "translation.language_resources",
+      "purpose": "Expose native language/model management appropriate to each OS",
+      "source_refs": [
+        "BrowserExtension/shared/content.js",
+        "BrowserExtension/shared/popup.js",
+        "Sources/BrowserEngineCore.swift",
+        "../Barobogi-iOS/Barobogi/TranslationQueue.swift",
+        "../Barobogi-iOS/Barobogi/RootView.swift",
+        "../Barobogi-iOS/Barobogi/WebBrowserView.swift",
+        "../Barobogi-Android/app/src/main/java/com/hanstree/barobogi/TranslationQueue.kt",
+        "../Barobogi-Android/app/src/main/java/com/hanstree/barobogi/TranslationAttribution.kt",
+        "../Barobogi-Android/app/src/main/java/com/hanstree/barobogi/BrowserScreen.kt",
+        "../Barobogi-Win/extension/engine/local-model.js",
+        "../Barobogi-Win/extension/engine/translate.js",
+        "../Barobogi-Win/extension/engine/page.js",
+        "../Barobogi-Win/extension/background.js",
+        "../Barobogi-Win/extension/content.js",
+        "../Barobogi-Win/extension/popup.js"
+      ],
+      "entry_points": [
+        "existing translation/camera/image/browser flows only"
+      ],
+      "preconditions": [
+        "existing local translation capability and consent"
+      ],
+      "inputs": [
+        "source segments,target language,engine,current generation"
+      ],
+      "normal_result": "Reuse system/downloaded local models; native Apple download management where supported, app/MLKit/model cache on other platforms; no misleading unsupported settings link.",
+      "states": [
+        "idle",
+        "translating",
+        "refining",
+        "reused",
+        "completed",
+        "failed",
+        "cancelled",
+        "unavailable"
+      ],
+      "algorithms_and_thresholds": [
+        "Preserve native batching; publish each completed renderable unit; no total-page wait before base display."
+      ],
+      "data_contracts": [
+        "private text memory-only; metrics contain counts/status/duration only"
+      ],
+      "producer_consumer_routes": [
+        "existing translation engine -> shared queue -> native or browser renderer -> optional refinement -> current-generation renderer"
+      ],
+      "persistence_relaunch": "Discard in-flight data on generation/navigation/cancel; settings retained. Cache state must be explicit.",
+      "permissions_privacy_security": [
+        "No new provider egress or consent/security bypass"
+      ],
+      "background_lifecycle": "stale or cancelled results cannot mutate current view",
+      "gestures_accessibility": [
+        "preserve native input and visible focus/accessibility labels"
+      ],
+      "supported_devices_layouts": [
+        "existing supported layouts; compact controls without clipped labels"
+      ],
+      "visual_reference": "Mac compact popup behavior; existing iOS app-owned corresponding routes reference for Android",
+      "platform_adaptations": {},
+      "intentional_differences": [
+        "Apple models shared with system; iOS retains system Translation preparation UI without inventing unsupported settings deep links. Android uses existing MLKit model management; Windows uses existing local browser model manager.",
+        "Existing iOS/Android refinement is enabled on the web OCR route. Focused debug fixture explicitly enables the same production refiner in the normal text/shared queue to prove execution. No new cloud/provider/heavy model was added.",
+        "Windows has no existing refinement engine: unavailable with null duration, never success/0.0. This is an existing product capability limit, not proof that Windows OS could never support refinement.",
+        "Images render a complete recognized region/image unit where sentence fragments cannot safely preserve whole-image layout. Mac Safari final-response compatibility remains; Chromium normal page stream is the measured path."
+      ],
+      "implementations": {
+        "macos": {
+          "status": "implemented; Chromium real normal-page stream and refinement/user screenshot verified earlier in same work; Safari final-response compatibility path retained",
+          "source_refs": [
+            "BrowserExtension/shared/content.js",
+            "BrowserExtension/shared/popup.js",
+            "Sources/BrowserEngineCore.swift"
+          ],
+          "tests": [],
+          "evidence": [
+            "/Users/armsone/git/Barobogi-MacOS/.sync/reports/2026-10-22-1616-progressive-cross-platform-sync.md",
+            "/Users/armsone/git/Barobogi-MacOS/.sync/reports/evidence/progressive-sync-20261022"
+          ]
+        },
+        "ios": {
+          "status": "implemented_build_installed_0.9.2_47; real production base/refine/cache plus text, Vision OCR image and web consumers captured; late AppModel request discarded after new input/home observed; original-toggle preserves actual3translations and in-refine home cancellation/new1generation plus normal relaunch verified on physical device at19:20-19:23",
+          "source_refs": [
+            "../Barobogi-iOS/Barobogi/TranslationQueue.swift",
+            "../Barobogi-iOS/Barobogi/RootView.swift",
+            "../Barobogi-iOS/Barobogi/WebBrowserView.swift"
+          ],
+          "tests": [],
+          "evidence": [
+            "/Users/armsone/git/Barobogi-MacOS/.sync/reports/2026-10-22-1616-progressive-cross-platform-sync.md",
+            "/Users/armsone/git/Barobogi-MacOS/.sync/reports/evidence/progressive-sync-20261022",
+            "/Users/armsone/git/Barobogi-iOS/.sync/verification-followup-final.md",
+            "/Users/armsone/git/Barobogi-MacOS/.sync/reports/2026-10-22-recovery-verification-followup.md"
+          ]
+        },
+        "android": {
+          "status": "implemented_build_installed_0.2.3_10; real text/shared queue/refine/cache and equivalent 3-sentence normal-text captions verified on F968; real Checking-stage cancel and home/new-generation late-event protection verified; latest DEBUG hook build installed only F968; F956 earlier same product version remains Dozing/unverified",
+          "source_refs": [
+            "../Barobogi-Android/app/src/main/java/com/hanstree/barobogi/TranslationQueue.kt",
+            "../Barobogi-Android/app/src/main/java/com/hanstree/barobogi/TranslationAttribution.kt",
+            "../Barobogi-Android/app/src/main/java/com/hanstree/barobogi/BrowserScreen.kt"
+          ],
+          "tests": [],
+          "evidence": [
+            "/Users/armsone/git/Barobogi-MacOS/.sync/reports/2026-10-22-1616-progressive-cross-platform-sync.md",
+            "/Users/armsone/git/Barobogi-MacOS/.sync/reports/evidence/progressive-sync-20261022",
+            "/Users/armsone/git/Barobogi-iOS/.sync/verification-followup-final.md",
+            "/Users/armsone/git/Barobogi-MacOS/.sync/reports/2026-10-22-recovery-verification-followup.md"
+          ]
+        },
+        "windows-browser-extension": {
+          "status": "implemented_packaged_0.4.2; independent preservation review and build safety fix recorded; real Windows translation/OCR runtime deferred by user until hardware is available; reproducible manual procedure prepared",
+          "source_refs": [
+            "../Barobogi-Win/extension/engine/local-model.js",
+            "../Barobogi-Win/extension/engine/translate.js",
+            "../Barobogi-Win/extension/engine/page.js",
+            "../Barobogi-Win/extension/background.js",
+            "../Barobogi-Win/extension/content.js",
+            "../Barobogi-Win/extension/popup.js"
+          ],
+          "tests": [],
+          "evidence": [
+            "/Users/armsone/git/Barobogi-MacOS/.sync/reports/2026-10-22-1616-progressive-cross-platform-sync.md",
+            "/Users/armsone/git/Barobogi-MacOS/.sync/reports/evidence/progressive-sync-20261022",
+            "/Users/armsone/git/Barobogi-Win/.sync/windows-result.md",
+            "/Users/armsone/git/Barobogi-Win/.sync/windows-manual-verification.md"
+          ]
+        }
+      },
+      "dependencies": [
+        "translation.fast_system_strategy"
+      ],
+      "parity_row_ids": [
+        "translation.queue.behavior",
+        "translation.queue.failure_cancel",
+        "translation.queue.persistence_relaunch",
+        "translation.refine.behavior",
+        "translation.refine.failure_cancel",
+        "translation.refine.persistence_relaunch",
+        "translation_status.metrics.wording"
+      ]
+    }
+  ],
+  "android_port_decisions": {
+    "plan": "/Users/armsone/git/Barobogi-Android/docs/FINAL-PORTING-PLAN.md",
+    "implementation_contract": "/Users/armsone/git/Barobogi-Android/docs/IMPLEMENTATION-CONTRACT.md",
+    "source_receipt": "/Users/armsone/git/Barobogi-Android/docs/review/SOURCE-RECEIPT.json",
+    "privacy_difference": "User explicitly allows encrypted temporary provider web storage; no raw content persistence",
+    "visual_baseline": "/Users/armsone/git/Barobogi-Android/.parity/evidence/ios-reference/manifest.json",
+    "implementation_authorized_at": "2026-10-17 conversation latest user instruction"
+  }
+}

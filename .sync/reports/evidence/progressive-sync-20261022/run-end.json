@@ -1,0 +1,6 @@
+{
+  "local_end": "2026-10-22T17:21:14.277794+09:00",
+  "monotonic_end": 805552.926398041,
+  "monotonic_partial_elapsed_seconds": 3651.6867870000424,
+  "full_elapsed_monotonic_unavailable_reason": "monotonic recorded after actual skill entry"
+}
