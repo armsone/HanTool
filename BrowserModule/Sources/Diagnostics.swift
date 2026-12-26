@@ -1675,6 +1675,9 @@ enum DiagnosticsExporter {
                 } else if let cat = item.latestFailureCategory {
                     parts.append("최근 실패 오류 (\(cat))")
                 }
+                if let clue = discoveryClue(reason: item.latestHttpEvidence?.discoveryReason, discovery: item.latestHttpEvidence?.discovery) {
+                    parts.append(clue)
+                }
                 lines.append("- " + parts.joined(separator: " · "))
             }
         }
@@ -1682,11 +1685,23 @@ enum DiagnosticsExporter {
         let failureTotal = events.filter { $0.kind == .failure }.count
         if failureTotal > 0 {
             let failures = events.filter { $0.kind == .failure }.suffix(summaryMaxFailureRows).reversed()
+            var runFirst: [String: Int] = [:]
+            for e in events {
+                guard let k = e.runKey else { continue }
+                if let t = runFirst[k], t <= e.time { continue }
+                runFirst[k] = e.time
+            }
             lines.append("")
             lines.append("[실패 요약 \(failureTotal)건 중 \(failures.count)건 표시, 최신순]")
             for e in failures {
+                var extra: [String] = []
+                if let h = e.requestHost { extra.append("요청 \(h)") }
+                if let s = e.attached?.session { extra.append("세션 쿠키 \(s ? "전달" : "미전달")") }
+                if let clue = discoveryClue(reason: e.httpEvidence?.discoveryReason?.rawValue, discovery: e.httpEvidence?.discovery) { extra.append(clue) }
+                if let k = e.runKey, let first = runFirst[k], e.time >= first { extra.append("경과 \(elapsedText(e.time - first))") }
                 lines.append("- \(f.string(from: Date(timeIntervalSince1970: TimeInterval(e.time)))) · \(stageLabel(e.stage)) 시도 \(e.attempt)"
                     + (e.pageHost.map { " · 방문 \($0)" } ?? "")
+                    + (extra.isEmpty ? "" : " · " + extra.joined(separator: " · "))
                     + " · " + errorText(e))
             }
         }
@@ -1757,6 +1772,71 @@ enum DiagnosticsExporter {
         case .record: return "녹화"
         case .publish: return "저장"
         }
+    }
+
+    /// Compact Korean hint about why discovery stopped (e.g. a confirmation gate), shared by summary rows.
+    private static func discoveryClue(reason: String?, discovery: DiagDiscoveryDetails?) -> String? {
+        var parts: [String] = []
+        if let r = reason, DiagDiscoveryReason(rawValue: r) != nil, r != "none" {
+            parts.append("판정 \(discoveryReasonLabel(r))")
+        }
+        if let d = discovery {
+            if let t = d.terminal, t != .none { parts.append("끝난 곳 \(discoveryTerminalLabel(t))") }
+            if let ls = d.lastStage { parts.append("마지막 단계 \(discoveryStageLabel(ls))") }
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    private static func discoveryReasonLabel(_ raw: String) -> String {
+        guard let reason = DiagDiscoveryReason(rawValue: raw) else { return raw }
+        switch reason {
+        case .none: return "없음"
+        case .ambiguous: return "모호함"
+        case .unbounded: return "제한 없음"
+        case .unreachable: return "접근 불가"
+        case .unsupported: return "지원 안 됨"
+        case .unsafe: return "위험"
+        case .assist: return "연결 도움"
+        case .browserRequired: return "브라우저 확인 필요"
+        }
+    }
+
+    private static func discoveryTerminalLabel(_ t: DiagDiscoveryTerminal) -> String {
+        switch t {
+        case .none: return "없음"
+        case .ambiguous: return "모호함"
+        case .unbounded: return "제한 없음"
+        case .unreachable: return "접근 불가"
+        case .unsupported: return "지원 안 됨"
+        case .unsafe: return "위험"
+        case .assist: return "연결 도움"
+        case .browserRequired: return "브라우저 확인 필요"
+        case .found: return "발견"
+        case .error: return "오류"
+        }
+    }
+
+    private static func discoveryStageLabel(_ s: DiagDiscoveryStage) -> String {
+        switch s {
+        case .page: return "페이지"
+        case .frame: return "프레임"
+        case .scan: return "살피기"
+        case .candidateHead: return "후보 확인"
+        case .candidateGet: return "후보 받기"
+        case .manifest: return "재생 목록"
+        case .references: return "참조"
+        case .formatParse: return "형식 해석"
+        case .terminal: return "끝"
+        }
+    }
+
+    private static func elapsedText(_ seconds: Int) -> String {
+        guard seconds > 0 else { return "0초" }
+        if seconds < 60 { return "\(seconds)초" }
+        let m = seconds / 60, s = seconds % 60
+        if m < 60 { return s > 0 ? "\(m)분 \(s)초" : "\(m)분" }
+        let h = m / 60, mm = m % 60
+        return mm > 0 ? "\(h)시간 \(mm)분" : "\(h)시간"
     }
 
     private static func attachmentLabel(_ requested: DiagAttachment?, _ attached: DiagAttachment?) -> String {
