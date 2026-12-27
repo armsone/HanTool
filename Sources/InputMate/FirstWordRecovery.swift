@@ -16,6 +16,9 @@ final class FirstWordRecovery {
         }
     }
 
+    /// 실제 조합 상태를 AX만으로 안전하게 분리할 수 없는 전면 앱. 첫 단어 보정을 개입시키지 않는다.
+    private static let codexBundleID = "com.openai.codex"
+
     var targetBundleIDs: Set<String> = ["com.openai.codex"] {
         didSet {
             if targetBundleIDs != oldValue {
@@ -233,6 +236,13 @@ final class FirstWordRecovery {
             return false
         }
 
+        // Codex의 활성 한글 조합 중에는 조합 확정·삭제·재입력으로 화면을 덮어쓰지 않는다.
+        // 입력 소스를 확인할 수 없어도 원본 키를 우선하고, 진행 중인 추적은 보정 없이 폐기한다.
+        if keyCode != 48, shouldBypassCodexFirstWordRecovery() {
+            cancelTracking()
+            return false
+        }
+
         // 공백(49) 또는 문장 부호: 첫 단어 경계. 필요 시 비교 및 교정 후 통과
         let isSpace = (keyCode == 49)
         let typedChar = typedCharacter(of: event)
@@ -382,6 +392,13 @@ final class FirstWordRecovery {
             return
         }
 
+        // AX가 조합 중간의 낱자모("ㄱㅏ")를 그대로 노출한 상태는 정상적인 한글 조합 진행 중일 수 있다.
+        // 이때 합성 삭제·재입력으로 값을 덮어쓰면 조합이 갈라지므로, 조합을 강요하지 않고 그대로 둔다.
+        if actualWord.unicodeScalars.contains(where: { (0x3131...0x318E).contains($0.value) }) {
+            setCompleted(active.element, pid: active.pid)
+            return
+        }
+
         // 64타 제한 이내 및 실제 기록된 키 개수 이하인지 검증 (이벤트 할당 전 바운드)
         guard actualWord.count <= active.recordedKeys.count else {
             setCompleted(active.element, pid: active.pid)
@@ -424,9 +441,14 @@ final class FirstWordRecovery {
         }
 
         // 불일치 시 합성 이벤트 시퀀스 생성:
-        // Right arrow(조합 확정) -> Backspace N회(실제 표시 글자 수만큼 삭제) -> Unicode 입력(예상 단어)
+        // Right arrow(조합 확정) -> Backspace N회(확정 후 음절 수만큼 삭제) -> Unicode 입력(예상 단어)
         var events: [CGEvent] = []
         let source = CGEventSource(stateID: .hidSystemState)
+
+        // AX 값은 조합 중간 상태를 낱자모 단위로 노출할 수 있다("ㄱㅏ"). Right arrow가 조합을
+        // 확정하면 "가" 한 글자로 접히는데, 낱자모 개수(2)만큼 Backspace를 보내면 확정된 "가"와
+        // 그 앞 글자까지 함께 지워져 입력이 유실된다. 삭제 개수는 조합 확정 후의 음절 수로 센다.
+        let deletionCount = DubeolsikComposer.compose(fromQwerty: actualQwerty)?.count ?? actualWord.count
 
         guard let rightDown = CGEvent(keyboardEventSource: source, virtualKey: 124, keyDown: true),
               let rightUp = CGEvent(keyboardEventSource: source, virtualKey: 124, keyDown: false) else {
@@ -440,7 +462,7 @@ final class FirstWordRecovery {
         events.append(rightDown)
         events.append(rightUp)
 
-        for _ in 0..<actualWord.count {
+        for _ in 0..<deletionCount {
             guard let bsDown = CGEvent(keyboardEventSource: source, virtualKey: 51, keyDown: true),
                   let bsUp = CGEvent(keyboardEventSource: source, virtualKey: 51, keyDown: false) else {
                 setCompleted(active.element, pid: active.pid)
@@ -606,6 +628,15 @@ final class FirstWordRecovery {
 
     private var isApple2SetInputSource: Bool {
         currentInputSourceID == "com.apple.inputmethod.Korean.2SetKorean"
+    }
+
+    /// Codex에서는 조합 중간 AX 값과 실제 표시가 어긋날 수 있으므로 첫 단어 보정을 시작하지 않는다.
+    /// 입력 소스를 알 수 없는 경우에도 원본 키를 우선한다.
+    private func shouldBypassCodexFirstWordRecovery() -> Bool {
+        guard let pid = frontmostPID(),
+              bundleIdentifier(for: pid) == Self.codexBundleID else { return false }
+        guard let sourceID = currentInputSourceID else { return true }
+        return sourceID.hasPrefix("com.apple.inputmethod.Korean.") && !sourceID.hasSuffix(".Roman")
     }
 
     private func focusedElement(of pid: pid_t) -> AXUIElement? {

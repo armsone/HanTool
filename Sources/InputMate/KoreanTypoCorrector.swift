@@ -273,6 +273,11 @@ final class KoreanTypoCorrector {
 
     private static let syntheticMarker: Int64 = 0x5447_4B54
     private static let maxBufferLength = 80
+    // Codex의 앱 포커스 조회가 noValue여도 창 아래 ProseMirror 편집칸은 존재할 수 있다.
+    // 키 이벤트를 기다리게 하지 않도록 탐색만 별도 큐에서 하고, 입력 내용은 읽지 않는다.
+    private var codexEditor: (pid: pid_t, window: AXUIElement, field: AXUIElement)?
+    private var resolvingCodexPID: pid_t?
+
     private static let staleInterval: TimeInterval = 8
     private static let punctuationDelimiters: Set<Character> = [".", ",", "!", "?", ";", ":"]
     // tab, delete, esc, keypad enter, help, home, pgup, fwd delete, end, pgdn, 방향키
@@ -282,6 +287,7 @@ final class KoreanTypoCorrector {
 
     init() {
         refreshReplacements()
+        if let pid = frontmostPID() { prepareCodexEditor(pid) }
         workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
             object: nil,
@@ -291,6 +297,8 @@ final class KoreanTypoCorrector {
                 guard let self, self.isEnabled else { return }
                 self.refreshReplacements()
                 self.reset()
+                self.codexEditor = nil
+                if let pid = self.frontmostPID() { self.prepareCodexEditor(pid) }
             }
         }
         inputSourceObserver = DistributedNotificationCenter.default().addObserver(
@@ -598,6 +606,12 @@ final class KoreanTypoCorrector {
             buffer.removeAll(keepingCapacity: true)
         }
 
+        // Codex의 활성 한글 조합 중에는 실시간 전환과 구분자 기반 교정을 시작하지 않고 원본 키를 그대로 전달한다.
+        if isCodexKoreanAssistProtected(), !hasCommandModifier, !Self.resetKeyCodes.contains(keyCode) {
+            suspendCorrectionForNativeKoreanInput()
+            return false
+        }
+
         if isAutomaticCorrectionEnabled, continuousSwitching, let handled = handleLiveKeyDown(event) {
             // 기존 엔진의 예약 작업은 더 새로운 입력이 있으면 실행되지 않는다.
             lastKeystrokeAt = Date()
@@ -703,6 +717,7 @@ final class KoreanTypoCorrector {
         let parts = text.split(separator: " ", omittingEmptySubsequences: false).map(String.init)
         var converted: [String] = []
         var wordCount = 0
+        var singleWord: String?
         var hasKoreanSignal = false
         for part in parts {
             if part.isEmpty {
@@ -713,15 +728,31 @@ final class KoreanTypoCorrector {
                 return nil
             }
             converted.append(hangul)
+            if wordCount == 0 { singleWord = part }
             wordCount += 1
             if containsRareEnglishBigram(part) {
                 hasKoreanSignal = true
             }
         }
 
-        guard wordCount >= 2 || (hasKoreanContext && wordCount >= 1),
-              prefersKorean || hasKoreanSignal || hasKoreanContext else { return nil }
+        // 한 단어만 남은 후보라도, 완성된 한글 음절로 조합되고 영어처럼 보이지 않으면 변환한다.
+        // 첫 단어가 아직 문맥을 만들지 못한 빈 입력창에서도 같은 규칙이 적용된다.
+        let confidentSingleWord = wordCount == 1 && Self.isConfidentSingleWordKorean(singleWord ?? "")
+        guard wordCount >= 2 || confidentSingleWord || (hasKoreanContext && wordCount >= 1),
+              prefersKorean || hasKoreanSignal || hasKoreanContext || confidentSingleWord else { return nil }
         return converted.joined(separator: " ")
+    }
+
+    // 한 단어 후보는 흔한 영어 단어·영어다운 철자를 제외하고, 두벌식 조합이 완성 음절로 끝날 때만 인정한다.
+    // 두벌식 조합 중간의 낱자모가 남는 일반 영어 단어는 여기에 도달하지 않는다.
+    private static func isConfidentSingleWordKorean(_ word: String) -> Bool {
+        guard word.count >= 3,
+              word.allSatisfy(Self.isASCIIQwertyLetter),
+              !commonEnglishWords.contains(word.lowercased()),
+              !Self.looksLikeEnglish(word),
+              let composed = DubeolsikComposer.compose(fromQwerty: word),
+              composed.count >= 2 else { return false }
+        return true
     }
 
     // MARK: - 수동 강제 변환('')
@@ -1697,6 +1728,9 @@ final class KoreanTypoCorrector {
     private var isSafeToCorrect: Bool {
         guard let element = checkedCorrectionFocus() else { return false }
         let isOwnWK = frontmostPID().map(isOwnWKContext(pid:)) == true
+        if let pid = frontmostPID(), isCodexProcess(pid) {
+            return isEditableTextElement(element) && textMatchesBuffer(in: element)
+        }
         // 입력기 이름만으로 판단하면 앱 안에서 영문을 입력하는 경우도 막힌다.
         // 한글 입력기 또는 자체 WebKit에서는 커서 앞에 실제로 영문 후보가 있는 경우에만 교정한다.
         guard (!isKoreanInputSourceActive && !isOwnWK) || textMatchesBuffer(in: element) else {
@@ -1906,10 +1940,16 @@ final class KoreanTypoCorrector {
         Task { @MainActor [weak self] in
             // 삭제를 게시하기 직전에 초기화·추가 입력·앱/포커스 변경·보안 입력 여부를 다시 확인한다.
             guard let self, self.isEnabled,
+                  !self.isCodexKoreanAssistProtected(),
                   self.generation == expectedGeneration, self.lastKeystrokeAt == keystrokeAt,
                   NSWorkspace.shared.frontmostApplication?.processIdentifier == applicationPID,
                   !IsSecureEventInputEnabled(), !self.focusedElementIsSecureTextField else { return }
             if let focusedElement, !self.hasSameFocus(as: focusedElement) { return }
+            if let pid = applicationPID, self.isCodexProcess(pid) {
+                guard let focusedElement, let expectedSource,
+                      self.isEditableTextElement(focusedElement),
+                      self.textMatches(expectedSource, in: focusedElement) else { return }
+            }
             if isOwnWK {
                 guard let focusedElement, let expectedWindow, let expectedResponder,
                       NSApp.isActive, NSApp.keyWindow === expectedWindow,
@@ -2075,6 +2115,7 @@ final class KoreanTypoCorrector {
     // 한글 입력기에서 친 영어 단어를 확인 후 복원하도록 예약한다. 예약하면 true.
     private func scheduleRestoration(of word: String, delimiter: Character) -> Bool {
         if prefersKorean { return false }
+        if isCodexKoreanAssistProtected() { return false }
         guard word.count >= 3, word.allSatisfy(Self.isASCIIQwertyLetter), !isExcluded(word) else { return false }
         let split = Self.mixedSplit(of: word)
         guard split != nil || Self.looksLikeEnglish(word) else { return false }
@@ -2089,7 +2130,8 @@ final class KoreanTypoCorrector {
         Task { @MainActor [weak self] in
             // 구분자가 입력창에 확정될 시간을 준 뒤, 그 사이 입력·클릭·앱·포커스가 바뀌지 않았을 때만 진행한다.
             try? await Task.sleep(nanoseconds: 80_000_000)
-            guard let self, self.isKoreanInputSourceActive, let sourceID = self.currentInputSourceID,
+            guard let self, self.isKoreanInputSourceActive, !self.isCodexKoreanAssistProtected(),
+                  let sourceID = self.currentInputSourceID,
                   self.isUnchanged(
                     generation: expectedGeneration, keystrokeAt: keystrokeAt, pid: applicationPID, element: element
                   ) else { return }
@@ -2161,6 +2203,7 @@ final class KoreanTypoCorrector {
 
     // 직접 일으킨 입력기 전환이 확인된 뒤에만 되돌리기 기록을 확정한다. 전환이 필요 없으면 바로 기록한다.
     private func recordCorrectionSwitchingToKorean(_ correction: AppliedCorrection) {
+        if isCodexKoreanAssistProtected() { return }
         if let id = selectKoreanInputSourceIfAvailable() {
             pendingCorrection = correction
             selfSwitch = (id, Date().addingTimeInterval(1.0))
@@ -2182,6 +2225,9 @@ final class KoreanTypoCorrector {
                   let screen = precedingText(of: element, caret: caret, length: length + 1),
                   screen.hasSuffix(delimiterText) else { continue }
             let shown = String(screen.dropLast())
+            // AX가 조합 중간의 낱자모를 노출한 동안은 정상적인 한글 조합 중일 수 있다. 영문으로 되돌리면
+            // 조합이 갈라지므로, 낱자모 표시는 건드리지 않고 더 긴 후보만 계속 확인한다.
+            if shown.unicodeScalars.contains(where: { (0x3131...0x318E).contains($0.value) }) { continue }
             guard let keys = DubeolsikComposer.qwerty(fromHangul: shown),
                   keys.lowercased() == word.lowercased() else { continue }
             // 영어 단어는 조합할 수 없는 낱자모가 화면에 있을 때만 확정한다. 완전한 음절이면 한국어일 수 있다.
@@ -2648,9 +2694,32 @@ final class KoreanTypoCorrector {
         return id.hasPrefix("com.apple.inputmethod.Korean.") && !id.hasSuffix(".Roman")
     }
 
+    // Codex의 한글 조합 중에는 실시간 전환·구분도 교정 예약·입력기 재선택이 원본 키를 바꾸지 않는다.
+    // 입력 소스를 확인할 수 없으면 보정보다 원본 입력을 우선한다.
+    private func isCodexKoreanAssistProtected() -> Bool {
+        guard let pid = frontmostPID(),
+              NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == Self.codexBundleID else { return false }
+        guard let sourceID = currentInputSourceID else { return true }
+        return sourceID.hasPrefix("com.apple.inputmethod.Korean.") && !sourceID.hasSuffix(".Roman")
+    }
+
+    // 예약된 구분자 교정과 실시간 조합 상태를 무효화한다. 이미 게시한 이벤트는 되돌리지 않는다.
+    private func suspendCorrectionForNativeKoreanInput() {
+        generation &+= 1
+        pendingCorrection = nil
+        liveWord = nil
+        liveMode = .idle
+        liveKoreanContext = false
+        liveQuote = nil
+        buffer.removeAll(keepingCapacity: true)
+        pendingApostrophe = false
+        hasKoreanContext = false
+    }
+
     // 실제로 전환을 요청했을 때만 대상 입력기 ID를 돌려준다.
     @discardableResult
     private func selectKoreanInputSourceIfAvailable(reselectIfAlreadySelected: Bool = false) -> String? {
+        guard !isCodexKoreanAssistProtected() else { return nil }
         guard let listRef = TISCreateInputSourceList(nil, false)?.takeRetainedValue() else { return nil }
         var koreanSources: [TISInputSource] = []
         for item in listRef as NSArray {
@@ -2801,6 +2870,7 @@ extension KoreanTypoCorrector {
     private static let liveAXTimeout: Float = 0.05
     private static let maxLiveKeys = 64
     private static let korean2SetID = "com.apple.inputmethod.Korean.2SetKorean"
+    private static let codexBundleID = "com.openai.codex"
     private static let qwertyLayoutIDs: Set<String> = ["com.apple.keylayout.ABC", "com.apple.keylayout.US"]
     private static let openingBoundaries: Set<Character> = ["(", "[", "{", "\"", "'", "“", "‘", "「", "『", "<", "«"]
 
@@ -2926,6 +2996,7 @@ extension KoreanTypoCorrector {
         replacementShortcuts = cachedReplacementShortcuts
         replacementSequences = cachedReplacementSequences
         guard let sourceID = currentInputSourceID else { return nil }
+        if let pid = frontmostPID(), codexEditor == nil { prepareCodexEditor(pid) }
         let koreanSource = sourceID == Self.korean2SetID
         // 조합 중인 한글을 AX로 쓰면 호스트 입력기의 상태와 어긋나 첫 자음이 남을 수 있다.
         // 첫 키부터 시스템 입력기로 보내고, 공백 등으로 조합이 확정된 뒤 기존 엔진이 교정한다.
@@ -3429,6 +3500,70 @@ extension KoreanTypoCorrector {
         return cached.element
     }
 
+    private func isCodexProcess(_ pid: pid_t) -> Bool {
+        NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == Self.codexBundleID
+    }
+
+    private func prepareCodexEditor(_ pid: pid_t) {
+        guard resolvingCodexPID != pid, isCodexProcess(pid) else { return }
+        resolvingCodexPID = pid
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let app = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(app, 0.1)
+            // Chromium 트리를 요청한 뒤 실제로 노출되는 요소만 사용한다.
+            for name in ["AXManualAccessibility", "AXEnhancedUserInterface"] {
+                AXUIElementSetAttributeValue(app, name as CFString, kCFBooleanTrue)
+            }
+            let window = Self.codexAttribute(app, kAXFocusedWindowAttribute).flatMap { value -> AXUIElement? in
+                guard CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+                return (value as! AXUIElement)
+            }
+            let field = window.flatMap { Self.findCodexEditor(in: $0) }
+            Task { @MainActor [weak self] in
+                guard let self, self.resolvingCodexPID == pid else { return }
+                self.resolvingCodexPID = nil
+                guard self.frontmostPID() == pid, let window, let field else { return }
+                self.codexEditor = (pid, window, field)
+            }
+        }
+    }
+
+    nonisolated private static func codexAttribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
+        return value
+    }
+
+    nonisolated private static func findCodexEditor(in window: AXUIElement) -> AXUIElement? {
+        var stack = [window]
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.5
+        while let node = stack.popLast(), ProcessInfo.processInfo.systemUptime < deadline {
+            guard let role = codexAttribute(node, kAXRoleAttribute) as? String else { continue }
+            if role == "AXTextArea",
+               (codexAttribute(node, "AXDOMClassList") as? [String])?.contains("ProseMirror") == true {
+                return node
+            }
+            if role == "AXStaticText" || role == "AXButton" { continue }
+            if let children = codexAttribute(node, kAXChildrenAttribute) as? [AXUIElement] {
+                stack.append(contentsOf: children)
+            }
+        }
+        return nil
+    }
+
+    private func verifiedCodexEditor(_ pid: pid_t) -> AXUIElement? {
+        guard let cached = codexEditor, cached.pid == pid,
+              let window = focusedWindow(for: pid), CFEqual(window, cached.window),
+              belongs(cached.field, to: pid),
+              (Self.codexAttribute(cached.field, kAXFocusedAttribute) as? Bool) == true,
+              isEditableTextElement(cached.field) else {
+            codexEditor = nil
+            prepareCodexEditor(pid)
+            return nil
+        }
+        return cached.field
+    }
+
     // 앱 요소에서 포커스를 묻고 응답 대기 시간을 제한해 이벤트 탭이 오래 멈추지 않게 한다.
     private func focusedElement(of pid: pid_t, requireSamePID: Bool = true) -> AXUIElement? {
         if isOwnWKContext(pid: pid) {
@@ -3446,10 +3581,16 @@ extension KoreanTypoCorrector {
         guard status == .success,
               let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else {
             lastFocusAXError = status
+            if status == .noValue, isCodexProcess(pid), let field = verifiedCodexEditor(pid) {
+                lastFocusAXError = .success
+                return field
+            }
             return nil
         }
         lastFocusAXError = .success
         let element = focused as! AXUIElement
+        if isCodexProcess(pid), !isEditableTextElement(element),
+           !isSecureTextField(element), let field = verifiedCodexEditor(pid) { return field }
         AXUIElementSetMessagingTimeout(element, Self.liveAXTimeout)
         return !requireSamePID || belongs(element, to: pid) ? element : nil
     }
