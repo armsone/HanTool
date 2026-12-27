@@ -637,7 +637,7 @@ echo "==> 엔진 런타임 사본 재서명 (타임스탬프 통일)"
 # 원본 소스 런타임(BROWSER_RUNTIME_SOURCE)은 ditto 복사본이라 영향을 받지 않는다.
 RUNTIME_COPY="$APP_BUNDLE/Contents/Resources/EngineRuntime"
 if [ -d "$RUNTIME_COPY" ]; then
-  RT_SIGN_IDENTITY="$SIGN_IDENTITY" RT_SIGN_DIR="$RUNTIME_COPY" RT_SIGN_TIMESTAMP="$SIGN_TIMESTAMP" python3 -I - <<'PY'
+  RT_SIGN_IDENTITY="$SIGN_IDENTITY" RT_SIGN_DIR="$RUNTIME_COPY" RT_SIGN_TIMESTAMP="${SIGN_TIMESTAMP:-0}" python3 -I - <<'PY'
 import os, subprocess, sys
 
 root = os.path.realpath(os.environ["RT_SIGN_DIR"])

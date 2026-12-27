@@ -183,29 +183,40 @@ def detect_gate(url, html_text=None, timeout=30):
     if not origin:
         return None
 
-    # 플레이어 블록: data-video-url(중계)과 data-protected-source="1"이 모두 있어야 한다(순서 무관).
+    # 플레이어 블록: 중계(/media/ + data-protected-source="1") 형식과
+    # data-video-url에 32자리 vid가 직접 박힌 형식(보호 출처 0)을 함께 인정한다.
     relay = None
+    direct_vid = None
     for m in re.finditer(r'data-video-url="([^"]+)"', page):
         value = m.group(1)
         if "/media/" in value:
             relay = value
             break
-    if not relay or not re.search(r'data-protected-source\s*=\s*"1"', page):
+        if direct_vid is None:
+            dm = re.search(r'/([0-9A-Fa-f]{32})/items1\.(?:m3u8|shtml)$', value)
+            if dm:
+                direct_vid = dm.group(1).upper()
+    relay_key = None
+    if relay:
+        if not re.search(r'data-protected-source\s*=\s*"1"', page):
+            return None
+        km = re.search(r'/media/([A-Za-z0-9_-]{32})', relay)
+        if not km:
+            return None
+        relay_key = km.group(1)
+    elif not direct_vid:
         return None
-    km = re.search(r'/media/([A-Za-z0-9_-]{32})', relay)
-    if not km:
-        return None
-    relay_key = km.group(1)
 
     # 매체 호스트·매핑은 페이지가 참조하는 ykm.js 절대 주소에서 얻는다.
     host = None
-    vid = None
+    vid = direct_vid
     sm = re.search(r'<script[^>]+src="(https?://[^"]*ykm\.js[^"]*)"', page)
     if sm:
         ykm = _parse_ykm(sm.group(1), timeout)
         if ykm:
             host = ykm["host"]
-            vid = ykm["map"].get(relay_key)
+            if relay_key and not vid:
+                vid = ykm["map"].get(relay_key)
     if not vid:
         # 폴백: 페이지 본문에 매체 호스트+32자리 16진 경로가 직접 박혀 있는 경우.
         pat = (rf'{re.escape(host)}/([0-9A-Fa-f]{{32}})/items1\.(?:m3u8|shtml)' if host

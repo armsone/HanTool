@@ -532,7 +532,7 @@ public final class AppModel: ObservableObject, FileDownloadHosting {
     private var autoRecoveryBudgets: [String: AutoRecoveryBudget] = [:]
     private var jobTransportRoutes: [String: BrowsingRoute] = [:]
     private var jobStoreIsAlternate: [String: Bool] = [:]
-    private var jobDirectRetried: [String: Bool] = [:]
+    private var jobDirectRetried: [String: DiagReason] = [:]
     /// Memory only. Jobs whose running attempt used connection assist: every automatic retry keeps it.
     private var assistPinnedJobs: Set<String> = []
     /// Memory only. The generation at which an assist job failed with nothing left to try automatically.
@@ -4502,7 +4502,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         finishRace(race)
         activeRuns.removeValue(forKey: jobId)
         jobStrategies[jobId] = nil
-        jobDirectRetried[jobId] = true
+        jobDirectRetried[jobId] = .other
         if let probe = race.protected ?? engineProbe, let result = probe.result {
             failJob(index, run: probe.run, result: result, defaultMessage: "영상 정보를 분석하지 못했습니다.")
         } else {
@@ -6207,7 +6207,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         else if run.executor != nil { run.diag.routeReason = .executorDirectOnly }
         else if run.forcedRoute == .direct { run.diag.routeReason = .assistChecksFailed }
         else if directChosenJobs[job.id] != nil { run.diag.routeReason = .userDirectChoice }
-        else if route == .assist, jobDirectRetried[job.id] == true, jobTransportRoutes[job.id] == .assist { run.diag.routeReason = .directTimeoutOrReset }
+        else if route == .assist, let retryReason = jobDirectRetried[job.id], jobTransportRoutes[job.id] == .assist { run.diag.routeReason = retryReason }
         else if jobTransportRoutes[job.id] != nil || job.sourceRoute != nil { run.diag.routeReason = .jobRoute }
         else { run.diag.routeReason = .defaultSetting }
         run.diag.launchedAt = Date()
@@ -6710,7 +6710,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
               (!result.cancelled || result.timedOut),
               result.terminatedBySignal == nil,
               run.proxyClient.isEmpty,
-              jobDirectRetried[job.id] != true,
+              jobDirectRetried[job.id] == nil,
               directChosenJobs[job.id] == nil else {
             return false
         }
@@ -6719,10 +6719,13 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         let msg = (run.terminalPayload["message"] as? String ?? "").lowercased()
         let combined = msg + " " + detail
         let resetMarkers = ["connection reset", "reset by peer", "econnreset", "connection refused", "network unreachable", "network is unreachable", "timed out", "timeout"]
-        let isReset = resetMarkers.contains(where: { combined.contains($0) })
-        guard isTimeout || isReset else { return false }
+        let isTimeoutOrReset = isTimeout || resetMarkers.contains(where: { combined.contains($0) })
 
+        // Every ordinary direct failure now offers the assist path once; only things the other path cannot fix
+        // (DRM, login/cookie problems) are excluded.
         let diag = run.terminalPayload["diag"] as? [String: Any]
+        if (run.terminalPayload["code"] as? String)?.lowercased() == "drm"
+            || ((diag?["category"] as? String)?.lowercased() == "drm") { return false }
         if DownloadStrategyRegistry.hasBlockedFailureSignals(
             errorCode: run.terminalPayload["code"] as? String,
             message: run.terminalPayload["message"] as? String,
@@ -6733,18 +6736,21 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         let authMarkers = ["http error 401", "http error 403", "http error 407", "login", "log in", "sign in", "sign-in", "cookie", "authenticat", "password", "private video", "members-only", "premium"]
         if authMarkers.contains(where: { combined.contains($0) }) { return false }
 
-        jobDirectRetried[job.id] = true
+        let reason: DiagReason = isTimeoutOrReset ? .directTimeoutOrReset : .directFailure
+        jobDirectRetried[job.id] = reason
         jobTransportRoutes[job.id] = .assist
         let hadAutoConfirm = job.autoConfirm
         noteJob(.retry, index: index, stage: diagnosticStage(run.kind) ?? .extract) {
-            $0.method = run.diag.method; $0.route = .assist; $0.reason = .directTimeoutOrReset
+            $0.method = run.diag.method; $0.route = .assist; $0.reason = reason
             $0["count"] = 1; $0["limit"] = 1; $0["next"] = job.generation + 1
         }
         requeueForRetry(index)
         if hadAutoConfirm {
             jobs[index].autoConfirm = true
         }
-        jobs[index].stateMessage = "직접 연결 응답 시간 초과 또는 재설정으로 HTTPS 연결 도움으로 자동 재시도 중입니다."
+        jobs[index].stateMessage = isTimeoutOrReset
+            ? "직접 연결 응답 시간 초과 또는 재설정으로 HTTPS 연결 도움으로 자동 재시도 중입니다."
+            : "직접 연결이 실패해 HTTPS 연결 도움으로 자동 재시도 중입니다."
         jobs[index].updatedAt = Date()
         persistJobs()
         processQueue()

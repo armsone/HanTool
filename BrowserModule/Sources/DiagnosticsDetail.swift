@@ -115,7 +115,7 @@ enum DiagReason: String, CaseIterable {
     case analysisFailed = "analysis_failed", transferFailed = "transfer_failed", assistSilentExit = "assist_silent_exit"
     case inspectionDefect = "inspection_defect", integratedDelegated = "integrated_delegated", integratedFailed = "integrated_failed"
     case generalFailed = "general_failed", executorFailed = "executor_failed", kindRoute = "kind_route"
-    case kindRouteFailed = "kind_route_failed", directTimeoutOrReset = "direct_timeout_or_reset", chainStopped = "chain_stopped"
+    case kindRouteFailed = "kind_route_failed", directTimeoutOrReset = "direct_timeout_or_reset", directFailure = "direct_failure", chainStopped = "chain_stopped"
     // Trying again
     case connectionReset = "connection_reset", assistExtraServers = "assist_extra_servers"
     case userRetry = "user_retry", userResume = "user_resume", userSubtitleRetry = "user_subtitle_retry", userRepublish = "user_republish"
@@ -157,6 +157,7 @@ enum DiagReason: String, CaseIterable {
         case .kindRoute: return "파일 종류에 맞는 방식으로 먼저 시작"
         case .kindRouteFailed: return "종류별 방식 실패로 기본 방식으로 전환"
         case .directTimeoutOrReset: return "직접 연결 시간 초과·끊김으로 연결 도움으로 전환"
+        case .directFailure: return "직접 연결 실패로 연결 도움으로 전환"
         case .chainStopped: return "더 전환하지 않고 종료"
         case .connectionReset: return "서버가 연결을 끊어 자동 재시도"
         case .assistExtraServers: return "연결 도움이 막은 추가 서버를 허용하고 자동 재시도"
@@ -1044,7 +1045,7 @@ struct DiagnosticsDetailSummary: Encodable {
         launches = Set(events.compactMap { $0.launch }).count
         jobs = Set(events.map { $0.job }).count
         switches = events.filter { $0.kind == .change }.count
-        automaticRetries = events.filter { $0.kind == .retry && [.connectionReset, .assistExtraServers, .directTimeoutOrReset].contains($0.detail.reason) }.count
+        automaticRetries = events.filter { $0.kind == .retry && [.connectionReset, .assistExtraServers, .directTimeoutOrReset, .directFailure].contains($0.detail.reason) }.count
         abortedBeforeStart = events.filter { $0.kind == .abort }.count
 
         var order: [DiagMethod] = []
