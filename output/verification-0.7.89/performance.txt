@@ -1,0 +1,6 @@
+Filtering the log data using "subsystem == "com.local.screentranslator" AND category == "TranslationPerformance""
+Timestamp               Ty Process[PID:TID]
+2026-10-11 12:22:48.219 I  Barobogi[91469:f0e8a2] [com.local.screentranslator:TranslationPerformance] Onboard queue_ms=1 preparation_ms=6 translation_ms=1420 items=6
+2026-10-11 12:22:54.424 I  Barobogi[91469:f0f219] [com.local.screentranslator:TranslationPerformance] Onboard queue_ms=0 preparation_ms=0 translation_ms=959 items=17
+2026-10-11 12:23:04.026 I  Barobogi[91469:f0f23a] [com.local.screentranslator:TranslationPerformance] AI gate_ms=0 generation_ms=8565 items=8
+

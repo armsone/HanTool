@@ -1,0 +1,437 @@
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/HttpsDownApp.swift:210:56: warning: main actor-isolated property 'selectedTab' can not be referenced from a nonisolated context
+208 |                 // consumed so it cannot go back twice. If a driver only delivers up, that up acts as the fallback.
+209 |                 if (event.type == .otherMouseDown || event.type == .otherMouseUp) && event.buttonNumber == 3 {
+210 |                     guard let app = self.appModel, app.selectedTab == .browser else {
+    |                                                        `- warning: main actor-isolated property 'selectedTab' can not be referenced from a nonisolated context
+211 |                         self.sideBackDownSeen = false
+212 |                         return event
+
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/AppModel.swift:101:27: note: property declared here
+  99 |     @Published public private(set) var speedTest = SpeedTestState()
+ 100 |     @Published public var selectedJobId: String? = nil
+ 101 |     @Published public var selectedTab: TabSelection = .browser {
+     |                           `- note: property declared here
+ 102 |         didSet {
+ 103 |             if selectedTab != .browser {
+
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/HttpsDownApp.swift:220:39: warning: main actor-isolated property 'browser' can not be referenced from a nonisolated context
+218 |                         return nil
+219 |                     }
+220 |                     let browser = app.browser
+    |                                       `- warning: main actor-isolated property 'browser' can not be referenced from a nonisolated context
+221 |                     Task { @MainActor in
+222 |                         browser.goBack()   // decides on the live WKWebView history
+
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/AppModel.swift:217:9: note: property declared here
+ 215 |     /// The ACTIVE browser tab. Everything that used the app's single browser (the browser screen, the video list,
+ 216 |     /// recovery, job context) keeps working through this accessor; changing the selection republishes the AppModel.
+ 217 |     var browser: LoginBrowserModel { tabs.first(where: { $0.tabID == selectedTabID }) ?? tabs[0] }
+     |         `- note: property declared here
+ 218 |     /// Tabs with a live page (can issue requests of their own).
+ 219 |     var liveTabCount: Int { tabs.filter { $0.webView != nil && !$0.isShowingHome }.count }
+
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/HttpsDownApp.swift:243:53: warning: main actor-isolated property 'selectedTab' can not be referenced from a nonisolated context
+241 |                 // Cmd + Left Arrow (keyCode 123) or Cmd + [ (physical key 33, so it also works on a Korean layout)
+242 |                 if flags == .command, event.keyCode == 123 || event.keyCode == 33 {
+243 |                     if let app = self.appModel, app.selectedTab == .browser {
+    |                                                     `- warning: main actor-isolated property 'selectedTab' can not be referenced from a nonisolated context
+244 |                         let browser = app.browser
+245 |                         Task { @MainActor in
+
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/AppModel.swift:101:27: note: property declared here
+  99 |     @Published public private(set) var speedTest = SpeedTestState()
+ 100 |     @Published public var selectedJobId: String? = nil
+ 101 |     @Published public var selectedTab: TabSelection = .browser {
+     |                           `- note: property declared here
+ 102 |         didSet {
+ 103 |             if selectedTab != .browser {
+
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/HttpsDownApp.swift:244:43: warning: main actor-isolated property 'browser' can not be referenced from a nonisolated context
+242 |                 if flags == .command, event.keyCode == 123 || event.keyCode == 33 {
+243 |                     if let app = self.appModel, app.selectedTab == .browser {
+244 |                         let browser = app.browser
+    |                                           `- warning: main actor-isolated property 'browser' can not be referenced from a nonisolated context
+245 |                         Task { @MainActor in
+246 |                             browser.goBack()
+
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/AppModel.swift:217:9: note: property declared here
+ 215 |     /// The ACTIVE browser tab. Everything that used the app's single browser (the browser screen, the video list,
+ 216 |     /// recovery, job context) keeps working through this accessor; changing the selection republishes the AppModel.
+ 217 |     var browser: LoginBrowserModel { tabs.first(where: { $0.tabID == selectedTabID }) ?? tabs[0] }
+     |         `- note: property declared here
+ 218 |     /// Tabs with a live page (can issue requests of their own).
+ 219 |     var liveTabCount: Int { tabs.filter { $0.webView != nil && !$0.isShowingHome }.count }
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/Models.swift:7:59: warning: main actor-isolated static property 'embeddingHTTApp' can not be referenced from a nonisolated context; this is an error in the Swift 6 language mode
+  5 | enum AppIdentity {
+  6 |     /// 검증된 바깥 HTT.app 안에서 실행 중인지(BrowserExtensionManager.embeddingHTTApp과 같은 기준).
+  7 |     static let isEmbedded: Bool = BrowserExtensionManager.embeddingHTTApp != nil
+    |                                                           `- warning: main actor-isolated static property 'embeddingHTTApp' can not be referenced from a nonisolated context; this is an error in the Swift 6 language mode
+  8 |     static var displayName: String { isEmbedded ? "HTT 브라우저" : "HTD" }
+  9 | }
+
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/BrowserExtensions.swift:92:16: note: static property declared here
+  90 |     /// HTD가 HTT.app/Contents/Helpers/HTD.app 안에서 실행 중일 때의 바깥 HTT.app.
+  91 |     /// 위치 구조, HTT 앱 식별자, HTD와 같은 개발자 서명(팀)을 모두 만족할 때만 인정한다(아니면 nil, 기존 방식 유지).
+  92 |     static let embeddingHTTApp: URL? = {
+     |                `- note: static property declared here
+  93 |         let me = Bundle.main.bundleURL.resolvingSymlinksInPath()
+  94 |         let helpers = me.deletingLastPathComponent()
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/BrowserPreferences.swift:232:19: warning: variable 'comps' was never mutated; consider changing to 'let' constant [#VariableNeverMutated]
+ 230 |         guard !trimmed.isEmpty, trimmed.count <= maxURLLength else { return nil }
+ 231 |         guard !trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { return nil }
+ 232 |         guard var comps = URLComponents(string: trimmed),
+     |                   `- warning: variable 'comps' was never mutated; consider changing to 'let' constant [#VariableNeverMutated]
+ 233 |               let scheme = comps.scheme?.lowercased(),
+ 234 |               (scheme == "http" || scheme == "https"),
+
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/BrowserPreferences.swift:987:19: warning: immutable value 'from' was never used; consider replacing with '_' or removing it [#NoUsage]
+ 985 |     public func moveBookmark(id: UUID, before targetID: UUID) -> Bool {
+ 986 |         guard id != targetID,
+ 987 |               let from = bookmarks.firstIndex(where: { $0.id == id }),
+     |                   `- warning: immutable value 'from' was never used; consider replacing with '_' or removing it [#NoUsage]
+ 988 |               let target = bookmarks.firstIndex(where: { $0.id == targetID }) else { return false }
+ 989 |         return moveBookmark(id: id, toIndex: target)
+
+[#NoUsage]: <https://docs.swift.org/compiler/documentation/diagnostics/no-usage>
+[#VariableNeverMutated]: <https://docs.swift.org/compiler/documentation/diagnostics/variable-never-mutated>
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/AIService.swift:399:50: warning: call to main actor-isolated class method 'default()' in a synchronous nonisolated context [#ActorIsolatedCall]
+397 |     private var currentDataStore: WKWebsiteDataStore
+398 | 
+399 |     public init(dataStore: WKWebsiteDataStore = .default()) {
+    |                                                  `- warning: call to main actor-isolated class method 'default()' in a synchronous nonisolated context [#ActorIsolatedCall]
+400 |         let saved = UserDefaults.standard.double(forKey: Self.storageKey)
+401 |         if saved >= Double(Self.minWidth) && saved <= Double(Self.maxWidth) {
+
+/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.0.sdk/System/Library/Frameworks/WebKit.framework/Headers/WKWebsiteDataStore.h:47:1: note: calls to class method 'default()' from outside of its actor context are implicitly asynchronous
+ 45 | 
+ 46 | /* @abstract Returns the default data store. */
+ 47 | + (WKWebsiteDataStore *)defaultDataStore;
+    | `- note: calls to class method 'default()' from outside of its actor context are implicitly asynchronous
+ 48 | 
+ 49 | /** @abstract Returns a new non-persistent data store.
+
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/AppModel.swift:1504:31: warning: result of call to 'assumeIsolated(_:file:line:)' is unused [#NoUsage]
+1502 |                 jobId: job.id, generation: job.generation, url: job.sourceURL, context: context,
+1503 |                 onEvent: { [weak self] event, payload in
+1504 |                     MainActor.assumeIsolated { self?.handleEngineEvent(run: run, event: event, payload: payload) }
+     |                               `- warning: result of call to 'assumeIsolated(_:file:line:)' is unused [#NoUsage]
+1505 |                 },
+1506 |                 onExit: { [weak self] result in
+
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/AppModel.swift:1890:27: warning: result of call to 'assumeIsolated(_:file:line:)' is unused [#NoUsage]
+1888 |             guard let self = self, self.activeRuns[job.id] === run else { return }
+1889 |             let onEvent: (String, [String: Any]) -> Void = { [weak self] event, payload in
+1890 |                 MainActor.assumeIsolated { self?.handleEngineEvent(run: run, event: event, payload: payload) }
+     |                           `- warning: result of call to 'assumeIsolated(_:file:line:)' is unused [#NoUsage]
+1891 |             }
+1892 |             let onExit: (EngineTaskResult) -> Void = { [weak self] result in
+
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/AppModel.swift:2590:31: warning: capture of 'manifest' with non-Sendable type 'OutputManifest' in a '@Sendable' closure [#SendableClosureCaptures]
+2588 |             let outcome = Result<PublishResult, Error> {
+2589 |                 try Publisher.publish(
+2590 |                     manifest: manifest, destinationFolder: destination, workRoot: workRoot,
+     |                               `- warning: capture of 'manifest' with non-Sendable type 'OutputManifest' in a '@Sendable' closure [#SendableClosureCaptures]
+2591 |                     journalURL: journal, jobId: jobId, generation: generation,
+2592 |                     existingBaseName: existingBase, control: control)
+
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/Models.swift:162:15: note: consider making struct 'OutputManifest' conform to the 'Sendable' protocol
+160 | }
+161 | 
+162 | public struct OutputManifest: Codable {
+    |               `- note: consider making struct 'OutputManifest' conform to the 'Sendable' protocol
+163 |     public var primaryMediaFile: String?
+164 |     public var primarySize: Int64?
+
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/AppModel.swift:2592:62: warning: capture of 'control' with non-Sendable type 'PublishControl' in a '@Sendable' closure [#SendableClosureCaptures]
+2590 |                     manifest: manifest, destinationFolder: destination, workRoot: workRoot,
+2591 |                     journalURL: journal, jobId: jobId, generation: generation,
+2592 |                     existingBaseName: existingBase, control: control)
+     |                                                              `- warning: capture of 'control' with non-Sendable type 'PublishControl' in a '@Sendable' closure [#SendableClosureCaptures]
+2593 |             }
+2594 |             DispatchQueue.main.async {
+
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/Publisher.swift:39:20: note: class 'PublishControl' does not conform to the 'Sendable' protocol
+ 37 | /// Serializes "cancel" against "commit": once the first exclusive rename into the destination has succeeded,
+ 38 | /// a later cancel request is refused instead of racing the already-published file.
+ 39 | public final class PublishControl {
+    |                    `- note: class 'PublishControl' does not conform to the 'Sendable' protocol
+ 40 |     public enum CancelOutcome { case accepted, alreadyCommitted }
+ 41 | 
+
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/AppModel.swift:2595:69: warning: capture of 'run' with non-Sendable type 'AppModel.ActiveRun' in a '@Sendable' closure [#SendableClosureCaptures]
+ 237 |     private enum RunKind { case extract, download, record, publish }
+ 238 | 
+ 239 |     private final class ActiveRun {
+     |                         `- note: class 'ActiveRun' does not conform to the 'Sendable' protocol
+ 240 |         let jobId: String
+ 241 |         let generation: Int
+     :
+2593 |             }
+2594 |             DispatchQueue.main.async {
+2595 |                 MainActor.assumeIsolated { self?.finishPublish(run: run, outcome: outcome) }
+     |                                                                     `- warning: capture of 'run' with non-Sendable type 'AppModel.ActiveRun' in a '@Sendable' closure [#SendableClosureCaptures]
+2596 |             }
+2597 |         }
+
+[#ActorIsolatedCall]: <https://docs.swift.org/compiler/documentation/diagnostics/actor-isolated-call>
+[#NoUsage]: <https://docs.swift.org/compiler/documentation/diagnostics/no-usage>
+[#SendableClosureCaptures]: <https://docs.swift.org/compiler/documentation/diagnostics/sendable-closure-captures>
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/ConnectionManager.swift:84:31: warning: capture of 'h' with non-Sendable type 'EngineTaskHandle' in a '@Sendable' closure [#SendableClosureCaptures]
+ 82 |         guard let h = handle, let data = try? JSONSerialization.data(withJSONObject: ["op": "config", "autoRetryTLS": on])
+ 83 |         else { return }
+ 84 |         sendQueue.async { _ = h.sendLine(data) }
+    |                               `- warning: capture of 'h' with non-Sendable type 'EngineTaskHandle' in a '@Sendable' closure [#SendableClosureCaptures]
+ 85 |     }
+ 86 | 
+
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/EngineBridge.swift:31:20: note: class 'EngineTaskHandle' does not conform to the 'Sendable' protocol
+ 29 | ///    `kill(-pgid, 0)` until empty, so orphaned grandchildren (ffmpeg, deno, ...) never survive the task.
+ 30 | ///  * stdout/stderr are drained concurrently until EOF with per-line and retention caps.
+ 31 | public final class EngineTaskHandle {
+    |                    `- note: class 'EngineTaskHandle' does not conform to the 'Sendable' protocol
+ 32 |     public let jobId: String
+ 33 |     public let generation: Int
+
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/ConnectionManager.swift:485:17: warning: capture of 'h' with non-Sendable type 'EngineTaskHandle' in a '@Sendable' closure [#SendableClosureCaptures]
+483 |         }
+484 |         sendQueue.async { [weak self] in
+485 |             if !h.sendLine(data) {
+    |                 `- warning: capture of 'h' with non-Sendable type 'EngineTaskHandle' in a '@Sendable' closure [#SendableClosureCaptures]
+486 |                 Task { @MainActor [weak self] in self?.policyDeliveryFailed(h) }
+487 |             }
+
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/EngineBridge.swift:31:20: note: class 'EngineTaskHandle' does not conform to the 'Sendable' protocol
+ 29 | ///    `kill(-pgid, 0)` until empty, so orphaned grandchildren (ffmpeg, deno, ...) never survive the task.
+ 30 | ///  * stdout/stderr are drained concurrently until EOF with per-line and retention caps.
+ 31 | public final class EngineTaskHandle {
+    |                    `- note: class 'EngineTaskHandle' does not conform to the 'Sendable' protocol
+ 32 |     public let jobId: String
+ 33 |     public let generation: Int
+
+[#SendableClosureCaptures]: <https://docs.swift.org/compiler/documentation/diagnostics/sendable-closure-captures>
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/LoginWindow.swift:2728:50: warning: main actor-isolated static property 'adDomains' can not be referenced from a nonisolated context; this is an error in the Swift 6 language mode
+2674 |     /// Maintained-in-source list of specific third-party ad domains.
+2675 |     /// Strictly avoids broad URL matching and requires no external network fetch or dependency.
+2676 |     static let adDomains: [String] = [
+     |                `- note: static property declared here
+2677 |         "doubleclick.net",
+2678 |         "googlesyndication.com",
+     :
+2726 |     private init() {}
+2727 | 
+2728 |     static func ruleListJSON(domains: [String] = adDomains) -> String {
+     |                                                  `- warning: main actor-isolated static property 'adDomains' can not be referenced from a nonisolated context; this is an error in the Swift 6 language mode
+2729 |         let rules: [[String: Any]] = domains.map { domain in
+2730 |             let escaped = NSRegularExpression.escapedPattern(for: domain)
+
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/LoginWindow.swift:459:20: warning: value 'pending' was defined but never used; consider replacing with boolean test [#NoUsage]
+ 457 |         if !hasStartedUp {
+ 458 |             hasStartedUp = true
+ 459 |             if let pending = pendingURL {
+     |                    `- warning: value 'pending' was defined but never used; consider replacing with boolean test [#NoUsage]
+ 460 |                 isShowingHome = false
+ 461 |                 prepare()
+
+[#NoUsage]: <https://docs.swift.org/compiler/documentation/diagnostics/no-usage>
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/BrowserHomeView.swift:86:19: warning: value 'dragging' was defined but never used; consider replacing with boolean test [#NoUsage]
+  84 | 
+  85 |     private func updateDropTarget(for location: CGPoint) {
+  86 |         guard let dragging = draggingBookmark else {
+     |                   `- warning: value 'dragging' was defined but never used; consider replacing with boolean test [#NoUsage]
+  87 |             dropTarget = nil
+  88 |             return
+
+[#NoUsage]: <https://docs.swift.org/compiler/documentation/diagnostics/no-usage>
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/BrowserView.swift:277:50: warning: 'weak' ownership of capture 'appModel' differs from implicitly-captured strong reference in outer scope [#ImplicitStrongCapture]
+ 273 |         }
+ 274 |         .background(palette.cardColor)
+ 275 |         .onAppear {
+     |                   |- note: 'appModel' implicitly strongly captured here
+     |                   `- note: add 'appModel' as a capture list item to silence
+ 276 |             model.activate()
+ 277 |             hanaHost.onOpenExternalURL = { [weak appModel] url in
+     |                                                  |- warning: 'weak' ownership of capture 'appModel' differs from implicitly-captured strong reference in outer scope [#ImplicitStrongCapture]
+     |                                                  `- note: explicitly assign the capture list item to silence
+ 278 |                 guard let appModel = appModel else { return }
+ 279 |                 guard let validatedString = BrowserPreferences.validateWebURL(url.absoluteString) else { return }
+
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/BrowserView.swift:286:67: warning: 'weak' ownership of capture 'appModel' differs from implicitly-captured strong reference in outer scope [#ImplicitStrongCapture]
+ 273 |         }
+ 274 |         .background(palette.cardColor)
+ 275 |         .onAppear {
+     |                   |- note: 'appModel' implicitly strongly captured here
+     |                   `- note: add 'appModel' as a capture list item to silence
+ 276 |             model.activate()
+ 277 |             hanaHost.onOpenExternalURL = { [weak appModel] url in
+     :
+ 284 |                 appModel.newTab()?.open(validatedString)
+ 285 |             }
+ 286 |             appModel.thirdPartyAIHost.onOpenExternalURL = { [weak appModel] url in
+     |                                                                   |- warning: 'weak' ownership of capture 'appModel' differs from implicitly-captured strong reference in outer scope [#ImplicitStrongCapture]
+     |                                                                   `- note: explicitly assign the capture list item to silence
+ 287 |                 guard let appModel = appModel else { return }
+ 288 |                 guard let validatedString = BrowserPreferences.validateWebURL(url.absoluteString) else { return }
+
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/BrowserView.swift:873:18: warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+ 871 |                     Label("YouTube 쇼츠 자동 넘김", systemImage: "film")
+ 872 |                 }
+ 873 |                 .onChange(of: autoShortsEnabled) { enabled in
+     |                  `- warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+ 874 |                     for tab in appModel.tabs where AutoShorts.isShortsURL(tab.webView?.url) || AutoShorts.isYouTubeHost(tab.webView?.url?.host) {
+ 875 |                         tab.webView?.evaluateJavaScript("window.__htdAutoShorts?.setEnabled(\(enabled));", completionHandler: nil)
+
+[#DeprecatedDeclaration]: <https://docs.swift.org/compiler/documentation/diagnostics/deprecated-declaration>
+[#ImplicitStrongCapture]: <https://docs.swift.org/compiler/documentation/diagnostics/implicit-strong-capture>
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/URLDrop.swift:116:41: warning: conditional downcast from 'URL?' to 'URL' does nothing
+114 |                 _ = provider.loadObject(ofClass: URL.self) { object, _ in
+115 |                     var handled = false
+116 |                     if let url = object as? URL, !url.isFileURL {
+    |                                         `- warning: conditional downcast from 'URL?' to 'URL' does nothing
+117 |                         // Never trust metadata.title as URL: extract only absoluteString
+118 |                         if let valid = URLDropValidator.validateSingleURL(url.absoluteString) {
+
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/URLDrop.swift:127:49: warning: conditional downcast from 'String?' to 'String' does nothing
+125 |                     if !handled && provider.canLoadObject(ofClass: String.self) {
+126 |                         _ = provider.loadObject(ofClass: String.self) { strObj, _ in
+127 |                             if let str = strObj as? String {
+    |                                                 `- warning: conditional downcast from 'String?' to 'String' does nothing
+128 |                                 let urls = URLDropValidator.parseCandidateText(str)
+129 |                                 lock.lock()
+
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/URLDrop.swift:154:41: warning: conditional downcast from 'String?' to 'String' does nothing
+152 |             } else if provider.canLoadObject(ofClass: String.self) {
+153 |                 _ = provider.loadObject(ofClass: String.self) { object, _ in
+154 |                     if let str = object as? String {
+    |                                         `- warning: conditional downcast from 'String?' to 'String' does nothing
+155 |                         let urls = URLDropValidator.parseCandidateText(str)
+156 |                         lock.lock()
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/SiteCredentialStore.swift:620:30: warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+618 |                             }
+619 |                             .pickerStyle(.menu)
+620 |                             .onChange(of: selectedUsername) { _ in
+    |                              `- warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+621 |                                 loadSelectedCredential()
+622 |                             }
+
+[#DeprecatedDeclaration]: <https://docs.swift.org/compiler/documentation/diagnostics/deprecated-declaration>
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/SiteCredentialCapture.swift:411:33: warning: main actor-isolated property 'title' can not be referenced from a nonisolated context
+408 |                 self.onSelect = onSelect
+409 |             }
+410 |             @objc func buttonClicked(_ sender: NSButton) {
+    |                        `- note: add '@MainActor' to make instance method 'buttonClicked' part of global actor 'MainActor'
+411 |                 onSelect(sender.title)
+    |                                 `- warning: main actor-isolated property 'title' can not be referenced from a nonisolated context
+412 |             }
+413 |         }
+
+/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.0.sdk/System/Library/Frameworks/AppKit.framework/Headers/NSButton.h:76:28: note: property declared here
+ 74 | 
+ 75 | /*! The title displayed on the button when it’s in an off state, or an empty string if the button does not display a title. By default, a button's title is "Button". */
+ 76 | @property (copy) NSString *title;
+    |                            `- note: property declared here
+ 77 | 
+ 78 | /*! The button's title, expressed as an attributed string. */
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/AIService.swift:399:50: warning: call to main actor-isolated class method 'default()' in a synchronous nonisolated context [#ActorIsolatedCall]
+397 |     private var currentDataStore: WKWebsiteDataStore
+398 | 
+399 |     public init(dataStore: WKWebsiteDataStore = .default()) {
+    |                                                  `- warning: call to main actor-isolated class method 'default()' in a synchronous nonisolated context [#ActorIsolatedCall]
+400 |         let saved = UserDefaults.standard.double(forKey: Self.storageKey)
+401 |         if saved >= Double(Self.minWidth) && saved <= Double(Self.maxWidth) {
+
+/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.0.sdk/System/Library/Frameworks/WebKit.framework/Headers/WKWebsiteDataStore.h:47:1: note: calls to class method 'default()' from outside of its actor context are implicitly asynchronous
+ 45 | 
+ 46 | /* @abstract Returns the default data store. */
+ 47 | + (WKWebsiteDataStore *)defaultDataStore;
+    | `- note: calls to class method 'default()' from outside of its actor context are implicitly asynchronous
+ 48 | 
+ 49 | /** @abstract Returns a new non-persistent data store.
+
+[#ActorIsolatedCall]: <https://docs.swift.org/compiler/documentation/diagnostics/actor-isolated-call>
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/AIServiceSettingsView.swift:74:10: warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+ 72 |             }
+ 73 |         }
+ 74 |         .onChange(of: aiStore.enabledServiceIDs) { newIDs in
+    |          `- warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+ 75 |             if newIDs.isEmpty {
+ 76 |                 appModel.setAIPanelOpen(false)
+
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/AIServiceSettingsView.swift:79:10: warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+ 77 |             }
+ 78 |         }
+ 79 |         .onChange(of: hanaPanelHost.isBridgeReady) { _ in
+    |          `- warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+ 80 |             if let hana = aiStore.allServices.first(where: { $0.isHana }) {
+ 81 |                 loginStatusStore.checkStatus(for: hana, store: appModel.store(for: hana))
+
+[#DeprecatedDeclaration]: <https://docs.swift.org/compiler/documentation/diagnostics/deprecated-declaration>
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/AILoginStatusStore.swift:114:56: warning: capture of 'service' with non-Sendable type 'AIService' in a '@Sendable' closure [#SendableClosureCaptures]
+112 |         openLoginWindows[service.id] = window
+113 |         NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
+114 |             self?.openLoginWindows.removeValue(forKey: service.id)
+    |                                                        `- warning: capture of 'service' with non-Sendable type 'AIService' in a '@Sendable' closure [#SendableClosureCaptures]
+115 |             let wasSuccess = coordinator.hasSucceeded
+116 |             coordinator.teardown()
+
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/AIService.swift:9:15: note: consider making struct 'AIService' conform to the 'Sendable' protocol
+  7 | 
+  8 | /// Represents an AI chat service provider (curated official service or user-added custom service).
+  9 | public struct AIService: Identifiable, Codable, Equatable {
+    |               `- note: consider making struct 'AIService' conform to the 'Sendable' protocol
+ 10 |     public var id: String
+ 11 |     public var name: String
+
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/AILoginStatusStore.swift:114:19: warning: main actor-isolated property 'openLoginWindows' can not be mutated from a Sendable closure
+ 39 | 
+ 40 |     private var activeProbes: [String: AILoginProbeSession] = [:]
+ 41 |     private var openLoginWindows: [String: NSWindow] = [:]
+    |                 `- note: mutation of this property is only permitted within the actor
+ 42 | 
+ 43 |     private init() {}
+    :
+112 |         openLoginWindows[service.id] = window
+113 |         NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
+114 |             self?.openLoginWindows.removeValue(forKey: service.id)
+    |                   `- warning: main actor-isolated property 'openLoginWindows' can not be mutated from a Sendable closure
+115 |             let wasSuccess = coordinator.hasSucceeded
+116 |             coordinator.teardown()
+
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/AILoginStatusStore.swift:119:23: warning: call to main actor-isolated instance method 'checkStatus(for:store:)' in a synchronous nonisolated context [#ActorIsolatedCall]
+ 52 | 
+ 53 |     /// Explicitly check login status for a service row.
+ 54 |     public func checkStatus(for service: AIService, store: WKWebsiteDataStore) {
+    |                 `- note: calls to instance method 'checkStatus(for:store:)' from outside of its actor context are implicitly asynchronous
+ 55 |         // Cancel any existing probe for this service
+ 56 |         activeProbes[service.id]?.cancel()
+    :
+117 |             // Only probe on manual/unsuccessful close if attached surface is available and did not already succeed
+118 |             if !wasSuccess, AILoginProbeHiddenSurface.shared.availableHost() != nil {
+119 |                 self?.checkStatus(for: service, store: store)
+    |                       `- warning: call to main actor-isolated instance method 'checkStatus(for:store:)' in a synchronous nonisolated context [#ActorIsolatedCall]
+120 |             }
+121 |         }
+
+[#ActorIsolatedCall]: <https://docs.swift.org/compiler/documentation/diagnostics/actor-isolated-call>
+[#SendableClosureCaptures]: <https://docs.swift.org/compiler/documentation/diagnostics/sendable-closure-captures>
+/Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/AIPageContext.swift:651:41: warning: main actor-isolated class property 'page' can not be referenced from a nonisolated context
+ 649 |         webView: WKWebView,
+ 650 |         script: String,
+ 651 |         contentWorld: WKContentWorld = .page,
+     |                                         `- warning: main actor-isolated class property 'page' can not be referenced from a nonisolated context
+ 652 |         timeoutSeconds: Double = 5.0
+ 653 |     ) async throws -> T? {
+
+/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.0.sdk/System/Library/Frameworks/WebKit.framework/Headers/WKContentWorld.h:55:56: note: class property declared here
+53 | @discussion When interacting with page content in a WKWebView using the page content world you can disrupt the operation of page content (e.g. by conflicting with variable names in JavaScript set by the web page content itself).
+54 | */
+55 | @property (class, nonatomic, readonly) WKContentWorld *pageWorld;
+   |                                                        `- note: class property declared here
+56 | 
+57 | /*! @abstract Retrieve the default world for API client use.
+/Users/armsone/git/HTT-MacOS/HTD/dist/HTD.app: replacing existing signature
+Building HTD in /Users/armsone/git/HTT-MacOS/HTD...
+==> Running: /usr/bin/swiftc -parse-as-library -target arm64-apple-macosx14.0 -swift-version 5 -O -module-cache-path /Users/armsone/git/HTT-MacOS/HTD/.build/module-cache -Xcc -fmodules-cache-path=/Users/armsone/git/HTT-MacOS/HTD/.build/clang-module-cache -o /Users/armsone/git/HTT-MacOS/HTD/.build/release/HTD /Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/HttpsDownApp.swift /Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/Models.swift /Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/BrowserPreferences.swift /Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/Publisher.swift /Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/EngineBridge.swift /Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/AppModel.swift /Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/QueueActions.swift /Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/Views.swift /Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/ConnectionManager.swift /Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/SessionManager.swift /Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/SiteRoutes.swift /Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/LoginWindow.swift /Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/MediaDiscovery.swift /Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/BrowserHomeView.swift /Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/BrowserView.swift /Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/BrowserScreenshot.swift /Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/BrowserExtensions.swift /Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/SpeedTestView.swift /Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/SupportedSitesView.swift /Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/Appearance.swift /Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/URLDrop.swift /Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/Diagnostics.swift /Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/JobThumbnail.swift /Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/GoogleAutofill.swift /Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/SiteCredentialStore.swift /Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/SiteCredentialCapture.swift /Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/MouseGestures.swift /Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/YouTubeLink.swift /Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/AutoShorts.swift /Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/PopupSitePermissions.swift /Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/NetworkRateIndicator.swift /Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/AddressSearch.swift /Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/AIService.swift /Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/AIServiceSettingsView.swift /Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/AILoginStatusStore.swift /Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/HanaAddressCommand.swift /Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/HanaPanelLocation.swift /Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/HanaPanel.swift /Users/armsone/git/HTT-MacOS/HTD/Sources/HttpsDown/AIPageContext.swift
+Successfully compiled binary: /Users/armsone/git/HTT-MacOS/HTD/.build/release/HTD
+==> Running: /usr/bin/codesign --force --sign - /Users/armsone/git/HTT-MacOS/HTD/dist/HTD.app
+Successfully packaged: /Users/armsone/git/HTT-MacOS/HTD/dist/HTD.app
+Recorded build evidence: executable sha256 0136e7a5ad4414db… (ad-hoc, verify exit 0)

@@ -1,0 +1,18 @@
+### [A] 파일, 모든 응답 64KiB에서 끊김 (/cut/good.mp4, 원본 1650442바이트)
+  addoncrop exit=11  error:network_error      size=-     검사=-
+  flixmate  exit=0   verified                 size=1650442 검사=ok 
+  max       exit=11  error:network_error      size=-     검사=-
+  downie    exit=11  error:download_failed    size=-     검사=-
+  hantool   exit=0   verified                 size=1650442 검사=ok 
+### [B] 파일, 첫 5초 503 후 64KiB 끊김 (/outage/good.mp4)
+  addoncrop exit=11  error:network_error      size=-     검사=-
+  flixmate  exit=11  error:network_error      size=-     검사=-
+  max       exit=0   verified                 size=1650442 검사=ok 
+  downie    exit=0   verified                 size=1650442 검사=ok 
+  hantool   exit=0   verified                 size=1650442 검사=ok 
+### [C] HLS, 조각 2·4번 첫 요청 후 5초 503 (/hlsout/x/index.m3u8, 정상 결과 60.02초·1666235바이트)
+  fetchv    exit=11  error:network_error      size=-     검사=-
+  flixmate  exit=0   verified                 size=1106783 검사=defect timeline_gap
+  max       exit=11  error:network_error      size=-     검사=-
+  downie    exit=13  error:download_failed    size=-     검사=-
+  hantool   exit=0   verified                 size=1666235 검사=ok 

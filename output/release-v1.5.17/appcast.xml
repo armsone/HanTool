@@ -1,0 +1,15 @@
+<?xml version="1.0" standalone="yes"?>
+<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+    <channel>
+        <title>HTT</title>
+        <item>
+            <title>1.5.17</title>
+            <pubDate>Thu, 05 Nov 2026 11:21:13 +0900</pubDate>
+            <sparkle:version>202611051100</sparkle:version>
+            <sparkle:shortVersionString>1.5.17</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <enclosure url="https://github.com/armsone/HTT-MacOS/releases/download/v1.5.17/HTT-1.5.17.dmg" length="142453650" type="application/octet-stream" sparkle:edSignature="4irzhk9+8MgciNw+OS0VCj18bB27HfcXjy78XSI3g+vSzW//50SurN2JCkuf4L5mjYSb2ZJRjmsOkD8axHIWDQ=="/>
+        </item>
+    </channel>
+</rss>

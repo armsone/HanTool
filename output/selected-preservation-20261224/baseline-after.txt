@@ -1,0 +1,107 @@
+== HanTool HEAD=4272566bc5a09f46c7e937edcbfa84cd121c5028 origin=4272566bc5a09f46c7e937edcbfa84cd121c5028 branch=main
+stash=01cf192136f476390df29d20f0c5487250cd7c88 
+refs=38c981b38b9129cb329e59a390536101ff2c33e3
+   M Info.plist
+   M Sources/HandyDictation.swift
+  ?? .sync/
+  ?? FX-BUILD.log
+  ?? FX-IMPLEMENTATION.md
+  ?? PRODUCT-SPEC-iPhone-Review.md
+  ?? PRODUCT-SPEC-iPhone.md
+  ?? TRANSLATION-REVIEW-2026-10-10.md
+  ?? docs/HTT-HTD-Windows-Technical-Spec.html
+  ?? docs/HTT-Sidebar-Comparative-Review-2026-11-10.html
+  ?? docs/HTT-Unified-Sidebar.html
+  ?? docs/HanTool-Work-Assignment-2026-11-11.html
+  ?? output/
+  ?? scripts/diagnose-input-stall.sh
+  ?? write-control/
+  ?? "\355\206\240\353\240\214\355\212\270-\353\202\250\354\235\200-\355\205\214\354\212\244\355\212\270.txt"
+diff=ff324d3dcb1ddbc06845ee2867c2f820771aa292
+== Hana HEAD=9f526e3d051e6061ea8771ef566a6f22df4c2f5e origin=9f526e3d051e6061ea8771ef566a6f22df4c2f5e branch=main
+stash=0f8b58ee7fa84316c75864ff18914eb3123819ce 
+refs=23fc871b6565ec9dc128456cfc8b54f65c7bced4
+diff=da39a3ee5e6b4b0d3255bfef95601890afd80709
+== HanClip HEAD=03cd4ca742a4a4769e70f83a1e322ac45d270d94 origin=03cd4ca742a4a4769e70f83a1e322ac45d270d94 branch=main
+stash=59a831d2992cae3d99502b74436de8a95f778bb3 
+refs=046e568c7c7facf6291bb0d25752eed64a77d835
+   M .parity/ledger.json
+   M .sync/product-contract.yaml
+   M HanClip/.DS_Store
+   M PROJECT_RULES.md
+  ?? AGENTS.md
+  ?? CLAUDE.md
+  ?? ExportOptions-AppStoreConnect-task.plist
+  ?? GEMINI.md
+diff=e042d7410316d2b00e81e50624ac97da22d99fc5
+== HanClip-Android HEAD=6ca2eb9d279765acc5e19f455fb5c4eef5c5ed6c origin=6ca2eb9d279765acc5e19f455fb5c4eef5c5ed6c branch=main
+stash=cbb5d546ea49b6b583389aa824d96f8f8e639f44 
+refs=73108e7fb08469a7e7f9d8a5a51384bc5239ec7e
+   M AGENTS.md
+   M PROJECT_RULES.md
+  ?? CLAUDE.md
+  ?? GEMINI.md
+  ?? dist/
+diff=01a8ac58669b7ab7f256b3d098aaf3f19e23392c
+== NasFinder HEAD=6201b111f980cfbb1cda2e3d8ee566d3383323ef origin=6201b111f980cfbb1cda2e3d8ee566d3383323ef branch=main
+stash=51bff1833cdfeca9389a49f25a6e9374681279cf 
+refs=1f632564b9fef1bd565323f6a2c42ff46d45f53a
+   M AGENTS.md
+  ?? .parity/
+  ?? .sync/design/
+  ?? .sync/reports/2026-10-22-design-consistency.md
+  ?? .sync/reports/2026-10-22-local-network-permission-draft.patch
+  ?? .sync/reports/2026-10-22-workbench-pockets.md
+  ?? .sync/ui-screen-contract-2026-11-02.json
+  ?? 3525
+  ?? CLAUDE.md
+  ?? GEMINI.md
+  ?? default.profraw
+  ?? docs/2026-10-22-functional-architecture-planning-handoff.md
+  ?? docs/2026-11-02-audit-fixes.md
+  ?? docs/2026-11-02-ui-comparison.html
+  ?? docs/2026-11-02-ui-comparison.md
+  ?? docs/edits-nasfinder-mac-proposal-2026-11-10.html
+  ?? docs/edits-progress-2026-11-11-0833.html
+  ?? docs/edits-reference-2026-11-10/
+  ?? docs/nasfinder-video-current-2026-11-10.md
+diff=8ef39fe97d8a3c0d8cf3836b4062ad22bf7611b6
+== NasFinder-Android HEAD=599719da77ed460aa686e26092fe43a792be1458 origin=599719da77ed460aa686e26092fe43a792be1458 branch=main
+stash=8e8de3bc8a0697f96811233e2a84db8e181b1f23 
+refs=2d93ab3a124ec6acc9fbeae3a62dbe106b816ca8
+  ?? .DS_Store
+  ?? .build/
+  ?? .parity/.DS_Store
+  ?? .parity/calendar-summary-2.11.3/manifest.json
+  ?? .parity/evidence/all-pages-2.19.0/
+  ?? .parity/evidence/all-pages-2.20.0/
+  ?? .parity/evidence/audit-fixes-20261102/
+  ?? .parity/evidence/editor-2.20.1/
+  ?? .parity/evidence/editor-small-20261105/
+  ?? .parity/evidence/menu-redesign-20261102/
+  ?? .parity/evidence/release-20261102/
+  ?? .parity/evidence/theme-title-2.20.2/
+  ?? .parity/evidence/typography-2.18.1/
+  ?? .parity/evidence/video-fullscreen-2.20.3/
+  ?? .parity/evidence/video-menu-2.13.3-home-outer.png
+  ?? .sync/
+  ?? AGENTS.md
+  ?? CLAUDE.md
+  ?? GEMINI.md
+  ?? app/.DS_Store
+  ?? app/src/main/java/com/armsone/nasfinder/ui/NasFinderApp.kt.orig
+  ?? app/src/main/java/com/armsone/nasfinder/ui/NasFinderViewModel.kt.orig
+  ?? dist/
+  ?? docs/.DS_Store
+  ?? docs/android-design-review-20261101.html
+  ?? docs/android-phone-design-review-20261202.html
+  ?? docs/android-phone-tablet-review-20261031.html
+  ?? docs/android-phonehard-transfer-review-20261030.md
+  ?? docs/android-review-20261030.html
+  ?? docs/android-unfolded-review-20261030.html
+  ?? docs/android-video-usage-review-20261030.md
+  ?? docs/v2-final-build-gradle.log
+  ?? docs/v2-final-build-result.md
+  ?? docs/v2-implementation-result.md
+  ?? docs/v2-task-input/
+diff=da39a3ee5e6b4b0d3255bfef95601890afd80709

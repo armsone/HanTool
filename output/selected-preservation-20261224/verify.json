@@ -1,0 +1,1202 @@
+{
+"0": {
+"ok": true,
+"root": "/Users/armsone/.codex/worktrees/handy-gestures/HanTool",
+"rows": 618,
+"count": {
+"d": 76,
+"git": 525,
+"f": 16,
+"l": 1
+},
+"codesign": [
+0,
+0
+],
+"bad": [],
+"nbad": 0
+},
+"1": {
+"ok": true,
+"root": "/Users/armsone/.codex/worktrees/handy-models/HanTool",
+"rows": 2680,
+"count": {
+"d": 277,
+"git": 759,
+"f": 1634,
+"l": 10
+},
+"codesign": [
+1,
+1
+],
+"bad": [],
+"nbad": 0
+},
+"2": {
+"ok": true,
+"root": "/Users/armsone/.codex/worktrees/hantool-publish-17510/HanTool",
+"rows": 4311,
+"count": {
+"d": 363,
+"git": 837,
+"f": 3101,
+"l": 10
+},
+"codesign": [
+1,
+1
+],
+"bad": [],
+"nbad": 0
+},
+"3": {
+"ok": true,
+"root": "/Users/armsone/.codex/worktrees/hantool-publish-17519/HanTool",
+"rows": 4311,
+"count": {
+"d": 363,
+"git": 837,
+"f": 3101,
+"l": 10
+},
+"codesign": [
+1,
+1
+],
+"bad": [],
+"nbad": 0
+},
+"4": {
+"ok": true,
+"root": "/Users/armsone/.codex/worktrees/hantool-publish-17522/HanTool",
+"rows": 688,
+"count": {
+"d": 80,
+"git": 600,
+"f": 7,
+"l": 1
+},
+"codesign": [
+0,
+0
+],
+"bad": [],
+"nbad": 0
+},
+"5": {
+"ok": true,
+"root": "/Users/armsone/.codex/worktrees/hantool-publish-17526/HanTool",
+"rows": 4311,
+"count": {
+"d": 363,
+"git": 838,
+"f": 3100,
+"l": 10
+},
+"codesign": [
+1,
+1
+],
+"bad": [],
+"nbad": 0
+},
+"6": {
+"ok": true,
+"root": "/Users/armsone/.codex/worktrees/hantool-publish-1757/HanTool",
+"rows": 4303,
+"count": {
+"d": 362,
+"git": 827,
+"f": 3104,
+"l": 10
+},
+"codesign": [
+1,
+1
+],
+"bad": [],
+"nbad": 0
+},
+"7": {
+"ok": true,
+"root": "/Users/armsone/.codex/worktrees/hantool-release-1.59.45/HanTool",
+"rows": 38952,
+"count": {
+"d": 3122,
+"git": 3186,
+"f": 32544,
+"l": 100
+},
+"codesign": [
+0,
+0
+],
+"bad": [],
+"nbad": 0
+},
+"8": {
+"ok": true,
+"root": "/Users/armsone/.codex/worktrees/hantool-runtime-share/HanTool",
+"rows": 7942,
+"count": {
+"d": 651,
+"git": 1075,
+"f": 6197,
+"l": 19
+},
+"codesign": [
+1,
+1
+],
+"bad": [],
+"nbad": 0
+},
+"9": {
+"ok": true,
+"root": "/Users/armsone/.codex/worktrees/hantool-youtube-17524/HanTool",
+"rows": 4316,
+"count": {
+"d": 365,
+"git": 837,
+"f": 3104,
+"l": 10
+},
+"codesign": [
+1,
+1
+],
+"bad": [],
+"nbad": 0
+},
+"11": {
+"ok": true,
+"root": "/Users/armsone/.codex/worktrees/quit-draft/HanTool",
+"rows": 2682,
+"count": {
+"d": 277,
+"git": 764,
+"f": 1631,
+"l": 10
+},
+"codesign": [
+1,
+1
+],
+"bad": [],
+"nbad": 0
+},
+"12": {
+"ok": true,
+"root": "/Users/armsone/.codex/worktrees/settings-status-layout/HanTool",
+"rows": 2699,
+"count": {
+"d": 279,
+"git": 785,
+"f": 1625,
+"l": 10
+},
+"codesign": [
+1,
+1
+],
+"bad": [],
+"nbad": 0
+},
+"13": {
+"ok": true,
+"root": "/Users/armsone/git/.worktrees/han-release-candidate-20261206",
+"rows": 999,
+"count": {
+"d": 291,
+"git": 448,
+"f": 245,
+"l": 15
+},
+"codesign": [
+0,
+0
+],
+"bad": [],
+"nbad": 0
+},
+"14": {
+"ok": true,
+"root": "/Users/armsone/git/.worktrees/hanbra-hasa-quota-20261207",
+"rows": 2712,
+"count": {
+"d": 279,
+"git": 795,
+"f": 1628,
+"l": 10
+},
+"codesign": [
+1,
+1
+],
+"bad": [],
+"nbad": 0
+},
+"15": {
+"ok": true,
+"root": "/Users/armsone/git/.worktrees/hantool-1.51.5-release",
+"rows": 502,
+"count": {
+"d": 54,
+"git": 446,
+"f": 2
+},
+"codesign": [
+0,
+0
+],
+"bad": [],
+"nbad": 0
+},
+"16": {
+"ok": true,
+"root": "/Users/armsone/git/.worktrees/hantool-hana-input-delay-1518",
+"rows": 611,
+"count": {
+"d": 71,
+"git": 533,
+"f": 6,
+"l": 1
+},
+"codesign": [
+0,
+0
+],
+"bad": [],
+"nbad": 0
+},
+"17": {
+"ok": true,
+"root": "/Users/armsone/git/.worktrees/hantool-market-cards-20261205",
+"rows": 1016,
+"count": {
+"d": 303,
+"git": 444,
+"f": 254,
+"l": 15
+},
+"codesign": [
+0,
+0
+],
+"bad": [],
+"nbad": 0
+},
+"18": {
+"ok": true,
+"root": "/Users/armsone/git/Hana-nearby-restaurants",
+"rows": 288,
+"count": {
+"d": 80,
+"f": 11,
+"git": 191,
+"l": 6
+},
+"codesign": [
+0,
+0
+],
+"bad": [],
+"nbad": 0
+},
+"19": {
+"ok": true,
+"root": "/Users/armsone/.codex/worktrees/hanclip-release-260/HanClip-Android",
+"rows": 409,
+"count": {
+"d": 110,
+"f": 9,
+"git": 290
+},
+"codesign": [
+0,
+0
+],
+"bad": [],
+"nbad": 0
+},
+"21": {
+"ok": true,
+"root": "/Users/armsone/git/.worktrees/nasfinder-advanced-components/apple",
+"rows": 1922,
+"count": {
+"d": 550,
+"f": 4,
+"git": 1368
+},
+"codesign": [
+0,
+0
+],
+"bad": [],
+"nbad": 0
+},
+"23": {
+"ok": true,
+"root": "/Users/armsone/git/.worktrees/nasfinder-edits-ios/release-2.48.0",
+"rows": 2461,
+"count": {
+"d": 742,
+"f": 192,
+"git": 1527
+},
+"codesign": [
+0,
+0
+],
+"bad": [],
+"nbad": 0
+},
+"27": {
+"ok": true,
+"root": "/Users/armsone/git/.NasFinder-Android-left-preview-20261101",
+"rows": 916,
+"count": {
+"d": 74,
+"f": 11,
+"git": 831
+},
+"codesign": [
+0,
+0
+],
+"bad": [],
+"nbad": 0
+},
+"28": {
+"ok": true,
+"root": "/Users/armsone/git/.worktrees/nasfinder-edits-android/android",
+"rows": 1019,
+"count": {
+"d": 88,
+"f": 30,
+"git": 901
+},
+"codesign": [
+0,
+0
+],
+"bad": [],
+"nbad": 0
+},
+"29": {
+"ok": true,
+"root": "/Users/armsone/git/.worktrees/nasfinder-make-preview/android",
+"rows": 916,
+"count": {
+"d": 74,
+"f": 10,
+"git": 832
+},
+"codesign": [
+0,
+0
+],
+"bad": [],
+"nbad": 0
+},
+"30": {
+"ok": true,
+"root": "/Users/armsone/git/.worktrees/nasfinder-release-23971/android",
+"rows": 1680,
+"count": {
+"d": 167,
+"f": 668,
+"git": 845
+},
+"codesign": [
+0,
+0
+],
+"bad": [],
+"nbad": 0
+},
+"31": {
+"ok": true,
+"root": "/Users/armsone/git/.worktrees/hantool-publish-1517.nvV7tc",
+"rows": 1009,
+"count": {
+"d": 293,
+"git": 451,
+"f": 250,
+"l": 15
+},
+"codesign": [
+0,
+0
+],
+"bad": [],
+"nbad": 0
+},
+"32": {
+"ok": true,
+"root": "/Users/armsone/git/.worktrees/hantool-server-status.gO18Hq",
+"rows": 6956,
+"count": {
+"d": 865,
+"f": 5129,
+"git": 920,
+"l": 42
+},
+"codesign": [
+2,
+2
+],
+"bad": [],
+"nbad": 0
+},
+"33": {
+"ok": true,
+"root": "/Users/armsone/git/.worktrees/hantool-reader-color.x7lUor",
+"rows": 10943,
+"count": {
+"d": 1255,
+"f": 8380,
+"git": 1248,
+"l": 60
+},
+"codesign": [
+3,
+3
+],
+"bad": [],
+"nbad": 0
+},
+"34": {
+"ok": true,
+"root": "/Users/armsone/git/.worktrees/hantool-publish-1516.Gh7NTA",
+"rows": 1010,
+"count": {
+"d": 293,
+"git": 451,
+"f": 251,
+"l": 15
+},
+"codesign": [
+0,
+0
+],
+"bad": [],
+"nbad": 0
+},
+"35": {
+"ok": true,
+"root": "/Users/armsone/git/.worktrees/hantool-release-1515.ACpKqg",
+"rows": 998,
+"count": {
+"d": 295,
+"git": 449,
+"f": 239,
+"l": 15
+},
+"codesign": [
+0,
+0
+],
+"bad": [],
+"nbad": 0
+},
+"36": {
+"ok": true,
+"root": "/Users/armsone/git/.worktrees/hantool-publish-1515.fn8ASc",
+"rows": 998,
+"count": {
+"d": 291,
+"git": 448,
+"f": 244,
+"l": 15
+},
+"codesign": [
+0,
+0
+],
+"bad": [],
+"nbad": 0
+},
+"37": {
+"ok": true,
+"root": "/Users/armsone/git/.worktrees/hantool-byungki-20261206",
+"rows": 4967,
+"count": {
+"d": 674,
+"f": 3499,
+"git": 761,
+"l": 33
+},
+"codesign": [
+1,
+1
+],
+"bad": [],
+"nbad": 0
+},
+"38": {
+"ok": true,
+"root": "/Users/armsone/Backups/HanTool-pre-1.75.12-20261222-103837",
+"rows": 3660,
+"count": {
+"d": 293,
+"f": 3120,
+"git": 238,
+"l": 9
+},
+"codesign": [
+1,
+1
+],
+"bad": [],
+"nbad": 0
+},
+"39": {
+"ok": true,
+"root": "/Users/armsone/Backups/HanTool-before-tab-20261222-1120",
+"rows": 7258,
+"count": {
+"d": 569,
+"f": 6195,
+"git": 476,
+"l": 18
+},
+"codesign": [
+2,
+2
+],
+"bad": [],
+"nbad": 0
+},
+"41": {
+"ok": true,
+"root": "/Users/armsone/Backups/HanTool-pre-1.75.16-20261222-1330",
+"rows": 3629,
+"count": {
+"d": 284,
+"f": 3099,
+"git": 237,
+"l": 9
+},
+"codesign": [
+1,
+1
+],
+"bad": [],
+"nbad": 0
+},
+"42": {
+"ok": true,
+"root": "/Users/armsone/project-return-jqRX46/HanTool",
+"rows": 283010,
+"count": {
+"d": 19068,
+"f": 255487,
+"git": 7937,
+"l": 518
+},
+"codesign": [
+0,
+0
+],
+"bad": [],
+"nbad": 0
+},
+"43": {
+"ok": true,
+"root": "/Users/armsone/project-return-jqRX46/Hana",
+"rows": 70,
+"count": {
+"d": 37,
+"f": 15,
+"git": 18
+},
+"codesign": [
+0,
+0
+],
+"bad": [],
+"nbad": 0
+},
+"44": {
+"ok": true,
+"root": "/Users/armsone/project-return-jqRX46/HanClip",
+"rows": 30,
+"count": {
+"d": 13,
+"f": 7,
+"git": 10
+},
+"codesign": [
+0,
+0
+],
+"bad": [],
+"nbad": 0
+},
+"45": {
+"ok": true,
+"root": "/Users/armsone/project-return-jqRX46/HanClip-Android",
+"rows": 48,
+"count": {
+"d": 31,
+"f": 8,
+"git": 9
+},
+"codesign": [
+0,
+0
+],
+"bad": [],
+"nbad": 0
+},
+"46": {
+"ok": true,
+"root": "/Users/armsone/project-return-jqRX46/NasFinder",
+"rows": 16,
+"count": {
+"d": 8,
+"f": 6,
+"git": 2
+},
+"codesign": [
+0,
+0
+],
+"bad": [],
+"nbad": 0
+},
+"47": {
+"ok": true,
+"root": "/Users/armsone/project-return-jqRX46/NasFinder-Android",
+"rows": 44,
+"count": {
+"d": 18,
+"f": 21,
+"git": 5
+},
+"codesign": [
+0,
+0
+],
+"bad": [],
+"nbad": 0
+},
+"48": {
+"ok": true,
+"root": "/Users/armsone/git/HanTool/output/app-backup-1.33.8-diag1-20261114015940",
+"rows": 1914,
+"count": {
+"d": 179,
+"f": 1587,
+"git": 139,
+"l": 9
+},
+"codesign": [
+1,
+1
+],
+"bad": [],
+"nbad": 0
+},
+"49": {
+"ok": true,
+"root": "/Users/armsone/git/HanTool/output/install-backup-1.2.1-20261103-090951",
+"rows": 11,
+"count": {
+"d": 5,
+"f": 5,
+"git": 1
+},
+"codesign": [
+0,
+0
+],
+"bad": [],
+"nbad": 0
+},
+"50": {
+"ok": true,
+"root": "/Users/armsone/git/HanTool/output/hantool-pre-claude-handoff.ILIYKI",
+"rows": 1915,
+"count": {
+"d": 179,
+"f": 1587,
+"git": 140,
+"l": 9
+},
+"codesign": [
+1,
+1
+],
+"bad": [],
+"nbad": 0
+},
+"51": {
+"ok": true,
+"root": "/Users/armsone/git/HanTool/output/app-backup-1.34.12-pre-install-20261118200444",
+"rows": 1914,
+"count": {
+"d": 179,
+"f": 1587,
+"git": 139,
+"l": 9
+},
+"codesign": [
+1,
+1
+],
+"bad": [],
+"nbad": 0
+},
+"52": {
+"ok": true,
+"root": "/Users/armsone/git/HanTool/output/HanTool-before-1.34.5.app",
+"rows": 1913,
+"count": {
+"d": 178,
+"f": 1587,
+"git": 139,
+"l": 9
+},
+"codesign": [
+1,
+1
+],
+"bad": [],
+"nbad": 0
+},
+"53": {
+"ok": true,
+"root": "/Users/armsone/git/HanTool/output/HanTool-before-1.34.4.app",
+"rows": 1913,
+"count": {
+"d": 178,
+"f": 1588,
+"git": 138,
+"l": 9
+},
+"codesign": [
+1,
+1
+],
+"bad": [],
+"nbad": 0
+},
+"54": {
+"ok": true,
+"root": "/Users/armsone/git/HanTool/output/HanTool-before-1.34.6.app",
+"rows": 1913,
+"count": {
+"d": 178,
+"f": 1587,
+"git": 139,
+"l": 9
+},
+"codesign": [
+1,
+1
+],
+"bad": [],
+"nbad": 0
+},
+"55": {
+"ok": true,
+"root": "/Users/armsone/git/HanTool/output/app-backup-1.35.0-1452-pre-install-20261126151528",
+"rows": 3829,
+"count": {
+"d": 357,
+"f": 3174,
+"git": 280,
+"l": 18
+},
+"codesign": [
+2,
+2
+],
+"bad": [],
+"nbad": 0
+},
+"56": {
+"ok": true,
+"root": "/Users/armsone/git/HanTool/output/hantool-pre-external-links.BGB6X4",
+"rows": 1915,
+"count": {
+"d": 179,
+"f": 1587,
+"git": 140,
+"l": 9
+},
+"codesign": [
+1,
+1
+],
+"bad": [],
+"nbad": 0
+},
+"57": {
+"ok": true,
+"root": "/Users/armsone/git/HanTool/output/native-theme-final-backup",
+"rows": 7,
+"count": {
+"d": 3,
+"f": 4
+},
+"codesign": [
+0,
+0
+],
+"bad": [],
+"nbad": 0
+},
+"58": {
+"ok": true,
+"root": "/Users/armsone/git/HanTool/output/hantool-pre-direct-links.MVHjKo",
+"rows": 1915,
+"count": {
+"d": 179,
+"f": 1587,
+"git": 140,
+"l": 9
+},
+"codesign": [
+1,
+1
+],
+"bad": [],
+"nbad": 0
+},
+"59": {
+"ok": true,
+"root": "/Users/armsone/git/HanTool/output/app-backup-1.33.8-diag3-20261114022732",
+"rows": 1914,
+"count": {
+"d": 179,
+"f": 1587,
+"git": 139,
+"l": 9
+},
+"codesign": [
+1,
+1
+],
+"bad": [],
+"nbad": 0
+},
+"60": {
+"ok": true,
+"root": "/Users/armsone/git/HanTool/output/ime-1.9.4-backup",
+"rows": 2,
+"count": {
+"d": 1,
+"f": 1
+},
+"codesign": [
+0,
+0
+],
+"bad": [],
+"nbad": 0
+},
+"61": {
+"ok": true,
+"root": "/Users/armsone/git/HanTool/output/app-backup-1.33.8-diag2-20261114021552",
+"rows": 1914,
+"count": {
+"d": 179,
+"f": 1587,
+"git": 139,
+"l": 9
+},
+"codesign": [
+1,
+1
+],
+"bad": [],
+"nbad": 0
+},
+"62": {
+"ok": true,
+"root": "/Users/armsone/git/HanTool/output/app-backup-1.75.30-202612241049-pre-202612241426",
+"rows": 3624,
+"count": {
+"d": 284,
+"f": 3093,
+"git": 238,
+"l": 9
+},
+"codesign": [
+1,
+1
+],
+"bad": [],
+"nbad": 0
+},
+"63": {
+"ok": true,
+"root": "/Users/armsone/git/HanTool/output/app-backup-1.35.5-pre-1.35.6.9Y1tuo",
+"rows": 1915,
+"count": {
+"d": 179,
+"f": 1587,
+"git": 140,
+"l": 9
+},
+"codesign": [
+1,
+1
+],
+"bad": [],
+"nbad": 0
+},
+"64": {
+"ok": true,
+"root": "/Users/armsone/git/HanTool/output/install-backup-1.5.16-kKIfgt",
+"rows": 1997,
+"count": {
+"d": 185,
+"f": 1663,
+"git": 136,
+"l": 13
+},
+"codesign": [
+1,
+1
+],
+"bad": [],
+"nbad": 0
+},
+"65": {
+"ok": true,
+"root": "/Users/armsone/git/HanTool/output/app-backup-1.33.8-pre-diag-20261114002838",
+"rows": 1914,
+"count": {
+"d": 179,
+"f": 1587,
+"git": 139,
+"l": 9
+},
+"codesign": [
+1,
+1
+],
+"bad": [],
+"nbad": 0
+},
+"66": {
+"ok": true,
+"root": "/Users/armsone/git/HanTool/output/app-backup-1.75.10-pre-install-20261222080119",
+"rows": 3622,
+"count": {
+"d": 283,
+"f": 3092,
+"git": 238,
+"l": 9
+},
+"codesign": [
+0,
+0
+],
+"bad": [],
+"nbad": 0
+},
+"67": {
+"ok": true,
+"root": "/Users/armsone/git/HanTool/output/install-backup-1.2.2-20261103-132720",
+"rows": 2000,
+"count": {
+"d": 186,
+"f": 1668,
+"git": 133,
+"l": 13
+},
+"codesign": [
+1,
+1
+],
+"bad": [],
+"nbad": 0
+},
+"68": {
+"ok": true,
+"root": "/Users/armsone/git/.release-backlog-20261024/artifacts/nasfinder-apple-2.28.0",
+"rows": 6,
+"count": {
+"d": 1,
+"f": 5
+},
+"codesign": [
+0,
+0
+],
+"bad": [],
+"nbad": 0
+},
+"69": {
+"ok": true,
+"root": "/Users/armsone/git/.release-backlog-20261024/artifacts/nasfinder-android-2.28.0",
+"rows": 6,
+"count": {
+"d": 2,
+"f": 4
+},
+"codesign": [
+0,
+0
+],
+"bad": [],
+"nbad": 0
+},
+"70": {
+"ok": true,
+"root": "/Users/armsone/git/HanTool/.paused-work",
+"rows": 6334,
+"count": {
+"d": 654,
+"f": 5115,
+"git": 517,
+"l": 48
+},
+"codesign": [
+3,
+3
+],
+"bad": [],
+"nbad": 0
+},
+"71": {
+"ok": true,
+"root": "/Users/armsone/git/HanClip/.codex_memory/backup1",
+"rows": 7,
+"count": {
+"d": 1,
+"git": 6
+},
+"codesign": [
+0,
+0
+],
+"bad": [],
+"nbad": 0
+},
+"10": {
+"ok": true,
+"root": "/Users/armsone/.codex/worktrees/menu-group/HanTool",
+"rows": 2973,
+"count": {
+"d": 278,
+"git": 770,
+"f": 1915,
+"l": 10
+},
+"codesign": [
+3,
+3
+],
+"bad": [],
+"nbad": 0
+},
+"20": {
+"ok": true,
+"root": "/Users/armsone/git/.NasFinder-Apple-clipboard-20261101",
+"rows": 2005,
+"count": {
+"d": 555,
+"f": 129,
+"git": 1321
+},
+"codesign": [
+0,
+0
+],
+"bad": [],
+"nbad": 0
+},
+"22": {
+"ok": true,
+"root": "/Users/armsone/git/.worktrees/nasfinder-edits-ios/apple",
+"rows": 8141,
+"count": {
+"d": 1822,
+"f": 4826,
+"git": 1490,
+"l": 3
+},
+"codesign": [
+1,
+1
+],
+"bad": [],
+"nbad": 0
+},
+"24": {
+"ok": true,
+"root": "/Users/armsone/git/.worktrees/nasfinder-edits-mac1/apple",
+"rows": 9467,
+"count": {
+"d": 2230,
+"f": 5107,
+"git": 2127,
+"l": 3
+},
+"codesign": [
+14,
+14
+],
+"bad": [],
+"nbad": 0
+},
+"25": {
+"ok": true,
+"root": "/Users/armsone/git/.worktrees/nasfinder-make-preview/apple",
+"rows": 7925,
+"count": {
+"d": 1749,
+"f": 4776,
+"git": 1397,
+"l": 3
+},
+"codesign": [
+1,
+1
+],
+"bad": [],
+"nbad": 0
+},
+"26": {
+"ok": true,
+"root": "/Users/armsone/git/.worktrees/nasfinder-release-23971/apple",
+"rows": 9278,
+"count": {
+"d": 2265,
+"f": 5300,
+"git": 1710,
+"l": 3
+},
+"codesign": [
+7,
+7
+],
+"bad": [],
+"nbad": 0
+},
+"40": {
+"ok": true,
+"root": "/Users/armsone/Backups/HanTool-pre-v1.34.1-rollback-20261116-062652",
+"rows": 271753,
+"count": {
+"d": 18053,
+"f": 240308,
+"git": 6791,
+"l": 468,
+"how:git-object-in-pack": 6133
+},
+"codesign": [
+144,
+144
+],
+"bad": [],
+"nbad": 0
+}
+}

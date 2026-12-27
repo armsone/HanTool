@@ -1,0 +1,17 @@
+생성 방식: 내장 image_gen 도구. 실제 앱 캡처가 아닌 창작 예시 이미지.
+게시용 최종 파일: 01-manga-vertical-brand-v3.png / 02-everyday-brand-v2.png
+
+대표 이미지 최종 수정 지시
+Edit this image carefully. Preserve all original manga characters, artwork, three panels, warm cream background, two-window comparison and overall design.
+KEY CORRECTION: Both left JAPANESE and right KOREAN speech bubbles use genuine VERTICAL WRITING: one upright character beneath another, columns read top-to-bottom, then from right column to left column. On the RIGHT, do not display horizontal Korean words across a line. Each Hangul syllable is a full upright character placed below the previous one, NOT rotated and NOT split into jamo. Same vertical orientation and same tall bubble shape as original Japanese. This is an explanatory image of preserving original vertical layout during translation.
+LEFT Japanese retain the existing accurate vertical text: first "このカフェ、いいね。", second "何を飲む？", third "私はコーヒー！".
+RIGHT Korean exact content "이 카페, 좋다." first, "뭐 마실래?" second, "나는 커피!" third, typeset true vertical Korean. In bubble1: right column characters top-to-bottom 이 / 카 / 페 / , ; left column 좋 / 다 / . (allow normal word spacing in vertical column). In bubble2: single vertical column 뭐 / 마 / 실 / 래 / ?. In bubble3: right column 나 / 는 ; left column 커 / 피 / !. Enlarge right bubbles vertically as needed, preserving character faces.
+Main headline exact Korean "일본어도 세로로, 한글도 세로로"
+Replace top subtitle with exact centered brand "Barobogi }{ 바로보기". Separator is literal ASCII }{, closing curly then opening curly, do not turn into another logo or symbol. Show brand prominently in dark charcoal; below smaller line "맥용 번역 앱".
+Left badge "일본어 세로쓰기", RIGHT badge "한글도 세로쓰기".
+Bottom bold statement "말풍선의 흐름 그대로, 한글로 읽으세요"
+Keep small footnote "세로쓰기 인식: macOS 26 이상 · 이해를 돕기 위한 예시 이미지 · 결과는 원문에 따라 달라질 수 있습니다."
+No additional changes. Accurate Japanese and Korean. Warm user-friendly non-scifi.
+
+일상 이미지 최종 이름 수정 지시
+Edit the supplied image with ONE precise typography change. Preserve every illustration, layout, color, heading, captions and footnotes pixel-for-pixel as closely as possible. Replace the top subtitle "맥용 번역 앱 · 바로보기" with the EXACT text "Barobogi }{ 바로보기". The Latin brand and Korean brand must be visually clear, dark charcoal, centered, slightly larger than the old subtitle, professional friendly typography. The middle separator is literal ASCII closing curly brace then opening curly brace: }{. Do NOT replace it with a butterfly, infinity, slash, brackets, X, or other symbol. Exact brand string is B a r o b o g i [space] } { [space] 바 로 보 기. Add a smaller line directly below it "맥용 번역 앱", keeping adequate breathing room above the three cards. Make no other changes.

@@ -1,0 +1,41 @@
+# 결론 및 검토 결과
+
+대표님, 요청하신 Meta 전송 확인/원문 복구(`meta postack/rawrestore`) 및 Copilot/진단 로그 공개 필터(`explicit PUBLIC diagnostic logging`)에 대한 독립 코드 검토 결과입니다.
+
+**최종 판정: PASS (결함 없음 / 요구사항 충족 / 한계 명시)**
+
+---
+
+### 1. 세부 검토 증거 및 평가
+
+1. **Meta 클릭 단독 성공 처리 방지 (`btn.click()` 이후)**:
+   - `btn.click()` 직후 `if (!meta) return { ok: true };`로 분기하며, Meta인 경우 `metaOwnPosts(promptText, c.el)`를 통해 클릭 전(`before`) 대비 새로운 사용자 메시지 노드(`now.size > before.size && Array.from(now).some((el) => !before.has(el))`)가 8초 내에 감지되었을 때만 `{ ok: true }`를 반환합니다.
+   - 클릭만 발생하고 글이 등록되지 않거나 지연되는 경우 `{ ok: false, reason: 'post-unconfirmed', restored }`로 처리하여 거짓 성공(False Positive)을 차단합니다.
+
+2. **메시지 소유권 및 오탐 방지 가드 (`metaOwnPosts`)**:
+   - `chatRoot(comp)`, `comp`, `dialog`, `nav`, `aside`, `header`, `textarea`, `[contenteditable="true"]` 등 입력창 내부나 탐색 바/헤더는 철저히 제외(`continue`)합니다.
+   - 클릭 전 스냅샷(`before`)과 클릭 후 스냅샷(`now`)을 비교하여 기존 과거 대화나 재렌더링으로 인한 오탐을 배제합니다.
+   - 텍스트 비교는 해당 웹페이지 내부의 DOM 트리에서만 일시적으로 수행되며(`createTreeWalker`), 외부 전송이나 로그/Native 유출이 일절 없습니다.
+
+3. **원문 복구 및 자동 재전송 금지**:
+   - 미확인 상태(`post-unconfirmed`)에서 자동 재전송을 시도하지 않으며, 사용자에게 `[post-unconfirmed] 늦게 전송될 수 있으니 다시 보내기 전에 대화를 확인해 주세요.` 안내와 함께 `refused`를 발행합니다.
+   - 사용자가 새로운 입력을 진행하지 않았을 때(`touchGen === clickGen`) 및 동일 문서 가드(`!gate(docID)`) 내에서만 첨부 이미지 정리(`imageCleanup(own)`) 후 입력창에 원문을 복구(`restoreRaw()`)합니다.
+
+4. **공개 진단 로그 필터링 및 보안/프라이버시**:
+   - `AssistantWebSession.swift`: `Self.diagLog.notice("[HttpsDown] afpc \(self.kind, privacy: .public) \(code, privacy: .public)")`에서 고정된 provider kind와 정해진 스테이지 코드만 출력합니다 (질문 본문, 이미지, URL 제외).
+   - `AIService.swift`:
+     - `id`: 큐레이션 서비스 카탈로그 ID 또는 `"custom"`으로 정규화.
+     - `scheme`: 정규표현식(`^[a-z][a-z0-9+.-]{0,19}$`) 검증 통과 시에만 출력, 미일치 시 `"other"`.
+     - `host`: `isRelatedServiceHost`, `isAllowedAuthHost`, `isServiceChatHost`, 또는 Microsoft 도메인 접미사(`microsoft.com`, `.microsoft`, `.microsoft.com`) 확인을 거친 호스트만 출력하며, 그 외 외부 호스트는 `"other"`로 마스킹됩니다.
+     - **도메인 체크 검증**: `known` 여부 체크는 순수하게 진단 로그 마스킹 필터(`let host = known ? rawHost : "other"`)로만 사용되며, 웹뷰 탐색 허용(`decidePolicyFor`) allowlist를 넓히거나 내비게이션 신뢰 도메인을 변경하지 않습니다.
+     - 쿼리, 경로, 계정, 토큰, 본문, nonce 등 민감 정보가 전혀 로깅되지 않습니다.
+
+5. **기존 상태 및 타 프로바이더 영향**:
+   - Meta 외 타 프로바이더의 `ready` 조건 및 처리 흐름은 변경 없이 온전하게 유지됩니다.
+
+---
+
+### 2. 한계 및 런타임 제약 (Limits)
+- 본 검토는 정적 코드 분석(READONLY)이며 실제 Meta 웹사이트나 Copilot 웹의 런타임 DOM 변경 대응 검증(실제 3결과 AI 응답 수신)은 포함하지 않습니다.
+
+TASK_OUTCOME_JSON: {"status":"완료","text":"Meta post-unconfirmed 처리/원문 복구 가드 및 Copilot 진단 로그 공공 마스킹 필터에 대한 READONLY 정적 코드 검토 결과 결함 없이 모든 요구사항을 만족하여 PASS 판정함.","requirements":[{"id":"requirement","status":"complete","evidence":"AssistantWebSession.swift 및 AIService.swift 패치 내 metaOwnPosts DOM 필터링, 클릭 후 미확인 처리 및 restoreRaw 무결성 보존, OSLog public 진단 필터의 안전한 마스킹 및 탐색 allowlist 비확장 확인"}]}

@@ -1,0 +1,21 @@
+{
+  "checkedAt": "2026-11-06T16:56:52.587883",
+  "version": "1.9.3",
+  "browser": "0.22.3(107)",
+  "buildAndSignature": "passed",
+  "installationDataPreserved": true,
+  "runtime": {
+    "light": "address/title/buttons readable",
+    "friday": "dark brown bezel removed, text readable",
+    "jarvis": "readable dark controls",
+    "ultron": "readable dark controls",
+    "cycle": "friday-jarvis-ultron-light",
+    "settings": "light controls and version verified",
+    "restart": "light selection retained"
+  },
+  "unverified": [
+    "manual theme list not captured through CUA",
+    "intermittent Korean input symptom not reproduced"
+  ],
+  "published": false
+}

@@ -1,0 +1,23 @@
+생성 방식: 내장 image_gen 도구
+실제 앱 캡처가 아닌 기능 설명용 창작 이미지.
+
+IMAGE 1
+Use case: ads-marketing. Create one polished Korean community-post explanatory image for the macOS app "바로보기". Wide landscape 1536x1024 or similar. Warm friendly everyday editorial design, ivory background, subtle muted blue accents, charcoal Korean typography, generous margins. Absolutely no sci-fi, holograms, neon, robots, magic effects. 
+Top clear title verbatim: "일본어 만화, 이제 한글로 읽어보세요"
+Small subtitle: "맥용 번역 앱 · 바로보기"
+Main composition: two large front-facing flat desktop browser windows side by side, labelled "번역 전" and "번역 후", subtle small simple arrow between. Both show THE EXACT SAME original fictional black-and-white manga page, same characters, poses, panels, scenery and speech bubbles. Fully original cozy slice-of-life manga about two adult friends visiting a small Japanese cafe, detailed screentone, professional attractive drawing. 3 panels per page, enough large speech bubbles for readable text. Do not use famous characters or published manga. Left bubbles Japanese horizontally readable: "このカフェ、いいね。" then "何を飲む？" then "私はコーヒー！". Right same bubbles at identical positions with Korean translations inside slightly translucent cream rounded rectangles showing realistic translation overlays (not flawlessly redrawn typesetting): "이 카페, 좋다." then "뭐 마실래?" then "나는 커피!".
+Simple footer statement verbatim "이미지 속 글자도, 보던 자리에서 한글로"
+Small legible footnote "이해를 돕기 위한 예시 이미지 · 실제 번역 결과는 원문과 글자 배치에 따라 달라질 수 있습니다."
+No invented app controls, website address, prices, install claims or automatic scrolling. Flat straight-on windows, not a photographed laptop. Render Japanese and Korean accurately and clearly. Friendly relatable and understated rather than salesy.
+
+IMAGE 2
+Use case: ads-marketing. Generate a polished Korean explanatory community-post image for "바로보기", a Mac translation app. Wide landscape, approximately 1536x1024. Warm ivory, muted blue and light green, charcoal text, soft understated rounded panels. Everyday friendly editorial infographic. No science fiction, holograms, neon, robots, technical jargon, or promotional badges.
+Large title verbatim "만화 말고도, 매일 읽는 것들을 한글로"
+Subtitle "맥용 번역 앱 · 바로보기"
+Three generous side-by-side cards, each contains a simplified front-facing desktop window and a clear readable example of foreign text becoming Korean. Visually consistent, strong hierarchy, ample negative space.
+CARD 1 heading "잡지 · 웹페이지". Original fictional Japanese cafe magazine spread, attractive watercolor coffee cup photo and cream page, original label "週末のカフェ巡り" above a soft cream translation overlay reading "주말 카페 산책". Show article text as neutral lines, no nonsense letters. Under card caption "이미지 속 제목과 설명도 번역".
+CARD 2 heading "메일". Generic email reading window, no names, email addresses or private details. Original small text "Your reservation is confirmed." with prominent Korean translated line "예약이 확정되었습니다." and simple calendar illustration. Under card caption "메일 제목과 본문을 편하게".
+CARD 3 heading "화면". Everyday generic app window with message "Please select a folder." and soft translucent translation rectangle at same location "폴더를 선택해 주세요." A simple thin rounded rectangular screen-selection border conveys choosing part of a screen, no fake app interface details. Under card caption "보고 있는 화면 위에서 번역".
+Footer main statement "읽고 싶은 내용을, 보던 자리에서"
+Small legible disclaimer "이해를 돕기 위한 예시 이미지 · 실제 앱 화면과 다를 수 있습니다."
+Do not invent exact toolbar buttons, supported systems, pricing, logos, URLs, performance claims. No laptop photography. Create elegant clear illustrations with accurate Japanese, English, Korean text.

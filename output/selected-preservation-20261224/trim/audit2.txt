@@ -1,0 +1,48 @@
+[audit2] 2026-12-24 23:56. 읽기 전용 감사. 이 작업의 삭제·이동은 0건. 기존 계획은 폐기(apply 실행 차단함)
+
+■ 긴급: 누락 확인됨
+1) 서명 배포본 6개(1.12GB) 없음: HanTool 1.66.27·1.75.24 DMG, SMTranslator 0.6.2 DMG, NasFinder Mac 2.39.74 DMG,
+   NasFinder Android 2.39.74 APK, NasFinder iOS 2.48.0 IPA
+   - 이동 목적지·기본 폴더·dist·GitHub release 에 없음, 같은 크기 파일 검색(Spotlight)에도 없음
+   - 로컬 스냅샷 없음, Time Machine 대상 출력 없음. 확인한 범위에서는 되돌릴 방법 없음(다시 빌드해도 같은 파일은 아님)
+2) dSYM 등 배포 아카이브 자료 204개 객체(0.72GB) 없음: iOS 2.39.71(2종)·73·74·77·78·2.48.0 의 dSYM 포함
+   (2.48.1 쪽은 NasFinder/dist 에 남음). 해당 빌드 충돌 기록 해석에 영향 가능. App Store Connect 보유 여부는 확인 안 함
+3) 사용자 초안 기록 drafts_meta 4개 없음 (NasFinder-Android shot-fix 검사 전후 사본. 휴대폰의 현재 원본은 확인 안 함)
+4) 작업 기록 820개 없음: git index·reflog 등 관리 파일 313, 로그·목록·json·문서 등.
+   이 중 미반영 변경 파일 최소 3개: NasFinder-Android .parity/ledger.json, NasFinder .sync/product-contract.yaml 2곳
+   (추가 19개는 로컬 git 객체에만 있음. 참조가 없으면 git 정리 때 사라질 수 있음)
+5) gitmeta HanTool pack(1.25GB) 없음. 그 안 6개 커밋은 원격 브랜치에 있음. 커밋 없는 객체는 삭제 전 측정 기준
+   약 3.6만 개 중 223개가 기본 저장소에 없었음(유실 추정). 5,115개는 기본 저장소에 참조 없이만 있어 git gc 로 사라질 수 있고,
+   나머지는 Codex 임시 ref 가 붙들고 있음
+
+■ 지켜진 것 (sha256 대조)
+- 원본 사진·영상 12/12, 휴대폰 초안 출력 사본 2/2: PreservedData/Media
+- 사용자 설정·앱 사용 자료 864/868: 주로 PreservedData/HanTool (+BrowserData.tar)
+- 소스·패치·기록 1,187/2,031: Media, Protected, 비공개 GitHub Project-Source-History(tree 2,672, 가린 32개 파일 원복 일치), 기본 폴더
+- 최신 산출물 234개: 각 프로젝트 dist/ (23:48 확인)
+- 기본 6프로젝트: branch·HEAD·refs·stash·diff 동일. NasFinder 만 git status 달라짐(dist/ 가 새로 보임. 그 작업이 만든 것)
+
+■ 경위 (다른 Codex 채팅 세션 01a2a81a 의 기록에서 확인)
+- 23:43 부터 보관소 작업 → 23:46 산출물 dist/ 이동, PreservedData 로 내보내기 → 비공개 GitHub 반영 → 23:51 6개 보관소 삭제 보고
+- 이 작업은 23:46 에 발견해 ready.txt 첫머리에 적었음. 그 채팅은 건드리지 않음
+
+■ 지금 남은 정리 가능 후보 (삭제 안 함, 목록: candidates.tsv)
+위치: ~/Library/Application Support/Hanstree/PreservedData/Media/NasFinder-Android
+- HanClip 앱 원본과 sha256 일치 영상 42개 4.09GB (앱 원본 지금 확인)
+- 자동 시험 렌더 27개 3.44GB (구성표·원본은 남아 있음. 음원이 로컬에 없어 같은 파일 재생성은 보장 안 됨)
+- BrowserData.tar 안의 웹 캐시·다운로드 조각은 tar 를 다시 써야 해서 후보에서 뺌
+  ※ 이 위치는 원래 승인 대상(.git 보관소) 밖이고 다른 작업이 만든 보존물. 팀장 검토와 새 승인 전에는 손대지 않음
+  dist/ 최신 산출물은 후보에서 제외
+
+■ 차단 사항과 다음 조치
+1. 지금 바로: 세션 01a2a81a 에 추가 삭제를 멈추고 임시 폴더를 지우지 말라고 전달
+   /var/folders/rv/0t_xs0tj4s3843vr2v_djbm40000gn/T/tmp.TsSkgSc2gH 의 map.gz(경로↔sha256 전체 목록으로 보임), uniq, HanTool.packs
+   (이 작업은 이름·크기만 봄. 원래 경로를 알 수 있는 다른 자료는 이 폴더의 mapping.tsv.gz·plan.json 의 객체당 대표 경로 1개뿐)
+2. 그 채팅에 위 1)~5) 사본이 따로 있는지 확인
+3. HanTool 기본 저장소에서 git gc/정리를 당분간 하지 않을지, 참조 없는 객체를 붙들지 결정 (Git 변경은 승인 밖이라 안 함)
+4. PreservedData 후보 69개(7.53GB)를 지울지 별도 승인
+
+■ 용량 (참고, 이 작업의 성과 아님)
+df Available 1,139,376,472 KiB(23:41) → 1,144,597,104 KiB(23:54), APFS Capacity Not Allocated 1,172,067,434,496 B (23:54)
+상세: audit2.json, audit.py, lost.json
+- 정정(2026-12-25): 렌더 27개의 구성표(plan.json)는 남아 있지 않음. 최종 내용은 result.txt

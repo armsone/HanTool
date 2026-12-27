@@ -1,0 +1,10 @@
+function claudeScope(comp) {
+  let el = comp.parentElement;
+  for (let i = 0; i < 10 && el && el !== document.body && el !== document.documentElement; i++, el = el.parentElement) {
+    if (el.matches('main, [role="main"], [role="log"]') || el.querySelector('[data-testid="user-message"], [data-testid*="conversation-turn" i], [data-is-streaming]')) return null;
+    const sends = q(CLAUDE_SEND, el).filter(visible);
+    if (sends.length === 1) return { root: el, send: sends[0] };
+    if (sends.length > 1) return null;
+  }
+  return null;
+}

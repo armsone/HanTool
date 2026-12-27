@@ -1,0 +1,27 @@
+1936a1937,1941
+>   if (CFG.kind === 'claude') {
+>     // Claude's verified thumbnail anywhere in the composer's (widest) scope; without a scope, any one outside the thread.
+>     const cc = composerInfo(), sc = cc.el ? claudeScope(cc.el) : null;
+>     if (sc ? claudeThumbs(sc).length : q(CLAUDE_THUMB).some((t) => visible(t) && !t.closest('[data-testid="user-message"], [data-testid*="conversation-turn" i]'))) return 'attach-node';
+>   }
+2400a2406,2407
+> // The widest such ancestor (as imgScope): the dock's Claude layout puts the thumbnail tray outside the send button's
+> // nearest ancestor.
+2402c2409
+<   let el = comp.parentElement;
+---
+>   let good = null, el = comp.parentElement;
+2404c2411
+<     if (el.matches('main, [role="main"], [role="log"]') || el.querySelector('[data-testid="user-message"], [data-testid*="conversation-turn" i], [data-is-streaming]')) return null;
+---
+>     if (el.matches('main, [role="main"], [role="log"]') || el.querySelector('[data-testid="user-message"], [data-testid*="conversation-turn" i], [data-is-streaming]')) break;
+2406,2407c2413,2414
+<     if (sends.length === 1) return { root: el, send: sends[0] };
+<     if (sends.length > 1) return null;
+---
+>     if (sends.length > 1) break;
+>     if (sends.length === 1) good = { root: el, send: sends[0] };
+2409c2416
+<   return null;
+---
+>   return good;

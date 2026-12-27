@@ -1,0 +1,266 @@
+==> 빌드 디렉터리 정리
+==> Swift 소스 컴파일 (target: arm64-apple-macos15.0)
+/Users/armsone/git/HTT-MacOS/Sources/BrowserBridgeServer.swift:221:32: warning: capture of 'gate' with non-Sendable type 'BrowserBridgeServer.WriterGate' in a '@Sendable' closure [#SendableClosureCaptures]
+219 |                 let response = await engine.handle(frame, scope: scope, emit: { progress in
+220 |                     writer.async {
+221 |                         guard !gate.closed else { return }
+    |                                `- warning: capture of 'gate' with non-Sendable type 'BrowserBridgeServer.WriterGate' in a '@Sendable' closure [#SendableClosureCaptures]
+222 |                         try? BrowserFrameIO.writeFrame(fd, progress)
+223 |                     }
+    :
+242 | 
+243 |     /// 접속 하나의 writer 직렬 큐 위에서만 읽고 쓰는 닫힘 표시. 큐가 FIFO로 직렬화하므로 잠금이 필요 없다.
+244 |     private final class WriterGate {
+    |                         `- note: class 'WriterGate' does not conform to the 'Sendable' protocol
+245 |         var closed = false
+246 |     }
+
+/Users/armsone/git/HTT-MacOS/Sources/BrowserBridgeServer.swift:226:28: warning: capture of 'gate' with non-Sendable type 'BrowserBridgeServer.WriterGate' in a '@Sendable' closure [#SendableClosureCaptures]
+224 |                 })
+225 |                 writer.async {
+226 |                     guard !gate.closed else { return }
+    |                            `- warning: capture of 'gate' with non-Sendable type 'BrowserBridgeServer.WriterGate' in a '@Sendable' closure [#SendableClosureCaptures]
+227 |                     try? BrowserFrameIO.writeFrame(fd, response)
+228 |                 }
+    :
+242 | 
+243 |     /// 접속 하나의 writer 직렬 큐 위에서만 읽고 쓰는 닫힘 표시. 큐가 FIFO로 직렬화하므로 잠금이 필요 없다.
+244 |     private final class WriterGate {
+    |                         `- note: class 'WriterGate' does not conform to the 'Sendable' protocol
+245 |         var closed = false
+246 |     }
+
+[#SendableClosureCaptures]: <https://docs.swift.org/compiler/documentation/diagnostics/sendable-closure-captures>
+/Users/armsone/git/HTT-MacOS/Sources/BrowserDoubleTapShortcut.swift:88:19: warning: call to main actor-isolated instance method 'updateAccessibilityStatus()' in a synchronous nonisolated context [#ActorIsolatedCall]
+ 71 |     }
+ 72 | 
+ 73 |     func updateAccessibilityStatus() {
+    |          `- note: calls to instance method 'updateAccessibilityStatus()' from outside of its actor context are implicitly asynchronous
+ 74 |         isAccessibilityTrusted = AXIsProcessTrusted()
+ 75 |     }
+    :
+ 86 |             queue: .main
+ 87 |         ) { [weak self] _ in
+ 88 |             self?.updateAccessibilityStatus()
+    |                   `- warning: call to main actor-isolated instance method 'updateAccessibilityStatus()' in a synchronous nonisolated context [#ActorIsolatedCall]
+ 89 |         }
+ 90 | 
+
+[#ActorIsolatedCall]: <https://docs.swift.org/compiler/documentation/diagnostics/actor-isolated-call>
+/Users/armsone/git/HTT-MacOS/Sources/BrowserEngineCore.swift:656:75: warning: converting non-Sendable function value to '@Sendable (BrowserProgress) -> Void' may introduce data races
+ 654 |                     if isExternal, let external {
+ 655 |                         let done = doneItems
+ 656 |                         let relay: BrowserProgressHandler? = progress.map { progress in
+     |                                                                           `- warning: converting non-Sendable function value to '@Sendable (BrowserProgress) -> Void' may introduce data races
+ 657 |                             { update in
+ 658 |                                 var counts = update.counts
+
+/Users/armsone/git/HTT-MacOS/Sources/BrowserEngineCore.swift:672:76: warning: converting non-Sendable function value to '@Sendable ([(index: Int, text: String)]) -> Void' may introduce data races
+ 670 |                         // 끝나는 항목을 요청 전체 위치로 바꿔 바로 알린다(진행 프레임을 받겠다고 한 요청만). 최종 배열은 그대로 쓴다.
+ 671 |                         let sourceTexts = texts
+ 672 |                         let partial: BrowserPartialHandler? = progress.map { progress in
+     |                                                                            `- warning: converting non-Sendable function value to '@Sendable ([(index: Int, text: String)]) -> Void' may introduce data races
+ 673 |                             { items in
+ 674 |                                 let mapped: [(index: Int, text: String)] = items.compactMap { item in
+/Users/armsone/git/HTT-MacOS/Sources/DocumentTextRecognizer.swift:70:65: warning: no calls to throwing functions occur within 'try' expression [#UnnecessaryEffectMarker]
+68 |             let box = paragraph.boundingRegion.normalizedPath.boundingBoxOfPath
+69 |             guard !box.isEmpty else { return nil }
+70 |             let glyphs = glyphBoxes(in: paragraph.transcript) { try? paragraph.boundingRegion(for: $0) }
+   |                                                                 `- warning: no calls to throwing functions occur within 'try' expression [#UnnecessaryEffectMarker]
+71 |             if averageConfidence < 0.3 {
+72 |                 guard glyphs.contains(where: { $0.0.contains(where: { $0.isLetter || $0.isNumber }) }) else { return nil }
+
+[#UnnecessaryEffectMarker]: <https://docs.swift.org/compiler/documentation/diagnostics/unnecessary-effect-marker>
+/Users/armsone/git/HTT-MacOS/Sources/EmbeddedBrowser.swift:89:42: warning: main actor-isolated static property 'bundleIdentifier' can not be referenced from a nonisolated context; this is an error in the Swift 6 language mode
+  9 | @MainActor
+ 10 | enum EmbeddedBrowser {
+ 11 |     static let bundleIdentifier = "com.hanstree.HttpsDown"
+    |                `- note: static property declared here
+ 12 | 
+ 13 |     private static var appURL: URL {
+    :
+ 87 |             return "이 HTT에 HTT 브라우저가 들어 있지 않습니다. HTT를 다시 설치하거나 업데이트해 주세요."
+ 88 |         }
+ 89 |         guard bundle.bundleIdentifier == bundleIdentifier else {
+    |                                          `- warning: main actor-isolated static property 'bundleIdentifier' can not be referenced from a nonisolated context; this is an error in the Swift 6 language mode
+ 90 |             return "HTT 안의 브라우저가 올바른 앱이 아닙니다."
+ 91 |         }
+/Users/armsone/git/HTT-MacOS/Sources/InputMateCoordinator.swift:77:48: warning: main actor-isolated static property 'legacyBundleID' can not be referenced from a Sendable closure
+ 19 |     private var cancellables = Set<AnyCancellable>()
+ 20 |     private var workspaceObservers: [NSObjectProtocol] = []
+ 21 |     private static let legacyBundleID = "com.armsone.TrackpadGuard"
+    |                        `- note: static property declared here
+ 22 |     private let logger = Logger(subsystem: "com.local.screentranslator", category: "InputMateCoordinator")
+ 23 |     private var isStarted = false
+    :
+ 75 |         ) { [weak self] notification in
+ 76 |             guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+ 77 |                   app.bundleIdentifier == Self.legacyBundleID else { return }
+    |                                                `- warning: main actor-isolated static property 'legacyBundleID' can not be referenced from a Sendable closure
+ 78 |             self?.handleLegacyAppStatusChanged(isRunning: true)
+ 79 |         }
+
+/Users/armsone/git/HTT-MacOS/Sources/InputMateCoordinator.swift:78:19: warning: call to main actor-isolated instance method 'handleLegacyAppStatusChanged(isRunning:)' in a synchronous nonisolated context [#ActorIsolatedCall]
+ 76 |             guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+ 77 |                   app.bundleIdentifier == Self.legacyBundleID else { return }
+ 78 |             self?.handleLegacyAppStatusChanged(isRunning: true)
+    |                   `- warning: call to main actor-isolated instance method 'handleLegacyAppStatusChanged(isRunning:)' in a synchronous nonisolated context [#ActorIsolatedCall]
+ 79 |         }
+ 80 | 
+    :
+127 |     }
+128 | 
+129 |     private func handleLegacyAppStatusChanged(isRunning: Bool) {
+    |                  `- note: calls to instance method 'handleLegacyAppStatusChanged(isRunning:)' from outside of its actor context are implicitly asynchronous
+130 |         guard isLegacyInputMateRunning != isRunning else { return }
+131 |         isLegacyInputMateRunning = isRunning
+
+/Users/armsone/git/HTT-MacOS/Sources/InputMateCoordinator.swift:87:48: warning: main actor-isolated static property 'legacyBundleID' can not be referenced from a Sendable closure
+ 19 |     private var cancellables = Set<AnyCancellable>()
+ 20 |     private var workspaceObservers: [NSObjectProtocol] = []
+ 21 |     private static let legacyBundleID = "com.armsone.TrackpadGuard"
+    |                        `- note: static property declared here
+ 22 |     private let logger = Logger(subsystem: "com.local.screentranslator", category: "InputMateCoordinator")
+ 23 |     private var isStarted = false
+    :
+ 85 |         ) { [weak self] notification in
+ 86 |             guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+ 87 |                   app.bundleIdentifier == Self.legacyBundleID else { return }
+    |                                                `- warning: main actor-isolated static property 'legacyBundleID' can not be referenced from a Sendable closure
+ 88 |             self?.checkLegacyInputMate()
+ 89 |         }
+
+/Users/armsone/git/HTT-MacOS/Sources/InputMateCoordinator.swift:88:19: warning: call to main actor-isolated instance method 'checkLegacyInputMate()' in a synchronous nonisolated context [#ActorIsolatedCall]
+ 86 |             guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+ 87 |                   app.bundleIdentifier == Self.legacyBundleID else { return }
+ 88 |             self?.checkLegacyInputMate()
+    |                   `- warning: call to main actor-isolated instance method 'checkLegacyInputMate()' in a synchronous nonisolated context [#ActorIsolatedCall]
+ 89 |         }
+ 90 | 
+    :
+121 |     }
+122 | 
+123 |     private func checkLegacyInputMate() {
+    |                  `- note: calls to instance method 'checkLegacyInputMate()' from outside of its actor context are implicitly asynchronous
+124 |         let apps = NSRunningApplication.runningApplications(withBundleIdentifier: Self.legacyBundleID)
+125 |         let isRunning = !apps.isEmpty
+
+[#ActorIsolatedCall]: <https://docs.swift.org/compiler/documentation/diagnostics/actor-isolated-call>
+/Users/armsone/git/HTT-MacOS/Sources/InputMate/KoreanTypoCorrector.swift:1007:24: warning: treating a forced downcast to 'AXUIElement' as optional will never produce 'nil'
+1005 |         ) == .success,
+1006 |               let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return nil }
+1007 |         return focused as! AXUIElement
+     |                |       | `- note: use 'as?' to perform a conditional downcast to 'AXUIElement'
+     |                |       `- warning: treating a forced downcast to 'AXUIElement' as optional will never produce 'nil'
+     |                `- note: add parentheses around the cast to silence this warning
+1008 |     }
+1009 | 
+/Users/armsone/git/HTT-MacOS/Sources/BTN/BTNSettingsView.swift:12:48: warning: main actor-isolated static property 'shared' can not be referenced from a nonisolated context; this is an error in the Swift 6 language mode
+ 10 |     private let onShowStatus: (() -> Void)?
+ 11 | 
+ 12 |     public init(integration: BTNIntegration = .shared, onShowStatus: (() -> Void)? = nil) {
+    |                                                `- warning: main actor-isolated static property 'shared' can not be referenced from a nonisolated context; this is an error in the Swift 6 language mode
+ 13 |         self.integration = integration
+ 14 |         self.onShowStatus = onShowStatus
+
+/Users/armsone/git/HTT-MacOS/Sources/BTN/BTNIntegration.swift:480:23: note: static property declared here
+478 | @MainActor
+479 | public final class BTNIntegration: ObservableObject {
+480 |     public static let shared = BTNIntegration()
+    |                       `- note: static property declared here
+481 | 
+482 |     @Published public var isManagementEnabled: Bool {
+/Users/armsone/git/HTT-MacOS/Sources/BTN/MonitorViewModel.swift:371:39: warning: reference to captured var 'results' in concurrently-executing code; this is an error in the Swift 6 language mode [#SendableClosureCaptures]
+369 |                     self.activeBatchGate = nil
+370 |                 }
+371 |                 self.cleanupResults = results
+    |                                       `- warning: reference to captured var 'results' in concurrently-executing code; this is an error in the Swift 6 language mode [#SendableClosureCaptures]
+372 |                 self.processCleanupResults = []
+373 |                 if let impact {
+
+/Users/armsone/git/HTT-MacOS/Sources/BTN/MonitorViewModel.swift:560:39: warning: reference to captured var 'results' in concurrently-executing code; this is an error in the Swift 6 language mode [#SendableClosureCaptures]
+558 |                     self.activeBatchGate = nil
+559 |                 }
+560 |                 self.cleanupResults = results
+    |                                       `- warning: reference to captured var 'results' in concurrently-executing code; this is an error in the Swift 6 language mode [#SendableClosureCaptures]
+561 |                 self.processCleanupResults = processResults
+562 |                 if let impact {
+
+/Users/armsone/git/HTT-MacOS/Sources/BTN/MonitorViewModel.swift:561:46: warning: reference to captured var 'processResults' in concurrently-executing code; this is an error in the Swift 6 language mode [#SendableClosureCaptures]
+559 |                 }
+560 |                 self.cleanupResults = results
+561 |                 self.processCleanupResults = processResults
+    |                                              `- warning: reference to captured var 'processResults' in concurrently-executing code; this is an error in the Swift 6 language mode [#SendableClosureCaptures]
+562 |                 if let impact {
+563 |                     self.cleanupImpact = impact
+
+[#SendableClosureCaptures]: <https://docs.swift.org/compiler/documentation/diagnostics/sendable-closure-captures>
+/Users/armsone/git/HTT-MacOS/Sources/CleanUSB/AppState.swift:204:50: warning: 'weak' ownership of capture 'self' differs from implicitly-captured strong reference in outer scope [#ImplicitStrongCapture]
+200 |         failures[volume.id] = nil
+201 |         let options = ScanOptions(includeAppleDouble: includeAppleDouble)
+202 |         Task.detached(priority: .userInitiated) {
+    |                                                 |- note: 'self' implicitly strongly captured here
+    |                                                 `- note: add 'self' as a capture list item to silence
+203 |             let scanner = MetadataScanner(options: options, cancelFlag: flag) { progress in
+204 |                 DispatchQueue.main.async { [weak self] in
+    |                                                  |- warning: 'weak' ownership of capture 'self' differs from implicitly-captured strong reference in outer scope [#ImplicitStrongCapture]
+    |                                                  `- note: explicitly assign the capture list item to silence
+205 |                     guard let self, self.busyVolumeID == volume.id, self.phase == .scanning else { return }
+206 |                     self.scanProgress = progress
+
+/Users/armsone/git/HTT-MacOS/Sources/CleanUSB/AppState.swift:333:50: warning: 'weak' ownership of capture 'self' differs from implicitly-captured strong reference in outer scope [#ImplicitStrongCapture]
+329 |         failures[volume.id] = nil
+330 |         let includeAppleDouble = action.includeAppleDouble
+331 |         Task.detached(priority: .userInitiated) {
+    |                                                 |- note: 'self' implicitly strongly captured here
+    |                                                 `- note: add 'self' as a capture list item to silence
+332 |             let deleter = SafeDeleter(volume: volume, scan: scan, includeAppleDouble: includeAppleDouble, cancelFlag: flag) { done, total in
+333 |                 DispatchQueue.main.async { [weak self] in
+    |                                                  |- warning: 'weak' ownership of capture 'self' differs from implicitly-captured strong reference in outer scope [#ImplicitStrongCapture]
+    |                                                  `- note: explicitly assign the capture list item to silence
+334 |                     guard let self, self.phase == .cleaning else { return }
+335 |                     self.cleanupProgress = CleanupProgress(done: done, total: total)
+
+[#ImplicitStrongCapture]: <https://docs.swift.org/compiler/documentation/diagnostics/implicit-strong-capture>
+==> 브라우저 도우미 컴파일 (SMTBrowserHost)
+==> 브라우저 확장 파일 준비 (버전 1.9.3)
+==> Safari 웹 확장(.appex) 컴파일
+/Users/armsone/git/HTT-MacOS/Sources/BrowserEngineCore.swift:656:75: warning: converting non-Sendable function value to '@Sendable (BrowserProgress) -> Void' may introduce data races
+ 654 |                     if isExternal, let external {
+ 655 |                         let done = doneItems
+ 656 |                         let relay: BrowserProgressHandler? = progress.map { progress in
+     |                                                                           `- warning: converting non-Sendable function value to '@Sendable (BrowserProgress) -> Void' may introduce data races
+ 657 |                             { update in
+ 658 |                                 var counts = update.counts
+
+/Users/armsone/git/HTT-MacOS/Sources/BrowserEngineCore.swift:672:76: warning: converting non-Sendable function value to '@Sendable ([(index: Int, text: String)]) -> Void' may introduce data races
+ 670 |                         // 끝나는 항목을 요청 전체 위치로 바꿔 바로 알린다(진행 프레임을 받겠다고 한 요청만). 최종 배열은 그대로 쓴다.
+ 671 |                         let sourceTexts = texts
+ 672 |                         let partial: BrowserPartialHandler? = progress.map { progress in
+     |                                                                            `- warning: converting non-Sendable function value to '@Sendable ([(index: Int, text: String)]) -> Void' may introduce data races
+ 673 |                             { items in
+ 674 |                                 let mapped: [(index: Int, text: String)] = items.compactMap { item in
+/Users/armsone/git/HTT-MacOS/Sources/DocumentTextRecognizer.swift:70:65: warning: no calls to throwing functions occur within 'try' expression [#UnnecessaryEffectMarker]
+68 |             let box = paragraph.boundingRegion.normalizedPath.boundingBoxOfPath
+69 |             guard !box.isEmpty else { return nil }
+70 |             let glyphs = glyphBoxes(in: paragraph.transcript) { try? paragraph.boundingRegion(for: $0) }
+   |                                                                 `- warning: no calls to throwing functions occur within 'try' expression [#UnnecessaryEffectMarker]
+71 |             if averageConfidence < 0.3 {
+72 |                 guard glyphs.contains(where: { $0.0.contains(where: { $0.isLetter || $0.isNumber }) }) else { return nil }
+
+[#UnnecessaryEffectMarker]: <https://docs.swift.org/compiler/documentation/diagnostics/unnecessary-effect-marker>
+==> 리소스/Info.plist/프레임워크 복사
+==> HTD 포함: /Users/armsone/git/HTT-MacOS/HTD/dist/HTD.app (버전 0.22.3, 빌드 107)
+==> SUPublicEDKey 포함 (공개키)
+==> Sparkle 내부 구성요소 서명 (안쪽부터)
+/Users/armsone/git/HTT-MacOS/build/HTT.app/Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices/Installer.xpc: replacing existing signature
+/Users/armsone/git/HTT-MacOS/build/HTT.app/Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices/Downloader.xpc: replacing existing signature
+/Users/armsone/git/HTT-MacOS/build/HTT.app/Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate: replacing existing signature
+/Users/armsone/git/HTT-MacOS/build/HTT.app/Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app: replacing existing signature
+/Users/armsone/git/HTT-MacOS/build/HTT.app/Contents/Frameworks/Sparkle.framework: replacing existing signature
+==> 브라우저 도우미·Safari 확장 서명
+/Users/armsone/git/HTT-MacOS/build/HTT.app/Contents/Helpers/SMTBrowserHost: replacing existing signature
+/Users/armsone/git/HTT-MacOS/build/HTT.app/Contents/PlugIns/SMTSafariExtension.appex: replacing existing signature
+==> 앱 서명 (identity: 56C14CF3A623A4C64AF71A3D63C248FEAB4D8DB8, identifier: com.local.screentranslator, entitlements: Apple Events)
+/Users/armsone/git/HTT-MacOS/build/HTT.app: replacing existing signature
+==> 빌드 완료: /Users/armsone/git/HTT-MacOS/build/HTT.app

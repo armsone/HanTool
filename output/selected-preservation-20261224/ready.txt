@@ -1,0 +1,55 @@
+[ready v2] 2026-12-24 20:14 검토 피드백 반영 후 재확인 요청. approved 생성 전에는 원본을 삭제하지 않음.
+
+■ 실행 코드
+/Users/armsone/git/HanTool/output/selected-preservation-20261224/keep.py
+  - preserve(완료) / verify(완료) / dryrun(완료) / apply(approved 파일이 있어야만 동작)
+  - selftest.py: 임시 저장소에서 '제거 실패→원상 복구', '실제 제거→복원' 통과 확인
+
+■ 대상 (targets.tsv 72개, 119.5GB)
+  - 삭제 예정 71개, 보존 1개
+  - 보존: output/app-backup-1.75.30-202612241049-pre-202612241426 (이 백업 안의 HTTWakeHelper 가 지금 실행 중)
+  - 판정 상세: dryrun.tsv
+
+■ 삭제 방식
+  - 각 대상 직전에 재확인: 보존 후 파일 변경, 열린 파일/실행 중, HEAD/index/reflog 변경, lock. 하나라도 걸리면 그대로 둠
+  - git worktree 31개: 보존 완료 후 미추적 파일 삭제 + 추적 변경은 'git restore --source=HEAD --staged --worktree' 로 깨끗하게 만든 뒤
+    'git worktree remove'(강제 옵션 없음). ignored 파일은 이때 함께 삭제됨(보존 완료). 실패하면 보관본으로 원상 복구
+    ※ reset --hard / git clean 은 쓰지 않음. 브랜치·stash·기본 폴더는 건드리지 않음
+  - 나머지: 폴더 삭제(symlink 는 따라가지 않음)
+  - 추가: 비게 된 컨테이너 폴더(~/.codex/worktrees/<이름>, ~/git/.worktrees/nasfinder-*)만 rmdir
+
+■ 보존 위치 (모두 0700, .git 내부라 Git 에 올라가지 않음)
+  각 기본 폴더의 .git/selected-preservation-20261224/  (합계 약 23GB)
+    NasFinder-Android 12GB, HanTool 6.4GB, NasFinder 3.9GB, HanClip-Android 0.75GB (du 기준, APFS 공유분 중복 계산 가능), Hana 15MB, HanClip 0.1MB
+  - 같은 내용은 1개만, 압축(zstd), 경로·권한·시간·xattr·symlink·hardlink 목록 보관
+  - git 관리 자료(index, reflog 등)와 origin/main 에 없는 객체 pack 보관
+  - latest-artifacts/: 구버전 폴더에만 있던 최신 산출물(NasFinder iOS/Mac 2.48.1, Android 2.48.7, HanClip Android 2.6.0)
+  - 복원 방법: 보관소의 README.md
+
+■ 복원 검증
+  72/72 전부를 실제로 임시 위치에 복원해 내용(sha256)·mode·mtime·xattr·링크·hardlink 대조 통과 (verify.json, verify.log)
+  원본에서 codesign 검증이 되던 표본 앱은 복원본도 모두 통과
+  HanTool-repo-full 독립 저장소는 복원 후 전체 객체 존재와 rev-list --all --reflog 일치 확인
+
+■ 보관하지 않는 것
+  - HanTool-repo-full 의 git 객체 파일 1.43GB 만: origin/main + 보관 pack 으로 대체
+  - origin/main 에 같은 blob 이 있는 소스: 객체 번호만 기록
+  - 이전 안의 SPM 의존성·Xcode 중간물 제외는 없앰(전부 보관)
+
+■ 누락 위험 / 한계
+  - git blob 참조와 pack 은 기본 폴더의 origin/main 객체(=GitHub)에 의존. 원격 재조회는 하지 않았고 로컬 origin/main 기준
+  - 그룹 wheel(gid 0) 파일은 일반 계정 복원 시 그룹만 달라짐(내용·권한은 동일, manifest 에 원래 값 기록)
+  - 파일 생성일(birthtime), macOS 투명압축 표시, com.apple.provenance 는 복원 대상이 아님
+  - 영상(약 9GB, NasFinder-Android shot-fix 작업물)은 시험 렌더와 원본이 섞여 있어 미확인 자료로 보고 전부 보관
+  - 보관소는 각 저장소의 .git 안에 있으므로 저장소 폴더를 지우거나 새로 clone 하면 함께 사라짐
+
+■ 검토(reviewout) 대응
+ 1) 대상 고정·귀속: targets.tsv sha256 고정, 귀속 불명이면 중단, 기본 폴더·보존소·.git 내부는 대상이면 중단. .DS_Store 는 지우지 않고 '완전히 빈' 컨테이너만 rmdir.
+    rm 중 권한 조정은 대상 내부의 링크 아닌 폴더만. → 해당했던 위험, 수정함
+ 2) regen 제외: 실제 목록에 서명 번들 내부·키 파일은 0건이었으나 제외 규칙 자체를 제거. 앱 3개/깊이 제한 제거(재검증 대상 7곳, 예: 144/144 통과).
+    나머지 65곳은 전 파일 내용·mode·xattr·링크 일치로 서명 대상 바이트가 같음을 확인. ACL 0건, uchg/schg 0건
+ 3) origin/main 해시 기록 유지. stash·refs·브랜치 미변경. gitlink(submodule) 0건. 관리 디렉터리는 새 파일 포함 전체 대조 + lock 확인
+    제거 실패 시 복구(생긴 파일 제거→원본·관리자료 복원) 후 남은 대상 전부 중단. 제거 전/후 실패 모두 selftest 통과
+ 4) 대상마다 lsof(실패 시 중단) + 전 파일 sha256·xattr·링크·권한 재확인 + 삭제 직전 lsof 재확인
+    한계: 마지막 확인과 삭제 사이의 아주 짧은 틈은 남음
+ 결과: 72/72 복원 대조 통과, 새 dry run 71 삭제 예정 / 1 사용 중 보존

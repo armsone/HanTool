@@ -1,0 +1,38 @@
+[결과] 2026-12-24 구버전 72개 선별 보존·정리
+
+■ 요약
+- 대상 72개 중 70개 삭제, 2개 유지
+- 유지 1: HanTool/output/app-backup-1.75.30-202612241049-pre-202612241426 (0.58GB). 안의 HTTWakeHelper(PID 998)가 실행 중
+- 유지 2: HanClip/.codex_memory/backup1. Git 추적 파일인데 삭제했다가 보관본으로 즉시 복원함(아래 '처리 중 문제')
+- 폴더 크기 합계: 119.5GB → 보관소 약 23GB + 유지 0.6GB (du 기준)
+- 실제 여유 공간: 직전 정리 종료 1,082.9GB → 지금 약 1,103.0GB (+약 20GB)
+  (보존 후·삭제 전 1,078.0GB 대비 +25GB). 폴더 크기 감소보다 훨씬 작음. APFS 파일 복제로 블록을 공유한 탓으로 추정(확인하지 않음). 로컬 스냅샷은 없음
+
+■ 처리 중 문제
+- HanClip backup1 의 6개 파일이 main 에 추적 중인 것을 대상 검사에서 놓쳐 삭제함
+  → manifest 71 로 복원, 내용·권한·xattr 대조 차이 0, git status 가 삭제 전과 동일해짐
+- 1차 apply 에서 app-backup-1.34.12(51번)가 '사용 중'으로 보존됨. 점유가 없어진 뒤 같은 검사로 2차 apply 에서 삭제
+
+■ 기본 폴더 (삭제 직전 ↔ 지금 대조: baseline-preapply.txt / baseline-after.txt 동일)
+- 6개 모두 main, HEAD = origin/main(로컬 참조 기준), refs·stash·status·diff 동일
+    HanTool 4272566b / Hana 9f526e3d / HanClip 03cd4ca7 / HanClip-Android 6ca2eb9d / NasFinder 6201b111 / NasFinder-Android 599719da
+- git fsck: 5개 정상. HanClip 은 refs/.DS_Store(Finder 파일) 경고만 있음. 이번 작업에서 만지지 않음
+- git worktree 31개는 강제 옵션 없이 제거. 브랜치는 그대로. /private/tmp 를 가리키는 기존 prunable 항목은 손대지 않음
+
+■ 보존과 복원 증거
+- 위치: 각 기본 폴더 .git/selected-preservation-20261224/ (0700). 복원 방법은 그 안의 README.md
+- 삭제 전: 72/72 를 실제 복원해 내용(sha256)·mode·mtime·xattr·링크·hardlink 대조 통과 (verify.json)
+- 삭제 후 표본 복원: HanTool 00(worktree), HanTool 53(앱 백업, codesign 통과), NasFinder 24(worktree, 안의 서명 앱 codesign 통과)
+- 최신 산출물 별도 보관(latest-artifacts/): NasFinder iOS·Mac 2.48.1(Mac 앱 codesign 통과), NasFinder Android 2.48.7, HanClip Android 2.6.0
+  ※ 이 산출물들은 원래 위치가 아니라 보관소로 옮겨짐
+- 보관하지 않은 것: HanTool-repo-full 의 git 객체 파일(origin/main + 보관 pack 으로 대체), origin/main 과 같은 소스 blob(객체 번호 기록)
+- 한계: 위 두 가지는 기본 폴더 origin/main 객체(GitHub)에 의존. birthtime·투명압축 표시·provenance 는 복원 안 됨.
+  wheel 그룹 파일은 일반 계정 복원 시 그룹이 다를 수 있음. 저장소 폴더를 지우거나 새로 clone 하면 보관소도 사라짐
+
+■ 남은 것 (이번 대상 밖이라 손대지 않음)
+- HanTool/output 약 20GB: meta-copilot-src-20261114 14GB, ai-*-install 계열 각 0.5GB, dmg-stage 등
+- git/.worktrees/nasfinder-*, .codex/worktrees/hanclip-release-260 안의 HanAI 폴더(다른 프로젝트)
+- 보관소 중 NasFinder-Android 12GB 는 대부분 shot-fix 영상(원본과 시험 렌더 혼재). 렌더를 버려도 되는지 확인되면 더 줄일 수 있음
+- 임시 복원 폴더·해시 목록(inv/)은 삭제함
+
+■ 상세: applied-run1.tsv(1차), applied.tsv(2차), dryrun.tsv, ready.txt

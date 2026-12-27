@@ -1,0 +1,987 @@
+diff --git a/BrowserModule/Sources/AIService.swift b/BrowserModule/Sources/AIService.swift
+index ae6645f..cea7068 100644
+--- a/BrowserModule/Sources/AIService.swift
++++ b/BrowserModule/Sources/AIService.swift
+@@ -380,7 +380,7 @@ public final class AIServiceStore: ObservableObject {
+ /// Supports real child WKWebView popups for OAuth authentication without automation injection.
+ @MainActor
+ public final class ThirdPartyAIPanelHost: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
+-    public static let defaultWidth: CGFloat = 372
++    public static let defaultWidth: CGFloat = 400
+     public static let minWidth: CGFloat = 320
+     public static let maxWidth: CGFloat = 900
+     public static let storageKey = "HanaPanelWidth"
+@@ -389,11 +389,7 @@ public final class ThirdPartyAIPanelHost: NSObject, ObservableObject, WKNavigati
+     @Published public var isLoading: Bool = false
+     @Published public var statusMessage: String? = nil
+     @Published public var currentService: AIService? = nil
+-    @Published public var isPanelOpen: Bool = false {
+-        didSet {
+-            if isPanelOpen && !oldValue { setPreferredWidth(Self.defaultWidth) }
+-        }
+-    }
++    @Published public var isPanelOpen: Bool = false
+ 
+     public private(set) var webView: WKWebView
+     public var onOpenExternalURL: ((URL) -> Void)?
+@@ -408,7 +404,13 @@ public final class ThirdPartyAIPanelHost: NSObject, ObservableObject, WKNavigati
+     private var plannerConfigKey: String?
+ 
+     public init(dataStore: WKWebsiteDataStore = .default()) {
+-        self.preferredWidth = Self.defaultWidth
++        let saved = HTDBrowserDefaults.standard.double(forKey: Self.storageKey)
++        if saved >= Self.minWidth && saved <= Self.maxWidth {
++            self.preferredWidth = CGFloat(saved)
++        } else {
++            self.preferredWidth = Self.defaultWidth
++            HTDBrowserDefaults.standard.set(Double(Self.defaultWidth), forKey: Self.storageKey)
++        }
+ 
+         self.currentDataStore = dataStore
+         let config = WKWebViewConfiguration()
+@@ -800,6 +802,100 @@ public struct ThirdPartyAIWebViewRepresentable: NSViewRepresentable {
+     }
+ }
+ 
++fileprivate final class AIPanelNativeResizeHandle: NSView {
++    var onBegan: (() -> Void)?
++    var onChanged: ((CGFloat) -> Void)?
++    var onEnded: ((CGFloat) -> Void)?
++    var onDoubleClick: (() -> Void)?
++
++    private var startWindowX: CGFloat?
++
++    override init(frame frameRect: NSRect) {
++        super.init(frame: frameRect)
++        wantsLayer = true
++        layer?.backgroundColor = NSColor.clear.cgColor
++        setAccessibilityLabel("비서 대화창 너비 조절")
++    }
++
++    required init?(coder: NSCoder) {
++        super.init(coder: coder)
++        wantsLayer = true
++        layer?.backgroundColor = NSColor.clear.cgColor
++        setAccessibilityLabel("비서 대화창 너비 조절")
++    }
++
++    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
++        true
++    }
++
++    override func resetCursorRects() {
++        super.resetCursorRects()
++        addCursorRect(bounds, cursor: .resizeLeftRight)
++    }
++
++    override var isOpaque: Bool { false }
++
++    override func draw(_ dirtyRect: NSRect) {
++        NSColor.clear.setFill()
++        dirtyRect.fill(using: .copy)
++        NSColor.separatorColor.setFill()
++        let separatorWidth: CGFloat = 1.0
++        let separatorRect = NSRect(
++            x: bounds.midX - (separatorWidth / 2.0),
++            y: bounds.minY,
++            width: separatorWidth,
++            height: bounds.height
++        )
++        separatorRect.fill()
++    }
++
++    override func mouseDown(with event: NSEvent) {
++        if event.clickCount >= 2 {
++            startWindowX = nil
++            onDoubleClick?()
++            return
++        }
++        startWindowX = event.locationInWindow.x
++        onBegan?()
++    }
++
++    override func mouseDragged(with event: NSEvent) {
++        guard let startX = startWindowX else { return }
++        let delta = event.locationInWindow.x - startX
++        onChanged?(delta)
++    }
++
++    override func mouseUp(with event: NSEvent) {
++        guard let startX = startWindowX else { return }
++        let delta = event.locationInWindow.x - startX
++        startWindowX = nil
++        onEnded?(delta)
++    }
++}
++
++fileprivate struct AIPanelNativeResizeDivider: NSViewRepresentable {
++    var onBegan: () -> Void
++    var onChanged: (CGFloat) -> Void
++    var onEnded: (CGFloat) -> Void
++    var onDoubleClick: () -> Void
++
++    func makeNSView(context: Context) -> AIPanelNativeResizeHandle {
++        let view = AIPanelNativeResizeHandle(frame: .zero)
++        view.onBegan = onBegan
++        view.onChanged = onChanged
++        view.onEnded = onEnded
++        view.onDoubleClick = onDoubleClick
++        return view
++    }
++
++    func updateNSView(_ nsView: AIPanelNativeResizeHandle, context: Context) {
++        nsView.onBegan = onBegan
++        nsView.onChanged = onChanged
++        nsView.onEnded = onEnded
++        nsView.onDoubleClick = onDoubleClick
++    }
++}
++
+ public struct AIPanelDivider: View {
+     @Binding var preferredWidth: CGFloat
+     let availableWidth: CGFloat
+@@ -814,7 +910,7 @@ public struct AIPanelDivider: View {
+     }
+ 
+     public var body: some View {
+-        PlannerNativeResizeDivider(
++        AIPanelNativeResizeDivider(
+             onBegan: {
+                 dragStartWidth = preferredWidth
+             },
+@@ -832,6 +928,11 @@ public struct AIPanelDivider: View {
+                 preferredWidth = clamped
+                 HTDBrowserDefaults.standard.set(Double(clamped), forKey: ThirdPartyAIPanelHost.storageKey)
+                 dragStartWidth = nil
++            },
++            onDoubleClick: {
++                let defaultW = ThirdPartyAIPanelHost.defaultWidth
++                preferredWidth = defaultW
++                HTDBrowserDefaults.standard.set(Double(defaultW), forKey: ThirdPartyAIPanelHost.storageKey)
+             }
+         )
+         .frame(width: 16)
+@@ -938,7 +1039,7 @@ public struct ThirdPartyAIPanelView: View {
+             .accessibilityLabel("대화창 닫기")
+         }
+         .padding(.horizontal, 10)
+-        .padding(.vertical, 8)
++        .frame(height: BrowserView.headerHeight)
+         .background(palette.cardColor)
+     }
+ 
+diff --git a/BrowserModule/Sources/AssistantWebSession.swift b/BrowserModule/Sources/AssistantWebSession.swift
+index 18cc830..3294649 100644
+--- a/BrowserModule/Sources/AssistantWebSession.swift
++++ b/BrowserModule/Sources/AssistantWebSession.swift
+@@ -1946,6 +1946,11 @@ const ATTACH_REMOVE = /(?:remove|delete|제거|삭제).*(?:attach|file|upload|
+ function attachmentKind() {
+   if (q('input[type="file"]').some((i) => i.files && i.files.length > 0)) return 'file-input';
+   if (attachNodes().length) return 'attach-node';
++  if (CFG.kind === 'claude') {
++    // Claude's verified thumbnail anywhere in the composer's (widest) scope; without a scope, any one outside the thread.
++    const cc = composerInfo(), sc = cc.el ? claudeScope(cc.el) : null;
++    if (sc ? claudeThumbs(sc).length : q(CLAUDE_THUMB).some((t) => visible(t) && !t.closest('[data-testid="user-message"], [data-testid*="conversation-turn" i]'))) return 'attach-node';
++  }
+   if (q('button, [role="button"]').some((b) => ATTACH_REMOVE.test(b.getAttribute('aria-label') || ''))) return 'remove-label';
+   // A remove button named after a file inside the composer's own send root (Claude's "<file>.jpg 삭제").
+   const c = composerInfo(), r = c.el ? chatRoot(c.el) : null;
+@@ -2424,15 +2429,17 @@ window.__afPlanner = {
+ // button, never one that also holds conversation history.
+ const CLAUDE_SEND = 'button[data-testid="chat-input-send"]';
+ const CLAUDE_THUMB = '[data-testid="file-thumbnail"]';
++// The widest such ancestor (as imgScope): the dock's Claude layout puts the thumbnail tray outside the send button's
++// nearest ancestor.
+ function claudeScope(comp) {
+-  let el = comp.parentElement;
++  let good = null, el = comp.parentElement;
+   for (let i = 0; i < 10 && el && el !== document.body && el !== document.documentElement; i++, el = el.parentElement) {
+-    if (el.matches('main, [role="main"], [role="log"]') || el.querySelector('[data-testid="user-message"], [data-testid*="conversation-turn" i], [data-is-streaming]')) return null;
++    if (el.matches('main, [role="main"], [role="log"]') || el.querySelector('[data-testid="user-message"], [data-testid*="conversation-turn" i], [data-is-streaming]')) break;
+     const sends = q(CLAUDE_SEND, el).filter(visible);
+-    if (sends.length === 1) return { root: el, send: sends[0] };
+-    if (sends.length > 1) return null;
++    if (sends.length > 1) break;
++    if (sends.length === 1) good = { root: el, send: sends[0] };
+   }
+-  return null;
++  return good;
+ }
+ function claudeThumbs(scope) { return q(CLAUDE_THUMB, scope.root).filter(visible); }
+ // The dock's Claude thumbnail may carry our file name only in its own label or its own named remove button.
+diff --git a/BrowserModule/Sources/GlobalAssistantDock.swift b/BrowserModule/Sources/GlobalAssistantDock.swift
+index a13c4e0..7faeab2 100644
+--- a/BrowserModule/Sources/GlobalAssistantDock.swift
++++ b/BrowserModule/Sources/GlobalAssistantDock.swift
+@@ -61,6 +61,45 @@ private struct AssistantPlannerEntryBar: View {
+     }
+ }
+ 
++/// Reports the width of the window this view is actually attached to (not NSApp.mainWindow/keyWindow).
++private struct AttachedWindowWidthProbe: NSViewRepresentable {
++    let onWidth: (CGFloat) -> Void
++
++    final class ProbeView: NSView {
++        var onWidth: (CGFloat) -> Void = { _ in }
++        private var observer: NSObjectProtocol?
++
++        deinit { if let observer { NotificationCenter.default.removeObserver(observer) } }
++
++        func report() {
++            guard let width = window?.frame.width, width > 0 else { return }
++            onWidth(width)
++        }
++
++        override func viewDidMoveToWindow() {
++            super.viewDidMoveToWindow()
++            if let observer { NotificationCenter.default.removeObserver(observer) }
++            observer = nil
++            guard let win = window else { return }
++            observer = NotificationCenter.default.addObserver(
++                forName: NSWindow.didResizeNotification, object: win, queue: .main
++            ) { [weak self] _ in self?.report() }
++            DispatchQueue.main.async { [weak self] in self?.report() }
++        }
++    }
++
++    func makeNSView(context: Context) -> ProbeView {
++        let view = ProbeView()
++        view.onWidth = onWidth
++        return view
++    }
++
++    func updateNSView(_ view: ProbeView, context: Context) {
++        view.onWidth = onWidth
++        DispatchQueue.main.async { [weak view] in view?.report() }
++    }
++}
++
+ struct GlobalAssistantDock: View {
+     @ObservedObject var appModel: AppModel
+     @ObservedObject private var hanaHost: HanaPanelHost = .shared
+@@ -223,6 +262,14 @@ struct GlobalAssistantDock: View {
+         }
+         .allowsHitTesting(open)
+         .accessibilityHidden(!open)
++        .background(
++            AttachedWindowWidthProbe { width in
++                if windowWidth != width { windowWidth = width }
++            }
++            .frame(width: 0, height: 0)
++            .allowsHitTesting(false)
++            .accessibilityHidden(true)
++        )
+         .onChange(of: hanaHost.isPanelOpen) { isOpen in
+             if !isOpen && appModel.activeAIPanelIsHana && appModel.isAIPanelOpen {
+                 appModel.setAIPanelOpen(false)
+@@ -261,7 +308,7 @@ struct GlobalAssistantDock: View {
+                     appModel.browser.notice = "더 이상 탭을 열 수 없습니다. (최대 \(AppModel.maxTabs)개)"
+                     return
+                 }
+-                appModel.newTab()?.open(validatedString)
++                appModel.newTab(explicitURL: true)?.open(validatedString)
+             }
+             thirdPartyHost.onOpenExternalURL = { [weak appModel] url in
+                 guard let appModel = appModel else { return }
+@@ -270,7 +317,7 @@ struct GlobalAssistantDock: View {
+                     appModel.browser.notice = "더 이상 탭을 열 수 없습니다. (최대 \(AppModel.maxTabs)개)"
+                     return
+                 }
+-                appModel.newTab()?.open(validatedString)
++                appModel.newTab(explicitURL: true)?.open(validatedString)
+             }
+         }
+         .onDisappear {
+diff --git a/BrowserModule/Sources/HTDHostExport.swift b/BrowserModule/Sources/HTDHostExport.swift
+index e7820b2..e067871 100644
+--- a/BrowserModule/Sources/HTDHostExport.swift
++++ b/BrowserModule/Sources/HTDHostExport.swift
+@@ -76,10 +76,6 @@ public final class HTDHostExport: ObservableObject {
+ 
+     /// 브라우저 뷰로 전환하고 선택적으로 주소들을 엽니다.
+     public func showBrowser(urls: [URL] = []) {
+-        if cachedController?.view.window?.isVisible != true && appModel.isAIPanelOpen {
+-            HanaPanelHost.shared.setPreferredWidth(HanaPanelHost.defaultWidth)
+-            appModel.thirdPartyAIHost.setPreferredWidth(ThirdPartyAIPanelHost.defaultWidth)
+-        }
+         if self.hostedToolID != nil {
+             cachedController?.view.window?.makeFirstResponder(nil)
+         }
+diff --git a/BrowserModule/Sources/HanaPanel.swift b/BrowserModule/Sources/HanaPanel.swift
+index b268a82..a1b3ffc 100644
+--- a/BrowserModule/Sources/HanaPanel.swift
++++ b/BrowserModule/Sources/HanaPanel.swift
+@@ -111,7 +111,7 @@ private final class HanaCompletionDelivery {
+ final class HanaPanelHost: ObservableObject {
+     static let shared = HanaPanelHost()
+ 
+-    static let defaultWidth: CGFloat = 372
++    static let defaultWidth: CGFloat = 400
+     static let minWidth: CGFloat = 320
+     static let maxWidth: CGFloat = 900
+     static let storageKey = "HanaPanelWidth"
+@@ -124,7 +124,6 @@ final class HanaPanelHost: ObservableObject {
+ 
+     @Published var isPanelOpen: Bool = false {
+         didSet {
+-            if isPanelOpen && !oldValue { setPreferredWidth(Self.defaultWidth) }
+             if !isPanelOpen {
+                 locationHandler?.cancelPending()
+                 uiDelegateHandler?.dismissActiveAlert()
+@@ -193,7 +192,13 @@ final class HanaPanelHost: ObservableObject {
+ 
+     @MainActor
+     private init() {
+-        self.preferredWidth = Self.defaultWidth
++        let saved = HTDBrowserDefaults.standard.double(forKey: Self.storageKey)
++        if saved >= Self.minWidth && saved <= Self.maxWidth {
++            self.preferredWidth = CGFloat(saved)
++        } else {
++            self.preferredWidth = Self.defaultWidth
++            HTDBrowserDefaults.standard.set(Double(Self.defaultWidth), forKey: Self.storageKey)
++        }
+ 
+         let config = WKWebViewConfiguration()
+         config.websiteDataStore = .default()
+@@ -2196,6 +2201,100 @@ struct HanaWebViewRepresentable: NSViewRepresentable {
+     }
+ }
+ 
++fileprivate final class HanaNativeResizeHandle: NSView {
++    var onBegan: (() -> Void)?
++    var onChanged: ((CGFloat) -> Void)?
++    var onEnded: ((CGFloat) -> Void)?
++    var onDoubleClick: (() -> Void)?
++
++    private var startWindowX: CGFloat?
++
++    override init(frame frameRect: NSRect) {
++        super.init(frame: frameRect)
++        wantsLayer = true
++        layer?.backgroundColor = NSColor.clear.cgColor
++        setAccessibilityLabel("하나 대화창 너비 조절")
++    }
++
++    required init?(coder: NSCoder) {
++        super.init(coder: coder)
++        wantsLayer = true
++        layer?.backgroundColor = NSColor.clear.cgColor
++        setAccessibilityLabel("하나 대화창 너비 조절")
++    }
++
++    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
++        true
++    }
++
++    override func resetCursorRects() {
++        super.resetCursorRects()
++        addCursorRect(bounds, cursor: .resizeLeftRight)
++    }
++
++    override var isOpaque: Bool { false }
++
++    override func draw(_ dirtyRect: NSRect) {
++        NSColor.clear.setFill()
++        dirtyRect.fill(using: .copy)
++        NSColor.separatorColor.setFill()
++        let separatorWidth: CGFloat = 1.0
++        let separatorRect = NSRect(
++            x: bounds.midX - (separatorWidth / 2.0),
++            y: bounds.minY,
++            width: separatorWidth,
++            height: bounds.height
++        )
++        separatorRect.fill()
++    }
++
++    override func mouseDown(with event: NSEvent) {
++        if event.clickCount >= 2 {
++            startWindowX = nil
++            onDoubleClick?()
++            return
++        }
++        startWindowX = event.locationInWindow.x
++        onBegan?()
++    }
++
++    override func mouseDragged(with event: NSEvent) {
++        guard let startX = startWindowX else { return }
++        let delta = event.locationInWindow.x - startX
++        onChanged?(delta)
++    }
++
++    override func mouseUp(with event: NSEvent) {
++        guard let startX = startWindowX else { return }
++        let delta = event.locationInWindow.x - startX
++        startWindowX = nil
++        onEnded?(delta)
++    }
++}
++
++fileprivate struct HanaNativeResizeDivider: NSViewRepresentable {
++    var onBegan: () -> Void
++    var onChanged: (CGFloat) -> Void
++    var onEnded: (CGFloat) -> Void
++    var onDoubleClick: () -> Void
++
++    func makeNSView(context: Context) -> HanaNativeResizeHandle {
++        let view = HanaNativeResizeHandle(frame: .zero)
++        view.onBegan = onBegan
++        view.onChanged = onChanged
++        view.onEnded = onEnded
++        view.onDoubleClick = onDoubleClick
++        return view
++    }
++
++    func updateNSView(_ nsView: HanaNativeResizeHandle, context: Context) {
++        nsView.onBegan = onBegan
++        nsView.onChanged = onChanged
++        nsView.onEnded = onEnded
++        nsView.onDoubleClick = onDoubleClick
++    }
++}
++
+ struct HanaPanelDivider: View {
+     @ObservedObject var host: HanaPanelHost
+     let availableWidth: CGFloat
+@@ -2205,7 +2304,7 @@ struct HanaPanelDivider: View {
+     @State private var hasPushedCursor: Bool = false
+ 
+     var body: some View {
+-        PlannerNativeResizeDivider(
++        HanaNativeResizeDivider(
+             onBegan: {
+                 dragStartWidth = host.preferredWidth
+             },
+@@ -2221,6 +2320,9 @@ struct HanaPanelDivider: View {
+                 let clamped = min(max(HanaPanelHost.minWidth, newWidth), HanaPanelHost.maxWidth)
+                 host.setPreferredWidth(clamped)
+                 dragStartWidth = nil
++            },
++            onDoubleClick: {
++                host.setPreferredWidth(HanaPanelHost.defaultWidth)
+             }
+         )
+         .frame(width: 16)
+diff --git a/BrowserModule/Sources/HierarchicalSidebarView.swift b/BrowserModule/Sources/HierarchicalSidebarView.swift
+index 77a4013..620b5d1 100644
+--- a/BrowserModule/Sources/HierarchicalSidebarView.swift
++++ b/BrowserModule/Sources/HierarchicalSidebarView.swift
+@@ -33,13 +33,16 @@ struct HierarchicalSidebarView: View {
+         .inputHelper,
+         .macManagement,
+         .usbDrives,
+-        .server
++        .server,
++        .clipboardHistory
+     ]
+ 
+     private static let bottomDestinations: [MainNavDestination] = [
+         .help
+     ]
+ 
++    private var headerButtonSize: CGFloat { isCompact ? 24 : 28 }
++
+     private var activeQueueCount: Int {
+         appModel.jobs.filter { !$0.state.isTerminal || $0.state == .interrupted || $0.state == .selectionChanged }.count
+     }
+@@ -65,14 +68,22 @@ struct HierarchicalSidebarView: View {
+                 HStack(spacing: 0) {
+                     Button(action: onToggleSidebar) {
+                         Image(systemName: "sidebar.left")
+-                            .frame(width: 28, height: 28)
++                            .frame(width: headerButtonSize, height: 28)
+                     }
+                     .buttonStyle(.plain)
+                     .accessibilityLabel(isCompact ? "사이드바 펼치기" : "사이드바 접기")
+                     .help(isCompact ? "사이드바 펼치기" : "사이드바 접기")
+                     Spacer(minLength: 0)
++                    // 전체 펼침/접힘: 펼친 상태·접힌 레일 모두 같은 expansion state만 토글(사이드바 폭은 변경하지 않음)
++                    Button(action: toggleAllExpanded) {
++                        Image(systemName: allExpanded ? "minus" : "plus")
++                            .frame(width: headerButtonSize, height: 28)
++                    }
++                    .buttonStyle(.plain)
++                    .accessibilityLabel(allExpanded ? "모두 접기" : "모두 펼치기")
++                    .help(allExpanded ? "모두 접기" : "모두 펼치기")
+                 }
+-                .padding(.horizontal, 8)
++                .padding(.horizontal, isCompact ? 3 : 8)
+                 .frame(height: BrowserView.headerHeight)
+                 Divider()
+             }
+@@ -195,7 +206,28 @@ struct HierarchicalSidebarView: View {
+         let isSettingsOwnerSelected = (navModel.destination == .settings && navModel.settingsOwner?.correspondingDestination == dest)
+         let isDestSelected = isDestDirectSelected || isSettingsOwnerSelected
+ 
++        let hasChildren = isExpandable(dest)
++        let isExpanded = hasChildren && expandedDestinations.contains(dest)
++
+         VStack(spacing: 3) {
++          HStack(spacing: 0) {
++            if hasChildren {
++                Button {
++                    toggleExpanded(dest)
++                } label: {
++                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
++                        .font(.system(size: 8, weight: .bold))
++                        .foregroundColor(palette.mutedColor)
++                        .frame(width: 10, height: 40)
++                        .contentShape(Rectangle())
++                }
++                .buttonStyle(.plain)
++                .help(isExpanded ? "접기" : "펼치기")
++                .accessibilityLabel("\(dest.rawValue) \(isExpanded ? "접기" : "펼치기")")
++                .accessibilityAddTraits(.isButton)
++            } else {
++                Spacer().frame(width: 10)
++            }
+             Button {
+                 navModel.navigateTo(
+                     destination: dest,
+@@ -210,12 +242,12 @@ struct HierarchicalSidebarView: View {
+                 ZStack(alignment: .topTrailing) {
+                     RoundedRectangle(cornerRadius: 8)
+                         .fill(isDestSelected ? palette.accentSoftColor : Color.clear)
+-                        .frame(width: 44, height: 40)
++                        .frame(width: 34, height: 40)
+ 
+                     Image(systemName: dest.iconName)
+                         .font(.system(size: 15))
+                         .foregroundColor(isDestSelected ? palette.accentColor : palette.textColor)
+-                        .frame(width: 44, height: 40)
++                        .frame(width: 34, height: 40)
+ 
+                     if dest == .downloads && activeQueueCount > 0 {
+                         Text("\(activeQueueCount)")
+@@ -227,143 +259,84 @@ struct HierarchicalSidebarView: View {
+                             .offset(x: -2, y: 2)
+                     }
+                 }
+-                .frame(width: 44, height: 40)
++                .frame(width: 34, height: 40)
+                 .contentShape(Rectangle())
+             }
+             .buttonStyle(.plain)
+             .help(dest == .downloads && activeQueueCount > 0 ? "\(dest.rawValue) (\(activeQueueCount)개 진행 중)" : dest.rawValue)
+             .accessibilityLabel(dest == .downloads && activeQueueCount > 0 ? "\(dest.rawValue), 진행 중 \(activeQueueCount)개" : dest.rawValue)
+             .accessibilityAddTraits(isDestSelected ? [.isButton, .isSelected] : [.isButton])
++          }
+ 
+-            if dest == .browser {
+-                compactBrowserChildren
+-            } else if dest == .planner {
+-                compactPlannerChildren
++            if isExpanded {
++                compactDestinationChildren(dest)
+             }
+         }
+     }
+ 
++    /// 접힌 레일의 하위 항목: 펼친 레이아웃과 같은 expansion state/같은 navModel 동작을 아이콘+툴팁으로 표시한다.
+     @ViewBuilder
+-    private var compactBrowserChildren: some View {
+-        VStack(spacing: 4) {
+-            ForEach(appModel.tabs, id: \.tabID) { tab in
+-                let isTabSelected = (navModel.destination == .browser && tab.tabID == appModel.selectedTabID)
+-                let audioState = audioController.audioState(for: tab.webView)
++    private func compactLeaf(icon: String, label: String, selected: Bool, action: @escaping () -> Void) -> some View {
++        Button(action: action) {
++            Image(systemName: icon)
++                .font(.system(size: 12))
++                .foregroundColor(selected ? palette.accentColor : palette.mutedColor)
++                .frame(width: 32, height: 26)
++                .background(
++                    RoundedRectangle(cornerRadius: 5)
++                        .fill(selected ? palette.accentSoftColor : Color.clear)
++                )
++                .contentShape(Rectangle())
++        }
++        .buttonStyle(.plain)
++        .help(label)
++        .accessibilityLabel(label)
++        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : [.isButton])
++    }
+ 
+-                Button {
+-                    appModel.selectTab(tab.tabID)
+-                    navModel.navigateTo(
+-                        destination: .browser,
+-                        appModel: appModel,
+-                        selectTool: selectTool,
+-                        clearTool: clearHostedTool
+-                    )
+-                } label: {
+-                    ZStack(alignment: .bottomTrailing) {
+-                        tabIconView(tab: tab, size: 14)
+-                            .frame(width: 32, height: 28)
+-                            .background(
+-                                RoundedRectangle(cornerRadius: 6)
+-                                    .fill(isTabSelected ? palette.accentSoftColor : Color.clear)
+-                            )
+-                            .overlay(
+-                                RoundedRectangle(cornerRadius: 6)
+-                                    .stroke(isTabSelected ? palette.accentColor : Color.clear, lineWidth: 1)
+-                            )
++    @ViewBuilder
++    private func compactSettingsLeaf(for owner: SettingsOwner, label: String) -> some View {
++        compactLeaf(icon: "gearshape", label: label,
++                    selected: navModel.destination == .settings && navModel.settingsOwner == owner) {
++            navModel.openFeatureSettings(
++                for: owner,
++                appModel: appModel,
++                currentToolID: hostedToolID,
++                selectTool: selectTool,
++                clearTool: clearHostedTool
++            )
++        }
++    }
+ 
+-                        if audioState == .playingAudible {
+-                            Image(systemName: "speaker.wave.2.fill")
+-                                .font(.system(size: 7))
+-                                .foregroundColor(palette.accentColor)
+-                                .offset(x: -2, y: -2)
+-                        } else if audioState == .playingMuted {
+-                            Image(systemName: "speaker.slash.fill")
+-                                .font(.system(size: 7))
+-                                .foregroundColor(palette.warnColor)
+-                                .offset(x: -2, y: -2)
+-                        }
+-                    }
+-                    .frame(width: 32, height: 28)
+-                    .contentShape(Rectangle())
++    @ViewBuilder
++    private func compactDestinationChildren(_ dest: MainNavDestination) -> some View {
++        VStack(spacing: 2) {
++            switch dest {
++            case .browser:
++                compactSettingsLeaf(for: .browser, label: "브라우저 설정")
++            case .downloads:
++                compactLeaf(icon: "arrow.down.circle",
++                            label: activeQueueCount > 0 ? "진행 중, \(activeQueueCount)개" : "진행 중",
++                            selected: navModel.destination == .downloads && navModel.downloadTab == .queue) {
++                    navModel.selectDownloadTab(.queue, appModel: appModel, clearTool: clearHostedTool)
+                 }
+-                .buttonStyle(.plain)
+-                .help(tab.tabTitle)
+-                .accessibilityLabel("탭: \(tab.tabTitle)")
+-                .accessibilityAddTraits(isTabSelected ? [.isButton, .isSelected] : [.isButton])
+-                .contextMenu {
+-                    Button("새 탭") {
+-                        if appModel.tabs.count < AppModel.maxTabs {
+-                            if let created = appModel.newTab() {
+-                                appModel.selectTab(created.tabID)
+-                            }
+-                            navModel.navigateTo(
+-                                destination: .browser,
+-                                appModel: appModel,
+-                                selectTool: selectTool,
+-                                clearTool: clearHostedTool
+-                            )
+-                        }
+-                    }
+-                    .disabled(appModel.tabs.count >= AppModel.maxTabs)
+-
+-                    if appModel.tabs.count > 1 {
+-                        Button("탭 닫기") {
+-                            appModel.closeTab(tab.tabID)
+-                        }
+-                    }
++                compactLeaf(icon: "clock", label: "완료 기록",
++                            selected: navModel.destination == .downloads && navModel.downloadTab == .history) {
++                    navModel.selectDownloadTab(.history, appModel: appModel, clearTool: clearHostedTool)
+                 }
+-                .overlay(alignment: .bottom) {
+-                    if tab.isLoading {
+-                        GeometryReader { geo in
+-                            palette.accentColor
+-                                .frame(width: geo.size.width * CGFloat(max(0, min(1, tab.progress))), height: 1.5)
+-                        }
+-                        .frame(height: 1.5)
+-                        .allowsHitTesting(false)
+-                    }
++                compactLeaf(icon: "doc.on.clipboard", label: "링크 붙여넣고 받기", selected: false) {
++                    navModel.selectDownloadTab(.queue, appModel: appModel, clearTool: clearHostedTool)
++                    appModel.pasteLinksFromClipboard()
+                 }
+-            }
+-
+-            Button {
+-                if appModel.tabs.count < AppModel.maxTabs {
+-                    if let created = appModel.newTab() {
+-                        appModel.selectTab(created.tabID)
+-                    }
+-                    navModel.navigateTo(
+-                        destination: .browser,
+-                        appModel: appModel,
+-                        selectTool: selectTool,
+-                        clearTool: clearHostedTool
+-                    )
++                compactLeaf(icon: "link.badge.plus", label: "주소 직접 입력", selected: false) {
++                    navModel.selectDownloadTab(.queue, appModel: appModel, clearTool: clearHostedTool)
++                    onRequestDownloadInput()
+                 }
+-            } label: {
+-                Image(systemName: "plus")
+-                    .font(.system(size: 10, weight: .bold))
+-                    .foregroundColor(palette.mutedColor)
+-                    .frame(width: 32, height: 24)
+-                    .background(
+-                        RoundedRectangle(cornerRadius: 6)
+-                            .fill(Color.clear)
+-                    )
+-                    .contentShape(Rectangle())
+-            }
+-            .buttonStyle(.plain)
+-            .disabled(appModel.tabs.count >= AppModel.maxTabs)
+-            .help("새 탭")
+-            .accessibilityLabel("새 탭 열기")
+-            .accessibilityAddTraits(.isButton)
+-        }
+-        .padding(.vertical, 2)
+-    }
+-
+-    @ViewBuilder
+-    private var compactPlannerChildren: some View {
+-        let activeProjects = workspace.store.projects.filter { !$0.archived }
+-        if !activeProjects.isEmpty {
+-            VStack(spacing: 3) {
+-                ForEach(activeProjects) { proj in
+-                    let isProjectSelected = (navModel.destination == .planner && proj.id == workspace.selectedProjectID)
+-                    Button {
++                compactSettingsLeaf(for: .downloads, label: "다운로드 설정")
++            case .planner:
++                ForEach(workspace.store.projects.filter { !$0.archived }) { proj in
++                    compactLeaf(icon: "folder", label: "프로젝트: \(proj.title)",
++                                selected: navModel.destination == .planner && proj.id == workspace.selectedProjectID) {
+                         workspace.selectProject(proj.id)
+                         let targetSess = workspace.session(for: proj.id)
+                         if targetSess.tabs.isEmpty {
+@@ -375,25 +348,45 @@ struct HierarchicalSidebarView: View {
+                             selectTool: selectTool,
+                             clearTool: clearHostedTool
+                         )
+-                    } label: {
+-                        Image(systemName: "folder")
+-                            .font(.system(size: 12))
+-                            .foregroundColor(isProjectSelected ? palette.accentColor : palette.mutedColor)
+-                            .frame(width: 32, height: 26)
+-                            .background(
+-                                RoundedRectangle(cornerRadius: 5)
+-                                    .fill(isProjectSelected ? palette.accentSoftColor : Color.clear)
+-                            )
+-                            .contentShape(Rectangle())
+                     }
+-                    .buttonStyle(.plain)
+-                    .help(proj.title)
+-                    .accessibilityLabel("프로젝트: \(proj.title)")
+-                    .accessibilityAddTraits(isProjectSelected ? [.isButton, .isSelected] : [.isButton])
+                 }
++                compactSettingsLeaf(for: .planner, label: "플래너 설정")
++            case .translation:
++                ForEach(["mail", "screen", "browser"], id: \.self) { id in
++                    let item = ["mail": ("메일 번역", "envelope"), "screen": ("화면 번역", "viewfinder"), "browser": ("번역 확장", "puzzlepiece.extension")][id]!
++                    compactLeaf(icon: item.1, label: item.0,
++                                selected: navModel.destination == .translation && navModel.activeTranslationChild == id) {
++                        navModel.selectTranslationChild(id, selectTool: selectTool)
++                    }
++                }
++                compactSettingsLeaf(for: .translation, label: "번역 설정")
++            case .inputHelper:
++                ForEach(["input.appLanguage", "input.koreanTypo", "input.personalDictionary", "input.trackpad"], id: \.self) { id in
++                    let item = ["input.appLanguage": ("앱별 언어 전환", "character.bubble"), "input.koreanTypo": ("한글 오타 교정", "pencil.and.outline"),
++                                "input.personalDictionary": ("개인 사전", "book"), "input.trackpad": ("트랙패드 잠금", "hand.raised")][id]!
++                    compactLeaf(icon: item.1, label: item.0,
++                                selected: navModel.destination == .inputHelper && navModel.activeInputChild == id) {
++                        navModel.selectInputChild(id, selectTool: selectTool)
++                    }
++                }
++                compactSettingsLeaf(for: .inputHelper, label: "입력 도우미 설정")
++            case .macManagement:
++                ForEach(["macManagement", "cleanUSB"], id: \.self) { id in
++                    let item = ["macManagement": ("Mac 관리", "desktopcomputer"), "cleanUSB": ("USB 드라이브 정리", "externaldrive")][id]!
++                    compactLeaf(icon: item.1, label: item.0,
++                                selected: navModel.destination == .macManagement && navModel.activeMacManagementChild == id) {
++                        navModel.selectMacManagementChild(id, selectTool: selectTool)
++                    }
++                }
++                compactSettingsLeaf(for: .macManagement, label: "Mac 관리 설정")
++            case .server:
++                compactSettingsLeaf(for: .server, label: "서버 현황 설정")
++            default:
++                EmptyView()
+             }
+-            .padding(.vertical, 2)
+         }
++        .padding(.leading, 10)
++        .padding(.bottom, 2)
+     }
+ 
+     @ViewBuilder
+@@ -437,6 +430,22 @@ struct HierarchicalSidebarView: View {
+         }
+     }
+ 
++    private var expandableDestinations: Set<MainNavDestination> {
++        Set((Self.topDestinations + Self.bottomDestinations).filter { isExpandable($0) })
++    }
++
++    private var allExpanded: Bool {
++        expandableDestinations.isSubset(of: expandedDestinations)
++    }
++
++    private func toggleAllExpanded() {
++        if allExpanded {
++            expandedDestinations.subtract(expandableDestinations)
++        } else {
++            expandedDestinations.formUnion(expandableDestinations)
++        }
++    }
++
+     private func toggleExpanded(_ dest: MainNavDestination) {
+         if expandedDestinations.contains(dest) {
+             expandedDestinations.remove(dest)
+@@ -572,114 +581,6 @@ struct HierarchicalSidebarView: View {
+     @ViewBuilder
+     private var browserChildren: some View {
+         VStack(spacing: 2) {
+-            ForEach(appModel.tabs, id: \.tabID) { tab in
+-                let isTabSelected = (navModel.destination == .browser && tab.tabID == appModel.selectedTabID)
+-                let audioState = audioController.audioState(for: tab.webView)
+-                HStack(spacing: 2) {
+-                    Button {
+-                        appModel.selectTab(tab.tabID)
+-                        navModel.navigateTo(
+-                            destination: .browser,
+-                            appModel: appModel,
+-                            selectTool: selectTool,
+-                            clearTool: clearHostedTool
+-                        )
+-                    } label: {
+-                        HStack(spacing: 6) {
+-                            tabIconView(tab: tab, size: 11)
+-
+-                            Text(tab.tabTitle)
+-                                .font(.system(size: 12, weight: isTabSelected ? .semibold : .regular))
+-                                .foregroundColor(isTabSelected ? palette.accentColor : palette.textColor)
+-                                .lineLimit(1)
+-
+-                            Spacer(minLength: 0)
+-
+-                            if audioState == .playingAudible {
+-                                Image(systemName: "speaker.wave.2.fill")
+-                                    .font(.caption2)
+-                                    .foregroundColor(palette.accentColor)
+-                            } else if audioState == .playingMuted {
+-                                Image(systemName: "speaker.slash.fill")
+-                                    .font(.caption2)
+-                                    .foregroundColor(palette.warnColor)
+-                            }
+-                        }
+-                        .padding(.leading, 26)
+-                        .padding(.trailing, 4)
+-                        .padding(.vertical, 4)
+-                        .contentShape(Rectangle())
+-                    }
+-                    .buttonStyle(.plain)
+-                    .help(tab.tabTitle)
+-                    .accessibilityLabel("탭: \(tab.tabTitle)")
+-                    .accessibilityAddTraits(isTabSelected ? [.isButton, .isSelected] : [.isButton])
+-
+-                    if appModel.tabs.count > 1 {
+-                        Button {
+-                            appModel.closeTab(tab.tabID)
+-                        } label: {
+-                            Image(systemName: "xmark")
+-                                .font(.system(size: 9))
+-                                .foregroundColor(palette.mutedColor)
+-                                .padding(.horizontal, 6)
+-                                .padding(.vertical, 4)
+-                                .contentShape(Rectangle())
+-                        }
+-                        .buttonStyle(.plain)
+-                        .help("탭 닫기")
+-                        .accessibilityLabel("탭 닫기: \(tab.tabTitle)")
+-                        .accessibilityAddTraits(.isButton)
+-                    }
+-                }
+-                .background(
+-                    RoundedRectangle(cornerRadius: 6)
+-                        .fill(isTabSelected ? palette.accentSoftColor : Color.clear)
+-                )
+-                .overlay(alignment: .bottom) {
+-                    if tab.isLoading {
+-                        GeometryReader { geo in
+-                            palette.accentColor
+-                                .frame(width: geo.size.width * CGFloat(max(0, min(1, tab.progress))), height: 1.5)
+-                        }
+-                        .frame(height: 1.5)
+-                        .allowsHitTesting(false)
+-                    }
+-                }
+-            }
+-
+-            Button {
+-                if appModel.tabs.count < AppModel.maxTabs {
+-                    if let created = appModel.newTab() {
+-                        appModel.selectTab(created.tabID)
+-                    }
+-                    navModel.navigateTo(
+-                        destination: .browser,
+-                        appModel: appModel,
+-                        selectTool: selectTool,
+-                        clearTool: clearHostedTool
+-                    )
+-                }
+-            } label: {
+-                HStack(spacing: 6) {
+-                    Image(systemName: "plus")
+-                        .font(.system(size: 10, weight: .bold))
+-                    Text("새 탭")
+-                        .font(.system(size: 11))
+-                    Spacer()
+-                }
+-                .foregroundColor(palette.mutedColor)
+-                .padding(.leading, 26)
+-                .padding(.trailing, 8)
+-                .padding(.vertical, 4)
+-                .contentShape(Rectangle())
+-            }
+-            .buttonStyle(.plain)
+-            .disabled(appModel.tabs.count >= AppModel.maxTabs)
+-            .help("새 탭")
+-            .accessibilityLabel("새 탭 열기")
+-            .accessibilityAddTraits(.isButton)
+-
+             featureSettingsLeaf(for: .browser, label: "브라우저 설정")
+         }
+     }
+diff --git a/Info.plist b/Info.plist
+index 7f43c85..8a4c0c4 100644
+--- a/Info.plist
++++ b/Info.plist
+@@ -81,11 +81,6 @@
+ 	</array>
+ 	<key>CFBundleVersion</key>
+ 	<string>202611142152</string>
+-	<key>NSAppTransportSecurity</key>
+-	<dict>
+-		<key>NSAllowsArbitraryLoadsInWebContent</key>
+-		<true/>
+-	</dict>
+ 	<key>HTDBuildStamp</key>
+ 	<string>202611130000</string>
+ 	<key>LSApplicationCategoryType</key>
+@@ -94,6 +89,11 @@
+ 	<string>15.4</string>
+ 	<key>LSUIElement</key>
+ 	<true/>
++	<key>NSAppTransportSecurity</key>
++	<dict>
++		<key>NSAllowsArbitraryLoadsInWebContent</key>
++		<true/>
++	</dict>
+ 	<key>NSAppleEventsUsageDescription</key>
+ 	<string>'선택한 메일 번역'(메뉴 막대, ⌃⌥⇧⌘M, Mail 위 번역 버튼, Mail › 서비스 › '메일 전체 번역')을 실행할 때에만 Mail에서 현재 선택된 메시지의 원본을 읽어 번역합니다. 기본 번역 방식은 이 Mac 안에서 처리하며, 외부 AI(ChatGPT·Claude·Gemini) 또는 사용자가 선택한 웹 번역 서비스(DeepL·Google·Papago)를 고르고 전송에 동의한 경우에만 제목·본문·이미지 글자를 해당 서비스로 보냅니다. 메시지를 보내거나 수정하지 않으며 메일 파일을 별도로 저장하지 않습니다.</string>
+ 	<key>NSDesktopFolderUsageDescription</key>

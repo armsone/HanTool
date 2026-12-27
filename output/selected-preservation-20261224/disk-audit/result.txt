@@ -1,0 +1,38 @@
+[결과] 2026-12-24 내장 디스크 잔여 파일 조사 (읽기 전용, 삭제·변경 없음)
+
+■ 결론
+- 지우기로 한 것은 지워졌음. 72개 중 70개 없음, 2개(62,71)는 유지 그대로. 62번 안 HTTWakeHelper(PID 998)는 아직 실행 중
+- 1,227건 중 1건만 다시 존재: HanTool/build/Modules (15개, 0.1GB, 모두 삭제 뒤 생성 = 다시 빌드된 것)
+- 휴지통 비어 있음, 로컬 스냅샷 없음, 6개 프로젝트의 작업 트리·저장소 사본 0개
+- 삭제 목록에 처음부터 없던 옛 사본이 많이 남아 있음
+
+■ 불필요한 복제로 보이는 것 (표시 크기 약 54GB, 추정 분류)
+                                                  크기     삭제 대상 내용과 일치
+1 ~/Library/Caches/Sparkle_generate_appcast       27.1GB   19.1GB  (68개 폴더, 업데이트 파일 만들 때 생긴 캐시)
+2 HanTool/output/meta-copilot-src-20261114        15.6GB   15.6GB  (11월 14일 작업 중간 저장본. 171,667개 중 169,525개 일치)
+3 HanTool/output 의 옛 설치·DMG 준비본             4.6GB   거의 전부  (ai-*, dmg-stage-*, final-install, ime-install, install-1.33.7, native-theme-*)
+4 ~/Library/Application Support/HanTool-install-backup* 10개   4.1GB   2.8GB
+5 ~/Library/Application Support/HTT-install-backup* 10개       2.7GB   2.5GB
+- 일치하지 않는 부분은 다른 곳에 없는 파일일 수 있어, 지우기 전 보존 대조가 필요
+- 실제로 늘어나는 여유 공간은 54GB보다 작을 수 있음(APFS 는 사본끼리 저장공간을 공유. 얼마나 공유하는지는 확인 안 함)
+
+■ 따로 판단할 것
+- ~/Movies/HanClip-샷보호-사본-20261110 6.5GB: 1MB 이상 43개 전부가 HanClip 앱 데이터에도 같은 내용으로 있음. 이름상 일부러 둔 보호본
+- 빌드·배포 폴더: NasFinder/.build 6.7GB(xcarchive 포함), HanTool/build 2.2GB, HanClip/build 0.4GB, Android dist 2곳 1.6GB
+- ~/.codex: visualizations 4.8GB(일치 2.25GB), maintenance 5.7GB(일치 0.24GB). 기록물이 섞여 있음
+- Xcode 기기 설치용 시스템 캐시(CoreDevice) 3.4GB
+
+■ 남겨야 하는 것 (잔여 아님)
+- HanClip 앱의 프로젝트 데이터 48.4GB: 46GB가 일치하지만 사용 중인 원본 영상
+- 보존 보관소 약 23GB, 설치된 앱, 현재 프로젝트 본체, 다른 프로젝트의 공통 파일
+- HanTool-settings-recovery(설정 복구본)
+
+■ 조사 범위
+- 내장 Data 볼륨: 파일 3,111,520 / 폴더 475,074 / symlink 105,134 (숨김·캐시·임시·휴지통 포함)
+- 시스템·Preboot·Recovery 등 로컬 볼륨과 시뮬레이터 이미지 2개: 파일 1,516,824 / 폴더 656,922. 개수·크기만 확인, 내용 대조 안 함
+- 내용 대조: 크기가 같은 파일 1,925,751개(123.8GB) sha256. 기준은 삭제한 70개의 보존 목록
+- 제외: NAS 등 네트워크 드라이브 3곳, 미다운로드 클라우드 파일 363, 민감 분류 34,450, 보존 보관소 30,106
+- 접근 거부: 폴더 300곳(시스템 영역). 파일 읽기 실패 3,435개 중 3,399개는 조사 중 다른 작업이 지운 파일(HanAI·NasFinder.com 등)
+- 한계: 1,227건은 내용 해시가 없어 경로로만 확인. 작은 파일(1MB 미만)은 이름까지 같을 때만 일치로 셈.
+  크기는 파일별 점유 합이며 공유 블록이 중복 계산될 수 있음. 과거 75GB 차이의 원인은 이 조사로 판단하지 않음
+- 조사 도구: audit.py, drill.py (이 폴더). 기록: progress.txt

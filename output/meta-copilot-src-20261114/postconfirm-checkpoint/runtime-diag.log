@@ -1,0 +1,12 @@
+Filtering the log data using "subsystem == "com.local.screentranslator" AND category == "AssistantDiag" AND processIdentifier == 79739"
+Timestamp               Ty Process[PID:TID]
+2026-11-14 04:25:23.960 Df HanTool[79739:f4e697] [com.local.screentranslator:AssistantDiag] [HttpsDown] afnav id=copilot idm=1 d=ThirdPartyAIPanelHost wv=main t=-1 f=main s=https h=copilot.microsoft.com chat=0 r=allow
+2026-11-14 04:25:24.019 Df HanTool[79739:f4e697] [com.local.screentranslator:AssistantDiag] [HttpsDown] afnav id=copilot idm=1 d=ThirdPartyAIPanelHost wv=main t=-1 f=main s=https h=other chat=0 r=allow
+2026-11-14 04:25:24.740 Df HanTool[79739:f4e697] [com.local.screentranslator:AssistantDiag] [HttpsDown] afnav id=copilot idm=1 d=ThirdPartyAIPanelHost wv=main t=-1 f=main s=https h=other chat=0 r=allow
+2026-11-14 04:25:46.326 Df HanTool[79739:f4e697] [com.local.screentranslator:AssistantDiag] [HttpsDown] afnav id=copilot idm=1 d=ThirdPartyAIPanelHost wv=main t=0 f=main s=https h=m365.cloud.microsoft chat=0 r=cancel-external
+2026-11-14 04:26:18.861 Df HanTool[79739:f4e697] [com.local.screentranslator:AssistantDiag] [HttpsDown] afpc meta rx-ok
+2026-11-14 04:26:18.861 Df HanTool[79739:f4e697] [com.local.screentranslator:AssistantDiag] [HttpsDown] afpc meta h-parse
+2026-11-14 04:26:18.861 Df HanTool[79739:f4e697] [com.local.screentranslator:AssistantDiag] [HttpsDown] afpc meta cb-call
+2026-11-14 04:26:19.524 Df HanTool[79739:f4e697] [com.local.screentranslator:AssistantDiag] [HttpsDown] afpc meta cb-ok image
+2026-11-14 04:26:19.524 Df HanTool[79739:f4e697] [com.local.screentranslator:AssistantDiag] [HttpsDown] afpc meta sub-call
+2026-11-14 04:26:27.559 Df HanTool[79739:f4e697] [com.local.screentranslator:AssistantDiag] [HttpsDown] afpc meta sub-unconfirmed r0

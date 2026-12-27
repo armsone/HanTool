@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "downloads": [
+    {
+      "key": "SMTranslator-MacOS",
+      "version": "1.5.17",
+      "build": "202611051100",
+      "minimumOS": "15.0",
+      "asset": {
+        "name": "HTT-1.5.17.dmg",
+        "size": 142453650,
+        "sha256": "36b0d4e8efe4e24405da207cb77c49836faf941dd6c5e534274ba8c8825144dc"
+      }
+    }
+  ]
+}

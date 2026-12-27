@@ -1,0 +1,12 @@
+== 삭제 직전 2026-12-24 23:22:55
+Filesystem   1024-blocks      Used  Available Capacity iused       ifree %iused  Mounted on
+/dev/disk3s5  1948199240 790312784 1130872484    42% 3490391 11308724840    0%   /System/Volumes/Data
+Capacity Not Allocated:       1158013423616 B (1.2 TB) (58.0% free)
+== 삭제 직후 2026-12-24 23:22:59
+Filesystem   1024-blocks      Used  Available Capacity iused       ifree %iused  Mounted on
+/dev/disk3s5  1948199240 781844588 1139340680    41% 3428499 11393406800    0%   /System/Volumes/Data
+Capacity Not Allocated:       1166684852224 B (1.2 TB) (58.5% free)
+== 삭제 30초 후 2026-12-24 23:23:29
+Filesystem   1024-blocks      Used  Available Capacity iused       ifree %iused  Mounted on
+/dev/disk3s5  1948199240 781851872 1139333396    41% 3428491 11393333960    0%   /System/Volumes/Data
+Capacity Not Allocated:       1166677397504 B (1.2 TB) (58.5% free)

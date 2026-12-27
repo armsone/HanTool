@@ -1,0 +1,23 @@
+앱 이름
+Barobogi }{ 바로보기
+
+추천 제목
+일본어가 세로쓰기면, 한글도 세로쓰기 — 맥용 번역 앱 ‘Barobogi }{ 바로보기’
+
+한 줄 소개
+이미지 속 일본어를 한글로, 세로쓰기 말풍선은 한글도 세로로—맥용 번역 앱 Barobogi }{ 바로보기.
+
+추천 태그 (태그 입력칸용)
+바로보기, Barobogi, macOS, 맥앱, 번역, 이미지번역, 세로쓰기, 일본어, 만화, 개발
+
+해시태그 형태
+#바로보기 #Barobogi #macOS #맥앱 #번역 #이미지번역 #세로쓰기 #일본어 #만화 #개발
+
+GitHub
+https://github.com/armsone/Barobogi-MacOS
+
+홈페이지
+https://hanstree.com/apps/barobogi
+
+다운로드
+https://github.com/armsone/Barobogi-MacOS/releases/latest

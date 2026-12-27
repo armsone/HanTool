@@ -1,0 +1,125 @@
+[요약] 2026-12-24
+- 삭제: 단위 1,227 / 파일 416,869 / 건너뜀 0. 블록 합계 145.18 GB, 실제 여유 공간은 973.4 → 1,082.9 GB (+109.5 GB).
+  (두 값의 차이는 파일 간 블록 공유 때문으로 추정)
+- 제거한 작업 트리 1개: ~/.codex/worktrees/hanclip-release-260/HanClip. NasFinder/PlatformSources/iOS-2.48.0 삭제, iOS-working 유지.
+- 대조: 기본 6개 HEAD/ref/stash/추적 상태 불변, HEAD = origin/main. 남는 작업 트리·사본 32개 추적 상태 불변. 최신 산출물 8개 불변.
+- 남은 큰 폴더: .worktrees 30G, .codex/worktrees 13G, Backups/HanTool-pre-v1.34.1 29G, project-return-jqRX46 30G, HanTool/output 24G, NasFinder/.build 6.2G.
+  사유: 로컬 수정, 사용자 데이터, 원격 일치 근거가 없는 서명 앱·xcarchive·배포 파일, 고유·미확인 파일.
+- 전체 경로: 삭제 = result-units.tsv, 보존 = plan.json 의 keep.
+- 보고 위치: .git/recoverable-cleanup-ot1RGH 쓰기가 거부되어 이 폴더에 저장.
+
+실행 결과  plan.json sha256=499a9cf7e92a38ed432aa782e0ef8bdc169508901b98fc86accde71594381496
+삭제: 단위 1227, 파일 416869, 디스크 점유 145.18 GB
+삭제 근거별 파일: build-intermediate 340840, blob-in-remote 1423, release-file 378, release-identical-app 53
+건너뜀: 0
+
+[영역별: GB / 단위 / 파일]
+     26.54GB    95   81497  /Users/armsone/git/.worktrees/nasfinder-edits-mac1/apple
+     17.51GB   268   30184  /Users/armsone/.codex/worktrees/hantool-release-1.59.45/HanTool
+     16.60GB    24   62453  /Users/armsone/git/NasFinder/.build
+     11.03GB   126   11587  /Users/armsone/git/.worktrees/nasfinder-release-23971/apple
+      7.56GB   191    9886  /Users/armsone/git/HanTool/build
+      7.37GB     8   12298  /Users/armsone/git/.worktrees/nasfinder-edits-ios/apple
+      7.35GB    11    4144  /Users/armsone/git/.worktrees/nasfinder-make-preview/apple
+      6.09GB   126   15476  /Users/armsone/Backups/HanTool-pre-v1.34.1-rollback-20261116-062652
+      3.55GB    18   22825  /Users/armsone/git/.worktrees/nasfinder-edits-ios/release-2.48.0
+      3.19GB    12   17666  /Users/armsone/project-return-jqRX46/HanTool
+      3.12GB    12   17429  /Users/armsone/git/HanTool/output
+      2.68GB    13    7295  /Users/armsone/git/HanClip-Android/app/build
+      2.40GB    17     550  /Users/armsone/git/.worktrees/nasfinder-release-23971/android
+      2.30GB    20    8174  /Users/armsone/.codex/worktrees/hantool-publish-17510/HanTool
+      2.24GB    16   14238  /Users/armsone/git/NasFinder-Android/app/build
+      1.96GB    24   10823  /Users/armsone/git/HanClip/build
+      1.86GB    26    2334  /Users/armsone/.codex/worktrees/menu-group/HanTool
+      1.85GB     9   13011  /Users/armsone/git/.worktrees/nasfinder-edits-android/android
+      1.37GB     6    6430  /Users/armsone/.codex/worktrees/hantool-publish-17522/HanTool
+      1.35GB    13    3839  /Users/armsone/.codex/worktrees/hantool-publish-17526/HanTool
+      1.30GB    13    2741  /Users/armsone/git/.worktrees/hantool-hana-input-delay-1518
+      1.21GB     7    6681  /Users/armsone/.codex/worktrees/hantool-runtime-share/HanTool
+      1.01GB     8    3825  /Users/armsone/.codex/worktrees/hanclip-release-260/HanClip-Android
+      0.96GB     7    3344  /Users/armsone/.codex/worktrees/hantool-publish-17519/HanTool
+      0.95GB    10    6542  /Users/armsone/git/.NasFinder-Android-left-preview-20261101
+      0.93GB    22    3624  /Users/armsone/git/.worktrees/hantool-market-cards-20261205
+      0.89GB     6    3210  /Users/armsone/.codex/worktrees/hantool-publish-1757/HanTool
+      0.86GB     5    3381  /Users/armsone/git/.worktrees/hantool-publish-1517.nvV7tc
+      0.86GB     5    3381  /Users/armsone/git/.worktrees/hantool-publish-1516.Gh7NTA
+      0.86GB     5    3379  /Users/armsone/git/.worktrees/hantool-publish-1515.fn8ASc
+      0.86GB     5    3379  /Users/armsone/git/.worktrees/han-release-candidate-20261206
+      0.72GB    13    2381  /Users/armsone/git/.worktrees/hantool-reader-color.x7lUor
+      0.54GB     1    3340  /Users/armsone/Backups/HanTool-pre-1.75.20-20261222-1643
+      0.53GB     4    3087  /Users/armsone/.codex/worktrees/hantool-youtube-17524/HanTool
+      0.49GB     8    1932  /Users/armsone/git/.worktrees/hantool-server-status.gO18Hq
+      0.49GB     8    1932  /Users/armsone/git/.worktrees/hantool-byungki-20261206
+      0.47GB     2       3  /Users/armsone/git/HanClip-Android/dist
+      0.36GB     6       7  /Users/armsone/git/NasFinder-Android/dist
+      0.35GB     1    1866  /Users/armsone/.codex/worktrees/hantool-release-1.59.45/HanTool-app-backup-1.61.19-20261213175029
+      0.33GB     1       1  /Users/armsone/git/NasFinder-Android/.build
+      0.30GB     6     432  /Users/armsone/.codex/worktrees/settings-status-layout/HanTool
+      0.25GB     1     210  /Users/armsone/.codex/worktrees/hanclip-release-260/HanClip
+      0.25GB     5     328  /Users/armsone/git/.worktrees/hanbra-hasa-quota-20261207
+      0.24GB     1       1  /Users/armsone/git/.release-backlog-20261024/artifacts/nasfinder-android-2.28.0
+      0.18GB     1    1422  /Users/armsone/git/NasFinder/PlatformSources/iOS-2.48.0
+      0.18GB     2    1483  /Users/armsone/git/.worktrees/hantool-release-1515.ACpKqg
+      0.16GB     1       1  /Users/armsone/git/.release-backlog-20261024/artifacts/nasfinder-apple-2.28.0
+      0.13GB     2     119  /Users/armsone/.codex/worktrees/handy-gestures/HanTool
+      0.11GB     7    1146  /Users/armsone/git/Hana-nearby-restaurants
+      0.09GB     1      21  /Users/armsone/git/NasFinder-Android/.gradle
+      0.08GB     1      15  /Users/armsone/.codex/worktrees/quit-draft/HanTool
+      0.08GB     1      15  /Users/armsone/.codex/worktrees/handy-models/HanTool
+      0.08GB     9    1083  /Users/armsone/git/Hana/Android/app/build
+      0.07GB     1     238  /Users/armsone/git/HanTool/.paused-work
+      0.06GB     1      17  /Users/armsone/git/HanClip-Android/.gradle
+      0.02GB    10     141  /Users/armsone/git/.worktrees/nasfinder-make-preview/android
+      0.00GB     1      15  /Users/armsone/git/Hana/Android/.gradle
+      0.00GB     1       1  /Users/armsone/git/HanClip-Android/build
+      0.00GB     1       1  /Users/armsone/git/NasFinder-Android/build
+      0.00GB     1       1  /Users/armsone/git/Hana/Android/build
+      0.00GB     1       4  /Users/armsone/git/NasFinder-Android/.kotlin
+
+보존 항목 41811: unique-or-unverified 18550, tracked-source 18108, kept-in-mixed-folder 4368, signed-unmatched-app 222, symlink 173, log 154, unmatched-dist 69, separate-git 49, finder 33, user-data 28, unmatched-app 27, signed-archive 16, dependency 4, latest-output 3, latest-release-file 3, latest-app 2, in-use 1, cleanup-workdir 1
+
+[작업 트리]
+  보존 /Users/armsone/.codex/worktrees/handy-gestures/HanTool  사유 ['로컬 변경 있음'] 16건
+  보존 /Users/armsone/.codex/worktrees/handy-models/HanTool  사유 ['로컬 변경 있음'] 15건
+  보존 /Users/armsone/.codex/worktrees/hantool-publish-17510/HanTool  사유 ['로컬 변경 있음'] 8건
+  보존 /Users/armsone/.codex/worktrees/hantool-publish-17519/HanTool  사유 ['로컬 변경 있음'] 8건
+  보존 /Users/armsone/.codex/worktrees/hantool-publish-17522/HanTool  사유 ['로컬 변경 있음'] 6건
+  보존 /Users/armsone/.codex/worktrees/hantool-publish-17526/HanTool  사유 ['로컬 변경 있음'] 7건
+  보존 /Users/armsone/.codex/worktrees/hantool-publish-1757/HanTool  사유 ['로컬 변경 있음'] 8건
+  보존 /Users/armsone/.codex/worktrees/hantool-release-1.59.45/HanTool  사유 ['로컬 변경 있음'] 3118건
+  보존 /Users/armsone/.codex/worktrees/hantool-runtime-share/HanTool  사유 ['로컬 변경 있음'] 12건
+  보존 /Users/armsone/.codex/worktrees/hantool-youtube-17524/HanTool  사유 ['staged 고유 내용', '로컬 변경 있음'] 11건
+  보존 /Users/armsone/.codex/worktrees/menu-group/HanTool  사유 ['로컬 변경 있음'] 296건
+  보존 /Users/armsone/.codex/worktrees/quit-draft/HanTool  사유 ['로컬 변경 있음'] 12건
+  보존 /Users/armsone/.codex/worktrees/settings-status-layout/HanTool  사유 ['로컬 변경 있음'] 6건
+  보존 /Users/armsone/git/.worktrees/han-release-candidate-20261206  사유 ['로컬 변경 있음'] 147건
+  보존 /Users/armsone/git/.worktrees/hanbra-hasa-quota-20261207  사유 ['로컬 변경 있음'] 9건
+  보존 /Users/armsone/git/.worktrees/hantool-1.51.5-release  사유 ['로컬 변경 있음'] 1건
+  보존 /Users/armsone/git/.worktrees/hantool-hana-input-delay-1518  사유 ['로컬 변경 있음'] 5건
+  보존 /Users/armsone/git/.worktrees/hantool-market-cards-20261205  사유 ['로컬 변경 있음'] 156건
+  보존 /Users/armsone/git/Hana-nearby-restaurants  사유 ['고유/미확인 파일'] 1건
+  제거 /Users/armsone/.codex/worktrees/hanclip-release-260/HanClip
+  보존 /Users/armsone/.codex/worktrees/hanclip-release-260/HanClip-Android  사유 ['고유/미확인 파일'] 1건
+  보존 /Users/armsone/git/.NasFinder-Apple-clipboard-20261101  사유 ['로컬 변경 있음'] 126건
+  보존 /Users/armsone/git/.worktrees/nasfinder-advanced-components/apple  사유 ['로컬 변경 있음'] 2건
+  보존 /Users/armsone/git/.worktrees/nasfinder-edits-ios/apple  사유 ['로컬 변경 있음'] 4434건
+  보존 /Users/armsone/git/.worktrees/nasfinder-edits-ios/release-2.48.0  사유 ['고유/미확인 파일'] 4건
+  보존 /Users/armsone/git/.worktrees/nasfinder-edits-mac1/apple  사유 ['로컬 변경 있음'] 4449건
+  보존 /Users/armsone/git/.worktrees/nasfinder-make-preview/apple  사유 ['로컬 변경 있음'] 4453건
+  보존 /Users/armsone/git/.worktrees/nasfinder-release-23971/apple  사유 ['로컬 변경 있음'] 4442건
+  보존 /Users/armsone/git/.NasFinder-Android-left-preview-20261101  사유 ['고유/미확인 파일'] 1건
+  보존 /Users/armsone/git/.worktrees/nasfinder-edits-android/android  사유 ['로컬 변경 있음'] 20건
+  보존 /Users/armsone/git/.worktrees/nasfinder-make-preview/android  사유 ['로컬 변경 있음'] 7건
+  보존 /Users/armsone/git/.worktrees/nasfinder-release-23971/android  사유 ['로컬 변경 있음'] 666건
+
+[대조]
+  기본 6개 HEAD/ref/stash/추적 상태 불변: True
+  남는 작업 트리·저장소 사본 32개 추적 상태 불변: True
+  최신 산출물 8개 불변: True
+  HanTool: HEAD 4272566b = origin/main True
+  Hana: HEAD 9f526e3d = origin/main True
+  HanClip: HEAD 03cd4ca7 = origin/main True
+  HanClip-Android: HEAD 6ca2eb9d = origin/main True
+  NasFinder: HEAD 6201b111 = origin/main True
+  NasFinder-Android: HEAD 599719da = origin/main True
+  여유 공간 973.4 -> 1082.9 GB

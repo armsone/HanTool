@@ -1,0 +1,1591 @@
+==> 브라우저 엔진 런타임 아티팩트 검증 (verify_artifact)
+==> EngineRuntime 아티팩트 검증 성공 (/Users/armsone/git/HanTool/BrowserModule/.build/portable-engine/EngineRuntime)
+==> 빌드 디렉터리 정리
+==> HTTCCMB 정적 모듈 컴파일 (target: arm64-apple-macos15.0)
+/Users/armsone/git/HanTool/CCMBModule/CCMBController.swift:1687:48: warning: immutable value 'window' was never used; consider replacing with '_' or removing it [#NoUsage]
+1685 | 
+1686 |     func showDashboard() {
+1687 |         if let button = statusItem.button, let window = button.window, statusItem.isVisible {
+     |                                                `- warning: immutable value 'window' was never used; consider replacing with '_' or removing it [#NoUsage]
+1688 |             showStatusMenu()
+1689 |         } else {
+
+[#NoUsage]: <https://docs.swift.org/compiler/documentation/diagnostics/no-usage>
+/Users/armsone/git/HanTool/CCMBModule/ClaudeOAuthAccount.swift:41:48: warning: 'kSecUseAuthenticationUIFail' was deprecated in macOS 11.0: Instead of kSecUseAuthenticationUI, use kSecUseAuthenticationContext and set LAContext.interactionNotAllowed property [#DeprecatedDeclaration]
+ 39 |             kSecReturnData as String: true,
+ 40 |             kSecMatchLimit as String: kSecMatchLimitOne,
+ 41 |             kSecUseAuthenticationUI as String: kSecUseAuthenticationUIFail
+    |                                                `- warning: 'kSecUseAuthenticationUIFail' was deprecated in macOS 11.0: Instead of kSecUseAuthenticationUI, use kSecUseAuthenticationContext and set LAContext.interactionNotAllowed property [#DeprecatedDeclaration]
+ 42 |         ]
+ 43 |         var item: CFTypeRef?
+
+[#DeprecatedDeclaration]: <https://docs.swift.org/compiler/documentation/diagnostics/deprecated-declaration>
+/Users/armsone/git/HanTool/CCMBModule/CodexOAuthAccount.swift:21:48: warning: 'kSecUseAuthenticationUIFail' was deprecated in macOS 11.0: Instead of kSecUseAuthenticationUI, use kSecUseAuthenticationContext and set LAContext.interactionNotAllowed property [#DeprecatedDeclaration]
+ 19 |             kSecReturnData as String: true,
+ 20 |             kSecMatchLimit as String: kSecMatchLimitOne,
+ 21 |             kSecUseAuthenticationUI as String: kSecUseAuthenticationUIFail
+    |                                                `- warning: 'kSecUseAuthenticationUIFail' was deprecated in macOS 11.0: Instead of kSecUseAuthenticationUI, use kSecUseAuthenticationContext and set LAContext.interactionNotAllowed property [#DeprecatedDeclaration]
+ 22 |         ]
+ 23 |         var item: CFTypeRef?
+
+[#DeprecatedDeclaration]: <https://docs.swift.org/compiler/documentation/diagnostics/deprecated-declaration>
+/Users/armsone/git/HanTool/CCMBModule/CompactDashboardView.swift:79:56: warning: immutable value 'context' was never used; consider replacing with '_' or removing it [#NoUsage]
+ 77 |     override func draw(_ dirtyRect: NSRect) {
+ 78 |         super.draw(dirtyRect)
+ 79 |         guard bounds.width > 0, bounds.height > 0, let context = NSGraphicsContext.current?.cgContext else { return }
+    |                                                        `- warning: immutable value 'context' was never used; consider replacing with '_' or removing it [#NoUsage]
+ 80 |         let radius = bounds.width * 0.26
+ 81 |         let bgPath = NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius)
+
+[#NoUsage]: <https://docs.swift.org/compiler/documentation/diagnostics/no-usage>
+==> HTTHTDCore 정적 모듈 컴파일 (target: arm64-apple-macos15.0)
+/Users/armsone/git/HanTool/BrowserModule/Sources/AIPageContext.swift:1098:41: warning: main actor-isolated class property 'page' can not be referenced from a nonisolated context
+1096 |         webView: WKWebView,
+1097 |         script: String,
+1098 |         contentWorld: WKContentWorld = .page,
+     |                                         `- warning: main actor-isolated class property 'page' can not be referenced from a nonisolated context
+1099 |         timeoutSeconds: Double = 5.0
+1100 |     ) async throws -> T? {
+
+/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk/System/Library/Frameworks/WebKit.framework/Headers/WKContentWorld.h:55:56: note: class property declared here
+53 | @discussion When interacting with page content in a WKWebView using the page content world you can disrupt the operation of page content (e.g. by conflicting with variable names in JavaScript set by the web page content itself).
+54 | */
+55 | @property (class, nonatomic, readonly) WKContentWorld *pageWorld;
+   |                                                        `- note: class property declared here
+56 | 
+57 | /*! @abstract Retrieve the default world for API client use.
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/AIService.swift:406:50: warning: call to main actor-isolated class method 'default()' in a synchronous nonisolated context [#ActorIsolatedCall]
+ 404 |     private var plannerConfigKey: String?
+ 405 | 
+ 406 |     public init(dataStore: WKWebsiteDataStore = .default()) {
+     |                                                  `- warning: call to main actor-isolated class method 'default()' in a synchronous nonisolated context [#ActorIsolatedCall]
+ 407 |         let saved = HTDBrowserDefaults.standard.double(forKey: Self.storageKey)
+ 408 |         if saved >= Self.minWidth && saved <= Self.maxWidth {
+
+/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk/System/Library/Frameworks/WebKit.framework/Headers/WKWebsiteDataStore.h:47:1: note: calls to class method 'default()' from outside of its actor context are implicitly asynchronous
+ 45 | 
+ 46 | /* @abstract Returns the default data store. */
+ 47 | + (WKWebsiteDataStore *)defaultDataStore;
+    | `- note: calls to class method 'default()' from outside of its actor context are implicitly asynchronous
+ 48 | 
+ 49 | /** @abstract Returns a new non-persistent data store.
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/LoginWindow.swift:3025:50: warning: main actor-isolated static property 'adDomains' can not be referenced from a nonisolated context; this is an error in the Swift 6 language mode
+2971 |     /// Maintained-in-source list of specific third-party ad domains.
+2972 |     /// Strictly avoids broad URL matching and requires no external network fetch or dependency.
+2973 |     static let adDomains: [String] = [
+     |                `- note: static property declared here
+2974 |         "doubleclick.net",
+2975 |         "googlesyndication.com",
+     :
+3023 |     private init() {}
+3024 | 
+3025 |     static func ruleListJSON(domains: [String] = adDomains) -> String {
+     |                                                  `- warning: main actor-isolated static property 'adDomains' can not be referenced from a nonisolated context; this is an error in the Swift 6 language mode
+3026 |         let rules: [[String: Any]] = domains.map { domain in
+3027 |             let escaped = NSRegularExpression.escapedPattern(for: domain)
+
+[#ActorIsolatedCall]: <https://docs.swift.org/compiler/documentation/diagnostics/actor-isolated-call>
+/Users/armsone/git/HanTool/BrowserModule/Sources/AILoginStatusStore.swift:115:56: warning: capture of 'service' with non-Sendable type 'AIService' in a '@Sendable' closure [#SendableClosureCaptures]
+113 |         openLoginWindows[service.id] = window
+114 |         NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
+115 |             self?.openLoginWindows.removeValue(forKey: service.id)
+    |                                                        `- warning: capture of 'service' with non-Sendable type 'AIService' in a '@Sendable' closure [#SendableClosureCaptures]
+116 |             let wasSuccess = coordinator.hasSucceeded
+117 |             coordinator.teardown()
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/AIService.swift:10:15: note: consider making struct 'AIService' conform to the 'Sendable' protocol
+   8 | 
+   9 | /// Represents an AI chat service provider (curated official service or user-added custom service).
+  10 | public struct AIService: Identifiable, Codable, Equatable {
+     |               `- note: consider making struct 'AIService' conform to the 'Sendable' protocol
+  11 |     public var id: String
+  12 |     public var name: String
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/AILoginStatusStore.swift:115:19: warning: main actor-isolated property 'openLoginWindows' can not be mutated from a Sendable closure
+ 39 | 
+ 40 |     private var activeProbes: [String: AILoginProbeSession] = [:]
+ 41 |     private var openLoginWindows: [String: NSWindow] = [:]
+    |                 `- note: mutation of this property is only permitted within the actor
+ 42 | 
+ 43 |     private init() {}
+    :
+113 |         openLoginWindows[service.id] = window
+114 |         NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
+115 |             self?.openLoginWindows.removeValue(forKey: service.id)
+    |                   `- warning: main actor-isolated property 'openLoginWindows' can not be mutated from a Sendable closure
+116 |             let wasSuccess = coordinator.hasSucceeded
+117 |             coordinator.teardown()
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/AILoginStatusStore.swift:120:23: warning: call to main actor-isolated instance method 'checkStatus(for:store:)' in a synchronous nonisolated context [#ActorIsolatedCall]
+ 52 | 
+ 53 |     /// Explicitly check login status for a service row.
+ 54 |     public func checkStatus(for service: AIService, store: WKWebsiteDataStore) {
+    |                 `- note: calls to instance method 'checkStatus(for:store:)' from outside of its actor context are implicitly asynchronous
+ 55 |         // Cancel any existing probe for this service
+ 56 |         activeProbes[service.id]?.cancel()
+    :
+118 |             // Only probe on manual/unsuccessful close if attached surface is available and did not already succeed
+119 |             if !wasSuccess, AILoginProbeHiddenSurface.shared.availableHost() != nil {
+120 |                 self?.checkStatus(for: service, store: store)
+    |                       `- warning: call to main actor-isolated instance method 'checkStatus(for:store:)' in a synchronous nonisolated context [#ActorIsolatedCall]
+121 |             }
+122 |         }
+
+[#ActorIsolatedCall]: <https://docs.swift.org/compiler/documentation/diagnostics/actor-isolated-call>
+[#SendableClosureCaptures]: <https://docs.swift.org/compiler/documentation/diagnostics/sendable-closure-captures>
+/Users/armsone/git/HanTool/BrowserModule/Sources/AIPageContext.swift:1098:41: warning: main actor-isolated class property 'page' can not be referenced from a nonisolated context
+1096 |         webView: WKWebView,
+1097 |         script: String,
+1098 |         contentWorld: WKContentWorld = .page,
+     |                                         `- warning: main actor-isolated class property 'page' can not be referenced from a nonisolated context
+1099 |         timeoutSeconds: Double = 5.0
+1100 |     ) async throws -> T? {
+
+/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk/System/Library/Frameworks/WebKit.framework/Headers/WKContentWorld.h:55:56: note: class property declared here
+53 | @discussion When interacting with page content in a WKWebView using the page content world you can disrupt the operation of page content (e.g. by conflicting with variable names in JavaScript set by the web page content itself).
+54 | */
+55 | @property (class, nonatomic, readonly) WKContentWorld *pageWorld;
+   |                                                        `- note: class property declared here
+56 | 
+57 | /*! @abstract Retrieve the default world for API client use.
+/Users/armsone/git/HanTool/BrowserModule/Sources/AIService.swift:406:50: warning: call to main actor-isolated class method 'default()' in a synchronous nonisolated context [#ActorIsolatedCall]
+ 404 |     private var plannerConfigKey: String?
+ 405 | 
+ 406 |     public init(dataStore: WKWebsiteDataStore = .default()) {
+     |                                                  `- warning: call to main actor-isolated class method 'default()' in a synchronous nonisolated context [#ActorIsolatedCall]
+ 407 |         let saved = HTDBrowserDefaults.standard.double(forKey: Self.storageKey)
+ 408 |         if saved >= Self.minWidth && saved <= Self.maxWidth {
+
+/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk/System/Library/Frameworks/WebKit.framework/Headers/WKWebsiteDataStore.h:47:1: note: calls to class method 'default()' from outside of its actor context are implicitly asynchronous
+ 45 | 
+ 46 | /* @abstract Returns the default data store. */
+ 47 | + (WKWebsiteDataStore *)defaultDataStore;
+    | `- note: calls to class method 'default()' from outside of its actor context are implicitly asynchronous
+ 48 | 
+ 49 | /** @abstract Returns a new non-persistent data store.
+
+[#ActorIsolatedCall]: <https://docs.swift.org/compiler/documentation/diagnostics/actor-isolated-call>
+/Users/armsone/git/HanTool/BrowserModule/Sources/AIServiceSettingsView.swift:76:10: warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+ 74 |             }
+ 75 |         }
+ 76 |         .onChange(of: aiStore.enabledServiceIDs) { newIDs in
+    |          `- warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+ 77 |             if newIDs.isEmpty {
+ 78 |                 appModel.setAIPanelOpen(false)
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/AIServiceSettingsView.swift:81:10: warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+ 79 |             }
+ 80 |         }
+ 81 |         .onChange(of: hanaPanelHost.isBridgeReady) { _ in
+    |          `- warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+ 82 |             if let hana = aiStore.allServices.first(where: { $0.isHana }) {
+ 83 |                 loginStatusStore.checkStatus(for: hana, store: appModel.store(for: hana))
+
+[#DeprecatedDeclaration]: <https://docs.swift.org/compiler/documentation/diagnostics/deprecated-declaration>
+/Users/armsone/git/HanTool/BrowserModule/Sources/AIService.swift:406:50: warning: call to main actor-isolated class method 'default()' in a synchronous nonisolated context [#ActorIsolatedCall]
+ 404 |     private var plannerConfigKey: String?
+ 405 | 
+ 406 |     public init(dataStore: WKWebsiteDataStore = .default()) {
+     |                                                  `- warning: call to main actor-isolated class method 'default()' in a synchronous nonisolated context [#ActorIsolatedCall]
+ 407 |         let saved = HTDBrowserDefaults.standard.double(forKey: Self.storageKey)
+ 408 |         if saved >= Self.minWidth && saved <= Self.maxWidth {
+
+/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk/System/Library/Frameworks/WebKit.framework/Headers/WKWebsiteDataStore.h:47:1: note: calls to class method 'default()' from outside of its actor context are implicitly asynchronous
+ 45 | 
+ 46 | /* @abstract Returns the default data store. */
+ 47 | + (WKWebsiteDataStore *)defaultDataStore;
+    | `- note: calls to class method 'default()' from outside of its actor context are implicitly asynchronous
+ 48 | 
+ 49 | /** @abstract Returns a new non-persistent data store.
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/AppModel.swift:1876:31: warning: result of call to 'assumeIsolated(_:file:line:)' is unused [#NoUsage]
+1874 |                 jobId: job.id, generation: job.generation, url: job.sourceURL, context: context,
+1875 |                 onEvent: { [weak self] event, payload in
+1876 |                     MainActor.assumeIsolated { self?.handleEngineEvent(run: run, event: event, payload: payload) }
+     |                               `- warning: result of call to 'assumeIsolated(_:file:line:)' is unused [#NoUsage]
+1877 |                 },
+1878 |                 onExit: { [weak self] result in
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/AppModel.swift:2262:27: warning: result of call to 'assumeIsolated(_:file:line:)' is unused [#NoUsage]
+2260 |             guard let self = self, self.activeRuns[job.id] === run else { return }
+2261 |             let onEvent: (String, [String: Any]) -> Void = { [weak self] event, payload in
+2262 |                 MainActor.assumeIsolated { self?.handleEngineEvent(run: run, event: event, payload: payload) }
+     |                           `- warning: result of call to 'assumeIsolated(_:file:line:)' is unused [#NoUsage]
+2263 |             }
+2264 |             let onExit: (EngineTaskResult) -> Void = { [weak self] result in
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/AppModel.swift:2962:31: warning: capture of 'manifest' with non-Sendable type 'OutputManifest' in a '@Sendable' closure [#SendableClosureCaptures]
+2960 |             let outcome = Result<PublishResult, Error> {
+2961 |                 try Publisher.publish(
+2962 |                     manifest: manifest, destinationFolder: destination, workRoot: workRoot,
+     |                               `- warning: capture of 'manifest' with non-Sendable type 'OutputManifest' in a '@Sendable' closure [#SendableClosureCaptures]
+2963 |                     journalURL: journal, jobId: jobId, generation: generation,
+2964 |                     existingBaseName: existingBase, control: control)
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/Models.swift:167:15: note: consider making struct 'OutputManifest' conform to the 'Sendable' protocol
+165 | }
+166 | 
+167 | public struct OutputManifest: Codable {
+    |               `- note: consider making struct 'OutputManifest' conform to the 'Sendable' protocol
+168 |     public var primaryMediaFile: String?
+169 |     public var primarySize: Int64?
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/AppModel.swift:2964:62: warning: capture of 'control' with non-Sendable type 'PublishControl' in a '@Sendable' closure [#SendableClosureCaptures]
+2962 |                     manifest: manifest, destinationFolder: destination, workRoot: workRoot,
+2963 |                     journalURL: journal, jobId: jobId, generation: generation,
+2964 |                     existingBaseName: existingBase, control: control)
+     |                                                              `- warning: capture of 'control' with non-Sendable type 'PublishControl' in a '@Sendable' closure [#SendableClosureCaptures]
+2965 |             }
+2966 |             DispatchQueue.main.async {
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/Publisher.swift:39:20: note: class 'PublishControl' does not conform to the 'Sendable' protocol
+ 37 | /// Serializes "cancel" against "commit": once the first exclusive rename into the destination has succeeded,
+ 38 | /// a later cancel request is refused instead of racing the already-published file.
+ 39 | public final class PublishControl {
+    |                    `- note: class 'PublishControl' does not conform to the 'Sendable' protocol
+ 40 |     public enum CancelOutcome { case accepted, alreadyCommitted }
+ 41 | 
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/AppModel.swift:2967:69: warning: capture of 'run' with non-Sendable type 'AppModel.ActiveRun' in a '@Sendable' closure [#SendableClosureCaptures]
+ 296 |     private enum RunKind { case extract, download, record, publish }
+ 297 | 
+ 298 |     private final class ActiveRun {
+     |                         `- note: class 'ActiveRun' does not conform to the 'Sendable' protocol
+ 299 |         let jobId: String
+ 300 |         let generation: Int
+     :
+2965 |             }
+2966 |             DispatchQueue.main.async {
+2967 |                 MainActor.assumeIsolated { self?.finishPublish(run: run, outcome: outcome) }
+     |                                                                     `- warning: capture of 'run' with non-Sendable type 'AppModel.ActiveRun' in a '@Sendable' closure [#SendableClosureCaptures]
+2968 |             }
+2969 |         }
+
+[#ActorIsolatedCall]: <https://docs.swift.org/compiler/documentation/diagnostics/actor-isolated-call>
+[#NoUsage]: <https://docs.swift.org/compiler/documentation/diagnostics/no-usage>
+[#SendableClosureCaptures]: <https://docs.swift.org/compiler/documentation/diagnostics/sendable-closure-captures>
+/Users/armsone/git/HanTool/BrowserModule/Sources/AssistantWebSession.swift:898:19: warning: immutable value 'homeOrigin' was never used; consider replacing with '_' or removing it [#NoUsage]
+ 896 |     /// service/profile. More than one distinct target, an unusable address or a root-style address is never guessed.
+ 897 |     private func planRestore() -> RestorePlan {
+ 898 |         guard let homeOrigin, !serviceID.isEmpty else { return .none }
+     |                   `- warning: immutable value 'homeOrigin' was never used; consider replacing with '_' or removing it [#NoUsage]
+ 899 |         var targets: [AssistantPlannerIdentity] = []
+ 900 |         for entry in coordinator.outbox where (entry.status == .prepared || entry.status == .uncertain)
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/AssistantWebSession.swift:1180:38: warning: immutable value 'homeOrigin' was never used; consider replacing with '_' or removing it [#NoUsage]
+1178 | 
+1179 |     private func liveConversationURL(epoch expected: Int) -> String? {
+1180 |         guard expected == epoch, let homeOrigin, let raw = webView?.url?.absoluteString,
+     |                                      `- warning: immutable value 'homeOrigin' was never used; consider replacing with '_' or removing it [#NoUsage]
+1181 |               isTrustedOrigin(Self.normalizedOrigin(raw)) else { return nil }
+1182 |         if kind == "hana" {
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/AssistantWebSession.swift:1271:56: warning: immutable value 'homeOrigin' was never used; consider replacing with '_' or removing it [#NoUsage]
+1269 |         // Hana's identity is the page's host context proof; a DOM observation (absent on /alfred) never replaces it.
+1270 |         guard kind != "hana" else { return }
+1271 |         guard let reported = body["u"] as? String, let homeOrigin, let live = webView?.url?.absoluteString,
+     |                                                        `- warning: immutable value 'homeOrigin' was never used; consider replacing with '_' or removing it [#NoUsage]
+1272 |               isTrustedOrigin(Self.normalizedOrigin(live)) else { return }
+1273 |         if let id = body["s"] as? String, !id.isEmpty, id.count <= AssistantPlannerIdentity.maxFieldLength {
+
+[#NoUsage]: <https://docs.swift.org/compiler/documentation/diagnostics/no-usage>
+/Users/armsone/git/HanTool/BrowserModule/Sources/BrowserExtensions.swift:1213:12: warning: unnecessary check for 'macOS'; enclosing scope ensures guard will always be true [#UselessAvailabilityCheck]
+1180 | @available(macOS 15.4, *)
+1181 | @MainActor
+1182 | final class ExtensionTabAdapter: NSObject, WKWebExtensionTab {
+     |             `- note: enclosing scope here
+1183 |     let model: LoginBrowserModel
+1184 |     private weak var runtime: ExtensionRuntime?
+     :
+1211 |         // 데이터스토어 경계 보존: 확장의 런타임 컨트롤러가 부착된 웹 뷰만 반환하거나
+1212 |         // 기본 영구 데이터스토어(primaryStore) 탭만 허용하여 스토어 간 세션/쿠키 격리를 엄격히 유지
+1213 |         if #available(macOS 15.4, *), wv.configuration.webExtensionController === context.webExtensionController {
+     |            `- warning: unnecessary check for 'macOS'; enclosing scope ensures guard will always be true [#UselessAvailabilityCheck]
+1214 |             return wv
+1215 |         }
+
+[#UselessAvailabilityCheck]: <https://docs.swift.org/compiler/documentation/diagnostics/useless-availability-check>
+/Users/armsone/git/HanTool/BrowserModule/Sources/BrowserHomeView.swift:87:19: warning: value 'dragging' was defined but never used; consider replacing with boolean test [#NoUsage]
+  85 | 
+  86 |     private func updateDropTarget(for location: CGPoint) {
+  87 |         guard let dragging = draggingBookmark else {
+     |                   `- warning: value 'dragging' was defined but never used; consider replacing with boolean test [#NoUsage]
+  88 |             dropTarget = nil
+  89 |             return
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/BrowserHomeView.swift:1641:14: warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+1639 |             .pickerStyle(.segmented)
+1640 |             .labelsHidden()
+1641 |             .onChange(of: target) { newTarget in
+     |              `- warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+1642 |                 let start = preferences.startPage(for: newTarget)
+1643 |                 selectedMode = start.mode
+
+[#DeprecatedDeclaration]: <https://docs.swift.org/compiler/documentation/diagnostics/deprecated-declaration>
+[#NoUsage]: <https://docs.swift.org/compiler/documentation/diagnostics/no-usage>
+/Users/armsone/git/HanTool/BrowserModule/Sources/BrowserPreferences.swift:250:19: warning: variable 'comps' was never mutated; consider changing to 'let' constant [#VariableNeverMutated]
+ 248 |         guard !trimmed.isEmpty, trimmed.count <= maxURLLength else { return nil }
+ 249 |         guard !trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { return nil }
+ 250 |         guard var comps = URLComponents(string: trimmed),
+     |                   `- warning: variable 'comps' was never mutated; consider changing to 'let' constant [#VariableNeverMutated]
+ 251 |               let scheme = comps.scheme?.lowercased(),
+ 252 |               (scheme == "http" || scheme == "https"),
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/BrowserPreferences.swift:1004:19: warning: immutable value 'from' was never used; consider replacing with '_' or removing it [#NoUsage]
+1002 |     public func moveBookmark(id: UUID, before targetID: UUID) -> Bool {
+1003 |         guard id != targetID,
+1004 |               let from = bookmarks.firstIndex(where: { $0.id == id }),
+     |                   `- warning: immutable value 'from' was never used; consider replacing with '_' or removing it [#NoUsage]
+1005 |               let target = bookmarks.firstIndex(where: { $0.id == targetID }) else { return false }
+1006 |         return moveBookmark(id: id, toIndex: target)
+
+[#NoUsage]: <https://docs.swift.org/compiler/documentation/diagnostics/no-usage>
+[#VariableNeverMutated]: <https://docs.swift.org/compiler/documentation/diagnostics/variable-never-mutated>
+/Users/armsone/git/HanTool/BrowserModule/Sources/BrowserView.swift:992:18: warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+ 990 |                     Label("YouTube 쇼츠 자동 넘김", systemImage: "film")
+ 991 |                 }
+ 992 |                 .onChange(of: autoShortsEnabled) { enabled in
+     |                  `- warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+ 993 |                     for tab in appModel.tabs where AutoShorts.isShortsURL(tab.webView?.url) || AutoShorts.isYouTubeHost(tab.webView?.url?.host) {
+ 994 |                         tab.webView?.evaluateJavaScript("window.__htdAutoShorts?.setEnabled(\(enabled));", completionHandler: nil)
+
+[#DeprecatedDeclaration]: <https://docs.swift.org/compiler/documentation/diagnostics/deprecated-declaration>
+/Users/armsone/git/HanTool/BrowserModule/Sources/ConnectionManager.swift:84:31: warning: capture of 'h' with non-Sendable type 'EngineTaskHandle' in a '@Sendable' closure [#SendableClosureCaptures]
+ 82 |         guard let h = handle, let data = try? JSONSerialization.data(withJSONObject: ["op": "config", "autoRetryTLS": on])
+ 83 |         else { return }
+ 84 |         sendQueue.async { _ = h.sendLine(data) }
+    |                               `- warning: capture of 'h' with non-Sendable type 'EngineTaskHandle' in a '@Sendable' closure [#SendableClosureCaptures]
+ 85 |     }
+ 86 | 
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/EngineBridge.swift:31:20: note: class 'EngineTaskHandle' does not conform to the 'Sendable' protocol
+ 29 | ///    `kill(-pgid, 0)` until empty, so orphaned grandchildren (ffmpeg, deno, ...) never survive the task.
+ 30 | ///  * stdout/stderr are drained concurrently until EOF with per-line and retention caps.
+ 31 | public final class EngineTaskHandle {
+    |                    `- note: class 'EngineTaskHandle' does not conform to the 'Sendable' protocol
+ 32 |     public let jobId: String
+ 33 |     public let generation: Int
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/ConnectionManager.swift:485:17: warning: capture of 'h' with non-Sendable type 'EngineTaskHandle' in a '@Sendable' closure [#SendableClosureCaptures]
+483 |         }
+484 |         sendQueue.async { [weak self] in
+485 |             if !h.sendLine(data) {
+    |                 `- warning: capture of 'h' with non-Sendable type 'EngineTaskHandle' in a '@Sendable' closure [#SendableClosureCaptures]
+486 |                 Task { @MainActor [weak self] in self?.policyDeliveryFailed(h) }
+487 |             }
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/EngineBridge.swift:31:20: note: class 'EngineTaskHandle' does not conform to the 'Sendable' protocol
+ 29 | ///    `kill(-pgid, 0)` until empty, so orphaned grandchildren (ffmpeg, deno, ...) never survive the task.
+ 30 | ///  * stdout/stderr are drained concurrently until EOF with per-line and retention caps.
+ 31 | public final class EngineTaskHandle {
+    |                    `- note: class 'EngineTaskHandle' does not conform to the 'Sendable' protocol
+ 32 |     public let jobId: String
+ 33 |     public let generation: Int
+
+[#SendableClosureCaptures]: <https://docs.swift.org/compiler/documentation/diagnostics/sendable-closure-captures>
+/Users/armsone/git/HanTool/BrowserModule/Sources/GlobalAssistantDock.swift:184:67: warning: left side of nil coalescing operator '??' has non-optional type 'String', so the right side is never used
+182 |             key += "+\(projectID.uuidString)"
+183 |         }
+184 |         if let serviceID = appModel.aiServices.selectedService.id ?? thirdPartyHost.currentService?.id {
+    |                                                                   `- warning: left side of nil coalescing operator '??' has non-optional type 'String', so the right side is never used
+185 |             key += "+\(serviceID)"
+186 |         }
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/GlobalAssistantDock.swift:304:50: warning: 'weak' ownership of capture 'appModel' differs from implicitly-captured strong reference in outer scope [#ImplicitStrongCapture]
+295 |             }
+296 |         }
+297 |         .onAppear {
+    |                   |- note: 'appModel' implicitly strongly captured here
+    |                   `- note: add 'appModel' as a capture list item to silence
+298 |             if let win = NSApp.mainWindow ?? NSApp.keyWindow {
+299 |                 windowWidth = win.frame.width
+    :
+302 |             bindAssistantHandoff()
+303 | 
+304 |             hanaHost.onOpenExternalURL = { [weak appModel] url in
+    |                                                  |- warning: 'weak' ownership of capture 'appModel' differs from implicitly-captured strong reference in outer scope [#ImplicitStrongCapture]
+    |                                                  `- note: explicitly assign the capture list item to silence
+305 |                 guard let appModel = appModel else { return }
+306 |                 guard let validatedString = BrowserPreferences.validateWebURL(url.absoluteString) else { return }
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/GlobalAssistantDock.swift:313:56: warning: 'weak' ownership of capture 'appModel' differs from implicitly-captured strong reference in outer scope [#ImplicitStrongCapture]
+295 |             }
+296 |         }
+297 |         .onAppear {
+    |                   |- note: 'appModel' implicitly strongly captured here
+    |                   `- note: add 'appModel' as a capture list item to silence
+298 |             if let win = NSApp.mainWindow ?? NSApp.keyWindow {
+299 |                 windowWidth = win.frame.width
+    :
+311 |                 appModel.newTab(explicitURL: true)?.open(validatedString)
+312 |             }
+313 |             thirdPartyHost.onOpenExternalURL = { [weak appModel] url in
+    |                                                        |- warning: 'weak' ownership of capture 'appModel' differs from implicitly-captured strong reference in outer scope [#ImplicitStrongCapture]
+    |                                                        `- note: explicitly assign the capture list item to silence
+314 |                 guard let appModel = appModel else { return }
+315 |                 guard let validatedString = BrowserPreferences.validateWebURL(url.absoluteString) else { return }
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/GlobalAssistantDock.swift:273:10: warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+271 |             .accessibilityHidden(true)
+272 |         )
+273 |         .onChange(of: hanaHost.isPanelOpen) { isOpen in
+    |          `- warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+274 |             if !isOpen && appModel.activeAIPanelIsHana && appModel.isAIPanelOpen {
+275 |                 appModel.setAIPanelOpen(false)
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/GlobalAssistantDock.swift:280:10: warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+278 |             }
+279 |         }
+280 |         .onChange(of: appModel.isAIPanelOpen) { isOpen in
+    |          `- warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+281 |             if isOpen {
+282 |                 if appModel.activeAIPanelIsHana && !hanaHost.isPanelOpen {
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/GlobalAssistantDock.swift:347:16: warning: immutable value 'page' was never used; consider replacing with '_' or removing it [#NoUsage]
+345 |         let isHome = sourcePage?.isShowingHome ?? true
+346 |         let sourceURL: URL? = (sourcePage == nil || isHome) ? nil : sourcePage?.currentURL
+347 |         if let page = sourcePage, !isHome {
+    |                `- warning: immutable value 'page' was never used; consider replacing with '_' or removing it [#NoUsage]
+348 |             guard let url = sourceURL, let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+349 |                   let host = url.host, !host.isEmpty, url.user == nil, url.password == nil else {
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/GlobalAssistantDock.swift:406:16: warning: immutable value 'page' was never used; consider replacing with '_' or removing it [#NoUsage]
+404 |         let isHome = sourcePage?.isShowingHome ?? true
+405 |         let sourceURL: URL? = (sourcePage == nil || isHome) ? nil : sourcePage?.currentURL
+406 |         if let page = sourcePage, !isHome {
+    |                `- warning: immutable value 'page' was never used; consider replacing with '_' or removing it [#NoUsage]
+407 |             guard let url = sourceURL, let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+408 |                   let host = url.host, !host.isEmpty, url.user == nil, url.password == nil else {
+
+[#DeprecatedDeclaration]: <https://docs.swift.org/compiler/documentation/diagnostics/deprecated-declaration>
+[#ImplicitStrongCapture]: <https://docs.swift.org/compiler/documentation/diagnostics/implicit-strong-capture>
+[#NoUsage]: <https://docs.swift.org/compiler/documentation/diagnostics/no-usage>
+/Users/armsone/git/HanTool/BrowserModule/Sources/HanaPanel.swift:1584:40: warning: 'weak' ownership of capture 'self' differs from implicitly-captured strong reference in outer scope [#ImplicitStrongCapture]
+1576 |         }
+1577 |         delivery.state = .sending
+1578 |         Task { @MainActor in
+     |              |- note: 'self' implicitly strongly captured here
+     |              `- note: add 'self' as a capture list item to silence
+1579 |             var failure: HanaResultQuestionError?
+1580 |             do {
+     :
+1582 |                     payload: delivery.payload,
+1583 |                     requestID: runID,
+1584 |                     isCurrent: { [weak self, weak delivery] in
+     |                                        |- warning: 'weak' ownership of capture 'self' differs from implicitly-captured strong reference in outer scope [#ImplicitStrongCapture]
+     |                                        `- note: explicitly assign the capture list item to silence
+1585 |                         guard let self = self, let delivery = delivery else { return false }
+1586 |                         return self.completionDeliveries[runID] === delivery && self.delegationOriginMayReturn(association)
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/HanaPanel.swift:1584:51: warning: 'weak' ownership of capture 'delivery' differs from implicitly-captured strong reference in outer scope [#ImplicitStrongCapture]
+1576 |         }
+1577 |         delivery.state = .sending
+1578 |         Task { @MainActor in
+     |              |- note: 'delivery' implicitly strongly captured here
+     |              `- note: add 'delivery' as a capture list item to silence
+1579 |             var failure: HanaResultQuestionError?
+1580 |             do {
+     :
+1582 |                     payload: delivery.payload,
+1583 |                     requestID: runID,
+1584 |                     isCurrent: { [weak self, weak delivery] in
+     |                                                   |- warning: 'weak' ownership of capture 'delivery' differs from implicitly-captured strong reference in outer scope [#ImplicitStrongCapture]
+     |                                                   `- note: explicitly assign the capture list item to silence
+1585 |                         guard let self = self, let delivery = delivery else { return false }
+1586 |                         return self.completionDeliveries[runID] === delivery && self.delegationOriginMayReturn(association)
+
+[#ImplicitStrongCapture]: <https://docs.swift.org/compiler/documentation/diagnostics/implicit-strong-capture>
+/Users/armsone/git/HanTool/BrowserModule/Sources/HierarchicalSidebarView.swift:104:10: warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+102 |             revealSettingsOwnerParentIfNeeded()
+103 |         }
+104 |         .onChange(of: navModel.destination) { newDest in
+    |          `- warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+105 |             revealParentIfNeeded(newDest)
+106 |             revealSettingsOwnerParentIfNeeded()
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/HierarchicalSidebarView.swift:108:10: warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+106 |             revealSettingsOwnerParentIfNeeded()
+107 |         }
+108 |         .onChange(of: navModel.settingsOwner) { _ in
+    |          `- warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+109 |             revealSettingsOwnerParentIfNeeded()
+110 |         }
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/HierarchicalSidebarView.swift:111:10: warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+109 |             revealSettingsOwnerParentIfNeeded()
+110 |         }
+111 |         .onChange(of: appModel.selectedTabID) { _ in
+    |          `- warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+112 |             if navModel.destination == .browser {
+113 |                 revealParentIfNeeded(.browser)
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/HierarchicalSidebarView.swift:116:10: warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+114 |             }
+115 |         }
+116 |         .onChange(of: workspace.selectedProjectID) { _ in
+    |          `- warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+117 |             if navModel.destination == .planner {
+118 |                 revealParentIfNeeded(.planner)
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/HierarchicalSidebarView.swift:121:10: warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+119 |             }
+120 |         }
+121 |         .onChange(of: navModel.downloadTab) { _ in
+    |          `- warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+122 |             if navModel.destination == .downloads {
+123 |                 revealParentIfNeeded(.downloads)
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/HierarchicalSidebarView.swift:126:10: warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+124 |             }
+125 |         }
+126 |         .onChange(of: navModel.activeTranslationChild) { _ in
+    |          `- warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+127 |             if navModel.destination == .translation {
+128 |                 revealParentIfNeeded(.translation)
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/HierarchicalSidebarView.swift:131:10: warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+129 |             }
+130 |         }
+131 |         .onChange(of: navModel.activeInputChild) { _ in
+    |          `- warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+132 |             if navModel.destination == .inputHelper {
+133 |                 revealParentIfNeeded(.inputHelper)
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/HierarchicalSidebarView.swift:136:10: warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+134 |             }
+135 |         }
+136 |         .onChange(of: navModel.settingsTab) { _ in
+    |          `- warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+137 |             if navModel.destination == .settings {
+138 |                 revealParentIfNeeded(.settings)
+
+[#DeprecatedDeclaration]: <https://docs.swift.org/compiler/documentation/diagnostics/deprecated-declaration>
+/Users/armsone/git/HanTool/BrowserModule/Sources/HttpsDownApp.swift:245:41: warning: main actor-isolated property 'hostedToolID' can not be referenced from a nonisolated context
+243 | 
+244 |                 #if HTT_HOST
+245 |                 if HTDHostExport.shared.hostedToolID != nil {
+    |                                         `- warning: main actor-isolated property 'hostedToolID' can not be referenced from a nonisolated context
+246 |                     self.sideBackDownSeen = false
+247 |                     return event
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/HTDHostExport.swift:16:40: note: property declared here
+ 14 |     let appearance: AppearanceStore
+ 15 | 
+ 16 |     @Published public private(set) var hostedToolID: String? = nil
+    |                                        `- note: property declared here
+ 17 | 
+ 18 |     public var onToolSelected: ((String) -> Void)? = nil
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/HttpsDownApp.swift:245:34: warning: main actor-isolated static property 'shared' can not be referenced from a nonisolated context
+243 | 
+244 |                 #if HTT_HOST
+245 |                 if HTDHostExport.shared.hostedToolID != nil {
+    |                                  `- warning: main actor-isolated static property 'shared' can not be referenced from a nonisolated context
+246 |                     self.sideBackDownSeen = false
+247 |                     return event
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/HTDHostExport.swift:11:23: note: static property declared here
+  9 | @MainActor
+ 10 | public final class HTDHostExport: ObservableObject {
+ 11 |     public static let shared = HTDHostExport()
+    |                       `- note: static property declared here
+ 12 | 
+ 13 |     public let appModel: AppModel
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/HttpsDownApp.swift:254:56: warning: main actor-isolated property 'selectedTab' can not be referenced from a nonisolated context
+252 |                 // consumed so it cannot go back twice. If a driver only delivers up, that up acts as the fallback.
+253 |                 if (event.type == .otherMouseDown || event.type == .otherMouseUp) && event.buttonNumber == 3 {
+254 |                     guard let app = self.appModel, app.selectedTab == .browser else {
+    |                                                        `- warning: main actor-isolated property 'selectedTab' can not be referenced from a nonisolated context
+255 |                         self.sideBackDownSeen = false
+256 |                         return event
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/AppModel.swift:103:27: note: property declared here
+ 101 |     @Published public private(set) var speedTest = SpeedTestState()
+ 102 |     @Published public var selectedJobId: String? = nil
+ 103 |     @Published public var selectedTab: TabSelection = .browser {
+     |                           `- note: property declared here
+ 104 |         didSet {
+ 105 |             if oldValue != selectedTab && (oldValue == .browser || oldValue == .saw || selectedTab == .browser || selectedTab == .saw) {
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/HttpsDownApp.swift:264:39: warning: main actor-isolated property 'browser' can not be referenced from a nonisolated context
+262 |                         return nil
+263 |                     }
+264 |                     let browser = app.browser
+    |                                       `- warning: main actor-isolated property 'browser' can not be referenced from a nonisolated context
+265 |                     Task { @MainActor in
+266 |                         browser.goBack()   // decides on the live WKWebView history
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/AppModel.swift:255:9: note: property declared here
+ 253 |     /// The ACTIVE browser tab. Everything that used the app's single browser (the browser screen, the video list,
+ 254 |     /// recovery, job context) keeps working through this accessor; changing the selection republishes the AppModel.
+ 255 |     var browser: LoginBrowserModel { tabs.first(where: { $0.tabID == selectedTabID }) ?? tabs[0] }
+     |         `- note: property declared here
+ 256 |     /// Tabs with a live page (can issue requests of their own).
+ 257 |     var liveTabCount: Int { tabs.filter { $0.webView != nil && !$0.isShowingHome }.count }
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/HttpsDownApp.swift:280:45: warning: main actor-isolated property 'hostedToolID' can not be referenced from a nonisolated context
+278 |                 if flags == .command, event.keyCode == 13 || event.charactersIgnoringModifiers?.lowercased() == "w" {
+279 |                     #if HTT_HOST
+280 |                     if HTDHostExport.shared.hostedToolID != nil {
+    |                                             `- warning: main actor-isolated property 'hostedToolID' can not be referenced from a nonisolated context
+281 |                         return event
+282 |                     }
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/HTDHostExport.swift:16:40: note: property declared here
+ 14 |     let appearance: AppearanceStore
+ 15 | 
+ 16 |     @Published public private(set) var hostedToolID: String? = nil
+    |                                        `- note: property declared here
+ 17 | 
+ 18 |     public var onToolSelected: ((String) -> Void)? = nil
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/HttpsDownApp.swift:280:38: warning: main actor-isolated static property 'shared' can not be referenced from a nonisolated context
+278 |                 if flags == .command, event.keyCode == 13 || event.charactersIgnoringModifiers?.lowercased() == "w" {
+279 |                     #if HTT_HOST
+280 |                     if HTDHostExport.shared.hostedToolID != nil {
+    |                                      `- warning: main actor-isolated static property 'shared' can not be referenced from a nonisolated context
+281 |                         return event
+282 |                     }
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/HTDHostExport.swift:11:23: note: static property declared here
+  9 | @MainActor
+ 10 | public final class HTDHostExport: ObservableObject {
+ 11 |     public static let shared = HTDHostExport()
+    |                       `- note: static property declared here
+ 12 | 
+ 13 |     public let appModel: AppModel
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/HttpsDownApp.swift:293:32: warning: main actor-isolated property 'selectedTab' can not be referenced from a nonisolated context
+291 |                 if flags == .command, event.keyCode == 123 || event.keyCode == 33 {
+292 |                     if let app = self.appModel {
+293 |                         if app.selectedTab == .browser {
+    |                                `- warning: main actor-isolated property 'selectedTab' can not be referenced from a nonisolated context
+294 |                             let browser = app.browser
+295 |                             Task { @MainActor in
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/AppModel.swift:103:27: note: property declared here
+ 101 |     @Published public private(set) var speedTest = SpeedTestState()
+ 102 |     @Published public var selectedJobId: String? = nil
+ 103 |     @Published public var selectedTab: TabSelection = .browser {
+     |                           `- note: property declared here
+ 104 |         didSet {
+ 105 |             if oldValue != selectedTab && (oldValue == .browser || oldValue == .saw || selectedTab == .browser || selectedTab == .saw) {
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/HttpsDownApp.swift:294:47: warning: main actor-isolated property 'browser' can not be referenced from a nonisolated context
+292 |                     if let app = self.appModel {
+293 |                         if app.selectedTab == .browser {
+294 |                             let browser = app.browser
+    |                                               `- warning: main actor-isolated property 'browser' can not be referenced from a nonisolated context
+295 |                             Task { @MainActor in
+296 |                                 browser.goBack()
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/AppModel.swift:255:9: note: property declared here
+ 253 |     /// The ACTIVE browser tab. Everything that used the app's single browser (the browser screen, the video list,
+ 254 |     /// recovery, job context) keeps working through this accessor; changing the selection republishes the AppModel.
+ 255 |     var browser: LoginBrowserModel { tabs.first(where: { $0.tabID == selectedTabID }) ?? tabs[0] }
+     |         `- note: property declared here
+ 256 |     /// Tabs with a live page (can issue requests of their own).
+ 257 |     var liveTabCount: Int { tabs.filter { $0.webView != nil && !$0.isShowingHome }.count }
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/HttpsDownApp.swift:299:39: warning: main actor-isolated property 'selectedTab' can not be referenced from a nonisolated context
+297 |                             }
+298 |                             return nil
+299 |                         } else if app.selectedTab == .saw {
+    |                                       `- warning: main actor-isolated property 'selectedTab' can not be referenced from a nonisolated context
+300 |                             if let pid = app.sawWorkspace.selectedProjectID {
+301 |                                 let session = app.sawWorkspace.session(for: pid)
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/AppModel.swift:103:27: note: property declared here
+ 101 |     @Published public private(set) var speedTest = SpeedTestState()
+ 102 |     @Published public var selectedJobId: String? = nil
+ 103 |     @Published public var selectedTab: TabSelection = .browser {
+     |                           `- note: property declared here
+ 104 |         didSet {
+ 105 |             if oldValue != selectedTab && (oldValue == .browser || oldValue == .saw || selectedTab == .browser || selectedTab == .saw) {
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/HttpsDownApp.swift:300:59: warning: main actor-isolated property 'selectedProjectID' can not be referenced from a nonisolated context
+298 |                             return nil
+299 |                         } else if app.selectedTab == .saw {
+300 |                             if let pid = app.sawWorkspace.selectedProjectID {
+    |                                                           `- warning: main actor-isolated property 'selectedProjectID' can not be referenced from a nonisolated context
+301 |                                 let session = app.sawWorkspace.session(for: pid)
+302 |                                 if let activeTab = session.activeBrowser {
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/SAWWorkspace.swift:22:20: note: property declared here
+  20 |     }()
+  21 | 
+  22 |     @Published var selectedProjectID: UUID?
+     |                    `- note: property declared here
+  23 |     @Published private(set) var sessions: [UUID: SAWProjectSession] = [:]
+  24 |     @Published var isDetachedWindowOpen: Bool = false
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/HttpsDownApp.swift:300:46: warning: main actor-isolated property 'sawWorkspace' can not be referenced from a nonisolated context
+298 |                             return nil
+299 |                         } else if app.selectedTab == .saw {
+300 |                             if let pid = app.sawWorkspace.selectedProjectID {
+    |                                              `- warning: main actor-isolated property 'sawWorkspace' can not be referenced from a nonisolated context
+301 |                                 let session = app.sawWorkspace.session(for: pid)
+302 |                                 if let activeTab = session.activeBrowser {
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/AppModel.swift:276:9: note: property declared here
+ 274 |     /// Supervised AI Work (SAW) persistent project workspace with independent tab pools.
+ 275 |     private var _sawWorkspace: SAWWorkspace?
+ 276 |     var sawWorkspace: SAWWorkspace {
+     |         `- note: property declared here
+ 277 |         if let existing = _sawWorkspace { return existing }
+ 278 |         let ws = SAWWorkspace(appModel: self)
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/HttpsDownApp.swift:301:64: warning: call to main actor-isolated instance method 'session(for:)' in a synchronous nonisolated context [#ActorIsolatedCall]
+299 |                         } else if app.selectedTab == .saw {
+300 |                             if let pid = app.sawWorkspace.selectedProjectID {
+301 |                                 let session = app.sawWorkspace.session(for: pid)
+    |                                                                `- warning: call to main actor-isolated instance method 'session(for:)' in a synchronous nonisolated context [#ActorIsolatedCall]
+302 |                                 if let activeTab = session.activeBrowser {
+303 |                                     Task { @MainActor in
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/SAWWorkspace.swift:426:10: note: calls to instance method 'session(for:)' from outside of its actor context are implicitly asynchronous
+ 424 |     }
+ 425 | 
+ 426 |     func session(for projectID: UUID) -> SAWProjectSession {
+     |          `- note: calls to instance method 'session(for:)' from outside of its actor context are implicitly asynchronous
+ 427 |         if let existing = sessions[projectID] {
+ 428 |             return existing
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/HttpsDownApp.swift:301:51: warning: main actor-isolated property 'sawWorkspace' can not be referenced from a nonisolated context
+299 |                         } else if app.selectedTab == .saw {
+300 |                             if let pid = app.sawWorkspace.selectedProjectID {
+301 |                                 let session = app.sawWorkspace.session(for: pid)
+    |                                                   `- warning: main actor-isolated property 'sawWorkspace' can not be referenced from a nonisolated context
+302 |                                 if let activeTab = session.activeBrowser {
+303 |                                     Task { @MainActor in
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/AppModel.swift:276:9: note: property declared here
+ 274 |     /// Supervised AI Work (SAW) persistent project workspace with independent tab pools.
+ 275 |     private var _sawWorkspace: SAWWorkspace?
+ 276 |     var sawWorkspace: SAWWorkspace {
+     |         `- note: property declared here
+ 277 |         if let existing = _sawWorkspace { return existing }
+ 278 |         let ws = SAWWorkspace(appModel: self)
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/HttpsDownApp.swift:302:60: warning: main actor-isolated property 'activeBrowser' can not be referenced from a nonisolated context
+300 |                             if let pid = app.sawWorkspace.selectedProjectID {
+301 |                                 let session = app.sawWorkspace.session(for: pid)
+302 |                                 if let activeTab = session.activeBrowser {
+    |                                                            `- warning: main actor-isolated property 'activeBrowser' can not be referenced from a nonisolated context
+303 |                                     Task { @MainActor in
+304 |                                         activeTab.goBack()
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/SAWWorkspace.swift:1343:9: note: property declared here
+1341 |     }
+1342 | 
+1343 |     var activeBrowser: LoginBrowserModel? {
+     |         `- note: property declared here
+1344 |         if let id = selectedTabID, let match = tabs.first(where: { $0.tabID == id }) {
+1345 |             return match
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/HttpsDownApp.swift:315:53: warning: main actor-isolated property 'selectedTab' can not be referenced from a nonisolated context
+313 |                 // Cmd + T: new owned tab in .saw mode
+314 |                 if flags == .command, event.keyCode == 17 || event.charactersIgnoringModifiers?.lowercased() == "t" {
+315 |                     if let app = self.appModel, app.selectedTab == .saw {
+    |                                                     `- warning: main actor-isolated property 'selectedTab' can not be referenced from a nonisolated context
+316 |                         Task { @MainActor in
+317 |                             if let pid = app.sawWorkspace.selectedProjectID {
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/AppModel.swift:103:27: note: property declared here
+ 101 |     @Published public private(set) var speedTest = SpeedTestState()
+ 102 |     @Published public var selectedJobId: String? = nil
+ 103 |     @Published public var selectedTab: TabSelection = .browser {
+     |                           `- note: property declared here
+ 104 |         didSet {
+ 105 |             if oldValue != selectedTab && (oldValue == .browser || oldValue == .saw || selectedTab == .browser || selectedTab == .saw) {
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/HttpsDownApp.swift:356:54: warning: main actor-isolated property 'isTabOverviewPresented' can not be referenced from a nonisolated context
+354 | 
+355 |                 if isZoomIn || isZoomOut || isZoomReset {
+356 |                     if let app = self.appModel, !app.isTabOverviewPresented {
+    |                                                      `- warning: main actor-isolated property 'isTabOverviewPresented' can not be referenced from a nonisolated context
+357 |                         let activeBrowser: LoginBrowserModel?
+358 |                         if app.selectedTab == .browser {
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/AppModel.swift:173:40: note: property declared here
+ 171 |     static let maxTabs = 20
+ 172 |     /// Whether the browser tab overview grid is shown over the browser content area (memory only).
+ 173 |     @Published public private(set) var isTabOverviewPresented: Bool = false
+     |                                        `- note: property declared here
+ 174 |     /// Lightweight bounded in-memory page snapshots keyed by tabID (never persisted to disk).
+ 175 |     struct TabThumbnailEntry {
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/HttpsDownApp.swift:358:32: warning: main actor-isolated property 'selectedTab' can not be referenced from a nonisolated context
+356 |                     if let app = self.appModel, !app.isTabOverviewPresented {
+357 |                         let activeBrowser: LoginBrowserModel?
+358 |                         if app.selectedTab == .browser {
+    |                                `- warning: main actor-isolated property 'selectedTab' can not be referenced from a nonisolated context
+359 |                             activeBrowser = app.browser
+360 |                         } else if app.selectedTab == .saw,
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/AppModel.swift:103:27: note: property declared here
+ 101 |     @Published public private(set) var speedTest = SpeedTestState()
+ 102 |     @Published public var selectedJobId: String? = nil
+ 103 |     @Published public var selectedTab: TabSelection = .browser {
+     |                           `- note: property declared here
+ 104 |         didSet {
+ 105 |             if oldValue != selectedTab && (oldValue == .browser || oldValue == .saw || selectedTab == .browser || selectedTab == .saw) {
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/HttpsDownApp.swift:359:49: warning: main actor-isolated property 'browser' can not be referenced from a nonisolated context
+357 |                         let activeBrowser: LoginBrowserModel?
+358 |                         if app.selectedTab == .browser {
+359 |                             activeBrowser = app.browser
+    |                                                 `- warning: main actor-isolated property 'browser' can not be referenced from a nonisolated context
+360 |                         } else if app.selectedTab == .saw,
+361 |                                   let pid = app.sawWorkspace.selectedProjectID,
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/AppModel.swift:255:9: note: property declared here
+ 253 |     /// The ACTIVE browser tab. Everything that used the app's single browser (the browser screen, the video list,
+ 254 |     /// recovery, job context) keeps working through this accessor; changing the selection republishes the AppModel.
+ 255 |     var browser: LoginBrowserModel { tabs.first(where: { $0.tabID == selectedTabID }) ?? tabs[0] }
+     |         `- note: property declared here
+ 256 |     /// Tabs with a live page (can issue requests of their own).
+ 257 |     var liveTabCount: Int { tabs.filter { $0.webView != nil && !$0.isShowingHome }.count }
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/HttpsDownApp.swift:360:39: warning: main actor-isolated property 'selectedTab' can not be referenced from a nonisolated context
+358 |                         if app.selectedTab == .browser {
+359 |                             activeBrowser = app.browser
+360 |                         } else if app.selectedTab == .saw,
+    |                                       `- warning: main actor-isolated property 'selectedTab' can not be referenced from a nonisolated context
+361 |                                   let pid = app.sawWorkspace.selectedProjectID,
+362 |                                   let session = app.sawWorkspace.sessions[pid] {
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/AppModel.swift:103:27: note: property declared here
+ 101 |     @Published public private(set) var speedTest = SpeedTestState()
+ 102 |     @Published public var selectedJobId: String? = nil
+ 103 |     @Published public var selectedTab: TabSelection = .browser {
+     |                           `- note: property declared here
+ 104 |         didSet {
+ 105 |             if oldValue != selectedTab && (oldValue == .browser || oldValue == .saw || selectedTab == .browser || selectedTab == .saw) {
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/HttpsDownApp.swift:361:62: warning: main actor-isolated property 'selectedProjectID' can not be referenced from a nonisolated context
+359 |                             activeBrowser = app.browser
+360 |                         } else if app.selectedTab == .saw,
+361 |                                   let pid = app.sawWorkspace.selectedProjectID,
+    |                                                              `- warning: main actor-isolated property 'selectedProjectID' can not be referenced from a nonisolated context
+362 |                                   let session = app.sawWorkspace.sessions[pid] {
+363 |                             activeBrowser = session.activeBrowser
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/SAWWorkspace.swift:22:20: note: property declared here
+  20 |     }()
+  21 | 
+  22 |     @Published var selectedProjectID: UUID?
+     |                    `- note: property declared here
+  23 |     @Published private(set) var sessions: [UUID: SAWProjectSession] = [:]
+  24 |     @Published var isDetachedWindowOpen: Bool = false
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/HttpsDownApp.swift:361:49: warning: main actor-isolated property 'sawWorkspace' can not be referenced from a nonisolated context
+359 |                             activeBrowser = app.browser
+360 |                         } else if app.selectedTab == .saw,
+361 |                                   let pid = app.sawWorkspace.selectedProjectID,
+    |                                                 `- warning: main actor-isolated property 'sawWorkspace' can not be referenced from a nonisolated context
+362 |                                   let session = app.sawWorkspace.sessions[pid] {
+363 |                             activeBrowser = session.activeBrowser
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/AppModel.swift:276:9: note: property declared here
+ 274 |     /// Supervised AI Work (SAW) persistent project workspace with independent tab pools.
+ 275 |     private var _sawWorkspace: SAWWorkspace?
+ 276 |     var sawWorkspace: SAWWorkspace {
+     |         `- note: property declared here
+ 277 |         if let existing = _sawWorkspace { return existing }
+ 278 |         let ws = SAWWorkspace(appModel: self)
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/HttpsDownApp.swift:362:66: warning: main actor-isolated property 'sessions' can not be referenced from a nonisolated context
+360 |                         } else if app.selectedTab == .saw,
+361 |                                   let pid = app.sawWorkspace.selectedProjectID,
+362 |                                   let session = app.sawWorkspace.sessions[pid] {
+    |                                                                  `- warning: main actor-isolated property 'sessions' can not be referenced from a nonisolated context
+363 |                             activeBrowser = session.activeBrowser
+364 |                         } else {
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/SAWWorkspace.swift:23:33: note: property declared here
+  21 | 
+  22 |     @Published var selectedProjectID: UUID?
+  23 |     @Published private(set) var sessions: [UUID: SAWProjectSession] = [:]
+     |                                 `- note: property declared here
+  24 |     @Published var isDetachedWindowOpen: Bool = false
+  25 |     @Published var detachedGapReport: String? = nil
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/HttpsDownApp.swift:362:53: warning: main actor-isolated property 'sawWorkspace' can not be referenced from a nonisolated context
+360 |                         } else if app.selectedTab == .saw,
+361 |                                   let pid = app.sawWorkspace.selectedProjectID,
+362 |                                   let session = app.sawWorkspace.sessions[pid] {
+    |                                                     `- warning: main actor-isolated property 'sawWorkspace' can not be referenced from a nonisolated context
+363 |                             activeBrowser = session.activeBrowser
+364 |                         } else {
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/AppModel.swift:276:9: note: property declared here
+ 274 |     /// Supervised AI Work (SAW) persistent project workspace with independent tab pools.
+ 275 |     private var _sawWorkspace: SAWWorkspace?
+ 276 |     var sawWorkspace: SAWWorkspace {
+     |         `- note: property declared here
+ 277 |         if let existing = _sawWorkspace { return existing }
+ 278 |         let ws = SAWWorkspace(appModel: self)
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/HttpsDownApp.swift:363:53: warning: main actor-isolated property 'activeBrowser' can not be referenced from a nonisolated context
+361 |                                   let pid = app.sawWorkspace.selectedProjectID,
+362 |                                   let session = app.sawWorkspace.sessions[pid] {
+363 |                             activeBrowser = session.activeBrowser
+    |                                                     `- warning: main actor-isolated property 'activeBrowser' can not be referenced from a nonisolated context
+364 |                         } else {
+365 |                             activeBrowser = nil
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/SAWWorkspace.swift:1343:9: note: property declared here
+1341 |     }
+1342 | 
+1343 |     var activeBrowser: LoginBrowserModel? {
+     |         `- note: property declared here
+1344 |         if let id = selectedTabID, let match = tabs.first(where: { $0.tabID == id }) {
+1345 |             return match
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/HttpsDownApp.swift:368:91: warning: main actor-isolated property 'webView' can not be referenced from a nonisolated context
+366 |                         }
+367 | 
+368 |                         if let targetBrowser = activeBrowser, let webView = targetBrowser.webView {
+    |                                                                                           `- warning: main actor-isolated property 'webView' can not be referenced from a nonisolated context
+369 |                             Task { @MainActor in
+370 |                                 if isZoomReset {
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/LoginWindow.swift:98:33: note: property declared here
+  96 |     /// Visible only while the offer of the "일반 연결로 한 번 다시 열기" button is valid for the current attempt.
+  97 |     @Published private(set) var directRetryOffer: DirectRetryOffer?
+  98 |     @Published private(set) var webView: WKWebView?
+     |                                 `- note: property declared here
+  99 |     @Published var isShowingHome: Bool = true
+ 100 |     private var hasStartedUp = false
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/HttpsDownApp.swift:470:13: warning: code after 'return' will never be executed
+468 |             return
+469 |             #endif
+470 |             if observedWindow !== window {
+    |             `- warning: code after 'return' will never be executed
+471 |                 observedWindow = window
+472 |                 observers.append(NotificationCenter.default.addObserver(
+
+[#ActorIsolatedCall]: <https://docs.swift.org/compiler/documentation/diagnostics/actor-isolated-call>
+/Users/armsone/git/HanTool/BrowserModule/Sources/LoginWindow.swift:3025:50: warning: main actor-isolated static property 'adDomains' can not be referenced from a nonisolated context; this is an error in the Swift 6 language mode
+2971 |     /// Maintained-in-source list of specific third-party ad domains.
+2972 |     /// Strictly avoids broad URL matching and requires no external network fetch or dependency.
+2973 |     static let adDomains: [String] = [
+     |                `- note: static property declared here
+2974 |         "doubleclick.net",
+2975 |         "googlesyndication.com",
+     :
+3023 |     private init() {}
+3024 | 
+3025 |     static func ruleListJSON(domains: [String] = adDomains) -> String {
+     |                                                  `- warning: main actor-isolated static property 'adDomains' can not be referenced from a nonisolated context; this is an error in the Swift 6 language mode
+3026 |         let rules: [[String: Any]] = domains.map { domain in
+3027 |             let escaped = NSRegularExpression.escapedPattern(for: domain)
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/LoginWindow.swift:479:20: warning: value 'pending' was defined but never used; consider replacing with boolean test [#NoUsage]
+ 477 |         if !hasStartedUp {
+ 478 |             hasStartedUp = true
+ 479 |             if let pending = pendingURL {
+     |                    `- warning: value 'pending' was defined but never used; consider replacing with boolean test [#NoUsage]
+ 480 |                 isShowingHome = false
+ 481 |                 prepare()
+
+[#NoUsage]: <https://docs.swift.org/compiler/documentation/diagnostics/no-usage>
+/Users/armsone/git/HanTool/BrowserModule/Sources/PageAudioController.swift:328:16: warning: immutable value 'sawWorkspace' was never used; consider replacing with '_' or removing it [#NoUsage]
+326 | 
+327 |     func register(webView: WKWebView, model: LoginBrowserModel) {
+328 |         if let sawWorkspace = model.sawWorkspace, let pid = model.sawProjectID {
+    |                `- warning: immutable value 'sawWorkspace' was never used; consider replacing with '_' or removing it [#NoUsage]
+329 |             register(webView: webView, kind: .sawTab(model, projectID: pid))
+330 |         } else {
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/PageAudioController.swift:436:23: warning: immutable value 'wv' was never used; consider replacing with '_' or removing it [#NoUsage]
+434 | 
+435 |         for reg in registrations {
+436 |             guard let wv = reg.webView, reg.isAudible || reg.isPlaying else { continue }
+    |                       `- warning: immutable value 'wv' was never used; consider replacing with '_' or removing it [#NoUsage]
+437 | 
+438 |             let effectiveAudible = reg.isAudible && !isGlobalMuted
+
+[#NoUsage]: <https://docs.swift.org/compiler/documentation/diagnostics/no-usage>
+/Users/armsone/git/HanTool/BrowserModule/Sources/SAWAutomaticProvider.swift:215:21: warning: consider using asynchronous alternative function
+213 |             """
+214 |             var evalDone = false
+215 |             webView.evaluateJavaScript(script) { result, _ in
+    |                     `- warning: consider using asynchronous alternative function
+216 |                 domTag = result as? String
+217 |                 evalDone = true
+
+/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk/System/Library/Frameworks/WebKit.framework/Headers/WKWebView.h:269:1: note: 'evaluateJavaScript' declared here
+267 |    - A `contentWorld` value of `WKContentWorld.pageWorld`
+268 | */
+269 | - (void)evaluateJavaScript:(NSString *)javaScriptString completionHandler:(WK_SWIFT_UI_ACTOR void (^ _Nullable)(id WK_NULLABLE_RESULT, NSError * _Nullable error))completionHandler;
+    | `- note: 'evaluateJavaScript' declared here
+270 | 
+271 | /* @abstract Evaluates the given JavaScript string.
+/Users/armsone/git/HanTool/BrowserModule/Sources/SAWExaSearch.swift:94:38: warning: 'kSecUseAuthenticationUIFail' was deprecated in macOS 11.0: Instead of kSecUseAuthenticationUI, use kSecUseAuthenticationContext and set LAContext.interactionNotAllowed property [#DeprecatedDeclaration]
+ 92 |             kSecReturnData: kCFBooleanTrue as Any,
+ 93 |             kSecMatchLimit: kSecMatchLimitOne,
+ 94 |             kSecUseAuthenticationUI: kSecUseAuthenticationUIFail
+    |                                      `- warning: 'kSecUseAuthenticationUIFail' was deprecated in macOS 11.0: Instead of kSecUseAuthenticationUI, use kSecUseAuthenticationContext and set LAContext.interactionNotAllowed property [#DeprecatedDeclaration]
+ 95 |         ]
+ 96 | 
+
+[#DeprecatedDeclaration]: <https://docs.swift.org/compiler/documentation/diagnostics/deprecated-declaration>
+/Users/armsone/git/HanTool/BrowserModule/Sources/SAWHanaTeamAdapter.swift:487:20: warning: value 'err' was defined but never used; consider replacing with boolean test [#NoUsage]
+485 |             }
+486 | 
+487 |             if let err = pollDict["error"] as? String {
+    |                    `- warning: value 'err' was defined but never used; consider replacing with boolean test [#NoUsage]
+488 |                 return .failure("하나 대화가 변경되어 응답이 적용되지 않았습니다.")
+489 |             }
+
+[#NoUsage]: <https://docs.swift.org/compiler/documentation/diagnostics/no-usage>
+/Users/armsone/git/HanTool/BrowserModule/Sources/SAWMCPStdioClient.swift:887:16: warning: value 'failure' was defined but never used; consider replacing with boolean test [#NoUsage]
+885 |             throw error
+886 |         }
+887 |         if let failure {
+    |                `- warning: value 'failure' was defined but never used; consider replacing with boolean test [#NoUsage]
+888 |             if !stillCurrent { throw SAWMCPClientError(.cancelled, "취소되었습니다.", mayHaveExecuted: operation.callSent) }
+889 |             throw SAWMCPClientError(.process, "MCP 처리 중 알 수 없는 오류가 발생했습니다.", mayHaveExecuted: operation.callSent)
+
+[#NoUsage]: <https://docs.swift.org/compiler/documentation/diagnostics/no-usage>
+/Users/armsone/git/HanTool/BrowserModule/Sources/SAWTeamSettingsView.swift:153:10: warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+151 |             closeLoginPresentation()
+152 |         }
+153 |         .onChange(of: workspace.selectedProjectID) { _ in
+    |          `- warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+154 |             closeLoginPresentation()
+155 |         }
+
+[#DeprecatedDeclaration]: <https://docs.swift.org/compiler/documentation/diagnostics/deprecated-declaration>
+/Users/armsone/git/HanTool/BrowserModule/Sources/SAWToolSettingsView.swift:82:10: warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+ 80 |         .background(palette.cardColor)
+ 81 |         .onDisappear { cancelDiscovery() }
+ 82 |         .onChange(of: workspace.selectedProjectID) { _ in cancelDiscovery() }
+    |          `- warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+ 83 |         .onChange(of: session.runStatus) { _ in if isRunning { cancelDiscovery() } }
+ 84 |     }
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/SAWToolSettingsView.swift:83:10: warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+ 81 |         .onDisappear { cancelDiscovery() }
+ 82 |         .onChange(of: workspace.selectedProjectID) { _ in cancelDiscovery() }
+ 83 |         .onChange(of: session.runStatus) { _ in if isRunning { cancelDiscovery() } }
+    |          `- warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+ 84 |     }
+ 85 | 
+
+[#DeprecatedDeclaration]: <https://docs.swift.org/compiler/documentation/diagnostics/deprecated-declaration>
+/Users/armsone/git/HanTool/BrowserModule/Sources/SAWView.swift:608:10: warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+ 606 |             workspace.ensureUsableContext()
+ 607 |         }
+ 608 |         .onChange(of: projectRevealToken) { _ in
+     |          `- warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+ 609 |             isTaskPanelFolded = false
+ 610 |         }
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/SAWView.swift:1476:18: warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+1474 |                     }
+1475 |                 }
+1476 |                 .onChange(of: project.id) { _ in
+     |                  `- warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+1477 |                     isNearBottom = true
+1478 |                     DispatchQueue.main.async {
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/SAWView.swift:1482:18: warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+1480 |                     }
+1481 |                 }
+1482 |                 .onChange(of: project.conversation) { _ in
+     |                  `- warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+1483 |                     let shouldFollow = isNearBottom || didJustSend
+1484 |                     if didJustSend {
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/SAWView.swift:1495:18: warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+1493 |                     }
+1494 |                 }
+1495 |                 .onChange(of: completedRunDocumentEntries.map(\.id)) { _ in
+     |                  `- warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+1496 |                     guard isNearBottom else { return }
+1497 |                     DispatchQueue.main.async {
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/SAWView.swift:1503:18: warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+1501 |                     }
+1502 |                 }
+1503 |                 .onChange(of: didJustSend) { val in
+     |                  `- warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+1504 |                     if val {
+1505 |                         didJustSend = false
+
+[#DeprecatedDeclaration]: <https://docs.swift.org/compiler/documentation/diagnostics/deprecated-declaration>
+/Users/armsone/git/HanTool/BrowserModule/Sources/SAWWorkspace.swift:153:17: warning: initialization of immutable value 'isEmptyDraft' was never used; consider replacing with assignment to '_' or removing it [#NoUsage]
+ 151 |             let sess = session(for: currentID)
+ 152 |             let isRunning = sess.runStatus == "running" || sess.runStatus == "userControl" || sess.runStatus == "paused"
+ 153 |             let isEmptyDraft = currentProj.goal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+     |                 `- warning: initialization of immutable value 'isEmptyDraft' was never used; consider replacing with assignment to '_' or removing it [#NoUsage]
+ 154 |             if !isRunning {
+ 155 |                 targetProjectID = currentID
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/SAWWorkspace.swift:3222:28: warning: value 'range' was defined but never used; consider replacing with boolean test [#NoUsage]
+3220 |                 let trimmedTargetName = targetEl.name.trimmingCharacters(in: .whitespacesAndNewlines)
+3221 |                 let isUnlikeTarget: Bool = {
+3222 |                     if let range = trimmedTargetName.range(of: #"^\s*좋\s*아\s*요\s*취\s*소"#, options: .regularExpression) {
+     |                            `- warning: value 'range' was defined but never used; consider replacing with boolean test [#NoUsage]
+3223 |                         return true
+3224 |                     }
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/SAWWorkspace.swift:3225:28: warning: value 'range' was defined but never used; consider replacing with boolean test [#NoUsage]
+3223 |                         return true
+3224 |                     }
+3225 |                     if let range = trimmedTargetName.range(of: #"^\s*Unlike\b"#, options: [.regularExpression, .caseInsensitive]) {
+     |                            `- warning: value 'range' was defined but never used; consider replacing with boolean test [#NoUsage]
+3226 |                         return true
+3227 |                     }
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/SAWWorkspace.swift:3348:27: warning: immutable value 'ref' was never used; consider replacing with '_' or removing it [#NoUsage]
+3346 |             case .fill:
+3347 |                 guard let wv = tab.webView,
+3348 |                       let ref = plannedAction.ref else {
+     |                           `- warning: immutable value 'ref' was never used; consider replacing with '_' or removing it [#NoUsage]
+3349 |                     continue
+3350 |                 }
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/SAWWorkspace.swift:3385:27: warning: immutable value 'ref' was never used; consider replacing with '_' or removing it [#NoUsage]
+3383 |             case .select:
+3384 |                 guard let wv = tab.webView,
+3385 |                       let ref = plannedAction.ref else {
+     |                           `- warning: immutable value 'ref' was never used; consider replacing with '_' or removing it [#NoUsage]
+3386 |                     continue
+3387 |                 }
+
+[#NoUsage]: <https://docs.swift.org/compiler/documentation/diagnostics/no-usage>
+/Users/armsone/git/HanTool/BrowserModule/Sources/SessionManager.swift:408:25: warning: 'SecKeychainGetUserInteractionAllowed' was deprecated in macOS 10.10: SecKeychain is deprecated [#DeprecatedDeclaration]
+406 |     private func withInteractionDisabled(_ operation: () -> OSStatus) -> OSStatus {
+407 |         var previousState = DarwinBoolean(false)
+408 |         let getStatus = SecKeychainGetUserInteractionAllowed(&previousState)
+    |                         `- warning: 'SecKeychainGetUserInteractionAllowed' was deprecated in macOS 10.10: SecKeychain is deprecated [#DeprecatedDeclaration]
+409 |         guard getStatus == errSecSuccess else {
+410 |             isKeychainAccessBlocked = true
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/SessionManager.swift:415:29: warning: 'SecKeychainSetUserInteractionAllowed' was deprecated in macOS 10.10: SecKeychain is deprecated [#DeprecatedDeclaration]
+413 |         }
+414 | 
+415 |         let disableStatus = SecKeychainSetUserInteractionAllowed(false)
+    |                             `- warning: 'SecKeychainSetUserInteractionAllowed' was deprecated in macOS 10.10: SecKeychain is deprecated [#DeprecatedDeclaration]
+416 |         guard disableStatus == errSecSuccess else {
+417 |             isKeychainAccessBlocked = true
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/SessionManager.swift:426:33: warning: 'SecKeychainSetUserInteractionAllowed' was deprecated in macOS 10.10: SecKeychain is deprecated [#DeprecatedDeclaration]
+424 |         do {
+425 |             defer {
+426 |                 restoreStatus = SecKeychainSetUserInteractionAllowed(previousState.boolValue)
+    |                                 `- warning: 'SecKeychainSetUserInteractionAllowed' was deprecated in macOS 10.10: SecKeychain is deprecated [#DeprecatedDeclaration]
+427 |                 if restoreStatus != errSecSuccess {
+428 |                     isKeychainAccessBlocked = true
+
+[#DeprecatedDeclaration]: <https://docs.swift.org/compiler/documentation/diagnostics/deprecated-declaration>
+/Users/armsone/git/HanTool/BrowserModule/Sources/SiteCredentialCapture.swift:426:33: warning: main actor-isolated property 'title' can not be referenced from a nonisolated context
+423 |                 self.onSelect = onSelect
+424 |             }
+425 |             @objc func buttonClicked(_ sender: NSButton) {
+    |                        `- note: add '@MainActor' to make instance method 'buttonClicked' part of global actor 'MainActor'
+426 |                 onSelect(sender.title)
+    |                                 `- warning: main actor-isolated property 'title' can not be referenced from a nonisolated context
+427 |             }
+428 |         }
+
+/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk/System/Library/Frameworks/AppKit.framework/Headers/NSButton.h:76:28: note: property declared here
+ 74 | 
+ 75 | /*! The title displayed on the button when it’s in an off state, or an empty string if the button does not display a title. By default, a button's title is "Button". */
+ 76 | @property (copy) NSString *title;
+    |                            `- note: property declared here
+ 77 | 
+ 78 | /*! The button's title, expressed as an attributed string. */
+/Users/armsone/git/HanTool/BrowserModule/Sources/SiteCredentialStore.swift:183:30: warning: 'SecKeychainFindGenericPassword' was deprecated in macOS 10.10: SecKeychain is deprecated [#DeprecatedDeclaration]
+ 181 |             let account = keychainAccountKey(origin: trimmedOrigin, username: trimmedUser)
+ 182 |             var itemRef: SecKeychainItem?
+ 183 |             let findStatus = SecKeychainFindGenericPassword(
+     |                              `- warning: 'SecKeychainFindGenericPassword' was deprecated in macOS 10.10: SecKeychain is deprecated [#DeprecatedDeclaration]
+ 184 |                 nil,
+ 185 |                 UInt32(service.utf8.count), service,
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/SiteCredentialStore.swift:190:26: warning: 'SecKeychainItemDelete' was deprecated in macOS 10.10: SecKeychain is deprecated [#DeprecatedDeclaration]
+ 188 |             )
+ 189 |             if findStatus == errSecSuccess, let itemRef {
+ 190 |                 status = SecKeychainItemDelete(itemRef)
+     |                          `- warning: 'SecKeychainItemDelete' was deprecated in macOS 10.10: SecKeychain is deprecated [#DeprecatedDeclaration]
+ 191 |             }
+ 192 |         }
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/SiteCredentialStore.swift:708:30: warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+ 706 |                             }
+ 707 |                             .pickerStyle(.menu)
+ 708 |                             .onChange(of: selectedUsername) { _ in
+     |                              `- warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+ 709 |                                 loadSelectedCredential()
+ 710 |                             }
+
+[#DeprecatedDeclaration]: <https://docs.swift.org/compiler/documentation/diagnostics/deprecated-declaration>
+/Users/armsone/git/HanTool/BrowserModule/Sources/URLDrop.swift:116:41: warning: conditional downcast from 'URL?' to 'URL' does nothing
+114 |                 _ = provider.loadObject(ofClass: URL.self) { object, _ in
+115 |                     var handled = false
+116 |                     if let url = object as? URL, !url.isFileURL {
+    |                                         `- warning: conditional downcast from 'URL?' to 'URL' does nothing
+117 |                         // Never trust metadata.title as URL: extract only absoluteString
+118 |                         if let valid = URLDropValidator.validateSingleURL(url.absoluteString) {
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/URLDrop.swift:127:49: warning: conditional downcast from 'String?' to 'String' does nothing
+125 |                     if !handled && provider.canLoadObject(ofClass: String.self) {
+126 |                         _ = provider.loadObject(ofClass: String.self) { strObj, _ in
+127 |                             if let str = strObj as? String {
+    |                                                 `- warning: conditional downcast from 'String?' to 'String' does nothing
+128 |                                 let urls = URLDropValidator.parseCandidateText(str)
+129 |                                 lock.lock()
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/URLDrop.swift:154:41: warning: conditional downcast from 'String?' to 'String' does nothing
+152 |             } else if provider.canLoadObject(ofClass: String.self) {
+153 |                 _ = provider.loadObject(ofClass: String.self) { object, _ in
+154 |                     if let str = object as? String {
+    |                                         `- warning: conditional downcast from 'String?' to 'String' does nothing
+155 |                         let urls = URLDropValidator.parseCandidateText(str)
+156 |                         lock.lock()
+/Users/armsone/git/HanTool/BrowserModule/Sources/Views.swift:253:26: warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+ 251 |                     Color.clear
+ 252 |                         .onAppear { sidebarEdgeX = geo.frame(in: .global).maxX }
+ 253 |                         .onChange(of: geo.frame(in: .global).maxX) { sidebarEdgeX = $0 }
+     |                          `- warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+ 254 |                 }
+ 255 |             )
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/Views.swift:271:22: warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+ 269 |                         actualRootWidth = geo.size.width
+ 270 |                     }
+ 271 |                     .onChange(of: geo.size.width) { newWidth in
+     |                      `- warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+ 272 |                         actualRootWidth = newWidth
+ 273 |                     }
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/Views.swift:337:10: warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+ 335 |             navModel.syncFromExternal(hostedToolID: hostedToolID, selectedTab: newTab)
+ 336 |         }
+ 337 |         .onChange(of: appModel.selectedTab) { currentTab in
+     |          `- warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+ 338 |             if currentTab == .speed || currentTab == .pageVideos {
+ 339 |                 appModel.selectedTab = .browser
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/Views.swift:342:10: warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+ 340 |             }
+ 341 |         }
+ 342 |         .onChange(of: hostExport.hostedToolID) { newID in
+     |          `- warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+ 343 |             navModel.syncFromExternal(hostedToolID: newID, selectedTab: appModel.selectedTab)
+ 344 |         }
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/Views.swift:853:22: warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+ 851 |                 Color.clear
+ 852 |                     .onAppear { controlBarWidth = geo.size.width }
+ 853 |                     .onChange(of: geo.size.width) { controlBarWidth = $0 }
+     |                      `- warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+ 854 |             }
+ 855 |         )
+
+/Users/armsone/git/HanTool/BrowserModule/Sources/Views.swift:1156:26: warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+1154 |                             }
+1155 |                         }
+1156 |                         .onChange(of: appModel.downloadInputFocusRequest) { _ in
+     |                          `- warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+1157 |                             isFieldFocused = true
+1158 |                         }
+
+[#DeprecatedDeclaration]: <https://docs.swift.org/compiler/documentation/diagnostics/deprecated-declaration>
+==> Swift 소스 컴파일 (target: arm64-apple-macos15.0)
+/Users/armsone/git/HanTool/Sources/AppDelegate.swift:450:40: warning: 'popUpMenu' was deprecated in macOS 10.14: Use the menu property instead [#DeprecatedDeclaration]
+ 448 |             if let menu = networkRateMenu {
+ 449 |                 sender.isHighlighted = true
+ 450 |                 networkRateStatusItem?.popUpMenu(menu)
+     |                                        `- warning: 'popUpMenu' was deprecated in macOS 10.14: Use the menu property instead [#DeprecatedDeclaration]
+ 451 |                 sender.isHighlighted = false
+ 452 |             }
+
+[#DeprecatedDeclaration]: <https://docs.swift.org/compiler/documentation/diagnostics/deprecated-declaration>
+/Users/armsone/git/HanTool/Sources/BrowserBridgeServer.swift:221:32: warning: capture of 'gate' with non-Sendable type 'BrowserBridgeServer.WriterGate' in a '@Sendable' closure [#SendableClosureCaptures]
+219 |                 let response = await engine.handle(frame, scope: scope, emit: { progress in
+220 |                     writer.async {
+221 |                         guard !gate.closed else { return }
+    |                                `- warning: capture of 'gate' with non-Sendable type 'BrowserBridgeServer.WriterGate' in a '@Sendable' closure [#SendableClosureCaptures]
+222 |                         try? BrowserFrameIO.writeFrame(fd, progress)
+223 |                     }
+    :
+242 | 
+243 |     /// 접속 하나의 writer 직렬 큐 위에서만 읽고 쓰는 닫힘 표시. 큐가 FIFO로 직렬화하므로 잠금이 필요 없다.
+244 |     private final class WriterGate {
+    |                         `- note: class 'WriterGate' does not conform to the 'Sendable' protocol
+245 |         var closed = false
+246 |     }
+
+/Users/armsone/git/HanTool/Sources/BrowserBridgeServer.swift:226:28: warning: capture of 'gate' with non-Sendable type 'BrowserBridgeServer.WriterGate' in a '@Sendable' closure [#SendableClosureCaptures]
+224 |                 })
+225 |                 writer.async {
+226 |                     guard !gate.closed else { return }
+    |                            `- warning: capture of 'gate' with non-Sendable type 'BrowserBridgeServer.WriterGate' in a '@Sendable' closure [#SendableClosureCaptures]
+227 |                     try? BrowserFrameIO.writeFrame(fd, response)
+228 |                 }
+    :
+242 | 
+243 |     /// 접속 하나의 writer 직렬 큐 위에서만 읽고 쓰는 닫힘 표시. 큐가 FIFO로 직렬화하므로 잠금이 필요 없다.
+244 |     private final class WriterGate {
+    |                         `- note: class 'WriterGate' does not conform to the 'Sendable' protocol
+245 |         var closed = false
+246 |     }
+
+[#SendableClosureCaptures]: <https://docs.swift.org/compiler/documentation/diagnostics/sendable-closure-captures>
+/Users/armsone/git/HanTool/Sources/BrowserDoubleTapShortcut.swift:88:19: warning: call to main actor-isolated instance method 'updateAccessibilityStatus()' in a synchronous nonisolated context [#ActorIsolatedCall]
+ 71 |     }
+ 72 | 
+ 73 |     func updateAccessibilityStatus() {
+    |          `- note: calls to instance method 'updateAccessibilityStatus()' from outside of its actor context are implicitly asynchronous
+ 74 |         isAccessibilityTrusted = AXIsProcessTrusted()
+ 75 |     }
+    :
+ 86 |             queue: .main
+ 87 |         ) { [weak self] _ in
+ 88 |             self?.updateAccessibilityStatus()
+    |                   `- warning: call to main actor-isolated instance method 'updateAccessibilityStatus()' in a synchronous nonisolated context [#ActorIsolatedCall]
+ 89 |         }
+ 90 | 
+
+[#ActorIsolatedCall]: <https://docs.swift.org/compiler/documentation/diagnostics/actor-isolated-call>
+/Users/armsone/git/HanTool/Sources/BrowserEngineCore.swift:656:75: warning: converting non-Sendable function value to '@Sendable (BrowserProgress) -> Void' may introduce data races
+ 654 |                     if isExternal, let external {
+ 655 |                         let done = doneItems
+ 656 |                         let relay: BrowserProgressHandler? = progress.map { progress in
+     |                                                                           `- warning: converting non-Sendable function value to '@Sendable (BrowserProgress) -> Void' may introduce data races
+ 657 |                             { update in
+ 658 |                                 var counts = update.counts
+
+/Users/armsone/git/HanTool/Sources/BrowserEngineCore.swift:672:76: warning: converting non-Sendable function value to '@Sendable ([(index: Int, text: String)]) -> Void' may introduce data races
+ 670 |                         // 끝나는 항목을 요청 전체 위치로 바꿔 바로 알린다(진행 프레임을 받겠다고 한 요청만). 최종 배열은 그대로 쓴다.
+ 671 |                         let sourceTexts = texts
+ 672 |                         let partial: BrowserPartialHandler? = progress.map { progress in
+     |                                                                            `- warning: converting non-Sendable function value to '@Sendable ([(index: Int, text: String)]) -> Void' may introduce data races
+ 673 |                             { items in
+ 674 |                                 let mapped: [(index: Int, text: String)] = items.compactMap { item in
+/Users/armsone/git/HanTool/Sources/ClipboardHistoryPanelController.swift:380:37: warning: 'activateIgnoringOtherApps' was deprecated in macOS 14.0: ignoringOtherApps is deprecated in macOS 14 and will have no effect. [#DeprecatedDeclaration]
+378 |             ClipboardPasteCoordinator.shared.performAutoPaste(target: target, expectedChangeCount: copiedChangeCount, for: item)
+379 |         } else if let prev = previousApp {
+380 |             prev.activate(options: .activateIgnoringOtherApps)
+    |                                     `- warning: 'activateIgnoringOtherApps' was deprecated in macOS 14.0: ignoringOtherApps is deprecated in macOS 14 and will have no effect. [#DeprecatedDeclaration]
+381 |         }
+382 |     }
+
+/Users/armsone/git/HanTool/Sources/ClipboardHistoryPanelController.swift:525:22: warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+523 |                         .padding(.vertical, 4)
+524 |                     }
+525 |                     .onChange(of: controller.selectedIndex) { newIdx in
+    |                      `- warning: 'onChange(of:perform:)' was deprecated in macOS 14.0: Use `onChange` with a two or zero parameter action closure instead. [#DeprecatedDeclaration]
+526 |                         withAnimation(.easeInOut(duration: 0.1)) {
+527 |                             proxy.scrollTo(newIdx, anchor: .center)
+
+[#DeprecatedDeclaration]: <https://docs.swift.org/compiler/documentation/diagnostics/deprecated-declaration>
+/Users/armsone/git/HanTool/Sources/DocumentTextRecognizer.swift:70:65: warning: no calls to throwing functions occur within 'try' expression [#UnnecessaryEffectMarker]
+68 |             let box = paragraph.boundingRegion.normalizedPath.boundingBoxOfPath
+69 |             guard !box.isEmpty else { return nil }
+70 |             let glyphs = glyphBoxes(in: paragraph.transcript) { try? paragraph.boundingRegion(for: $0) }
+   |                                                                 `- warning: no calls to throwing functions occur within 'try' expression [#UnnecessaryEffectMarker]
+71 |             if averageConfidence < 0.3 {
+72 |                 guard glyphs.contains(where: { $0.0.contains(where: { $0.isLetter || $0.isNumber }) }) else { return nil }
+
+[#UnnecessaryEffectMarker]: <https://docs.swift.org/compiler/documentation/diagnostics/unnecessary-effect-marker>
+/Users/armsone/git/HanTool/Sources/InputMateCoordinator.swift:77:48: warning: main actor-isolated static property 'legacyBundleID' can not be referenced from a Sendable closure
+ 19 |     private var cancellables = Set<AnyCancellable>()
+ 20 |     private var workspaceObservers: [NSObjectProtocol] = []
+ 21 |     private static let legacyBundleID = "com.armsone.TrackpadGuard"
+    |                        `- note: static property declared here
+ 22 |     private let logger = Logger(subsystem: "com.local.screentranslator", category: "InputMateCoordinator")
+ 23 |     private var isStarted = false
+    :
+ 75 |         ) { [weak self] notification in
+ 76 |             guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+ 77 |                   app.bundleIdentifier == Self.legacyBundleID else { return }
+    |                                                `- warning: main actor-isolated static property 'legacyBundleID' can not be referenced from a Sendable closure
+ 78 |             self?.handleLegacyAppStatusChanged(isRunning: true)
+ 79 |         }
+
+/Users/armsone/git/HanTool/Sources/InputMateCoordinator.swift:78:19: warning: call to main actor-isolated instance method 'handleLegacyAppStatusChanged(isRunning:)' in a synchronous nonisolated context [#ActorIsolatedCall]
+ 76 |             guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+ 77 |                   app.bundleIdentifier == Self.legacyBundleID else { return }
+ 78 |             self?.handleLegacyAppStatusChanged(isRunning: true)
+    |                   `- warning: call to main actor-isolated instance method 'handleLegacyAppStatusChanged(isRunning:)' in a synchronous nonisolated context [#ActorIsolatedCall]
+ 79 |         }
+ 80 | 
+    :
+127 |     }
+128 | 
+129 |     private func handleLegacyAppStatusChanged(isRunning: Bool) {
+    |                  `- note: calls to instance method 'handleLegacyAppStatusChanged(isRunning:)' from outside of its actor context are implicitly asynchronous
+130 |         guard isLegacyInputMateRunning != isRunning else { return }
+131 |         isLegacyInputMateRunning = isRunning
+
+/Users/armsone/git/HanTool/Sources/InputMateCoordinator.swift:87:48: warning: main actor-isolated static property 'legacyBundleID' can not be referenced from a Sendable closure
+ 19 |     private var cancellables = Set<AnyCancellable>()
+ 20 |     private var workspaceObservers: [NSObjectProtocol] = []
+ 21 |     private static let legacyBundleID = "com.armsone.TrackpadGuard"
+    |                        `- note: static property declared here
+ 22 |     private let logger = Logger(subsystem: "com.local.screentranslator", category: "InputMateCoordinator")
+ 23 |     private var isStarted = false
+    :
+ 85 |         ) { [weak self] notification in
+ 86 |             guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+ 87 |                   app.bundleIdentifier == Self.legacyBundleID else { return }
+    |                                                `- warning: main actor-isolated static property 'legacyBundleID' can not be referenced from a Sendable closure
+ 88 |             self?.checkLegacyInputMate()
+ 89 |         }
+
+/Users/armsone/git/HanTool/Sources/InputMateCoordinator.swift:88:19: warning: call to main actor-isolated instance method 'checkLegacyInputMate()' in a synchronous nonisolated context [#ActorIsolatedCall]
+ 86 |             guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+ 87 |                   app.bundleIdentifier == Self.legacyBundleID else { return }
+ 88 |             self?.checkLegacyInputMate()
+    |                   `- warning: call to main actor-isolated instance method 'checkLegacyInputMate()' in a synchronous nonisolated context [#ActorIsolatedCall]
+ 89 |         }
+ 90 | 
+    :
+121 |     }
+122 | 
+123 |     private func checkLegacyInputMate() {
+    |                  `- note: calls to instance method 'checkLegacyInputMate()' from outside of its actor context are implicitly asynchronous
+124 |         let apps = NSRunningApplication.runningApplications(withBundleIdentifier: Self.legacyBundleID)
+125 |         let isRunning = !apps.isEmpty
+
+[#ActorIsolatedCall]: <https://docs.swift.org/compiler/documentation/diagnostics/actor-isolated-call>
+/Users/armsone/git/HanTool/Sources/InputMate/KoreanTypoCorrector.swift:1007:24: warning: treating a forced downcast to 'AXUIElement' as optional will never produce 'nil'
+1005 |         ) == .success,
+1006 |               let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return nil }
+1007 |         return focused as! AXUIElement
+     |                |       | `- note: use 'as?' to perform a conditional downcast to 'AXUIElement'
+     |                |       `- warning: treating a forced downcast to 'AXUIElement' as optional will never produce 'nil'
+     |                `- note: add parentheses around the cast to silence this warning
+1008 |     }
+1009 | 
+/Users/armsone/git/HanTool/Sources/BTN/BTNSettingsView.swift:12:48: warning: main actor-isolated static property 'shared' can not be referenced from a nonisolated context; this is an error in the Swift 6 language mode
+ 10 |     private let onShowStatus: (() -> Void)?
+ 11 | 
+ 12 |     public init(integration: BTNIntegration = .shared, onShowStatus: (() -> Void)? = nil) {
+    |                                                `- warning: main actor-isolated static property 'shared' can not be referenced from a nonisolated context; this is an error in the Swift 6 language mode
+ 13 |         self.integration = integration
+ 14 |         self.onShowStatus = onShowStatus
+
+/Users/armsone/git/HanTool/Sources/BTN/BTNIntegration.swift:480:23: note: static property declared here
+478 | @MainActor
+479 | public final class BTNIntegration: ObservableObject {
+480 |     public static let shared = BTNIntegration()
+    |                       `- note: static property declared here
+481 | 
+482 |     @Published public var isManagementEnabled: Bool {
+/Users/armsone/git/HanTool/Sources/BTN/MonitorViewModel.swift:418:39: warning: reference to captured var 'results' in concurrently-executing code; this is an error in the Swift 6 language mode [#SendableClosureCaptures]
+416 |                     self.activeBatchGate = nil
+417 |                 }
+418 |                 self.cleanupResults = results
+    |                                       `- warning: reference to captured var 'results' in concurrently-executing code; this is an error in the Swift 6 language mode [#SendableClosureCaptures]
+419 |                 self.processCleanupResults = []
+420 |                 if let impact {
+
+/Users/armsone/git/HanTool/Sources/BTN/MonitorViewModel.swift:701:39: warning: reference to captured var 'results' in concurrently-executing code; this is an error in the Swift 6 language mode [#SendableClosureCaptures]
+699 |                     self.activeBatchGate = nil
+700 |                 }
+701 |                 self.cleanupResults = results
+    |                                       `- warning: reference to captured var 'results' in concurrently-executing code; this is an error in the Swift 6 language mode [#SendableClosureCaptures]
+702 |                 self.processCleanupResults = processResults
+703 |                 if let impact {
+
+/Users/armsone/git/HanTool/Sources/BTN/MonitorViewModel.swift:702:46: warning: reference to captured var 'processResults' in concurrently-executing code; this is an error in the Swift 6 language mode [#SendableClosureCaptures]
+700 |                 }
+701 |                 self.cleanupResults = results
+702 |                 self.processCleanupResults = processResults
+    |                                              `- warning: reference to captured var 'processResults' in concurrently-executing code; this is an error in the Swift 6 language mode [#SendableClosureCaptures]
+703 |                 if let impact {
+704 |                     self.cleanupImpact = impact
+
+/Users/armsone/git/HanTool/Sources/BTN/MonitorViewModel.swift:729:57: warning: reference to captured var 'results' in concurrently-executing code; this is an error in the Swift 6 language mode [#SendableClosureCaptures]
+727 |                     // 개발 정리 후보 중 실행 완료되지 않고 남은 항목은 보존
+728 |                     let remainingDev = self.cleanupCandidates.filter { cand in
+729 |                         cand.kind.isDevelopmentKind && !results.contains(where: { $0.candidate.id == cand.id && $0.status == .cleaned })
+    |                                                         `- warning: reference to captured var 'results' in concurrently-executing code; this is an error in the Swift 6 language mode [#SendableClosureCaptures]
+730 |                     }
+731 |                     let newGeneral = refreshedCandidates.filter { !self.protectedCleanupIDs.contains($0.id) }
+
+[#SendableClosureCaptures]: <https://docs.swift.org/compiler/documentation/diagnostics/sendable-closure-captures>
+/Users/armsone/git/HanTool/Sources/CleanUSB/AppState.swift:204:50: warning: 'weak' ownership of capture 'self' differs from implicitly-captured strong reference in outer scope [#ImplicitStrongCapture]
+200 |         failures[volume.id] = nil
+201 |         let options = ScanOptions(includeAppleDouble: includeAppleDouble)
+202 |         Task.detached(priority: .userInitiated) {
+    |                                                 |- note: 'self' implicitly strongly captured here
+    |                                                 `- note: add 'self' as a capture list item to silence
+203 |             let scanner = MetadataScanner(options: options, cancelFlag: flag) { progress in
+204 |                 DispatchQueue.main.async { [weak self] in
+    |                                                  |- warning: 'weak' ownership of capture 'self' differs from implicitly-captured strong reference in outer scope [#ImplicitStrongCapture]
+    |                                                  `- note: explicitly assign the capture list item to silence
+205 |                     guard let self, self.busyVolumeID == volume.id, self.phase == .scanning else { return }
+206 |                     self.scanProgress = progress
+
+/Users/armsone/git/HanTool/Sources/CleanUSB/AppState.swift:333:50: warning: 'weak' ownership of capture 'self' differs from implicitly-captured strong reference in outer scope [#ImplicitStrongCapture]
+329 |         failures[volume.id] = nil
+330 |         let includeAppleDouble = action.includeAppleDouble
+331 |         Task.detached(priority: .userInitiated) {
+    |                                                 |- note: 'self' implicitly strongly captured here
+    |                                                 `- note: add 'self' as a capture list item to silence
+332 |             let deleter = SafeDeleter(volume: volume, scan: scan, includeAppleDouble: includeAppleDouble, cancelFlag: flag) { done, total in
+333 |                 DispatchQueue.main.async { [weak self] in
+    |                                                  |- warning: 'weak' ownership of capture 'self' differs from implicitly-captured strong reference in outer scope [#ImplicitStrongCapture]
+    |                                                  `- note: explicitly assign the capture list item to silence
+334 |                     guard let self, self.phase == .cleaning else { return }
+335 |                     self.cleanupProgress = CleanupProgress(done: done, total: total)
+
+[#ImplicitStrongCapture]: <https://docs.swift.org/compiler/documentation/diagnostics/implicit-strong-capture>
+==> 브라우저 도우미 컴파일 (SMTBrowserHost)
+==> 브라우저 확장 파일 준비 (버전 1.34.5)
+==> Safari 웹 확장(.appex) 컴파일
+/Users/armsone/git/HanTool/Sources/BrowserEngineCore.swift:656:75: warning: converting non-Sendable function value to '@Sendable (BrowserProgress) -> Void' may introduce data races
+ 654 |                     if isExternal, let external {
+ 655 |                         let done = doneItems
+ 656 |                         let relay: BrowserProgressHandler? = progress.map { progress in
+     |                                                                           `- warning: converting non-Sendable function value to '@Sendable (BrowserProgress) -> Void' may introduce data races
+ 657 |                             { update in
+ 658 |                                 var counts = update.counts
+
+/Users/armsone/git/HanTool/Sources/BrowserEngineCore.swift:672:76: warning: converting non-Sendable function value to '@Sendable ([(index: Int, text: String)]) -> Void' may introduce data races
+ 670 |                         // 끝나는 항목을 요청 전체 위치로 바꿔 바로 알린다(진행 프레임을 받겠다고 한 요청만). 최종 배열은 그대로 쓴다.
+ 671 |                         let sourceTexts = texts
+ 672 |                         let partial: BrowserPartialHandler? = progress.map { progress in
+     |                                                                            `- warning: converting non-Sendable function value to '@Sendable ([(index: Int, text: String)]) -> Void' may introduce data races
+ 673 |                             { items in
+ 674 |                                 let mapped: [(index: Int, text: String)] = items.compactMap { item in
+/Users/armsone/git/HanTool/Sources/DocumentTextRecognizer.swift:70:65: warning: no calls to throwing functions occur within 'try' expression [#UnnecessaryEffectMarker]
+68 |             let box = paragraph.boundingRegion.normalizedPath.boundingBoxOfPath
+69 |             guard !box.isEmpty else { return nil }
+70 |             let glyphs = glyphBoxes(in: paragraph.transcript) { try? paragraph.boundingRegion(for: $0) }
+   |                                                                 `- warning: no calls to throwing functions occur within 'try' expression [#UnnecessaryEffectMarker]
+71 |             if averageConfidence < 0.3 {
+72 |                 guard glyphs.contains(where: { $0.0.contains(where: { $0.isLetter || $0.isNumber }) }) else { return nil }
+
+[#UnnecessaryEffectMarker]: <https://docs.swift.org/compiler/documentation/diagnostics/unnecessary-effect-marker>
+==> 리소스/Info.plist/프레임워크 복사
+==> 검증된 브라우저 엔진 런타임(EngineRuntime) 복사
+==> BrowserModule/Engine 스크립트 복사 (*.py, *.mjs)
+==> BrowserModule/Resources 브라우저 에셋 복사
+==> SUPublicEDKey 포함 (공개키)
+==> Sparkle 내부 구성요소 서명 (안쪽부터)
+/Users/armsone/git/HanTool/build/HanTool.app/Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices/Installer.xpc: replacing existing signature
+/Users/armsone/git/HanTool/build/HanTool.app/Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices/Downloader.xpc: replacing existing signature
+/Users/armsone/git/HanTool/build/HanTool.app/Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate: replacing existing signature
+/Users/armsone/git/HanTool/build/HanTool.app/Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app: replacing existing signature
+/Users/armsone/git/HanTool/build/HanTool.app/Contents/Frameworks/Sparkle.framework: replacing existing signature
+==> 브라우저 도우미·Safari 확장 서명
+/Users/armsone/git/HanTool/build/HanTool.app/Contents/Helpers/SMTBrowserHost: replacing existing signature
+/Users/armsone/git/HanTool/build/HanTool.app/Contents/PlugIns/SMTSafariExtension.appex: replacing existing signature
+/Users/armsone/git/HanTool/build/HanTool.app/Contents/Library/LoginItems/HTTWakeHelper.app: replacing existing signature
+==> 앱 서명 (identity: 56C14CF3A623A4C64AF71A3D63C248FEAB4D8DB8, identifier: com.local.screentranslator, entitlements: Apple Events)
+/Users/armsone/git/HanTool/build/HanTool.app: replacing existing signature
+==> 빌드 완료: /Users/armsone/git/HanTool/build/HanTool.app

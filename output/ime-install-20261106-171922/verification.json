@@ -1,0 +1,15 @@
+{
+  "version": "1.9.4",
+  "signature": "passed",
+  "signedExecutableHashesMatch": true,
+  "browserDataUnchanged": true,
+  "inputPreferencesAndRulesUnchanged": true,
+  "codexLiveTyping": {
+    "result": "passed by user",
+    "case": "switch from English in another app to Codex, type without manual source toggle",
+    "userConfirmation": "한글 정상 입력됨; 한글로 입력이 되는 구나.",
+    "checkedAt": "2026-11-06T17:20:26.259873",
+    "cursorBubble": "not separately confirmed",
+    "longTermRecurrence": "not established by one check"
+  }
+}

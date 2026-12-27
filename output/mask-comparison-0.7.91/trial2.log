@@ -1,0 +1,19 @@
+size 2588x1838 regions 17 kept 17 ocr 28.654301500000003 seconds analyze 0.165014166 seconds
+  #0 chars 3 glyphs 3 ann 0 cover 0 vertical true style gothic patch 6070
+  #1 chars 3 glyphs 3 ann 0 cover 0 vertical true style gothic patch 1468
+  #2 chars 42 glyphs 41 ann 1 cover 1 vertical true style gothic patch 56649
+  #3 chars 5 glyphs 5 ann 0 cover 0 vertical true style gothic patch 1886
+  #4 chars 16 glyphs 14 ann 0 cover 0 vertical true style gothic patch 6537
+  #5 chars 30 glyphs 27 ann 0 cover 0 vertical true style gothic patch 59480
+  #6 chars 17 glyphs 17 ann 0 cover 0 vertical true style gothic patch 39457
+  #7 chars 7 glyphs 7 ann 0 cover 0 vertical true style gothic patch 31304
+  #8 chars 14 glyphs 14 ann 0 cover 0 vertical true style gothic patch 74162
+  #9 chars 3 glyphs 3 ann 0 cover 0 vertical false style gothic patch 6203
+  #10 chars 4 glyphs 4 ann 0 cover 0 vertical false style myeongjo patch 10014
+  #11 chars 8 glyphs 8 ann 0 cover 0 vertical false style - patch 77315
+  #12 chars 4 glyphs 4 ann 0 cover 0 vertical false style - patch 84241
+  #13 chars 18 glyphs 18 ann 0 cover 0 vertical false style - patch 2158
+  #14 chars 17 glyphs 17 ann 0 cover 0 vertical false style - patch 29288
+  #15 chars 6 glyphs 6 ann 0 cover 0 vertical false style - patch 2140
+  #16 chars 22 glyphs 22 ann 0 cover 0 vertical false style gungseo patch 39739
+patches 17 bytes 528111 uncovered 0

@@ -1,0 +1,19 @@
+{
+  "version": "1.26.0",
+  "build": "202611102154",
+  "installed_path": "/Applications/HTT.app",
+  "build_version_match": true,
+  "binary_matches_build": true,
+  "running_pids": [
+    "88298"
+  ],
+  "verified_at": "2026-11-10T22:22:22.922968+09:00",
+  "runtime_evidence": {
+    "menu_and_settings_snapshots": "/tmp/htt-server-switch-fix",
+    "planner_list_and_new_project_entry": true,
+    "collapsed_rail_eight_destinations": true,
+    "download_and_history_entry": true,
+    "settings_four_tabs": true,
+    "project_identity_and_count_preserved_after_relaunch": "verified by integrated install owner, assertion passed"
+  }
+}

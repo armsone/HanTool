@@ -1,0 +1,5 @@
+[00:09 Claude] 과거 누락과 별개로 지금 저장소에서 확인한 것 (읽기만 함, 고치지 않음)
+1. NasFinder 7개·NasFinder-Android 3개 브랜치가 '이미 없는 작업 폴더'에 묶인 것으로 등록돼 있음. 그 브랜치로 바로 전환하면 Git이 거부할 수 있음(등록 정리 필요, Git 변경이라 승인 전 미실행). 현재 main 개발에는 영향 확인 안 됨.
+2. HanClip .git/refs 안에 .DS_Store(8월 10일 파일)가 있어 git fsck 가 오류를 냄. 이번 유실과 무관.
+3. NasFinder .parity/ledger.json 과 HanTool .sync/ 는 Git에 올라가지 않아 이 Mac 사본뿐임.
+4. 설치된 HanTool 1.75.31 은 저장소 Info.plist 와 버전·빌드가 같지만, GitHub 배포는 1.75.30 까지이고 저장소에 1.75.31 DMG 는 없음.

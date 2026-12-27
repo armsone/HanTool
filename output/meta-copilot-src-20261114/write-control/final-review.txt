@@ -1,0 +1,57 @@
+### 1. 결론 및 판단 요약 (PASS with Runtime Unknown)
+
+**판정**: **PASS (특정 결함 없음 / 런타임 검증 필요 사항 1건 보류)**
+
+제시된 패치(`composer-repair-aws.patch`, `copilot-write-fix.patch`)와 실제 빌드 반영 상태(`AssistantWebSession.swift.build-without-claude-pending.write`)에 대한 좁은 범위(NARROW READONLY) 검토 결과:
+- **Meta 빈 입력창 재획득 및 원문 복원**: 타 채팅/타 문서 오염 방지(`p.href`, `gate(docID)`), 사용자 신규 입력 보호(`touchGen === clickGen`), 고유 빈 에디터 확인(`norm(textOf(cn)) === ''`, `imgScope` 및 첨부 없음 확인), 불확실한 발송 시 재전송 방지 원칙을 완전히 준수합니다.
+- **Copilot M365 에디터 트레일링 센티넬 및 중복 붙여넣기 방지**: 전역 `norm`을 훼손하지 않고 알려진 M365 에디터(`el.id === 'm365-chat-editor-target-element'`)에서만 `/\u200B\u200C(?=\s*$)/`를 정밀하게 제거하며, 해당 컨트롤에서 `insertText` 후 중복 paste fallback을 차단하여 2중 프롬프트 삽입 버그(3094자 현상)를 방지합니다.
+- **UI 및 실패 상태 전달**: Swift 레이어의 `restored: Bool?` 분기(`nil`, `true`, `false`)를 통해 정직한 상태 메시지("입력한 원문을 입력창에 되돌렸습니다." / "입력한 내용은 그대로 두었습니다." / "원문 복원을 확인하지 못했습니다.")를 사용자에게 안내하며 비트 로깅 외에 민감 정보를 남기지 않습니다.
+
+---
+
+### 2. 핵심 요구사항별 상세 검증 근거
+
+1. **Meta 복원 및 재획득 안전성 (PASS)**
+   - `submitPageContextNow` 내 `restoreRaw(reacquire)`:
+     - `String(location.href) !== p.href` 즉시 거부 (다른 URL로 이동 시 원문 복원 미수행).
+     - `!c.el.isConnected`일 때 `reacquire` 가드가 참인 경우에만 `composerInfo().el`을 새로 획득(`cn`).
+     - 새 에디터 조건: `cn !== c.el`, `norm(textOf(cn)) === ''`, 첨부파일 개수 0개(`IMG_ROUTE.meta.items(sc.root).length === 0`).
+     - 새 입력 방지: `touchGen === clickGen` 및 `metaOwnPosts`를 통한 신규 포스트 부재 검증.
+     - 사용자의 수동 타이핑이나 다른 문서/채팅으로 덮어쓰지 않는 엄격한 가드 통과.
+
+2. **Copilot M365 에디터 센티넬 정리 및 Paste 제거 (PASS)**
+   - 라인 1484-1492:
+     ```javascript
+     const isM365Editor = (el) => CFG.kind === 'copilot' && el.id === 'm365-chat-editor-target-element';
+     const textOf = (el) => {
+       if (isField(el)) return String(el.value || '');
+       const t = String(el.innerText != null ? el.innerText : (el.textContent || ''));
+       return isM365Editor(el) ? t.replace(/\u200B\u200C(?=\s*$)/, '') : t;
+     };
+     ```
+     - 전역 `norm` 정규식(`replace(//g, '')`)은 건드리지 않고, Copilot M365 타깃 에디터의 말미(`(?=\s*$)`)에 붙는 `\u200B\u200C`만 제거하여 사용자의 본문 내 의미적 유니코드를 보존함.
+   - 라인 2111-2117:
+     ```javascript
+     if (isM365Editor(el)) {
+       if (norm(textOf(el)) === norm(text)) return true;
+       const gen = touchGen;
+       const live = () => alive && el.isConnected && touchGen === gen && (!still || still());
+       const hit = await observe(() => (!live() ? 'gone' : norm(textOf(el)) === norm(text) ? 'match' : null), 1500);
+       return hit === 'match' && live();
+     }
+     ```
+     - `isM365Editor`인 경우 `insertText` 후 paste fallback 블록으로 떨어지지 않고 `observe`로 최대 1.5초간 매칭을 대기 후 반환하므로, 기존의 2회 중복 paste(3094자 관측 증상)가 원천 차단됨.
+
+3. **Copilot 실패 시 복원 (PASS)**
+   - 라인 2757-2792:
+     - `writeComposer` 실패 시 `after = cur` 기록(`cur !== null && touchGen === writeGen && composerInfo().el === c.el`).
+     - `cur === after && touchGen === writeGen`일 때만 `p.raw`로 복원하여, 사용자의 새로운 입력이 들어간 경우 덮어쓰지 않고 보존함.
+
+4. **네이티브 UI 상태 및 프라이버시 (PASS)**
+   - 라인 599-614: `restored: Bool?` 처리로 `nil` (시도 안 함/그대로 둠), `true` (원문 복원 성공), `false` (복원 실패)가 정확히 분리되어 `draftPreserved` 및 UI 문구에 정직하게 반영됨.
+   - 로그는 고정 스크립트 식별자 및 비트열(`g=`, `w=`, `r1/r0`)만 기록되며, 본문 텍스트, 이미지 바이트, 개인 URL은 철저히 배제됨.
+
+5. **런타임 미확인 (Runtime Unknown)**
+   - Copilot 실제 서비스 응답 수신(실제 AI reply 렌더링)은 정적 코드 분석만으로는 증명 불가능하며 런타임 실기기 세션 확인 대상임.
+
+TASK_OUTCOME_JSON: {"status":"완료","text":"PASS with runtime unknown: Meta empty editor reacquire/restore and Copilot M365 trailing sentinel (U+200B+U+200C) / double paste fixes are statically verified and compliant.","requirements":[{"id":"meta-editor-reacquire-restore","status":"complete","evidence":"Verified strict guards: p.href match, !gate(docID), touchGen === clickGen, cn !== c.el, norm(textOf(cn)) === '', no attachments, and no new own posts before restoring raw."},{"id":"copilot-m365-sentinel-and-double-paste-fix","status":"complete","evidence":"Verified isM365Editor scope-limited trailing pair strip (/\u200B\u200C(?=\\s*$)/) in textOf without touching norm/semantics, and bypassed paste fallback via observe(1500) preventing double prompt."},{"id":"native-ui-restored-state-and-privacy","status":"complete","evidence":"Verified Bool? handling in Swift for transparent draft preservation status, bitcode-only logging, and zero leakage of raw query, image, or URL."}]}

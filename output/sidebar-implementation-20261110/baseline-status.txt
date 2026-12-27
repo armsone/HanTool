@@ -1,0 +1,26 @@
+ M BrowserModule/Sources/Appearance.swift
+ M BrowserModule/Sources/BrowserView.swift
+ M BrowserModule/Sources/HTDHostExport.swift
+ M BrowserModule/Sources/HanaPanel.swift
+ M BrowserModule/Sources/LoginWindow.swift
+ M BrowserModule/Sources/SiteCredentialCapture.swift
+ M BrowserModule/Sources/SiteCredentialStore.swift
+ M BrowserModule/Sources/Views.swift
+ M CCMBModule/BKStyle.swift
+ M CCMBModule/CompactDashboardView.swift
+ M Info.plist
+ M Resources/SMTranslator.entitlements
+ M Sources/HTTAppearance.swift
+ M Sources/UnifiedBrowser.swift
+?? .paused-work/
+?? .sync/
+?? FX-BUILD.log
+?? FX-IMPLEMENTATION.md
+?? PRODUCT-SPEC-iPhone-Review.md
+?? PRODUCT-SPEC-iPhone.md
+?? Sources/-
+?? TRANSLATION-REVIEW-2026-10-10.md
+?? docs/HTT-HTD-Windows-Technical-Spec.html
+?? docs/HTT-Sidebar-Comparative-Review-2026-11-10.html
+?? docs/HTT-Unified-Sidebar.html
+?? output/

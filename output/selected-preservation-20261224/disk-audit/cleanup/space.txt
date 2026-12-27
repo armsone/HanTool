@@ -1,0 +1,32 @@
+== 삭제 직전 2026-12-24 22:46:55
+Filesystem   1024-blocks      Used  Available Capacity iused       ifree %iused  Mounted on
+/dev/disk3s5  1948199240 818331788 1102853480    43% 3770812 11028534800    0%   /System/Volumes/Data
+Capacity Not Allocated:       1129321963520 B (1.1 TB) (56.6% free)
+== 항목 6 직후 2026-12-24 22:47:04
+Filesystem   1024-blocks      Used  Available Capacity iused       ifree %iused  Mounted on
+/dev/disk3s5  1948199240 815965140 1105220128    43% 3770769 11052201280    0%   /System/Volumes/Data
+Capacity Not Allocated:       1131745406976 B (1.1 TB) (56.7% free)
+== 항목 1 직후 2026-12-24 22:47:35
+Filesystem   1024-blocks      Used  Available Capacity iused       ifree %iused  Mounted on
+/dev/disk3s5  1948199240 795561052 1125624216    42% 3649963 11256242160    0%   /System/Volumes/Data
+Capacity Not Allocated:       1152639193088 B (1.2 TB) (57.8% free)
+== 항목 3 직후 2026-12-24 22:47:36
+Filesystem   1024-blocks      Used  Available Capacity iused       ifree %iused  Mounted on
+/dev/disk3s5  1948199240 795560092 1125625176    42% 3649955 11256251760    0%   /System/Volumes/Data
+Capacity Not Allocated:       1152640180224 B (1.2 TB) (57.8% free)
+== 항목 5 직후 2026-12-24 22:47:38
+Filesystem   1024-blocks      Used  Available Capacity iused       ifree %iused  Mounted on
+/dev/disk3s5  1948199240 795292780 1125892488    42% 3642322 11258924880    0%   /System/Volumes/Data
+Capacity Not Allocated:       1152913907712 B (1.2 TB) (57.8% free)
+== 항목 4 직후 2026-12-24 22:47:41
+Filesystem   1024-blocks      Used  Available Capacity iused       ifree %iused  Mounted on
+/dev/disk3s5  1948199240 793752568 1127432700    42% 3630443 11274327000    0%   /System/Volumes/Data
+Capacity Not Allocated:       1154491039744 B (1.2 TB) (57.9% free)
+== 항목 2 직후 2026-12-24 22:48:22
+Filesystem   1024-blocks      Used  Available Capacity iused       ifree %iused  Mounted on
+/dev/disk3s5  1948199240 792970504 1128214764    42% 3496467 11282147640    0%   /System/Volumes/Data
+Capacity Not Allocated:       1155291914240 B (1.2 TB) (57.9% free)
+== 전체 삭제 후 30초 2026-12-24 22:48:52
+Filesystem   1024-blocks      Used  Available Capacity iused       ifree %iused  Mounted on
+/dev/disk3s5  1948199240 792984276 1128200992    42% 3496510 11282009920    0%   /System/Volumes/Data
+Capacity Not Allocated:       1155277815808 B (1.2 TB) (57.9% free)

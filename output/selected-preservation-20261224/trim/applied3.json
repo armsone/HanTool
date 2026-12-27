@@ -1,0 +1,13 @@
+{
+ "at": "2026-12-25 00:04:08",
+ "media_removed": {
+  "dup-app": 42
+ },
+ "tar_members": 7934,
+ "tar_promoted": 0,
+ "tar_bytes": 286812160,
+ "tar_kept_identical": true,
+ "protected_files": 10820,
+ "protected_bad": 0,
+ "app_originals_ok": 42
+}

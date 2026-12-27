@@ -1,0 +1,27 @@
+{
+  "files": [
+    "BrowserModule/Sources/Views.swift",
+    "BrowserModule/Sources/HTDHostExport.swift",
+    "BrowserModule/Sources/BrowserView.swift",
+    "BrowserModule/Sources/SAWView.swift",
+    "Sources/HTTGuideView.swift",
+    "BrowserModule/Sources/UnifiedNavigation.swift"
+  ],
+  "preserved_original_download_controls": true,
+  "source_baseline_sha256": {
+    "BrowserModule/Sources/Views.swift": "a4c4fb1db3d610ebadc2b6bb8385e76051870c6b4db10469b71be48b8f51797a",
+    "BrowserModule/Sources/HTDHostExport.swift": "39d773f91d30b5bbd6ba06720d53b3a7063aa4a800fb8e81f54b5d91adeb1bbd",
+    "BrowserModule/Sources/BrowserView.swift": "71d9d6326eba3d4215b0fff9c637484cc9491576962102bda11258ed781aab09",
+    "BrowserModule/Sources/SAWView.swift": "09f2a3a12c97c66df7468eba92d41c1b9e6151f326cc73772c744f4418f06a0c",
+    "Sources/HTTGuideView.swift": "b118e0b47e0759e839659e5ebb903ca75b79f084e82cada56ab746ccc5eeec93"
+  },
+  "applied_sha256": {
+    "BrowserModule/Sources/Views.swift": "456a4244f2210fa6421276a543b93380046eecf6fa3294916e53425acbd76003",
+    "BrowserModule/Sources/HTDHostExport.swift": "53e118d7b7527f0acddc16f757cd49b85bc87f3a3fe139374462076246620561",
+    "BrowserModule/Sources/BrowserView.swift": "dbc98fc248de3ed324ba4f13b8fc418e9a3928a9eee771b8e26c996f1014eb4a",
+    "BrowserModule/Sources/SAWView.swift": "1f3c96fb933542fe975ab4b00f083c715b8cab81b82dd6f594a6a32cbcd1716f",
+    "Sources/HTTGuideView.swift": "11820f04f3c28c1f6b1e0185899a927aa4f50628a974c8d054d55d703aaac8fd",
+    "BrowserModule/Sources/UnifiedNavigation.swift": "ea448e6149989889cc4a81167aef060b3a145e406089d2c6149e0908c4326048"
+  },
+  "build_install": "1.26.0 build/install/relaunch completed by integrated install owner; metadata and UI evidence confirmed"
+}

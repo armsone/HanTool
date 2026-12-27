@@ -1,0 +1,74 @@
+### 최종 독립 코드 리뷰 보고서 (Final Narrow Delta Review)
+
+제공된 컨텍스트 및 패치 델타(`copilot-m365-alias.patch`, `meta-preclick-aws.patch`)를 검토한 결과입니다. (읽기 전용, 무도구/무수정 원칙 준수)
+
+---
+
+### 1. Copilot M365 Alias 리다이렉트 (`AIService.swift`)
+
+- **범위 및 보안 경계**:
+  ```swift
+  && !(currentService?.id == "copilot" && host == "m365.cloud.microsoft")
+  ```
+  - `currentService?.id == "copilot"`와 호스트 일치(`m365.cloud.microsoft`) 조건이 엄격하게 결합되어 있어, 다른 서비스나 임의 호스트로의 와일드카드 확장 또는 브릿지 오리진 권한 확대가 없습니다.
+  - `linkActivated` 네비게이션 정책 상에서 외부 브라우저 이탈을 방지하고 내부 웹뷰 네비게이션을 허용하는 용도로만 한정되어 있어 공식 마이크로소프트 클라우드 리다이렉트 요구사항을 정확히 충족합니다.
+- **판정**: **PASS**
+
+---
+
+### 2. Meta Pre-click Invariant & Bit Logging / Raw Status (`AssistantWebSession.swift`)
+
+#### A. 프로그램적 입력/이벤트 오탐 및 차단 여부 (`touchGen` vs `writeGen`)
+- **검증 내용**: `writeComposer` 내부에서 발생하는 DOM 조작 및 `input`/`paste` 이벤트가 `touchGen`을 증가시켜 `preclick-stale` 오탐을 유발하는지 확인.
+- **코드 검증**:
+  - `onTouch(e)` 핸들러 (L1915-1920):
+    ```javascript
+    function onTouch(e) {
+      if (!alive || !e.isTrusted) return;
+      touchGen++;
+      ...
+    }
+    ```
+  - 브라우저 스펙 상 스크립트가 발생시킨 합성 이벤트(`new Event(...)`, `document.execCommand` 등)는 `e.isTrusted === false`입니다.
+  - 따라서 프로그래밍 방식의 본문 작성(`writeComposer`) 및 이미지 첨부 조작은 `onTouch`의 `!e.isTrusted` 가드에 의해 필터링되며 `touchGen`을 전진시키지 않습니다.
+  - 사용자의 실제 입력(키보드/마우스 등 Trusted Event)이 발생했을 때만 `touchGen`이 증가하므로 `touchGen === writeGen` 검사는 사용자 실제 개입만을 정확하게 식별합니다.
+
+#### B. Pre-click Invariant 9개 비트 불변식
+- `pre` 비트 구성 (9비트):
+  1. `!gate(docID)` (문서 전환 여부)
+  2. `composerInfo().el === c.el` (에디터 일치)
+  3. `c.el.isConnected` (에디터 연결)
+  4. `String(location.href) === p.href` (URL 주소 일치)
+  5. `norm(textOf(c.el)) === norm(promptText)` (프롬프트 전문 존재)
+  6. `stillOwned()` (첨부 이미지 상태)
+  7. `btn.isConnected && isEnabled(btn)` (전송 버튼 활성)
+  8. `touchGen === writeGen` (새 입력 없음)
+  9. `!generating()` (생성 중 아님)
+- 누락 조건 발생 시 클릭을 진행하지 않고 즉시 `imageCleanup` 및 `restoreRaw()`를 시도하며 종료됩니다.
+
+#### C. 고정 비트 로깅 및 데이터 진단 무해성
+- Swift 측 `gateBits`:
+  ```swift
+  guard case .value(let dict) = result, let s = dict[key] as? String,
+        s.range(of: "^[01]{1,16}$", options: .regularExpression) != nil else { return "-" }
+  ```
+  - 질문 내용, 본문 텍스트, 비공개 URL, 이미지, 계정 식별자 등 일체의 개인/컨텐츠 정보 노출 없이 0/1 비트열만 허용(`^[01]{1,16}$`)하므로 안전합니다.
+
+#### D. UI 상태 및 원문 복원 정직성
+- `r0` 복원 실패 시:
+  ```swift
+  publish(.refused, "AI 대화창에 전송하지 못했습니다. \(Self.describe(code)) [\(code)]"
+          + (restoreFailed ? " 원문 복원을 확인하지 못했습니다." : " 입력한 내용은 그대로 두었습니다."), draftPreserved: !restoreFailed)
+  ```
+  - 복원 실패를 감추지 않고 정직하게 "원문 복원을 확인하지 못했습니다"로 표시하며 `draftPreserved: false` 처리합니다.
+- `post-unconfirmed` 처리 시에도 `restored` 여부에 따라 정직한 메시지 분기 제공.
+
+#### E. 런타임 미확인 (Runtime Unknowns)
+- 실제 Meta AI 웹 환경에서 비동기 DOM 리마운트 시 `restoreRaw()`가 실패하는 기존 현상(`r0`)은 근본 수정이 아니며, 본 패치는 이에 대한 진단 비트 수집 및 안전한 차단 가드 역할을 수행합니다.
+
+---
+
+### 결론
+패치는 명시된 보안·기능 요구사항을 모두 충족하며, `e.isTrusted` 가드를 통해 프로그램적 입력 이벤트를 오탐하지 않습니다.
+
+TASK_OUTCOME_JSON: {"status":"완료","text":"PASS: Copilot m365 alias 리다이렉트 격리 유지 및 Meta pre-click 불변식/01비트 진단/정직한 r0 상태 처리 검증 완료 (프로그램적 입력 오탐 없음 확인, runtime restore remount unknown은 진단으로 보존)","requirements":[{"id":"exactCopilotredirectnavigation","status":"complete","evidence":"AIService.swift에서 currentService id copilot 및 m365.cloud.microsoft 호스트에 한해 내부 네비게이션을 허용하며 외부 노출/권한 확대 없음"},{"id":"MetaPRECLICKinvariant_fixedbitlogging_rawstatus","status":"complete","evidence":"onTouch의 isTrusted 가드로 프로그램적 writeGen/touchGen 오탐 방지 확인, 9비트 pre-click invariant 및 01 비트 로깅 무해성 확인, r0 복원 실패 정직 표기 확인"}],"pending":{}}

@@ -1,0 +1,32 @@
+### 최종 검토 요약: PASS (보안 및 데이터 보존 요건 충족)
+
+제공된 패치 및 `AssistantWebSession.swift` / `AIService.swift` 빌드 변형에 대해 보안, 데이터 보존 및 격리 규칙을 기준으로 READ-ONLY 최종 검토를 수행했습니다.
+
+---
+
+### 세부 검토 결과
+
+1. **Copilot 전용 호스트 제한 및 격리 (`copilot.cloud.microsoft`)**
+   - **출처 격리**: `isServiceChatHost`는 정확히 `serviceID == "copilot" && host == "copilot.cloud.microsoft"`만을 검사하며 와일드카드나 광범위한 Microsoft 인증/포털 호스트 확장이 없습니다.
+   - **신뢰 오리진**: `trustedOrigins`에 정확히 `https://copilot.cloud.microsoft` 1개만 추가되어 기존 `WKWebsiteDataStore`/세션을 안전하게 유지하며 쿠키 복제나 외부 세션 누출이 없습니다.
+   - **탐색 통제**: `linkActivated` 탐색 및 `isCurrentServicePage` 판정에 엄격하게 결합되어 패널 내부 웹뷰에서만 동작하며 메인 브라우저 탭 분기나 비인가 팝업을 유발하지 않습니다.
+
+2. **Meta AI 첨부 및 DOM 제어 (`meta` 이미지 경로)**
+   - **작성 순서 및 에디터 보존**: Lexical 에디터 특성상 전체 텍스트 덮어쓰기가 첨부 컴포넌트를 파괴하는 문제를 방지하기 위해 `textFirst = !!imageB64 && CFG.kind === 'meta'`를 통해 텍스트를 먼저 쓰고 이미지를 첨부합니다.
+   - **실패 시 롤백 정밀도**: 이미지 첨부 실패 시 `imageCleanup(own)`으로 소유한 이미지(단일 `alt` 매칭 및 전용 `Remove image` 버튼)만 제거하고, `restoreRaw()`를 통해 사용자가 이후 입력한 텍스트가 덮어씌워지지 않도록(`cur === norm(promptText) || cur === ''`) 원본 질문을 안전하게 복원합니다.
+   - **DOM 증명 및 소유권 확인**: `metaItem`에서 상위 3단계 이내 단일 `img` 및 `Remove image` 버튼을 정확히 검증하고, `alt` 속성을 통한 파일명 일치 검사를 수행하여 타 이미지나 사용자의 기존 첨부파일 오삭제 위험을 차단했습니다.
+   - **루트 탐색 깊이**: Meta의 깊은 Lexical DOM 계층 구조에 맞춰 `ROOT_DEPTH` 탐색을 허용하되 `IMG_HISTORY` 경계 및 단일 전송 버튼 제약을 엄격히 유지합니다.
+
+3. **슬래시 접두어 (`/`, `//`) 및 일반 메시지 통제**
+   - 공급자의 자체 슬래시 메뉴 오픈 여부와 무관하게 명시적 슬래시 질문(`slash`)은 반드시 인터셉트되어 페이지 컨텍스트 질문으로 처리됩니다.
+   - 비식별 컴포저(`!c.el`) 상태에서 슬래시 질문이 일반 평문 메시지로 유출되는 것을 차단하고 거절 코드를 반환합니다.
+
+4. **파일 선택 및 문서 보안 가드**
+   - `runOpenPanelWith`는 활성 메인 프레임, 현재 서비스 페이지, 패널 오픈 상태 및 고유 `openPanelToken` 단일성 검사를 모두 유지하여 비인가 파일 접근을 방지합니다.
+
+---
+
+### 남은 한계 및 스킵 항목 (Ponytail)
+- 본 리뷰는 제공된 실제 빌드 변형 코드 및 패치 범위에 한정된 READ-ONLY 검토이며, 별도 보존된 미빌드 Claude Scope 변경 사항은 검증 대상에서 제외되었습니다.
+
+TASK_OUTCOME_JSON: {"status":"완료","text":"Copilot 정확 호스트 격리, Meta 첨부 DOM 및 롤백/보존 가드 검토 완료 (PASS)","requirements":[{"id":"copilot-host-exact","status":"complete","evidence":"isServiceChatHost 및 trustedOrigins가 copilot.cloud.microsoft 단일 호스트로 엄격 제한됨 확인"},{"id":"meta-lexical-image-order-and-cleanup","status":"complete","evidence":"textFirst 순서 및 실패 시 소유 이미지만 제거 후 사용자 최신 입력 보존 restoreRaw 동작 확인"},{"id":"slash-prefix-page-contract","status":"complete","evidence":"provider 슬래시 메뉴와 무관하게 슬래시 입력 가드 및 평문 유출 방지 확인"}]}

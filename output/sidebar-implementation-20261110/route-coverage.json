@@ -1,0 +1,35 @@
+{
+  "scope": "source route preservation, not runtime proof",
+  "native_routes": [
+    "browser",
+    "ai",
+    "saw",
+    "queue",
+    "history",
+    "pageVideos",
+    "addressSearch",
+    "speed",
+    "settings"
+  ],
+  "host_routes": [
+    "home",
+    "mail",
+    "screen",
+    "browser",
+    "input.appLanguage",
+    "input.koreanTypo",
+    "input.personalDictionary",
+    "input.trackpad",
+    "input.general",
+    "macManagement",
+    "macManagementSettings",
+    "cleanUSB",
+    "serverStatus",
+    "general",
+    "help"
+  ],
+  "missing": [],
+  "download_controls_preserved": true,
+  "project_list_and_new_entry_present": true,
+  "compile_install": "1.26.0 build/install/relaunch completed by integrated install owner; metadata and UI evidence confirmed"
+}
