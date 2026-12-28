@@ -80,6 +80,8 @@ public final class ClipboardPasteCoordinator: ObservableObject {
     private var pendingTarget: PasteTargetOrigin?
     /// 진행 중 붙여넣기 시도의 토큰. 선택 확정은 새 토큰을 발급하고, Escape/바깥 클릭 취소만 토큰을 무효화한다.
     private var pasteGeneration = 0
+    private var noticePanel: NSPanel?
+    private var noticeHideWorkItem: DispatchWorkItem?
     private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "com.local.screentranslator", category: "ClipboardPaste")
 
     private init() {}
@@ -150,7 +152,7 @@ public final class ClipboardPasteCoordinator: ObservableObject {
         guard AXIsProcessTrusted(),
               let app = NSRunningApplication(processIdentifier: target.processIdentifier), !app.isTerminated else { return }
         NSApp.yieldActivation(to: app)
-        app.activate(from: NSRunningApplication.current, options: [])
+        app.activate(options: [.activateIgnoringOtherApps])
         restoreFocus(target)
     }
 
@@ -230,7 +232,10 @@ public final class ClipboardPasteCoordinator: ObservableObject {
         }
 
         NSApp.yieldActivation(to: targetApp)
-        targetApp.activate(from: NSRunningApplication.current, options: [])
+        targetApp.activate(options: [.activateIgnoringOtherApps])
+        if target.processIdentifier == ProcessInfo.processInfo.processIdentifier {
+            restoreFocus(target)
+        }
         lastStatus = .pasteScheduled(pid: target.processIdentifier, appName: target.appName)
         pasteGeneration &+= 1
         attemptPaste(target: target, expectedChangeCount: expectedChangeCount, attempt: 0, restored: false, generation: pasteGeneration)
@@ -242,13 +247,18 @@ public final class ClipboardPasteCoordinator: ObservableObject {
             let front = NSWorkspace.shared.frontmostApplication
             var didRestore = restored
 
-            // 대상 앱이 실제로 활성화된 뒤 창/입력요소/캐럿을 1회 복원
-            if !didRestore, front?.processIdentifier == target.processIdentifier {
+            // 대상 앱이 실제로 활성화된 뒤 창/입력요소/캐럿 복원
+            if front?.processIdentifier == target.processIdentifier && !didRestore {
                 self.restoreFocus(target)
                 didRestore = true
             }
 
-            let snap = self.makeSnapshot(target: target, front: front, expectedChangeCount: expectedChangeCount)
+            var snap = self.makeSnapshot(target: target, front: front, expectedChangeCount: expectedChangeCount)
+            if front?.processIdentifier == target.processIdentifier,
+               (!snap.windowMatches || (snap.hasFocusedElement && !snap.elementMatches)) {
+                self.restoreFocus(target)
+                snap = self.makeSnapshot(target: target, front: front, expectedChangeCount: expectedChangeCount)
+            }
             switch Self.decide(snap) {
             case .proceed:
                 switch self.postPasteEvent(targetPID: target.processIdentifier, expectedChangeCount: expectedChangeCount) {
@@ -264,10 +274,12 @@ public final class ClipboardPasteCoordinator: ObservableObject {
                     self.logger.notice("Auto-paste aborted: stage=target_changed")
                     self.lastStatus = .pasteFailed(reason: .targetAppNotActive(expectedPID: target.processIdentifier, actualPID: NSWorkspace.shared.frontmostApplication?.processIdentifier))
                     self.lastStatusMessage = "대상 앱이 바뀌어 붙여넣지 않았습니다. (클립보드 복사 완료)"
+                    self.showStatusNotice(self.lastStatusMessage)
                 case .failed:
                     self.logger.notice("Auto-paste failed: stage=event_post_failed")
                     self.lastStatus = .pasteFailed(reason: .eventPostFailed)
                     self.lastStatusMessage = "붙여넣기 이벤트 전송 실패 (클립보드 복사 완료)"
+                    self.showStatusNotice(self.lastStatusMessage)
                 }
             case .skip(let reason):
                 self.setSkipped(reason)
@@ -275,6 +287,7 @@ public final class ClipboardPasteCoordinator: ObservableObject {
                 self.logger.notice("Auto-paste failed: stage=target_changed")
                 self.lastStatus = .pasteFailed(reason: reason)
                 self.lastStatusMessage = "붙여넣기를 중단했습니다. (클립보드 복사 완료)"
+                self.showStatusNotice(self.lastStatusMessage)
             case .retry:
                 let focusLost = snap.frontPID != target.processIdentifier
                     || !snap.windowMatches
@@ -285,6 +298,7 @@ public final class ClipboardPasteCoordinator: ObservableObject {
                     self.logger.notice("Auto-paste failed: stage=target_changed")
                     self.lastStatus = .pasteFailed(reason: .targetAppNotActive(expectedPID: target.processIdentifier, actualPID: snap.frontPID))
                     self.lastStatusMessage = "대상 입력 위치 복원 실패: 붙여넣지 않고 중단했습니다. (클립보드 복사 완료)"
+                    self.showStatusNotice(self.lastStatusMessage)
                 } else {
                     self.setSkipped(.modifiersHeld)
                 }
@@ -317,6 +331,59 @@ public final class ClipboardPasteCoordinator: ObservableObject {
             logger.notice("Auto-paste skipped: stage=modifiers_held")
             lastStatusMessage = "수정키가 눌려 있어 붙여넣지 않았습니다. (클립보드 복사 완료)"
         }
+        showStatusNotice(lastStatusMessage)
+    }
+
+    /// 자동 붙여넣기 건너뜀/실패 시 포커스를 뺏지 않는 짧은 안내 배너를 표시한다.
+    private func showStatusNotice(_ message: String) {
+        guard !message.isEmpty else { return }
+        noticeHideWorkItem?.cancel()
+        noticePanel?.orderOut(nil)
+
+        let label = NSTextField(labelWithString: message)
+        label.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+        label.textColor = .white
+        label.lineBreakMode = .byTruncatingTail
+        label.sizeToFit()
+
+        let width = min(max(label.frame.width + 28, 220), 460)
+        let height: CGFloat = 34
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        container.wantsLayer = true
+        container.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.82).cgColor
+        container.layer?.cornerRadius = 8
+        label.frame = NSRect(x: 14, y: (height - label.frame.height) / 2, width: width - 28, height: label.frame.height)
+        container.addSubview(label)
+
+        let panel = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.level = .floating
+        panel.ignoresMouseEvents = true
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.contentView = container
+
+        if let screen = NSScreen.main {
+            let vf = screen.visibleFrame
+            panel.setFrameOrigin(NSPoint(x: vf.midX - width / 2, y: vf.minY + 48))
+        }
+        panel.orderFrontRegardless()
+        noticePanel = panel
+
+        let workItem = DispatchWorkItem { [weak self, weak panel] in
+            panel?.orderOut(nil)
+            if self?.noticePanel === panel {
+                self?.noticePanel = nil
+            }
+        }
+        noticeHideWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.4, execute: workItem)
     }
 
     private func restoreFocus(_ target: PasteTargetOrigin) {

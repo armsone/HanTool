@@ -26,7 +26,8 @@ final class InputMateAppState: ObservableObject {
     private let eventTap = EventTapController()
     private let typoCorrector = KoreanTypoCorrector()
     private let firstWordRecovery = FirstWordRecovery()
-    private let multitouchMonitor = MultitouchMonitor()
+    /// 트랙패드 가장자리 기능도 이 하나를 함께 쓴다(중복 등록 금지).
+    let multitouchMonitor = MultitouchMonitor()
     private let healthMonitor = ProcessHealthMonitor()
     private var cancellables = Set<AnyCancellable>()
     private var accessibilityPollingCancellable: AnyCancellable?

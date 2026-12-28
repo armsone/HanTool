@@ -86,6 +86,31 @@ final class MultitouchMonitor {
     var onActivationTouch: ((Double) -> Void)?
     var onFourFingerSwipe: ((SwipeDirection) -> Void)?
 
+    /// 지금 닿아 있는 손가락(정규화 좌표, y는 위가 1).
+    struct Contact { let id: Int32; let x: Double; let y: Double }
+
+    /// 트랙패드 가장자리 기능의 구독(lock으로 보호). InputMate 기능의 start/stop과 별개로 같은 장치 연결 하나를 함께 쓴다.
+    private var edgeHandler: (@Sendable ([Contact]) -> Void)?
+    private var edgeWanted: Bool { lock.withLock { edgeHandler != nil } }
+
+    /// 프레임 스레드에서 호출되는 처리기를 건다. nil이면 해제하고, 다른 사용자가 없으면 장치 연결도 닫는다.
+    func setEdgeHandler(_ handler: (@Sendable ([Contact]) -> Void)?) throws {
+        lock.withLock { edgeHandler = handler }
+        guard handler != nil else {
+            if !desired { shutdown() }
+            return
+        }
+        installSupervisor()
+        guard device == nil else { return }
+        do {
+            try connect()
+            updateConnection()
+        } catch {
+            publishConnection(false)
+            throw error
+        }
+    }
+
     private var swipeEnabled = false
     private var swipeStart: [Int32: MTPoint] = [:]
     private var downFourStart: [MTPoint]?
@@ -172,7 +197,7 @@ final class MultitouchMonitor {
     }
 
     private func superviseTick(force: Bool = false) {
-        guard desired else { return }
+        guard desired || edgeWanted else { return }
         if device == nil {
             if (try? connect()) != nil { restoreArmIfNeeded(); updateConnection() } else { publishConnection(false) }
             return
@@ -289,6 +314,15 @@ final class MultitouchMonitor {
 
     func stop() {
         desired = false
+        if edgeWanted {
+            disarm()
+            lock.withLock { swipeEnabled = false; resetSwipe() }
+            return
+        }
+        shutdown()
+    }
+
+    private func shutdown() {
         superviseTimer?.cancel()
         superviseTimer = nil
         if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
@@ -303,6 +337,8 @@ final class MultitouchMonitor {
 
     private func teardown() {
         guard let device else { return }
+        // 연결이 끊기면 손 뗌 프레임이 오지 않으므로 가장자리 조작의 포인터 고정을 바로 푼다.
+        TrackpadPointerLock.shared.release()
         lock.withLock {
             isArmed = false
             activationEarliestUptime = 0
@@ -471,9 +507,20 @@ final class MultitouchMonitor {
         }
     }
 
+    /// 끝선에 걸쳐 0~1을 살짝 넘은 값은 끝선으로 붙이고, 유한하지 않거나 크게 벗어난 값은 버린다.
+    private static func edgeCoordinate(_ value: Float) -> Double? {
+        guard value.isFinite, value >= -0.1, value <= 1.1 else { return nil }
+        return Double(min(1, max(0, value)))
+    }
+
     fileprivate func handleFrame(_ touches: [MTTouch]) {
         var shouldActivate = false
         var swipe: SwipeDirection?
+        var edge: (@Sendable ([Contact]) -> Void)?
+        var contacts: [Contact] = []
+        // state 5(떼기 시작)는 다시 닿을 수 있다. 이 순간을 손 뗌으로 넘기면 포인터가 풀리고,
+        // 이어지는 접촉은 가장자리 밖에서 새로 시작한 것으로 무시된다. 완전히 떨어진 프레임만 빈 목록으로 보낸다.
+        let breaking = touches.contains { $0.state == 5 } && !touches.contains { $0.state == 3 || $0.state == 4 }
         let now = ProcessInfo.processInfo.systemUptime
 
         lock.withLock {
@@ -505,7 +552,21 @@ final class MultitouchMonitor {
             }
             activeFingerIDs = currentIDs
             swipe = evaluateSwipe(currentTouches)
+            edge = breaking ? nil : edgeHandler
+            if edge != nil {
+                for touch in currentTouches {
+                    let position = touch.normalizedVector.position
+                    guard let x = Self.edgeCoordinate(position.x), let y = Self.edgeCoordinate(position.y) else {
+                        // 비정상 좌표가 섞인 프레임은 손 뗌이나 손가락 수 감소로 오인하지 않게 통째로 버린다.
+                        edge = nil
+                        break
+                    }
+                    contacts.append(Contact(id: touch.fingerID, x: x, y: y))
+                }
+            }
         }
+
+        edge?(contacts)
 
         if let swipe {
             DispatchQueue.main.async { [weak self] in

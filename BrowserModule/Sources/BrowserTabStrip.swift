@@ -48,8 +48,12 @@ public struct BrowserTabStrip: View {
             if playgroundStore.isConnected && appModel.lounge != nil {
                 loungeButton
             }
-            tabOverviewButton
-            newTabButton
+            // 고정 버튼 묶음: 좁은 창에서도 압축되지 않는다(남는 폭만 탭 스크롤이 줄어든다).
+            HStack(spacing: 4) {
+                tabOverviewButton
+                newTabButton
+            }
+            .fixedSize()
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 2) {
                     ForEach(appModel.pageTabs, id: \.tabID) { tab in
@@ -83,8 +87,20 @@ public struct BrowserTabStrip: View {
         }
     }
 
+    private func rollingAnchor(_ screen: RollingScreen) -> TitlebarRollingMenuAnchor {
+        TitlebarRollingMenuAnchor(appModel: appModel, screen: screen, accent: palette.accentColor)
+    }
+
+    private func showRollingMenu(_ screen: RollingScreen) {
+        TitlebarRollingMenuController.shared.showMenu(appModel: appModel, screen: screen)
+    }
+
     private var tabOverviewButton: some View {
-        let isActive = appModel.isTabOverviewPresented && appModel.selectedTab == .browser
+        let isActive: Bool = appModel.isTabOverviewPresented && appModel.selectedTab == .browser
+        let count: Int = appModel.pageTabs.count
+        let helpText: String = isActive ? "탭 전체보기 닫기 (Esc)" : "열린 탭 전체보기 (\(count)개)"
+        let valueText: String = (isActive ? "열림" : "닫힘") + ", 탭 \(count)개"
+        let traits: AccessibilityTraits = isActive ? [.isButton, .isSelected] : [.isButton]
         return Button {
             appModel.toggleTabOverview()
         } label: {
@@ -103,58 +119,90 @@ public struct BrowserTabStrip: View {
                 .contentShape(RoundedRectangle(cornerRadius: 6))
         }
         .buttonStyle(.plain)
-        .help(isActive ? "탭 전체보기 닫기 (Esc)" : "열린 탭 전체보기 (\(appModel.pageTabs.count)개)")
+        .background(rollingAnchor(.tabOverview))
+        .accessibilityAction(named: "롤링 탭 메뉴 열기") { showRollingMenu(.tabOverview) }
+        .help(helpText + "\n우클릭으로 롤링 탭 설정")
         .accessibilityLabel("열린 탭 전체보기")
-        .accessibilityValue(isActive ? "열림, 탭 \(appModel.pageTabs.count)개" : "닫힘, 탭 \(appModel.pageTabs.count)개")
-        .accessibilityAddTraits(isActive ? [.isButton, .isSelected] : [.isButton])
+        .accessibilityValue(valueText)
+        .accessibilityAddTraits(traits)
+    }
+
+    private var isLoungeActive: Bool {
+        appModel.isLoungePresented && appModel.selectedTab == .browser && !appModel.isTabOverviewPresented
+    }
+
+    private var loungeHelpText: String {
+        var text: String = "라운지 열기"
+        if isLoungeActive {
+            text = appModel.pageTabs.isEmpty ? "라운지" : "라운지 닫고 페이지로 돌아가기"
+        }
+        if loungePlayer.isPlaying { text += " · 재생 중" }
+        return text + "\n우클릭으로 롤링 탭 설정"
+    }
+
+    private var loungeValueText: String {
+        let state: String = isLoungeActive ? "열림" : "닫힘"
+        return loungePlayer.isPlaying ? state + ", 재생 중" : state
+    }
+
+    private var loungeTraits: AccessibilityTraits {
+        isLoungeActive ? [.isButton, .isSelected] : [.isButton]
+    }
+
+    private func pressLounge() {
+        if isLoungeActive {
+            appModel.closeLounge()
+        } else {
+            appModel.selectedTab = .browser
+            appModel.setLoungePresented(true)
+        }
+    }
+
+    private var loungeButtonLabel: some View {
+        let isActive: Bool = isLoungeActive
+        let iconColor: Color = isActive ? palette.accentColor : palette.mutedColor
+        let fillColor: Color = isActive ? palette.accentSoftColor : palette.surfaceColor.opacity(0.6)
+        let strokeColor: Color = isActive ? palette.accentColor.opacity(0.45) : Color.clear
+        let shape = RoundedRectangle(cornerRadius: 6)
+        return HStack(spacing: 6) {
+            Image(systemName: "sofa")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(iconColor)
+
+            if loungePlayer.isPlaying {
+                Image(systemName: "speaker.wave.2.fill")
+                    .font(.system(size: 8, weight: .bold))
+                    .foregroundColor(palette.accentColor)
+            }
+        }
+        .padding(.horizontal, 8)
+        .fixedSize(horizontal: true, vertical: false)
+        .frame(height: 24)
+        .background(shape.fill(fillColor))
+        .overlay(shape.stroke(strokeColor, lineWidth: 0.75))
+        .contentShape(shape)
     }
 
     /// 고정 라운지: 닫을 수 없는 아이콘 버튼. 다시 누르면 보던 페이지로 돌아간다.
     private var loungeButton: some View {
-        let isActive = appModel.isLoungePresented && appModel.selectedTab == .browser && !appModel.isTabOverviewPresented
-        let isPlaying = loungePlayer.isPlaying
-        return Button {
-            if isActive {
-                appModel.closeLounge()
-            } else {
-                appModel.selectedTab = .browser
-                appModel.setLoungePresented(true)
-            }
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "sofa")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(isActive ? palette.accentColor : palette.mutedColor)
-
-                if isPlaying {
-                    Image(systemName: "speaker.wave.2.fill")
-                        .font(.system(size: 8, weight: .bold))
-                        .foregroundColor(palette.accentColor)
-                }
-            }
-            .padding(.horizontal, 8)
-            .fixedSize(horizontal: true, vertical: false)
-            .frame(height: 24)
-            .background(
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(isActive ? palette.accentSoftColor : palette.surfaceColor.opacity(0.6))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 6)
-                    .stroke(isActive ? palette.accentColor.opacity(0.45) : Color.clear, lineWidth: 0.75)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 6))
+        Button(action: pressLounge) {
+            loungeButtonLabel
         }
         .buttonStyle(.plain)
-        .help((isActive ? (appModel.pageTabs.isEmpty ? "라운지" : "라운지 닫고 페이지로 돌아가기") : "라운지 열기") + (isPlaying ? " · 재생 중" : ""))
+        // SwiftUI contextMenu 는 타이틀바 툴바에서 우클릭을 받지 못해 AppKit 메뉴를 쓴다.
+        .background(rollingAnchor(.lounge))
+        .accessibilityAction(named: "롤링 탭 메뉴 열기") { showRollingMenu(.lounge) }
+        .help(loungeHelpText)
         .accessibilityLabel("라운지")
-        .accessibilityValue((isActive ? "열림" : "닫힘") + (isPlaying ? ", 재생 중" : ""))
-        .accessibilityAddTraits(isActive ? [.isButton, .isSelected] : [.isButton])
+        .accessibilityValue(loungeValueText)
+        .accessibilityAddTraits(loungeTraits)
     }
 
     private var newTabButton: some View {
         let active = appModel.isFavoritesHomeVisible
         let label = active || !appModel.supportsFavoritesHome ? "새 탭 열기" : "즐겨찾기 홈 열기"
+        let baseHelp: String = active ? "즐겨찾기 홈 · 새 탭 열기 (⌘T)" : label
+        let helpText: String = appModel.supportsFavoritesHome ? baseHelp + "\n우클릭으로 롤링 탭 설정" : baseHelp
         return Button {
             appModel.pressFavoritesButton()
         } label: {
@@ -167,7 +215,11 @@ public struct BrowserTabStrip: View {
                 .contentShape(RoundedRectangle(cornerRadius: 6))
         }
         .buttonStyle(.plain)
-        .help(active ? "즐겨찾기 홈 · 새 탭 열기 (⌘T)" : label)
+        .background {
+            if appModel.supportsFavoritesHome { rollingAnchor(.home) }
+        }
+        .accessibilityAction(named: "롤링 탭 메뉴 열기") { showRollingMenu(.home) }
+        .help(helpText)
         .accessibilityLabel(label)
         .accessibilityValue(active ? "즐겨찾기 홈 선택됨" : "")
         .accessibilityAddTraits(active ? [.isButton, .isSelected] : [.isButton])
@@ -191,6 +243,355 @@ public struct BrowserTabStrip: View {
         .help("마지막 탭 뒤에 새 탭 열기")
         .accessibilityLabel("마지막 탭 뒤에 새 탭 열기")
         .accessibilityAddTraits([.isButton])
+    }
+}
+
+// MARK: - 타이틀바 우클릭 메뉴
+
+/// 탭·고정 화면 아이콘의 화면 자리를 알려 주는 투명 NSView.
+/// 마우스를 가로채지 않으므로 좌클릭·닫기 단추·끌기는 그대로 동작한다.
+final class TitlebarRollingMenuAnchorView: NSView {
+    weak var appModel: AppModel?
+    var screen: RollingScreen = .lounge
+    var accent: Color = .accentColor
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        MainActor.assumeIsolated {
+            if window != nil { TitlebarRollingMenuController.shared.register(self) }
+        }
+    }
+}
+
+struct TitlebarRollingMenuAnchor: NSViewRepresentable {
+    let appModel: AppModel
+    let screen: RollingScreen
+    let accent: Color
+
+    func makeNSView(context: Context) -> TitlebarRollingMenuAnchorView {
+        let view = TitlebarRollingMenuAnchorView()
+        configure(view)
+        return view
+    }
+
+    func updateNSView(_ nsView: TitlebarRollingMenuAnchorView, context: Context) {
+        configure(nsView)
+    }
+
+    private func configure(_ view: TitlebarRollingMenuAnchorView) {
+        view.appModel = appModel
+        view.screen = screen
+        view.accent = accent
+    }
+}
+
+@MainActor
+private final class RollingMenuAction: NSObject {
+    private let run: () -> Void
+    init(_ run: @escaping () -> Void) { self.run = run }
+    @objc func fire() { run() }
+}
+
+/// 타이틀바 툴바는 우클릭을 SwiftUI 뷰에 넘기지 않으므로, 앱 내부 이벤트 감시에서 직접 자리를 확인해 NSMenu 를 띄운다.
+/// 설정 팝오버도 여기서 NSPopover 로 창에 붙여, 툴바 내용이 다시 그려져도 닫히지 않게 한다.
+@MainActor
+private final class TitlebarRollingMenuController: NSObject, NSPopoverDelegate {
+    static let shared = TitlebarRollingMenuController()
+
+    private struct WeakAnchor { weak var view: TitlebarRollingMenuAnchorView? }
+    private var anchors: [WeakAnchor] = []
+    private var monitor: Any?
+    private var popover: NSPopover?
+    private weak var popoverRollingTabs: RollingTabs?
+
+    func register(_ view: TitlebarRollingMenuAnchorView) {
+        anchors.removeAll { $0.view == nil || $0.view === view }
+        anchors.append(WeakAnchor(view: view))
+        guard monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.rightMouseDown, .leftMouseDown]) { [weak self] event in
+            nonisolated(unsafe) let input = event
+            let consumed = MainActor.assumeIsolated { self?.handle(input) ?? false }
+            return consumed ? nil : event
+        }
+    }
+
+    private func handle(_ event: NSEvent) -> Bool {
+        // 왼쪽 단추는 Control-클릭만 우클릭으로 본다.
+        if event.type == .leftMouseDown && !event.modifierFlags.contains(.control) { return false }
+        guard let window = event.window, window.attachedSheet == nil else { return false }
+        let hit = anchors.lazy.compactMap(\.view).first { view in
+            guard view.window === window, !view.isHiddenOrHasHiddenAncestor else { return false }
+            // macOS 14 이후 visibleRect 는 bounds 밖까지 넓을 수 있어, 자기 자리(bounds)와 겹치는 부분만 본다.
+            let point = view.convert(event.locationInWindow, from: nil)
+            return view.bounds.contains(point) && view.visibleRect.contains(point)
+        }
+        guard let view = hit, let rollingTabs = view.appModel?.rollingTabs else { return false }
+        // 메뉴를 다음 차례에 열기 전에 먼저 멈춰, 그 사이에도 탭이 넘어가지 않게 한다.
+        rollingTabs.isMenuPresented = true
+        let location = window.convertPoint(toScreen: event.locationInWindow)
+        // 이벤트 처리 안에서 메뉴 추적 루프를 돌리지 않도록 다음 차례에 연다.
+        // @Sendable 클로저에는 weak 변수를 넘기지 않고 상수만 붙든다(한 번 실행하고 바로 놓는다).
+        RunLoop.main.perform(inModes: [.common]) {
+            MainActor.assumeIsolated {
+                // 그 사이 항목이 사라져 메뉴를 못 열어도 멈춤 상태는 반드시 푼다.
+                defer { rollingTabs.isMenuPresented = false }
+                TitlebarRollingMenuController.shared.popUpMenu(for: view, at: location)
+            }
+        }
+        CFRunLoopWakeUp(CFRunLoopGetMain())
+        return true
+    }
+
+    /// 손쉬운 사용 동작: 해당 항목 아래에 같은 메뉴를 연다.
+    func showMenu(appModel: AppModel, screen: RollingScreen) {
+        guard let view = anchors.lazy.compactMap(\.view).first(where: {
+            $0.appModel === appModel && $0.screen == screen && $0.window != nil
+        }), let window = view.window else { return }
+        let rect = window.convertToScreen(view.convert(view.bounds, to: nil))
+        popUpMenu(for: view, at: NSPoint(x: rect.minX, y: rect.minY))
+    }
+
+    private func popUpMenu(for view: TitlebarRollingMenuAnchorView, at screenPoint: NSPoint) {
+        guard let appModel = view.appModel, let window = view.window else { return }
+        let rollingTabs = appModel.rollingTabs
+        rollingTabs.isMenuPresented = true
+        // popUp 은 메뉴가 닫힐 때까지 돌아오지 않는다. 돌아오면 유휴 시간을 처음부터 다시 잰다.
+        defer { rollingTabs.isMenuPresented = false }
+        closeSettings()
+
+        // 설정 팝오버는 탭이 닫혀도 남도록 창 뼈대 뷰에 붙인다. 자리는 우클릭한 시점의 것을 쓴다.
+        let host = window.contentView?.superview ?? window.contentView
+        let anchorRect = host?.convert(view.convert(view.bounds, to: nil), from: nil) ?? .zero
+        let accent = view.accent
+        let openSettings: () -> Void = { [weak appModel, weak host] in
+            // weak 값은 여기서 상수로 바꾼 뒤 다음 차례로 넘긴다.
+            guard let appModel, let host else { return }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    TitlebarRollingMenuController.shared.showSettings(
+                        appModel: appModel, accent: accent, rect: anchorRect, in: host)
+                }
+            }
+        }
+
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        func add(_ title: String, checked: Bool = false, _ run: @escaping () -> Void) {
+            let action = RollingMenuAction(run)
+            let item = NSMenuItem(title: title, action: #selector(RollingMenuAction.fire), keyEquivalent: "")
+            item.target = action
+            item.representedObject = action // target 은 약한 참조라 여기서 붙들어 둔다.
+            item.state = checked ? .on : .off
+            menu.addItem(item)
+        }
+
+        let screen = view.screen
+        if case .tab = screen {
+            add("새 탭") { [weak appModel] in appModel?.openExplicitBlankTab() }
+        }
+        // 선택 중인 화면이 아니라 우클릭한 이 항목만 넣거나 뺀다.
+        let included = rollingTabs.isIncluded(screen)
+        add("롤링 탭에 포함", checked: included) { [weak rollingTabs] in
+            rollingTabs?.setIncluded(screen, !included)
+        }
+        add("롤링 탭 설정…", openSettings)
+        if case .tab(let tabID) = screen, appModel.tabs.count > 1 || appModel.lounge != nil {
+            menu.addItem(.separator())
+            add("탭 닫기") { [weak appModel] in appModel?.closeTabFromUser(tabID) }
+        }
+
+        menu.popUp(positioning: nil, at: screenPoint, in: nil)
+    }
+
+    private func showSettings(appModel: AppModel, accent: Color, rect: NSRect, in host: NSView) {
+        guard host.window != nil else { return }
+        closeSettings()
+        let popover = NSPopover()
+        popover.behavior = .semitransient
+        popover.delegate = self
+        popover.appearance = host.window?.effectiveAppearance
+        let content = NSHostingController(rootView: RollingTabsSettingsPopover(
+            appModel: appModel,
+            rollingTabs: appModel.rollingTabs,
+            close: { [weak popover] in popover?.performClose(nil) }
+        ).tint(accent))
+        if #available(macOS 13.0, *) {
+            content.sizingOptions = [.preferredContentSize]
+        }
+        popover.contentViewController = content
+        // 펼친 높이를 표시 전에 정해 두어, 첫 표시부터 잘리지 않게 한다.
+        if #available(macOS 13.0, *) {
+            popover.contentSize = content.sizeThatFits(in: CGSize(width: 280, height: 10_000))
+        }
+        self.popover = popover
+        popoverRollingTabs = appModel.rollingTabs
+        appModel.rollingTabs.isSettingsPresented = true
+        popover.show(relativeTo: rect, of: host, preferredEdge: host.isFlipped ? .maxY : .minY)
+    }
+
+    private func closeSettings() {
+        guard let old = popover else { return }
+        finishSettings()
+        old.close()
+    }
+
+    private func finishSettings() {
+        popoverRollingTabs?.isSettingsPresented = false
+        popoverRollingTabs = nil
+        popover = nil
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        guard let closed = notification.object as? NSPopover, closed === popover else { return }
+        finishSettings()
+    }
+}
+
+/// 롤링 탭 설정 팝오버. 떠 있는 동안에는 자동 전환을 멈춘다.
+private struct RollingTabsSettingsPopover: View {
+    @ObservedObject var appModel: AppModel
+    @ObservedObject var rollingTabs: RollingTabs
+    let close: () -> Void
+    /// 설정을 열 때마다 팝오버를 새로 만들므로, 탭 선택은 늘 펼친 상태로 시작한다.
+    @State private var isSelectionExpanded = true
+
+    private static let tabRowHeight: CGFloat = 22
+    private static let maxTabListHeight: CGFloat = 220
+
+    private static func durationText(_ seconds: Int) -> String {
+        let minutes = seconds / 60
+        let rest = seconds % 60
+        if minutes == 0 { return "\(rest)초" }
+        return rest == 0 ? "\(minutes)분" : "\(minutes)분 \(rest)초"
+    }
+
+    /// Slider 의 step 은 눈금 수백 개를 그리므로 쓰지 않고, 값을 1초 단위로 반올림해 저장한다.
+    private func durationSlider(_ title: String, seconds: Binding<Int>) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Text(title)
+                Spacer()
+                Text(Self.durationText(seconds.wrappedValue))
+                    .monospacedDigit()
+                    .foregroundColor(.secondary)
+            }
+            Slider(
+                value: Binding(
+                    get: { Double(seconds.wrappedValue) },
+                    set: { seconds.wrappedValue = Int($0.rounded()) }
+                ),
+                in: Double(RollingTabs.minAdjustableSeconds)...Double(RollingTabs.maxAdjustableSeconds)
+            )
+            .accessibilityLabel(title)
+            .accessibilityValue(Self.durationText(seconds.wrappedValue))
+        }
+    }
+
+    /// 지금 이 창에서 고를 수 있는 화면(고정 화면과 열린 일반 탭).
+    private var availableScreens: [RollingScreen] {
+        var screens: [RollingScreen] = [.lounge, .tabOverview, .home]
+        screens += appModel.pageTabs.map { RollingScreen.tab($0.tabID) }
+        return screens.filter { rollingTabs.isAvailable($0) }
+    }
+
+    /// 펼침 제목에 보여 줄 선택 수.
+    private var selectionCount: Int {
+        availableScreens.filter { rollingTabs.isIncluded($0) }.count
+    }
+
+    /// 누른 시점에 고를 수 있는 화면만 고른다. 이후에 여는 탭은 포함하지 않는다.
+    private func selectAll() {
+        for screen in availableScreens {
+            rollingTabs.setIncluded(screen, true)
+        }
+    }
+
+    /// 고정 화면은 지금 고를 수 없어도 해제하고, 일반 탭은 이 창에 열린 탭을 모두 해제한다.
+    private func deselectAll() {
+        let fixedScreens: [RollingScreen] = [.lounge, .tabOverview, .home]
+        for screen in fixedScreens + appModel.pageTabs.map({ RollingScreen.tab($0.tabID) }) {
+            rollingTabs.setIncluded(screen, false)
+        }
+    }
+
+    private var selectionList: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Button("전체 선택") { selectAll() }
+                Button("전체 해제") { deselectAll() }
+            }
+            .controlSize(.small)
+            Toggle("라운지", isOn: $rollingTabs.includeLounge)
+                .disabled(appModel.lounge == nil)
+            Toggle("열린 탭 전체보기", isOn: $rollingTabs.includeTabOverview)
+            Toggle("즐겨찾기 홈", isOn: $rollingTabs.includeHome)
+                .disabled(!appModel.supportsFavoritesHome)
+            if appModel.pageTabs.isEmpty {
+                Text("열린 일반 탭이 없습니다")
+                    .foregroundColor(.secondary)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(appModel.pageTabs, id: \.tabID) { tab in
+                            RollingTabSelectionRow(rollingTabs: rollingTabs, tab: tab)
+                                .frame(height: Self.tabRowHeight)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(height: min(CGFloat(appModel.pageTabs.count) * Self.tabRowHeight, Self.maxTabListHeight))
+            }
+            // 안내가 나타나고 사라져도 높이가 바뀌지 않도록 자리는 항상 차지한다.
+            Text("넘기려면 2개 이상 선택하세요")
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .opacity(rollingTabs.needsMoreSelection ? 1 : 0)
+                .accessibilityHidden(!rollingTabs.needsMoreSelection)
+        }
+        .toggleStyle(.checkbox)
+        .padding(.top, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Toggle("롤링 탭 켜기", isOn: $rollingTabs.enabled)
+                .toggleStyle(.switch)
+
+            durationSlider("대기 시간", seconds: $rollingTabs.idleDelaySeconds)
+            durationSlider("롤링 시간", seconds: $rollingTabs.intervalSeconds)
+
+            DisclosureGroup("탭 선택 (\(selectionCount)개)", isExpanded: $isSelectionExpanded) {
+                selectionList
+            }
+
+            HStack {
+                Spacer()
+                Button("완료") { close() }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(14)
+        .frame(width: 280)
+    }
+}
+
+/// 팝오버의 열린 탭 한 줄. 탭 제목 변화를 따라간다.
+private struct RollingTabSelectionRow: View {
+    @ObservedObject var rollingTabs: RollingTabs
+    @ObservedObject var tab: LoginBrowserModel
+
+    var body: some View {
+        Toggle(isOn: Binding(
+            get: { rollingTabs.isTabSelected(tab.tabID) },
+            set: { rollingTabs.setTabSelection(tab.tabID, selected: $0) }
+        )) {
+            Text(tab.tabTitle.isEmpty ? "새 탭" : tab.tabTitle)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
     }
 }
 
@@ -327,21 +728,12 @@ private struct BrowserTabItem: View {
         .background(BrowserTabDragProbe(appModel: appModel, tab: tab))
         #endif
         .onHover { isHovering = $0 }
-        .help(tab.tabTitle)
+        .help("\(displayTitle)\n우클릭으로 롤링 탭 설정")
         .accessibilityLabel("탭: \(displayTitle)")
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
-        .contextMenu {
-            Button("새 탭") {
-                appModel.openExplicitBlankTab()
-            }
-
-            if canClose {
-                Divider()
-
-                Button("탭 닫기") {
-                    appModel.closeTabFromUser(tab.tabID)
-                }
-            }
+        .background(TitlebarRollingMenuAnchor(appModel: appModel, screen: .tab(tab.tabID), accent: palette.accentColor))
+        .accessibilityAction(named: "롤링 탭 메뉴 열기") {
+            TitlebarRollingMenuController.shared.showMenu(appModel: appModel, screen: .tab(tab.tabID))
         }
     }
 

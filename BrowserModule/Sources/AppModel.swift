@@ -237,6 +237,8 @@ public final class AppModel: ObservableObject, FileDownloadHosting {
     /// Open browser tabs (written to disk only by `saveBrowserSession`, once per normal quit). Each tab is its own
     /// LoginBrowserModel with its own WebView, history, candidates and callbacks; they share this app's one session store.
     @Published private(set) var tabs: [LoginBrowserModel]
+    /// 이 창의 롤링 탭 자동화. 창마다 하나의 타이머·입력 감시만 가지며, 탭 순서는 매 전환마다 다시 읽는다.
+    let rollingTabs = RollingTabs()
     @Published private(set) var selectedTabID: UUID
     static let maxTabs = 20
     /// Hard bound including explicit external addresses: those may go over `maxTabs` by one request's worth, so that
@@ -641,6 +643,11 @@ public final class AppModel: ObservableObject, FileDownloadHosting {
         loadJobs()
         if configuration.refreshHealthOnLaunch { refreshEngineHealth() }
         firstTab.appModel = self
+        rollingTabs.appModel = self
+        rollingTabs.startIfEnabled()
+        rollingTabsObservation = rollingTabs.objectWillChange.sink { [weak self] in
+            self?.objectWillChange.send()
+        }
         connection.onStatusChange = { [weak self] in
             guard let self = self, !self.suppressTabStatusCallback else { return }
             if self.connection.enabled, case .failed = self.connection.status, !self.hasActiveRun && !self.isMeasuringSpeed {
@@ -720,6 +727,11 @@ public final class AppModel: ObservableObject, FileDownloadHosting {
         self.browserSessionPending = false
         self.awaitsFirstBrowserScreen = false
         firstTab.appModel = self
+        rollingTabs.appModel = self
+        rollingTabs.startIfEnabled()
+        rollingTabsObservation = rollingTabs.objectWillChange.sink { [weak self] in
+            self?.objectWillChange.send()
+        }
         primary.satelliteRefs.removeAll { $0.model == nil }
         primary.satelliteRefs.append(WeakAppModel(model: self))
         observeHomeLoungeScreens()
@@ -745,6 +757,7 @@ public final class AppModel: ObservableObject, FileDownloadHosting {
     /// 추가 창이 닫힐 때: 이 창의 탭을 정리하고 주 모델의 목록에서 뺀다. 탭을 다른 창으로 옮긴 뒤라면 `tabs` 에 남은 것만 정리된다.
     func satelliteWindowDidClose() {
         guard let primary = primaryModel else { return }
+        rollingTabs.suspend()
         // 이 창에 붙어 있던 비서 대화창은 주 창으로 돌려보낸다(열림 상태와 대화는 그대로).
         if primary.assistantHostID == ownerUUID { primary.assistantHostID = nil }
         cancelPendingPopupBurstFocus()
@@ -806,7 +819,7 @@ public final class AppModel: ObservableObject, FileDownloadHosting {
         return browser
     }
 
-    func selectFavoritesHome() {
+    func selectFavoritesHome(focusAddress: Bool = true) {
         resetEmptyBrowserWindowClose()
         guard supportsFavoritesHome else { openExplicitBlankTab(); return }
         selectedTab = .browser
@@ -821,7 +834,11 @@ public final class AppModel: ObservableObject, FileDownloadHosting {
             favoritesHome = home
         }
         setLoungePresented(false, why: .favoritesHome)
-if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
+        if !focusAddress {
+            clearAddressFocusRequest()
+        } else if let home = favoritesHome {
+            requestAddressFocus(for: home, isExplicit: true)
+        }
     }
 
     func pressFavoritesButton() {
@@ -1519,6 +1536,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
             }
             tabs = restored
             selectedTabID = current.tabID
+            rollingTabs.startIfEnabled()
             for tab in restored { extensionLifecycle?.tabOpened(tab) }
             extensionLifecycle?.tabActivated(current, previous: nil)
             if current.isShowingHome {
@@ -1566,6 +1584,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
         let old = tabs
         tabs = restored
         selectedTabID = current.tabID
+        rollingTabs.startIfEnabled()
         for tab in old {
             tab.teardown()
             extensionLifecycle?.tabClosed(tab)
@@ -2954,6 +2973,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
 
     /// The browser's main window (registered by the window's key monitor). Only this window gets tab-close semantics.
     nonisolated(unsafe) weak var browserWindow: NSWindow?
+    private var rollingTabsObservation: AnyCancellable?
     private var isHandlingUserClose = false
 
     /// ⌘W 가 이 창의 홈↔라운지를 막 바꿔 놓았는지 기억한다(창마다 따로). 다음 ⌘W 가 같은 화면에서 이어지면 창을 닫고,
@@ -3031,6 +3051,7 @@ if let home = favoritesHome { requestAddressFocus(for: home, isExplicit: true) }
     private func closeBrowserWindow() {
         guard let target = browserWindow else { return }
         homeLoungeTracker.reset()
+        rollingTabs.suspend()
         target.performClose(nil)
     }
 

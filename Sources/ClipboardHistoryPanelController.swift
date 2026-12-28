@@ -304,7 +304,6 @@ public final class ClipboardHistoryPanelController: NSObject, ObservableObject {
         keyboardNavigating = false
 
         p.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
         installOutsideClickObservers(panel: p)
     }
 

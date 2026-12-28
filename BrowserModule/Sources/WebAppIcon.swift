@@ -24,9 +24,17 @@ enum WebAppIcon {
         return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
     }
 
+    /// 웹 앱 아이콘에 겹치는 한툴의 실제 앱 아이콘. 실행기에서는 설치된 한툴에서 읽는다.
+    private static func hostIcon() -> NSImage? {
+        let id = "com.local.screentranslator"
+        let app = Bundle.main.bundleIdentifier == id ? Bundle.main.bundleURL : NSWorkspace.shared.urlForApplication(withBundleIdentifier: id)
+        return app.flatMap { NSImage(contentsOf: $0.appendingPathComponent("Contents/Resources/AppIcon.icns")) }
+    }
+
     static func write(_ image: NSImage, to url: URL) throws {
         let failed = Failure(message: "아이콘을 만들지 못했습니다.")
         let sizes = [16, 32, 128, 256, 512, 1024]
+        guard let badge = hostIcon() else { throw failed }
         guard let out = CGImageDestinationCreateWithURL(url as CFURL, UTType.icns.identifier as CFString, sizes.count, nil) else { throw failed }
         for size in sizes {
             guard let context = CGContext(data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: 0,
@@ -40,6 +48,9 @@ enum WebAppIcon {
             let fit = NSRect(x: (CGFloat(size) - s.width * scale) / 2, y: (CGFloat(size) - s.height * scale) / 2,
                              width: s.width * scale, height: s.height * scale)
             image.draw(in: fit, from: .zero, operation: .sourceOver, fraction: 1)
+            // 오른쪽 아래(원점은 왼쪽 아래)에 한툴 아이콘을 가로·세로 1/3 크기로 겹친다.
+            let side = CGFloat(size) / 3
+            badge.draw(in: NSRect(x: CGFloat(size) - side, y: 0, width: side, height: side), from: .zero, operation: .sourceOver, fraction: 1)
             NSGraphicsContext.restoreGraphicsState()
             guard let bitmap = context.makeImage() else { throw failed }
             CGImageDestinationAddImage(out, bitmap, nil)

@@ -20,13 +20,45 @@ SIGN_IDENTITY="${SIGN_IDENTITY:-56C14CF3A623A4C64AF71A3D63C248FEAB4D8DB8}"
 # shellcheck source=update-config.env
 source "$ROOT_DIR/update-config.env"
 
+# 단계 기록: 호출자가 stderr를 버려도 마지막 실패 단계와 swift 오류 줄이 남는다(0600, 로컬 전용).
+FAILURE_LOG="$BUILD_DIR/build-failure.log"
+CURRENT_STEP="빌드 준비"
+BUILD_OK=0
+mkdir -p "$BUILD_DIR"
+rm -f "$FAILURE_LOG"
+step() {
+  CURRENT_STEP="$1"
+  echo "==> $1"
+}
+on_exit() {
+  local status=$?
+  if [ "$BUILD_OK" != 1 ]; then
+    (umask 077; printf '마지막 실패 단계: %s (종료 %s)\n' "$CURRENT_STEP" "$status" >> "$FAILURE_LOG")
+    [ "$status" -ne 0 ] || status=1
+    exit "$status"
+  fi
+}
+trap on_exit EXIT
+
+# swiftc 단계는 입력·도구·옵션·의존·출력이 직전 성공과 모두 같을 때만 재사용한다(scripts/swift_cache.py).
+SWIFT_CACHE_DIR="$BUILD_DIR/swift-cache"
+SWIFT_BIN_DIR="$SWIFT_CACHE_DIR/bin"
+# -enable-batch-mode는 객체 map이 있는 단계에만 쓴다(map 없이 쓰면 Swift 6.4.4에서 임시 객체가 사라져 링크 실패).
+SWIFT_JOBS="$(sysctl -n hw.ncpu)"
+SWIFT_CACHE=(python3 -I "$ROOT_DIR/scripts/swift_cache.py")
+swift_step() {
+  local name="$1"
+  shift
+  "${SWIFT_CACHE[@]}" --name "$name" --root "$ROOT_DIR" --cache-dir "$SWIFT_CACHE_DIR" --failure-log "$FAILURE_LOG" "$@"
+}
+
 if [ ! -d "$SPARKLE_DIR/Sparkle.framework" ]; then
-  echo "==> Sparkle 의존성 준비"
+  step "Sparkle 의존성 준비"
   "$ROOT_DIR/scripts/bootstrap-sparkle.sh"
 fi
 
 if [ ! -f "$ROOT_DIR/Resources/AppIcon.icns" ] || [ "$ROOT_DIR/Resources/AppIcon-source.png" -nt "$ROOT_DIR/Resources/AppIcon.icns" ]; then
-  echo "==> 앱 아이콘 생성"
+  step "앱 아이콘 생성"
   "$ROOT_DIR/scripts/make-icon.sh"
 fi
 
@@ -44,7 +76,7 @@ if [ ! -f "$BUILDER_SCRIPT" ]; then
   exit 1
 fi
 
-echo "==> 브라우저 엔진 런타임 아티팩트 검증 (verify_artifact)"
+step "브라우저 엔진 런타임 아티팩트 검증 (verify_artifact)"
 python3 - "$BUILDER_SCRIPT" "$BROWSER_RUNTIME_SOURCE" <<'PY'
 import sys, importlib.util
 builder_path, runtime_path = sys.argv[1], sys.argv[2]
@@ -131,9 +163,9 @@ if [ "$STABLE_HTD_ENGINE_SHA256" != "$STABLE_EXPECTED_SHA256" ]; then
   echo "오류: StableEngineRuntime htd-engine SHA256 불일치 (기대값: $STABLE_EXPECTED_SHA256, 실제값: $STABLE_HTD_ENGINE_SHA256)" >&2
   exit 1
 fi
-echo "==> StableEngineRuntime 사전 검증 성공 ($STABLE_BROWSER_RUNTIME_SOURCE)"
+step "StableEngineRuntime 사전 검증 성공 ($STABLE_BROWSER_RUNTIME_SOURCE)"
 
-echo "==> 빌드 디렉터리 정리"
+step "빌드 디렉터리 정리"
 rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources" "$APP_BUNDLE/Contents/Frameworks"
 
@@ -157,8 +189,11 @@ CCMB_MODULE_DIR="$BUILD_DIR/Modules"
 mkdir -p "$CCMB_MODULE_DIR"
 
 # 본체·브라우저·서버 현황이 함께 쓰는 단일 팔레트/계정 테마 모듈
-echo "==> HTTThemeCore 정적 모듈 컴파일 (target: $SWIFT_TARGET)"
-xcrun swiftc \
+step "HTTThemeCore 정적 모듈 (target: $SWIFT_TARGET)"
+swift_step HTTThemeCore \
+  --output "$CCMB_MODULE_DIR/libHTTThemeCore.a" \
+  --output "$CCMB_MODULE_DIR/HTTThemeCore.swiftmodule" \
+  -- xcrun swiftc -j "$SWIFT_JOBS" \
   -O \
   -swift-version 5 \
   -target "$SWIFT_TARGET" \
@@ -173,9 +208,15 @@ xcrun swiftc \
   -framework AppKit \
   -framework SwiftUI \
   "$ROOT_DIR"/Sources/HTTThemeCore/*.swift
+HTD_DEPS=(--dep "$CCMB_MODULE_DIR/HTTThemeCore.swiftmodule")
 if compgen -G "$ROOT_DIR/CCMBModule/*.swift" > /dev/null; then
-  echo "==> HTTCCMB 정적 모듈 컴파일 (target: $SWIFT_TARGET)"
-  xcrun swiftc \
+  step "HTTCCMB 정적 모듈 (target: $SWIFT_TARGET)"
+  swift_step HTTCCMB \
+    --output "$CCMB_MODULE_DIR/libHTTCCMB.a" \
+    --output "$CCMB_MODULE_DIR/HTTCCMB.swiftmodule" \
+    --dep "$CCMB_MODULE_DIR/HTTThemeCore.swiftmodule" \
+    --dep "$SPARKLE_DIR/Sparkle.framework" \
+    -- xcrun swiftc -j "$SWIFT_JOBS" \
     -O \
     -swift-version 5 \
     -target "$SWIFT_TARGET" \
@@ -197,6 +238,7 @@ if compgen -G "$ROOT_DIR/CCMBModule/*.swift" > /dev/null; then
     -framework Network \
     -framework Security \
     "$ROOT_DIR"/CCMBModule/*.swift
+  HTD_DEPS+=(--dep "$CCMB_MODULE_DIR/HTTCCMB.swiftmodule")
 fi
 
 HTD_MODULE_DIR="$BUILD_DIR/Modules"
@@ -205,25 +247,19 @@ if ! compgen -G "$ROOT_DIR/BrowserModule/Sources/*.swift" > /dev/null; then
   exit 1
 fi
 HTD_SOURCES=("$ROOT_DIR"/BrowserModule/Sources/*.swift)
-HTD_OBJECT_DIR="$(mktemp -d "$BUILD_DIR/HTTHTDCore-Objects.XXXXXX")"
-HTD_OUTPUT_MAP="$HTD_OBJECT_DIR/output-map.json"
-python3 - "$HTD_OUTPUT_MAP" "$HTD_OBJECT_DIR" "${HTD_SOURCES[@]}" <<'PY'
-import json, pathlib, sys
-output_map, object_dir, *sources = sys.argv[1:]
-pathlib.Path(output_map).write_text(json.dumps({
-    source: {"object": str(pathlib.Path(object_dir) / (pathlib.Path(source).stem + ".o"))}
-    for source in sources
-}))
-PY
 
-echo "==> HTTHTDCore 정적 모듈 컴파일 (target: $SWIFT_TARGET)"
-xcrun swiftc \
+step "HTTHTDCore 정적 모듈 (target: $SWIFT_TARGET)"
+swift_step HTTHTDCore \
+  --output "$HTD_MODULE_DIR/libHTTHTDCore.a" \
+  --output "$HTD_MODULE_DIR/HTTHTDCore.swiftmodule" \
+  "${HTD_DEPS[@]}" \
+  --object-map "$BUILD_DIR/HTTHTDCore-Objects." \
+  -- xcrun swiftc -j "$SWIFT_JOBS" -enable-batch-mode \
   -O \
   -swift-version 5 \
   -target "$SWIFT_TARGET" \
   -sdk "$SDK_PATH" \
   -module-name HTTHTDCore \
-  -output-file-map "$HTD_OUTPUT_MAP" \
   -D HTT_HOST \
   -I "$CCMB_MODULE_DIR" \
   -parse-as-library \
@@ -242,8 +278,23 @@ xcrun swiftc \
   -framework UniformTypeIdentifiers \
   "${HTD_SOURCES[@]}"
 
-echo "==> Swift 소스 컴파일 (target: $SWIFT_TARGET)"
-xcrun swiftc \
+# 본체·도우미·확장은 서로 의존하지 않으므로 병렬로 컴파일한다(바뀌지 않은 것은 재사용).
+step "Swift 실행 파일 병렬 컴파일: 본체·브라우저 도우미·웹 앱 실행기·Safari 확장·깨우기 도우미 (target: $SWIFT_TARGET)"
+SAFARI_APPEX="$APP_BUNDLE/Contents/PlugIns/SMTSafariExtension.appex"
+BROWSER_DIR="$ROOT_DIR/BrowserExtension"
+WAKE_HELPER_DIR="$APP_BUNDLE/Contents/Library/LoginItems/HTTWakeHelper.app"
+SWIFT_PIDS=()
+swift_step HanTool \
+  --output "$SWIFT_BIN_DIR/HanTool/HanTool" \
+  --install "$APP_BUNDLE/Contents/MacOS/$EXECUTABLE_NAME" \
+  --dep "$CCMB_MODULE_DIR/libHTTCCMB.a" \
+  --dep "$CCMB_MODULE_DIR/HTTCCMB.swiftmodule" \
+  --dep "$HTD_MODULE_DIR/libHTTHTDCore.a" \
+  --dep "$HTD_MODULE_DIR/HTTHTDCore.swiftmodule" \
+  --dep "$CCMB_MODULE_DIR/libHTTThemeCore.a" \
+  --dep "$CCMB_MODULE_DIR/HTTThemeCore.swiftmodule" \
+  --dep "$SPARKLE_DIR/Sparkle.framework" \
+  -- xcrun swiftc -j "$SWIFT_JOBS" \
   -O \
   -swift-version 5 \
   -target "$SWIFT_TARGET" \
@@ -276,8 +327,82 @@ xcrun swiftc \
   -framework AVFoundation \
   -Xlinker -weak_framework -Xlinker FoundationModels \
   -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
-  -o "$APP_BUNDLE/Contents/MacOS/$EXECUTABLE_NAME" \
-  "${SWIFT_SOURCES[@]}"
+  -o "$SWIFT_BIN_DIR/HanTool/HanTool" \
+  "${SWIFT_SOURCES[@]}" &
+SWIFT_PIDS+=($!)
+swift_step SMTBrowserHost \
+  --output "$SWIFT_BIN_DIR/SMTBrowserHost/SMTBrowserHost" \
+  --install "$APP_BUNDLE/Contents/Helpers/SMTBrowserHost" \
+  -- xcrun swiftc -j "$SWIFT_JOBS" \
+  -O \
+  -swift-version 5 \
+  -target "$SWIFT_TARGET" \
+  -sdk "$SDK_PATH" \
+  -module-name SMTBrowserHost \
+  -framework AppKit \
+  -framework Security \
+  -o "$SWIFT_BIN_DIR/SMTBrowserHost/SMTBrowserHost" \
+  "$BROWSER_DIR/NativeHost/main.swift" \
+  "$ROOT_DIR/Sources/BrowserProtocol.swift" &
+SWIFT_PIDS+=($!)
+swift_step HanToolWebAppRunner \
+  --output "$SWIFT_BIN_DIR/HanToolWebAppRunner/HanToolWebAppRunner" \
+  --install "$APP_BUNDLE/Contents/Helpers/HanToolWebAppRunner" \
+  -- xcrun swiftc -j "$SWIFT_JOBS" \
+  -O \
+  -swift-version 5 \
+  -target "$SWIFT_TARGET" \
+  -sdk "$SDK_PATH" \
+  -module-name HanToolWebAppRunner \
+  -framework AppKit \
+  -framework WebKit \
+  -o "$SWIFT_BIN_DIR/HanToolWebAppRunner/HanToolWebAppRunner" \
+  "$ROOT_DIR/WebAppRunner/main.swift" \
+  "$ROOT_DIR/BrowserModule/Sources/WebAppIcon.swift" \
+  "$ROOT_DIR/Sources/HTTThemeCore/SystemSafariVersion.swift" &
+SWIFT_PIDS+=($!)
+swift_step SMTSafariExtension \
+  --output "$SWIFT_BIN_DIR/SMTSafariExtension/SMTSafariExtension" \
+  --install "$SAFARI_APPEX/Contents/MacOS/SMTSafariExtension" \
+  -- xcrun swiftc -j "$SWIFT_JOBS" \
+  -O \
+  -swift-version 5 \
+  -target "$SWIFT_TARGET" \
+  -sdk "$SDK_PATH" \
+  -parse-as-library \
+  -application-extension \
+  -module-name SMTSafariExtension \
+  -framework Foundation \
+  -framework AppKit \
+  -framework SafariServices \
+  -framework Translation \
+  -framework Vision \
+  -framework NaturalLanguage \
+  -Xlinker -weak_framework -Xlinker FoundationModels \
+  -Xlinker -e -Xlinker _NSExtensionMain \
+  -o "$SWIFT_BIN_DIR/SMTSafariExtension/SMTSafariExtension" \
+  "$ROOT_DIR/SafariExtension/SafariWebExtensionHandler.swift" \
+  "$ROOT_DIR/Sources/BrowserEngineCore.swift" \
+  "$ROOT_DIR/Sources/BrowserProtocol.swift" \
+  "$ROOT_DIR/Sources/Models.swift" \
+  "$ROOT_DIR/Sources/BundledFonts.swift" \
+  "$ROOT_DIR/Sources/ImageTextRecognizer.swift" \
+  "$ROOT_DIR/Sources/DocumentTextRecognizer.swift" \
+  "$ROOT_DIR/Sources/AppleTranslationRefiner.swift" \
+  "$ROOT_DIR/Sources/CurrencyAnnotation.swift" &
+SWIFT_PIDS+=($!)
+swift_step HTTWakeHelper \
+  --output "$SWIFT_BIN_DIR/HTTWakeHelper/HTTWakeHelper" \
+  --install "$WAKE_HELPER_DIR/Contents/MacOS/HTTWakeHelper" \
+  -- xcrun swiftc -target "$SWIFT_TARGET" -sdk "$SDK_PATH" -swift-version 5 -framework AppKit \
+    "$ROOT_DIR/WakeHelper/main.swift" \
+    -o "$SWIFT_BIN_DIR/HTTWakeHelper/HTTWakeHelper" &
+SWIFT_PIDS+=($!)
+SWIFT_FAILED=0
+for pid in "${SWIFT_PIDS[@]}"; do
+  wait "$pid" || SWIFT_FAILED=1
+done
+[ "$SWIFT_FAILED" = 0 ] || exit 1
 
 if [ "${SIGN_TIMESTAMP:-0}" = "1" ]; then
   cp "$APP_BUNDLE/Contents/MacOS/$EXECUTABLE_NAME" "$BUILD_DIR/HanTool.unstripped"
@@ -287,41 +412,14 @@ fi
 # 브라우저 번역: Chrome·Whale 네이티브 메시징 도우미, 압축 해제용 확장, Safari 웹 확장(.appex)
 APP_VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$ROOT_DIR/Info.plist")"
 APP_BUILD="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$ROOT_DIR/Info.plist")"
-BROWSER_DIR="$ROOT_DIR/BrowserExtension"
 HELPER_ID="com.local.screentranslator.browserhost"
-SAFARI_APPEX="$APP_BUNDLE/Contents/PlugIns/SMTSafariExtension.appex"
 SAFARI_ID="com.local.screentranslator.safari-extension"
 SAFARI_ENTITLEMENTS="$ROOT_DIR/SafariExtension/SafariExtension.entitlements"
 
-echo "==> 브라우저 도우미 컴파일 (SMTBrowserHost)"
 mkdir -p "$APP_BUNDLE/Contents/Helpers"
-xcrun swiftc \
-  -O \
-  -swift-version 5 \
-  -target "$SWIFT_TARGET" \
-  -sdk "$SDK_PATH" \
-  -module-name SMTBrowserHost \
-  -framework AppKit \
-  -framework Security \
-  -o "$APP_BUNDLE/Contents/Helpers/SMTBrowserHost" \
-  "$BROWSER_DIR/NativeHost/main.swift" \
-  "$ROOT_DIR/Sources/BrowserProtocol.swift"
 
-echo "==> 웹 앱 실행기 컴파일 (HanToolWebAppRunner, '앱으로 설치'용)"
-xcrun swiftc \
-  -O \
-  -swift-version 5 \
-  -target "$SWIFT_TARGET" \
-  -sdk "$SDK_PATH" \
-  -module-name HanToolWebAppRunner \
-  -framework AppKit \
-  -framework WebKit \
-  -o "$APP_BUNDLE/Contents/Helpers/HanToolWebAppRunner" \
-  "$ROOT_DIR/WebAppRunner/main.swift" \
-  "$ROOT_DIR/BrowserModule/Sources/WebAppIcon.swift" \
-  "$ROOT_DIR/Sources/HTTThemeCore/SystemSafariVersion.swift"
 
-echo "==> 받아쓰기 도우미 복사 (whisper-cli)"
+step "받아쓰기 도우미 복사 (whisper-cli)"
 HANDY_DIR="$ROOT_DIR/ThirdParty/HandyDictation"
 for f in whisper-cli LICENSE NOTICE; do
   if [ ! -f "$HANDY_DIR/$f" ]; then
@@ -339,14 +437,17 @@ chmod 755 "$APP_BUNDLE/Contents/Helpers/whisper-cli"
 mkdir -p "$APP_BUNDLE/Contents/Resources/Licenses/HandyDictation"
 cp "$HANDY_DIR/LICENSE" "$HANDY_DIR/NOTICE" "$APP_BUNDLE/Contents/Resources/Licenses/HandyDictation/"
 
-echo "==> 토렌트 도우미 빌드 (HTTTorrentHelper)"
+step "토렌트 도우미 빌드 (HTTTorrentHelper)"
 TORRENT_ENGINE_DIR="$ROOT_DIR/BrowserModule/TorrentPeerEngine"
 GO_CMD="${GO_BINARY:-go}"
 if ! command -v "$GO_CMD" >/dev/null 2>&1; then
   echo "오류: Go 툴체인을 찾을 수 없습니다 ($GO_CMD). Go 1.26.0 이상이 필요합니다." >&2
   exit 1
 fi
-CGO_ENABLED=0 GO_BINARY="$GO_CMD" bash "$TORRENT_ENGINE_DIR/go-with-partial-receipts.sh" build -trimpath -ldflags="-s -w" -o "$APP_BUNDLE/Contents/Helpers/HTTTorrentHelper" .
+# 패치 적용 후의 실제 입력이 직전 성공과 같으면 build/go-cache의 검증된 산출물을 재사용한다(scripts/go_cache.py).
+CGO_ENABLED=0 GO_BINARY="$ROOT_DIR/scripts/go_cache.py" HTT_REAL_GO="$(command -v "$GO_CMD")" \
+  HTT_GO_ENGINE_DIR="$TORRENT_ENGINE_DIR" HTT_GO_CACHE_DIR="$BUILD_DIR/go-cache" HTT_ROOT="$ROOT_DIR" HTT_FAILURE_LOG="$FAILURE_LOG" \
+  bash "$TORRENT_ENGINE_DIR/go-with-partial-receipts.sh" build -trimpath -ldflags="-s -w" -o "$APP_BUNDLE/Contents/Helpers/HTTTorrentHelper" .
 OVERLAY_ARCHIVE="$ROOT_DIR/Vendor/VolunteerOverlay/HanToolOverlay-$(uname -m).tar.gz"
 if [ "$(uname -m)" = arm64 ] && [ ! -s "$OVERLAY_ARCHIVE" ]; then
   echo "오류: 공개 중계 구성요소가 없습니다. BrowserModule/VolunteerOverlay/README.md에 따라 빌드하세요." >&2
@@ -374,13 +475,14 @@ if [ -d "$APP_BUNDLE/Contents/Resources" ]; then
   done
 fi
 
-echo "==> 독립 기법 실행기 6종 빌드 (htd-tech-addoncrop / fetchv / flixmate / max / downie / hantool)"
+step "독립 기법 실행기 6종 빌드 (htd-tech-addoncrop / fetchv / flixmate / max / downie / hantool)"
 # 각 실행기는 공통 소스와 자기 폴더만으로 따로 컴파일되는 별도 프로그램이다(서로·앱에 링크하지 않음).
 TECH_DIR="$APP_BUNDLE/Contents/Helpers/TechniqueExecutors"
 mkdir -p "$TECH_DIR"
-"$ROOT_DIR/BrowserModule/TechniqueExecutors/build-executors.sh" "$TECH_DIR" "$SWIFT_TARGET" "$SDK_PATH"
+HTT_SWIFT_CACHE_DIR="$SWIFT_CACHE_DIR" HTT_FAILURE_LOG="$FAILURE_LOG" \
+  "$ROOT_DIR/BrowserModule/TechniqueExecutors/build-executors.sh" "$TECH_DIR" "$SWIFT_TARGET" "$SDK_PATH"
 
-echo "==> 브라우저 확장 파일 준비 (버전 $APP_VERSION)"
+step "브라우저 확장 파일 준비 (버전 $APP_VERSION)"
 ICON_DIR="$BUILD_DIR/browser-icons"
 rm -rf "$ICON_DIR"
 mkdir -p "$ICON_DIR"
@@ -429,41 +531,15 @@ PY
 }
 stage_extension "$APP_BUNDLE/Contents/Resources/BrowserExtension/Chromium" "$BROWSER_DIR/chromium/manifest.json"
 
-echo "==> Safari 웹 확장(.appex) 컴파일"
+step "Safari 웹 확장(.appex) 구성"
 mkdir -p "$SAFARI_APPEX/Contents/MacOS" "$SAFARI_APPEX/Contents/Resources"
-xcrun swiftc \
-  -O \
-  -swift-version 5 \
-  -target "$SWIFT_TARGET" \
-  -sdk "$SDK_PATH" \
-  -parse-as-library \
-  -application-extension \
-  -module-name SMTSafariExtension \
-  -framework Foundation \
-  -framework AppKit \
-  -framework SafariServices \
-  -framework Translation \
-  -framework Vision \
-  -framework NaturalLanguage \
-  -Xlinker -weak_framework -Xlinker FoundationModels \
-  -Xlinker -e -Xlinker _NSExtensionMain \
-  -o "$SAFARI_APPEX/Contents/MacOS/SMTSafariExtension" \
-  "$ROOT_DIR/SafariExtension/SafariWebExtensionHandler.swift" \
-  "$ROOT_DIR/Sources/BrowserEngineCore.swift" \
-  "$ROOT_DIR/Sources/BrowserProtocol.swift" \
-  "$ROOT_DIR/Sources/Models.swift" \
-  "$ROOT_DIR/Sources/BundledFonts.swift" \
-  "$ROOT_DIR/Sources/ImageTextRecognizer.swift" \
-  "$ROOT_DIR/Sources/DocumentTextRecognizer.swift" \
-  "$ROOT_DIR/Sources/AppleTranslationRefiner.swift" \
-  "$ROOT_DIR/Sources/CurrencyAnnotation.swift"
 cp "$ROOT_DIR/SafariExtension/Info.plist" "$SAFARI_APPEX/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$SAFARI_APPEX/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_BUILD" "$SAFARI_APPEX/Contents/Info.plist"
 plutil -lint "$SAFARI_APPEX/Contents/Info.plist" >/dev/null
 stage_extension "$SAFARI_APPEX/Contents/Resources" "$BROWSER_DIR/safari/manifest.json"
 
-echo "==> 리소스/Info.plist/프레임워크 복사"
+step "리소스/Info.plist/프레임워크 복사"
 cp "$ROOT_DIR/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 cp "$ROOT_DIR/Resources/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 # Endpoint metadata is included only in operator-authorized distributions and sealed by app signing.
@@ -486,11 +562,11 @@ if [ -f "$ROOT_DIR/Resources/HanToolMacCare-SKILL.md" ]; then
   cp "$ROOT_DIR/Resources/HanToolMacCare-SKILL.md" "$APP_BUNDLE/Contents/Resources/HanToolMacCare-SKILL.md"
 fi
 if [ -d "$ROOT_DIR/ThirdParty/Mole" ]; then
-  echo "==> Mole 번들 리소스 복사"
+  step "Mole 번들 리소스 복사"
   ditto "$ROOT_DIR/ThirdParty/Mole" "$APP_BUNDLE/Contents/Resources/Mole"
 fi
 if [ -d "$ROOT_DIR/ThirdParty/Xterm" ]; then
-  echo "==> Xterm 번들 리소스 복사"
+  step "Xterm 번들 리소스 복사"
   ditto "$ROOT_DIR/ThirdParty/Xterm" "$APP_BUNDLE/Contents/Resources/Xterm"
 fi
 # InputMate 수동 변환용 발음 사전과 고지(앱 Resources에만, 브라우저 확장에는 넣지 않는다).
@@ -502,9 +578,9 @@ ditto "$SPARKLE_DIR/Sparkle.framework" "$APP_BUNDLE/Contents/Frameworks/Sparkle.
 
 # 브라우저 엔진 런타임 및 에셋 복사
 # 사전 검증된 EngineRuntime을 서명 상태 유지하며 루트 Resources로 복사
-echo "==> 검증된 브라우저 엔진 런타임(EngineRuntime) 복사"
+step "검증된 브라우저 엔진 런타임(EngineRuntime) 복사"
 ditto "$BROWSER_RUNTIME_SOURCE" "$APP_BUNDLE/Contents/Resources/EngineRuntime"
-echo "==> 검증된 안정판 브라우저 엔진 런타임(StableEngineRuntime) 복사"
+step "검증된 안정판 브라우저 엔진 런타임(StableEngineRuntime) 복사"
 ditto "$STABLE_BROWSER_RUNTIME_SOURCE" "$APP_BUNDLE/Contents/Resources/StableEngineRuntime"
 
 # 두 엔진 런타임에서 경로·내용·권한·확장 속성이 완전히 같은 일반 파일만 하드링크로 한 벌만 보관한다(앱 용량 절감).
@@ -512,7 +588,7 @@ ditto "$STABLE_BROWSER_RUNTIME_SOURCE" "$APP_BUNDLE/Contents/Resources/StableEng
 # - 하드링크는 앱 번들 안의 두 복사본 사이에서만 만든다(원본 런타임·설치본은 건드리지 않는다). 내용이 하나라도 다르면
 #   (서명이 다른 .so, 다른 버전의 htd-engine 등) 각자의 파일을 그대로 둔다. 링크가 풀려도(Finder 복사 등) 내용은 같아 동작이 같다.
 # - 링크 전후 두 런타임의 파일 목록·권한·SHA-256이 완전히 같아야 하며, 다르면 빌드를 중단한다.
-echo "==> 두 엔진 런타임 동일 파일 하드링크 공유"
+step "두 엔진 런타임 동일 파일 하드링크 공유"
 python3 -I - "$APP_BUNDLE" "$APP_BUNDLE/Contents/Resources/EngineRuntime" "$APP_BUNDLE/Contents/Resources/StableEngineRuntime" <<'PY'
 import hashlib, os, stat, subprocess, sys
 
@@ -588,7 +664,7 @@ PY
 
 # BrowserModule/Engine의 모든 *.py 및 *.mjs 복사 (폴백 및 진단용)
 if [ -d "$ROOT_DIR/BrowserModule/Engine" ]; then
-  echo "==> BrowserModule/Engine 스크립트 복사 (*.py, *.mjs)"
+  step "BrowserModule/Engine 스크립트 복사 (*.py, *.mjs)"
   for item in "$ROOT_DIR/BrowserModule/Engine"/*.py "$ROOT_DIR/BrowserModule/Engine"/*.mjs; do
     [ -e "$item" ] || continue
     cp "$item" "$APP_BUNDLE/Contents/Resources/"
@@ -597,7 +673,7 @@ fi
 
 # BrowserModule/Resources의 큐레이션된 브라우저 에셋 복사 (Root Info/icons/entitlements 덮어쓰기 금지)
 if [ -d "$ROOT_DIR/BrowserModule/Resources" ]; then
-  echo "==> BrowserModule/Resources 브라우저 에셋 복사"
+  step "BrowserModule/Resources 브라우저 에셋 복사"
   for f in "$ROOT_DIR/BrowserModule/Resources"/*; do
     [ -e "$f" ] || continue
     fname="$(basename "$f")"
@@ -619,7 +695,7 @@ if [ -f "$PUBLIC_KEY_FILE" ]; then
     exit 1
   fi
   /usr/libexec/PlistBuddy -c "Add :SUPublicEDKey string $PUBLIC_KEY" "$PLIST"
-  echo "==> SUPublicEDKey 포함 (공개키)"
+  step "SUPublicEDKey 포함 (공개키)"
 else
   echo "경고: Resources/UpdatePublicKey.txt 없음 — 자동 업데이트가 비활성 상태로 빌드됩니다." >&2
 fi
@@ -632,7 +708,7 @@ else
   SIGN_ARGS+=(--timestamp=none)
 fi
 
-echo "==> 엔진 런타임 사본 재서명 (타임스탬프 통일)"
+step "엔진 런타임 사본 재서명 (타임스탬프 통일)"
 # 공증(apple)이 요구하는 secure timestamp는 이 단계에서 번들 사본에 한 번에 붙인다.
 # 원본 소스 런타임(BROWSER_RUNTIME_SOURCE)은 ditto 복사본이라 영향을 받지 않는다.
 RUNTIME_COPY="$APP_BUNDLE/Contents/Resources/EngineRuntime"
@@ -676,7 +752,7 @@ else
   echo "경고: Resources/EngineRuntime 없음 — 재서명 생략" >&2
 fi
 
-echo "==> Sparkle 내부 구성요소 서명 (안쪽부터)"
+step "Sparkle 내부 구성요소 서명 (안쪽부터)"
 FW="$APP_BUNDLE/Contents/Frameworks/Sparkle.framework"
 codesign "${SIGN_ARGS[@]}" "$FW/Versions/B/XPCServices/Installer.xpc"
 codesign "${SIGN_ARGS[@]}" --preserve-metadata=entitlements "$FW/Versions/B/XPCServices/Downloader.xpc"
@@ -684,7 +760,7 @@ codesign "${SIGN_ARGS[@]}" "$FW/Versions/B/Autoupdate"
 codesign "${SIGN_ARGS[@]}" "$FW/Versions/B/Updater.app"
 codesign "${SIGN_ARGS[@]}" "$FW"
 
-echo "==> 브라우저 도우미·토렌트 도우미·Safari 확장 서명"
+step "브라우저 도우미·토렌트 도우미·Safari 확장 서명"
 # 도우미: 권한 없음(hardened runtime). 앱 엔진은 이 식별자 + 같은 팀 서명만 연결을 받는다.
 codesign "${SIGN_ARGS[@]}" --identifier "$HELPER_ID" "$APP_BUNDLE/Contents/Helpers/SMTBrowserHost"
 OVERLAY_RUNTIME="$APP_BUNDLE/Contents/Resources/HanToolOverlay"
@@ -711,26 +787,23 @@ plutil -lint "$SAFARI_ENTITLEMENTS" >/dev/null
 codesign "${SIGN_ARGS[@]}" --entitlements "$SAFARI_ENTITLEMENTS" --identifier "$SAFARI_ID" "$SAFARI_APPEX"
 
 # 잠자기 깨어남 헬퍼 (SMAppService.loginItem)
-WAKE_HELPER_DIR="$APP_BUNDLE/Contents/Library/LoginItems/HTTWakeHelper.app"
 mkdir -p "$WAKE_HELPER_DIR/Contents/MacOS"
-xcrun swiftc -target "$SWIFT_TARGET" -sdk "$SDK_PATH" -swift-version 5 -framework AppKit \
-    "$ROOT_DIR/WakeHelper/main.swift" \
-    -o "$WAKE_HELPER_DIR/Contents/MacOS/HTTWakeHelper"
 cp "$ROOT_DIR/WakeHelper/Info.plist" "$WAKE_HELPER_DIR/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$WAKE_HELPER_DIR/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_BUILD" "$WAKE_HELPER_DIR/Contents/Info.plist"
 codesign "${SIGN_ARGS[@]}" --identifier "com.local.screentranslator.wake-helper" "$WAKE_HELPER_DIR"
 
-echo "==> Mole 내장 Mach-O 도우미 서명"
+step "Mole 내장 Mach-O 도우미 서명"
 for mole_bin in "$APP_BUNDLE/Contents/Resources/Mole/bin/analyze-go" "$APP_BUNDLE/Contents/Resources/Mole/bin/status-go"; do
   if [ -f "$mole_bin" ]; then
     codesign "${SIGN_ARGS[@]}" "$mole_bin"
   fi
 done
 
-echo "==> 앱 서명 (identity: $SIGN_IDENTITY, identifier: $BUNDLE_ID, entitlements: Apple Events)"
+step "앱 서명 (identity: $SIGN_IDENTITY, identifier: $BUNDLE_ID, entitlements: Apple Events)"
 plutil -lint "$ENTITLEMENTS" >/dev/null
 codesign "${SIGN_ARGS[@]}" --entitlements "$ENTITLEMENTS" --identifier "$BUNDLE_ID" "$APP_BUNDLE"
 
 codesign --verify --deep --strict "$APP_BUNDLE"
-echo "==> 빌드 완료: $APP_BUNDLE"
+step "빌드 완료: $APP_BUNDLE"
+BUILD_OK=1

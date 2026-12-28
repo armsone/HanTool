@@ -521,6 +521,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
 
         // InputMate 수명주기 시작 (이전은 Coordinator에서 관리)
         InputMateCoordinator.shared.start()
+        // 트랙패드 가장자리 조작(기본 꺼짐): 입력 도우미의 터치 감시를 함께 쓴다
+        TrackpadEdgeController.shared.start()
         // Mac 관리(BTN) 활성화 시 수명주기 시작
         BTNIntegration.shared.startIfEnabled()
 
@@ -659,6 +661,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
         HandyDictationController.shared.stop()
         ClipboardHistoryStore.shared.stop()
         MailWindowCoordinator.shared.prepareForTermination()
+        TrackpadEdgeController.shared.stop()
         InputMateCoordinator.shared.stop()
         BTNIntegration.shared.stop()
         CCMBIntegration.shared.stop()

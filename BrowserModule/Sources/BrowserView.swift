@@ -431,6 +431,7 @@ struct BrowserPane: View {
     @State private var restoringContactsPickerFocus = false
     @State private var paneAvailableHeight: CGFloat = 400
     @StateObject private var webPageAgent = WebPageAgentCoordinator()
+    @StateObject private var pageFind = PageFindController()
     let plannerSession: SAWProjectSession?
     private let isSurfaceActive: Bool
 
@@ -551,6 +552,7 @@ struct BrowserPane: View {
             toolbar
                 .zIndex(1)   // the address search picker hangs below the toolbar over the page
             if connection.enabled && (model.recoveryInProgress || model.recoveryProblem != nil || hasUnallowableRefusals) { recoveryPanel }
+            if pageFind.isPresented { PageFindBar(find: pageFind) }
 
             Divider()
             GeometryReader { geo in
@@ -607,6 +609,10 @@ struct BrowserPane: View {
             bottomStatusBar
         }
         .background(palette.cardColor)
+        .modifier(PageFindLifecycle(find: pageFind, appModel: appModel, model: model,
+                                    isEnabled: plannerSession == nil && isSurfaceActive))
+        .modifier(TrackpadEdgeShortcutRunner(isActive: plannerSession == nil && isPaneActive,
+                                             run: { launchAppShortcut($0) }))
         .onAppear {
             if plannerSession == nil && isPaneActive {
                 appModel.activeAddressFieldAnchor = addressFieldAnchor
@@ -846,8 +852,9 @@ struct BrowserPane: View {
                     .frame(width: 22, height: 22)
             }
             .buttonStyle(.plain)
-            .help("시작 화면으로 이동")
+            .help(homeButtonHelpText)
             .accessibilityLabel("시작 화면으로 이동")
+            .background { homeRollingAnchor }
             }
 
             if pinBookmark {
@@ -888,6 +895,23 @@ struct BrowserPane: View {
             }
         }
         .foregroundColor(palette.textColor)
+    }
+
+    private var hasHomeRollingMenu: Bool {
+        plannerSession == nil && appModel.supportsFavoritesHome && isPaneActive && isSurfaceActive
+    }
+
+    private var homeButtonHelpText: String {
+        let text: String = "시작 화면으로 이동"
+        return hasHomeRollingMenu ? text + "\n우클릭으로 롤링 탭 설정" : text
+    }
+
+    /// 주소줄 집 단추의 우클릭(롤링 탭) 자리. 즐겨찾기 홈으로 가는 화면에서만 둔다.
+    @ViewBuilder
+    private var homeRollingAnchor: some View {
+        if hasHomeRollingMenu {
+            TitlebarRollingMenuAnchor(appModel: appModel, screen: .home, accent: palette.accentColor)
+        }
     }
 
     private var addressBarGroup: some View {
@@ -4266,6 +4290,365 @@ private struct AddressLocalAndSearchPicker: View {
             } else if hoveredIndex == index {
                 hoveredIndex = nil
             }
+        }
+    }
+}
+
+// MARK: - 페이지에서 찾기 (⌘F)
+
+/// 지금 보이는 탭의 WKWebView 기본 찾기(`find(_:configuration:)`)를 쓴다. 페이지 DOM·폼은 바꾸지 않고
+/// 일치 부분을 선택 표시하며 그 자리로 스크롤한다. 찾기를 연 탭의 웹뷰에만 동작한다.
+@MainActor
+private final class PageFindController: ObservableObject {
+    @Published private(set) var isPresented = false
+    @Published private(set) var notFound = false
+    /// 보이는 본문의 일치 총 건수와 현재 선택의 순서(1부터). 모르면 0.
+    @Published private(set) var matchTotal = 0
+    @Published private(set) var matchIndex = 0
+    /// 값이 바뀔 때마다 검색칸에 포커스를 준다.
+    @Published private(set) var focusRequest = 0
+    private(set) var query = ""
+
+    private weak var appModel: AppModel?
+    private weak var target: WKWebView?
+    private var monitor: Any?
+    private var generation = 0
+
+    func install(appModel: AppModel) {
+        self.appModel = appModel
+        guard monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            nonisolated(unsafe) let input = event
+            let consumed = MainActor.assumeIsolated { self?.handle(input) ?? false }
+            return consumed ? nil : event
+        }
+    }
+
+    func uninstall() {
+        close()
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
+    }
+
+    /// 이 창에서 지금 실제로 보이는 웹 페이지. 홈·라운지·전체보기·다른 도구를 보는 중이면 nil.
+    private var visibleWebView: WKWebView? {
+        guard let appModel, appModel.selectedTab == .browser,
+              !appModel.isTabOverviewPresented, !appModel.isLoungePresented else { return nil }
+        if !appModel.isSatellite {
+            guard UnifiedNavigationModel.shared.destination == .browser else { return nil }
+            #if HTT_HOST
+            guard HTDHostExport.shared.hostedToolID == nil else { return nil }
+            #endif
+        }
+        let tab = appModel.displayedBrowser
+        guard !tab.isShowingHome else { return nil }
+        return tab.webView
+    }
+
+    private func handle(_ event: NSEvent) -> Bool {
+        guard let window = appModel?.browserWindow, event.window === window,
+              window.isKeyWindow, window.attachedSheet == nil,
+              let webView = visibleWebView, webView.window === window else { return false }
+        let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        let responder = window.firstResponder as? NSView
+        // 물리 F 키(keyCode 3)도 봐서 한글 자판에서도 동작한다.
+        if flags == .command, event.keyCode == 3 || event.charactersIgnoringModifiers?.lowercased() == "f" {
+            // 같은 창의 다른 웹 화면(비서 패널 등)에 포커스가 있으면 그쪽에 맡긴다.
+            var view = responder
+            while let current = view {
+                if current is WKWebView && current !== webView { return false }
+                view = current.superview
+            }
+            open(on: webView)
+            return true
+        }
+        // 페이지에 포커스가 있을 때의 Esc. 검색칸의 Esc 는 검색칸이 처리한다.
+        if isPresented, flags.isEmpty, event.keyCode == 53, responder?.isDescendant(of: webView) == true {
+            close()
+            return true
+        }
+        return false
+    }
+
+    private func open(on webView: WKWebView) {
+        if target !== webView { close() }
+        target = webView
+        isPresented = true
+        appModel?.rollingTabs.isFindPresented = true
+        focusRequest += 1
+    }
+
+    func close() {
+        guard isPresented else { return }
+        generation += 1
+        isPresented = false
+        resetStatus()
+        query = ""
+        if let webView = target {
+            webView.evaluateJavaScript("window.getSelection().removeAllRanges()", completionHandler: nil)
+            // 검색칸에서 닫았고 같은 탭을 보고 있을 때만 페이지로 포커스를 돌린다.
+            if let window = webView.window, window.firstResponder is NSTextView, visibleWebView === webView {
+                window.makeFirstResponder(webView)
+            }
+        }
+        target = nil
+        appModel?.rollingTabs.isFindPresented = false
+    }
+
+    /// 검색어가 바뀌면 문서 처음부터 다시 찾는다.
+    func updateQuery(_ text: String) {
+        guard text != query else { return }
+        query = text
+        generation += 1
+        resetStatus()
+        let current = generation
+        guard let webView = target, webView === visibleWebView else { close(); return }
+        webView.evaluateJavaScript("window.getSelection().removeAllRanges()") { [weak self] _, _ in
+            MainActor.assumeIsolated {
+                guard let self, self.generation == current else { return }
+                self.search(backwards: false)
+            }
+        }
+    }
+
+    func search(backwards: Bool) {
+        guard isPresented else { return }
+        guard let webView = target, webView === visibleWebView else { close(); return }
+        guard !query.isEmpty else { resetStatus(); return }
+        let configuration = WKFindConfiguration()
+        configuration.backwards = backwards
+        configuration.wraps = true
+        configuration.caseSensitive = false
+        generation += 1
+        let current = generation
+        webView.find(query, configuration: configuration) { [weak self, weak webView] result in
+            MainActor.assumeIsolated {
+                guard let self, let webView, self.generation == current,
+                      self.target === webView, self.visibleWebView === webView else { return }
+                self.notFound = !result.matchFound
+                if result.matchFound {
+                    self.countMatches(in: webView, generation: current)
+                } else {
+                    self.matchTotal = 0
+                    self.matchIndex = 0
+                }
+            }
+        }
+    }
+
+    private func resetStatus() {
+        notFound = false
+        matchTotal = 0
+        matchIndex = 0
+    }
+
+    /// 격리된 content world 에서 읽기만 한다. 검색어는 스크립트에 이어 붙이지 않고 인자로 넘긴다.
+    private func countMatches(in webView: WKWebView, generation current: Int) {
+        webView.callAsyncJavaScript(Self.countScript, arguments: ["query": query],
+                                    in: nil, in: .defaultClient) { [weak self, weak webView] result in
+            let values = (try? result.get()) as? [Int]
+            MainActor.assumeIsolated {
+                guard let self, let webView, self.generation == current,
+                      self.target === webView, self.visibleWebView === webView else { return }
+                self.matchTotal = values?.first ?? 0
+                self.matchIndex = values?.last ?? 0
+            }
+        }
+    }
+
+    /// `[총 건수, 현재 순서]` 를 돌려준다. 화면에 그려지는 텍스트만 이어 붙여 일반 문자열로(대소문자 무시) 센다.
+    /// 다른 출처의 iframe 은 읽을 수 없어 세지 않는다.
+    private static let countScript = #"""
+    let text = "";
+    const nodes = [], offsets = [], selections = [];
+    const skipped = new Set(["HEAD", "SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "TEXTAREA", "SELECT"]);
+    const push = (ch, node, offset) => { text += ch; nodes.push(node); offsets.push(offset); };
+    const boundary = () => { if (text && !text.endsWith("\n")) push("\n", null, 0); };
+    const addSelection = doc => {
+        const selection = doc.defaultView.getSelection();
+        if (selection && selection.rangeCount && !selection.isCollapsed) selections.push(selection.getRangeAt(0));
+    };
+    const addText = node => {
+        const parent = node.parentElement || node.getRootNode().host;
+        if (!parent) return;
+        const style = node.ownerDocument.defaultView.getComputedStyle(parent);
+        if (style.visibility !== "visible") return;
+        const range = node.ownerDocument.createRange();
+        range.selectNodeContents(node);
+        if (!range.getClientRects().length) return;
+        const preserve = style.whiteSpace.startsWith("pre") || style.whiteSpace === "break-spaces";
+        const data = node.data;
+        for (let i = 0; i < data.length; i++) {
+            let ch = data[i];
+            if (ch === "\u00a0") ch = " ";
+            else if (!preserve && /[ \t\r\n\f]/.test(ch)) {
+                if (text.endsWith(" ") || text.endsWith("\n")) continue;
+                ch = " ";
+            }
+            push(ch, node, i);
+        }
+    };
+    const walk = node => {
+        if (node.nodeType === 3) { addText(node); return; }
+        if (node.nodeType === 11) { node.childNodes.forEach(walk); return; }
+        if (node.nodeType !== 1 || skipped.has(node.tagName.toUpperCase())) return;
+        const style = node.ownerDocument.defaultView.getComputedStyle(node);
+        if (style.display === "none" || style.opacity === "0" || style.contentVisibility === "hidden") return;
+        const block = node.tagName === "BR" || !(style.display.startsWith("inline ") || style.display === "inline"
+            || style.display === "contents" || style.display.startsWith("ruby"));
+        if (block) boundary();
+        if (node.tagName === "IFRAME" || node.tagName === "FRAME") {
+            boundary();
+            const doc = node.contentDocument;
+            if (doc && doc.documentElement) { addSelection(doc); walk(doc.documentElement); }
+            boundary();
+        } else if (node.shadowRoot) {
+            walk(node.shadowRoot);
+        } else if (node.tagName === "SLOT" && node.assignedNodes().length) {
+            node.assignedNodes().forEach(walk);
+        } else {
+            node.childNodes.forEach(walk);
+        }
+        if (block) boundary();
+    };
+    if (!document.documentElement) return [0, 0];
+    addSelection(document);
+    walk(document.documentElement);
+
+    const literal = query.replace(/\u00a0/g, " ").replace(/[.*+?^${}()|[\]\\\/]/g, "\\$&");
+    const pattern = new RegExp(literal, "giu");
+    let total = 0, current = 0, match;
+    while ((match = pattern.exec(text)) !== null) {
+        total += 1;
+        if (current) continue;
+        const start = match.index, end = start + match[0].length - 1;
+        if (!nodes[start] || !nodes[end] || nodes[start].ownerDocument !== nodes[end].ownerDocument) continue;
+        const range = nodes[start].ownerDocument.createRange();
+        range.setStart(nodes[start], offsets[start]);
+        range.setEnd(nodes[end], offsets[end] + 1);
+        for (const selected of selections) {
+            if (selected.startContainer.getRootNode() !== range.startContainer.getRootNode()) continue;
+            if (range.compareBoundaryPoints(Range.START_TO_END, selected) > 0
+                && range.compareBoundaryPoints(Range.END_TO_START, selected) < 0) current = total;
+        }
+    }
+    return [total, current];
+    """#
+}
+
+/// 탭·페이지가 바뀌거나 페이지가 가려지면 찾기를 닫는다. 본문 `body` 의 타입 검사 부담을 늘리지 않도록 분리했다.
+private struct PageFindLifecycle: ViewModifier {
+    let find: PageFindController
+    @ObservedObject var appModel: AppModel
+    @ObservedObject var model: LoginBrowserModel
+    let isEnabled: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear { if isEnabled { find.install(appModel: appModel) } }
+            .onDisappear { find.uninstall() }
+            .onChange(of: isEnabled) { _, enabled in
+                if enabled { find.install(appModel: appModel) } else { find.uninstall() }
+            }
+            .onChange(of: model.tabID) { _, _ in find.close() }
+            .onChange(of: model.currentURL) { _, _ in find.close() }
+            .onChange(of: model.isLoading) { _, loading in if loading { find.close() } }
+            .onChange(of: model.isShowingHome) { _, _ in find.close() }
+            .onChange(of: appModel.selectedTab) { _, _ in find.close() }
+            .onChange(of: appModel.isLoungePresented) { _, _ in find.close() }
+            .onChange(of: appModel.isTabOverviewPresented) { _, _ in find.close() }
+    }
+}
+
+private struct PageFindBar: View {
+    @ObservedObject var find: PageFindController
+
+    private var status: String {
+        if find.notFound { return "일치 없음" }
+        guard find.matchTotal > 0 else { return "" }
+        return find.matchIndex > 0 ? "\(find.matchIndex) / \(find.matchTotal)" : "총 \(find.matchTotal)건"
+    }
+
+    var body: some View {
+        // 검색 묶음 전체를 가운데에 둔다. 좁은 창에서는 검색칸만 줄어든다.
+        HStack(spacing: 6) {
+            PageFindField(find: find, focusRequest: find.focusRequest)
+                .frame(minWidth: 40, idealWidth: 220, maxWidth: 220)
+            Text(status)
+                .font(.caption)
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .fixedSize()
+                .frame(minWidth: 56)
+                .accessibilityHidden(status.isEmpty)
+            Button { find.search(backwards: true) } label: { Image(systemName: "chevron.up") }
+                .help("이전 일치 (Shift+Enter)")
+                .accessibilityLabel("이전 일치")
+            Button { find.search(backwards: false) } label: { Image(systemName: "chevron.down") }
+                .help("다음 일치 (Enter)")
+                .accessibilityLabel("다음 일치")
+            Button { find.close() } label: { Image(systemName: "xmark") }
+                .help("찾기 닫기 (Esc)")
+                .accessibilityLabel("찾기 닫기")
+        }
+        .controlSize(.small)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .frame(maxWidth: .infinity, alignment: .center)
+    }
+}
+
+/// 한글 조합 중에도 입력을 받고 Enter·Shift+Enter·Esc 를 구분하는 AppKit 검색칸.
+private struct PageFindField: NSViewRepresentable {
+    let find: PageFindController
+    let focusRequest: Int
+
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        let find: PageFindController
+        var handledFocusRequest = 0
+        init(find: PageFindController) { self.find = find }
+
+        func controlTextDidChange(_ notification: Notification) {
+            guard let field = notification.object as? NSTextField else { return }
+            let text = field.stringValue
+            MainActor.assumeIsolated { find.updateQuery(text) }
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+            MainActor.assumeIsolated {
+                if selector == #selector(NSResponder.insertNewline(_:)) {
+                    let backwards = NSApp.currentEvent?.modifierFlags.contains(.shift) == true
+                    find.search(backwards: backwards)
+                    return true
+                }
+                if selector == #selector(NSResponder.cancelOperation(_:)) {
+                    find.close()
+                    return true
+                }
+                return false
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(find: find) }
+
+    func makeNSView(context: Context) -> NSTextField {
+        let field = NSTextField()
+        field.placeholderString = "페이지에서 찾기"
+        field.bezelStyle = .roundedBezel
+        field.delegate = context.coordinator
+        field.setAccessibilityLabel("페이지에서 찾기")
+        return field
+    }
+
+    func updateNSView(_ field: NSTextField, context: Context) {
+        guard context.coordinator.handledFocusRequest != focusRequest else { return }
+        context.coordinator.handledFocusRequest = focusRequest
+        // 창에 붙은 다음에 포커스를 준다.
+        let input = field
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated { input.selectText(nil) }
         }
     }
 }

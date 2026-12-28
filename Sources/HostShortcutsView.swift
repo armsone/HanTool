@@ -286,6 +286,8 @@ struct HostTrackpadGestureView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
+                TrackpadEdgeSettingsView()
+
                 GroupBox("네 손가락 스와이프") {
                     VStack(alignment: .leading, spacing: 8) {
                         Toggle("네 손가락 스와이프 사용", isOn: $settings.preferences.fourFingerSwipeEnabled)
@@ -306,7 +308,7 @@ struct HostTrackpadGestureView: View {
             }
             .frame(maxWidth: 760, alignment: .leading)
             .padding(20)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .center)
         }
     }
 
