@@ -128,7 +128,7 @@ private struct GlobalShortcutsSectionContent: View {
     }
 }
 
-/// '제스쳐 › 단축키'의 한툴 공통 부분. 여기서는 단축키를 새로 등록하지 않고, 이미 있는 값과 설정만 보여 준다.
+/// '제스쳐 › 단축키'의 한툴 공통 부분. 창·시스템 단축키는 여기서 켜고 끄거나 추가하며, 나머지는 이미 있는 값과 설정을 보여 준다.
 struct HostShortcutsView: View {
     @ObservedObject private var clipboard = ClipboardHistoryShortcut.shared
     @ObservedObject private var input = InputMateCoordinator.shared.settings
@@ -170,6 +170,10 @@ struct HostShortcutsView: View {
                         Button("트랙패드 설정…") { openInput("input.trackpad") }
                     }
                 }
+            }
+
+            box("창·시스템·주소창 명령 단축키 · 다른 앱에서도 동작 (켜고 끄거나 추가 가능)") {
+                WindowShortcutsSection()
             }
 
             box("입력 도우미 입력 명령 (켜고 끌 수 있음)") {
@@ -227,6 +231,11 @@ struct HostShortcutsView: View {
         let title: String
     }
 
+    /// 목록에서만 빼는 표시 키(메뉴와 기능은 그대로).
+    private static let hiddenMenuKeys: Set<String> = [
+        "fn E", "fn ⌃F", "fn ⌃C", "fn F", "fn ⌃R", "⌘0", "⇧⌘B", "⇧⌘J", "⇧⌘P"
+    ]
+
     static func menuShortcuts(in menu: NSMenu? = NSApp.mainMenu) -> [MenuShortcut] {
         var result: [MenuShortcut] = []
         func walk(_ menu: NSMenu, path: String) {
@@ -236,9 +245,9 @@ struct HostShortcutsView: View {
                         walk(submenu, path: submenu.title.isEmpty ? "한툴" : submenu.title)
                     }
                 } else if !item.keyEquivalent.isEmpty {
-                    result.append(MenuShortcut(id: result.count,
-                                               keys: keyText(item.keyEquivalent, item.keyEquivalentModifierMask),
-                                               title: "\(path) › \(item.title)"))
+                    let keys = keyText(item.keyEquivalent, item.keyEquivalentModifierMask)
+                    guard !hiddenMenuKeys.contains(keys) else { continue }
+                    result.append(MenuShortcut(id: result.count, keys: keys, title: "\(path) › \(item.title)"))
                 }
             }
         }
@@ -291,10 +300,10 @@ struct HostTrackpadGestureView: View {
                 GroupBox("네 손가락 스와이프") {
                     VStack(alignment: .leading, spacing: 8) {
                         Toggle("네 손가락 스와이프 사용", isOn: $settings.preferences.fourFingerSwipeEnabled)
-                        Text("기본: 위 Mission Control · 아래 ⌘W 닫기(고정) · 왼쪽 ⌘[ 뒤로 · 오른쪽 ⌘] 앞으로. 아래 방향은 항상 ⌘W로 고정되며 나머지 방향은 동작을 바꿀 수 있습니다.")
+                        Text("기본: 위 Mission Control · 아래 ⌘W 닫기 · 왼쪽 ⌘[ 뒤로 · 오른쪽 ⌘] 앞으로. 네 방향 모두 동작을 바꿀 수 있습니다. 닫기는 아래 방향이면 활성 창에, 다른 방향이면 포인터 아래 창에 적용됩니다.")
                             .font(.caption)
                         directionRow("위", \.fourFingerSwipeUp)
-                        fixedDirectionRow("아래", "닫기 ⌘W (고정)")
+                        directionRow("아래", \.fourFingerSwipeDown)
                         directionRow("왼쪽", \.fourFingerSwipeLeft)
                         directionRow("오른쪽", \.fourFingerSwipeRight)
                         ForEach(notices, id: \.self) { text in
@@ -315,7 +324,7 @@ struct HostTrackpadGestureView: View {
     private var notices: [String] {
         let prefs = settings.preferences
         var result = [
-            "기본은 꺼져 있습니다(아래 스와이프는 창·탭을 닫습니다). 선택한 동작은 즉시 저장·반영됩니다. 키 동작은 손쉬운 사용 권한이 있을 때 실행됩니다. BetterTouchTool 등 다른 제스처 앱과도 중복될 수 있습니다. 시스템 설정은 바꾸지 않습니다.",
+            "기본은 꺼져 있습니다(닫기를 지정한 방향은 창·탭을 닫습니다). 선택한 동작은 즉시 저장·반영됩니다. 키 동작은 손쉬운 사용 권한이 있을 때 실행됩니다. BetterTouchTool 등 다른 제스처 앱과도 중복될 수 있습니다. 시스템 설정은 바꾸지 않습니다.",
             "macOS의 같은 네 손가락 제스처(시스템 설정 > 트랙패드)와 중복되면 두 번 동작할 수 있으니 한쪽을 꺼 주세요."
         ]
         if prefs.fourFingerSwipeUp.kind == .missionControl {
@@ -324,16 +333,6 @@ struct HostTrackpadGestureView: View {
             result.append("지금 macOS가 네 손가락 위 쓸기를 Mission Control로 처리하고 있어, 위 방향에 다른 동작을 지정해도 시스템 Mission Control이 함께 열립니다. 시스템 설정에서 해당 제스처를 꺼 주세요.")
         }
         return result
-    }
-
-    private func fixedDirectionRow(_ title: String, _ label: String) -> some View {
-        HStack {
-            Text(title).frame(width: 60, alignment: .leading)
-            Text(label)
-                .foregroundStyle(.secondary)
-                .frame(width: 190, alignment: .leading)
-            Spacer()
-        }
     }
 
     private func directionRow(_ title: String, _ path: WritableKeyPath<GuardPreferences, FourFingerSwipeAction>) -> some View {

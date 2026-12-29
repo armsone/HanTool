@@ -949,9 +949,7 @@ struct AppSettingsToolPane: View {
                 links: guide.links,
                 value: {
                     let keys: [String: String] = [
-                        "diag.hotKey": GlobalHotKey.displayString,
-                        "diag.mailHotKey": GlobalHotKey.mailDisplayString,
-                        "diag.browserHotKey": GlobalHotKey.browserDisplayString
+                        "diag.hotKey": GlobalHotKey.displayString
                     ]
                     // title은 "이름: <단축키> 사용 중" 형태 → 실제 조합만 표시(상태 문구에 키가 없으면 비움)
                     guard let key = keys[item.id], item.title.contains(key) else { return nil }
@@ -977,12 +975,6 @@ struct AppSettingsToolPane: View {
         case "diag.hotKey":
             return (isIssue ? "앱 설정 > 화면 번역에서 확인" : nil,
                     [toolLink("화면 번역 열기", "screen", "rectangle.dashed")])
-        case "diag.mailHotKey":
-            return (isIssue ? "앱 설정 > 메일 번역에서 확인" : nil,
-                    [toolLink("메일 번역 열기", "mail", "envelope")])
-        case "diag.browserHotKey":
-            return (isIssue ? "앱 설정 > 번역 확장에서 확인" : nil,
-                    [toolLink("번역 확장 열기", "browser", "globe")])
         case "diag.loginItem":
             // 켜기·다시 시도·승인 열기는 카드의 버튼이 직접 처리한다. 다른 화면 안내 문구는 두지 않는다.
             return (nil, [])
@@ -1377,7 +1369,7 @@ struct AppSettingsToolPane: View {
         tone: DiagnosticBadgeTone
     ) -> (state: DiagnosticState, text: String) {
         switch item.id {
-        case "diag.hotKey", "diag.mailHotKey", "diag.browserHotKey":
+        case "diag.hotKey":
             if item.isWarning { return (.failure, "등록 실패") }
             if item.isChecked { return (.ok, "등록됨") }
             return (.unknown, "등록 대기")
@@ -1411,7 +1403,7 @@ struct AppSettingsToolPane: View {
         if item.isWarning || hasAttachedAction {
             let fallback: String
             switch item.id {
-            case "diag.hotKey", "diag.mailHotKey", "diag.browserHotKey":
+            case "diag.hotKey":
                 fallback = "등록 실패"
             case "diag.loginItem":
                 fallback = hasAttachedAction ? "승인 필요" : "오류"
@@ -1425,7 +1417,7 @@ struct AppSettingsToolPane: View {
         if item.isChecked {
             let fallback: String
             switch item.id {
-            case "diag.hotKey", "diag.mailHotKey", "diag.browserHotKey":
+            case "diag.hotKey":
                 fallback = "등록됨"
             case "diag.loginItem", "diag.inputMate":
                 fallback = "켜짐"
@@ -1438,7 +1430,7 @@ struct AppSettingsToolPane: View {
         }
         let fallback: String
         switch item.id {
-        case "diag.hotKey", "diag.mailHotKey", "diag.browserHotKey":
+        case "diag.hotKey":
             fallback = "등록 전"
         case "diag.loginItem", "diag.inputMate":
             fallback = "꺼짐"

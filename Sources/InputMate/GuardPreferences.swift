@@ -67,9 +67,10 @@ public struct GuardPreferences: Codable, Equatable, Sendable {
     public var fourFingerSwipeLeft = FourFingerSwipeAction(.back)
     public var fourFingerSwipeRight = FourFingerSwipeAction(.forward)
 
-    /// 아래 방향은 항상 ⌘W 닫기로 고정되어 있으므로 전체 스위치가 켜져 있으면 제스처를 감시한다.
+    /// 전체 스위치가 켜져 있고 동작이 지정된 방향이 하나라도 있을 때만 제스처를 감시한다.
     public var fourFingerSwipeActive: Bool {
-        fourFingerSwipeEnabled
+        fourFingerSwipeEnabled && [fourFingerSwipeUp, fourFingerSwipeDown, fourFingerSwipeLeft, fourFingerSwipeRight]
+            .contains { $0.kind != .none }
     }
 
     public init() {}

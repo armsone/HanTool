@@ -1904,7 +1904,7 @@ struct FirstRunAdvancedSettingsSheet: View {
                             .labelsHidden()
                             .frame(width: 170)
                         }
-                        Text("화면 번역: \(GlobalHotKey.displayString) · 메일 번역: \(GlobalHotKey.mailDisplayString) · 캡처 단축키: ⇧⌘3 / ⇧⌘4 / ⇧⌘5")
+                        Text("화면 번역: \(GlobalHotKey.displayString) · 캡처 단축키: ⇧⌘3 / ⇧⌘4 / ⇧⌘5")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)

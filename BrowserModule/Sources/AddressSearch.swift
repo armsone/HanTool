@@ -1751,6 +1751,31 @@ private struct SiteListAnchor: NSViewRepresentable {
     func updateNSView(_ view: AnchorView, context: Context) { geometry.anchor = view }
 }
 
+// MARK: - 지정 단축키 표시
+
+/// 호스트가 등록한 전역 단축키(행 식별자별). 호스트 없이 실행하면 비어 있다.
+@MainActor
+final class AddressShortcutKeys: ObservableObject {
+    static let shared = AddressShortcutKeys()
+    @Published var keys: [String: [String]] = [:]
+}
+
+struct AddressShortcutKeysLabel: View {
+    let key: String
+    @ObservedObject private var shortcuts = AddressShortcutKeys.shared
+
+    var body: some View {
+        if let keys = shortcuts.keys[key], !keys.isEmpty {
+            Text(keys.joined(separator: "  "))
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .fixedSize()
+                .accessibilityLabel("단축키 \(keys.joined(separator: ", "))")
+        }
+    }
+}
+
 // MARK: - Settings ("주소창·검색" part of the sidebar)
 
 struct AddressEditorTarget: Identifiable {
@@ -1795,9 +1820,13 @@ struct AddressSearchSettingsView: View {
             // 1. 길찾기
             GroupBox("길찾기") {
                 VStack(alignment: .leading, spacing: 8) {
-                    Toggle("길찾기 사용", isOn: Binding(
-                        get: { store.directionsEnabled },
-                        set: { message = store.setDirectionsEnabled($0) }))
+                    HStack(spacing: 8) {
+                        Toggle("길찾기 사용", isOn: Binding(
+                            get: { store.directionsEnabled },
+                            set: { message = store.setDirectionsEnabled($0) }))
+                        Spacer(minLength: 0)
+                        AddressShortcutKeysLabel(key: "directions")
+                    }
                     Toggle("출발지가 없으면 현재 위치에서 출발", isOn: Binding(
                         get: { store.departFromCurrentLocation },
                         set: { message = store.setDepartFromCurrentLocation($0) }))
@@ -1895,6 +1924,7 @@ struct AddressSearchSettingsView: View {
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
                                 Spacer(minLength: 0)
+                                AddressShortcutKeysLabel(key: "app:" + shortcut.id)
                             }
                             Divider()
                         }
@@ -1964,6 +1994,7 @@ struct AddressSearchSettingsView: View {
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
                                 Spacer(minLength: 0)
+                                AddressShortcutKeysLabel(key: "folder:" + folder.id)
                             }
                             Divider()
                         }
@@ -2167,6 +2198,7 @@ struct AddressSearchSettingsView: View {
                     .truncationMode(.middle)
             }
             Spacer(minLength: 0)
+            AddressShortcutKeysLabel(key: "service:" + service.id)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         .contentShape(Rectangle())

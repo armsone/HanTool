@@ -202,14 +202,14 @@ public struct HTTHomeView: View {
                     HStack(alignment: .top) {
                         Text("메일 번역:")
                             .font(.subheadline.bold())
-                        Text("Apple Mail 선택 메일 즉시 번역 (\(GlobalHotKey.mailDisplayString), ⇧⌘T)")
+                        Text("Apple Mail 선택 메일 즉시 번역 (⇧⌘T)")
                             .font(.subheadline)
                             .foregroundStyle(palette.text2)
                     }
                     HStack(alignment: .top) {
                         Text("번역 브라우저:")
                             .font(.subheadline.bold())
-                        Text("원문 유지 내장 브라우저 (\(GlobalHotKey.browserDisplayString))")
+                        Text("원문 유지 내장 브라우저")
                             .font(.subheadline)
                             .foregroundStyle(palette.text2)
                     }

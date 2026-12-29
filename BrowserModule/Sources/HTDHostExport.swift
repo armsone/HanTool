@@ -686,6 +686,143 @@ public final class HTDHostExport: ObservableObject {
     }
 }
 
+// MARK: - 주소창 명령 (호스트 전역 단축키)
+
+/// 저장 목록의 영속 ID만 가리킨다. 실행할 때마다 최신 설정을 다시 읽는다.
+public struct HTDAddressCommandRef: Codable, Hashable {
+    public enum Kind: String, Codable, CaseIterable {
+        case app, folder, siteHome, siteSearch, directions
+
+        public var title: String {
+            switch self {
+            case .app: return "앱 실행"
+            case .folder: return "폴더 열기"
+            case .siteHome: return "사이트 열기"
+            case .siteSearch: return "검색 (입력 대기)"
+            case .directions: return "길찾기 (입력 대기)"
+            }
+        }
+    }
+
+    public var kind: Kind
+    public var id: String
+
+    public init(kind: Kind, id: String) {
+        self.kind = kind
+        self.id = id
+    }
+
+    /// 목록에 키를 표시할 때 쓰는 행 식별자
+    public var rowKey: String {
+        switch kind {
+        case .app: return "app:" + id
+        case .folder: return "folder:" + id
+        case .siteHome, .siteSearch: return "service:" + id
+        case .directions: return id
+        }
+    }
+}
+
+public struct HTDAddressCommandItem: Identifiable {
+    public let ref: HTDAddressCommandRef
+    public let name: String
+    public var id: HTDAddressCommandRef { ref }
+}
+
+/// 새 명령을 만드는 기존 주소창 편집 화면의 종류
+public enum HTDAddressEditorKind: String, Identifiable, CaseIterable {
+    case app, folder, site
+    public var id: String { rawValue }
+}
+
+public extension HTDHostExport {
+    /// 지금 실행할 수 있는 저장 명령(지워졌거나 꺼진 것은 빠진다).
+    func addressCommandItems() -> [HTDAddressCommandItem] {
+        let store = appModel.preferences.addressSearch
+        func item(_ kind: HTDAddressCommandRef.Kind, _ id: String, _ name: String) -> HTDAddressCommandItem {
+            HTDAddressCommandItem(ref: HTDAddressCommandRef(kind: kind, id: id), name: name)
+        }
+        let services = store.services.filter(\.enabled)
+        return store.appShortcuts.map { item(.app, $0.id, $0.alias) }
+            + store.folderShortcuts.map { item(.folder, $0.id, $0.alias) }
+            + services.map { item(.siteHome, $0.id, $0.name) }
+            + services.filter(\.supportsSearch).map { item(.siteSearch, $0.id, $0.name) }
+            + (store.directionsEnabled ? [item(.directions, "directions", AddressText.reservedDirections)] : [])
+    }
+
+    /// 주소창 설정이 바뀌기 직전에 알린다. 새 값은 다음 런루프 이후에 읽는다.
+    var addressCommandChanges: AnyPublisher<Void, Never> {
+        appModel.preferences.addressSearch.objectWillChange
+            .map { _ in () }
+            .eraseToAnyPublisher()
+    }
+
+    /// 행 식별자(`HTDAddressCommandRef.rowKey`)별 지정 키 표시를 바꾼다.
+    func setAddressShortcutKeys(_ keys: [String: [String]]) {
+        AddressShortcutKeys.shared.keys = keys
+    }
+
+    /// 주소창과 같은 실행 경로를 쓴다. 실패하면 사용자에게 보일 이유를 돌려준다.
+    func performAddressCommand(_ ref: HTDAddressCommandRef, openMainWindow: @escaping () -> Void) -> String? {
+        guard let item = addressCommandItems().first(where: { $0.ref == ref }) else {
+            return "삭제되었거나 꺼진 주소창 명령입니다."
+        }
+        let openBrowser = { [unowned self] in
+            openMainWindow()
+            self.showBrowser()
+        }
+        switch ref.kind {
+        case .app:
+            return performTrackpadEdgeAction(TrackpadEdgeAction(kind: .appShortcut, value: ref.id, name: item.name),
+                                             openMainWindow: openBrowser)
+        case .folder:
+            return performTrackpadEdgeAction(TrackpadEdgeAction(kind: .folderShortcut, value: ref.id, name: item.name),
+                                             openMainWindow: openBrowser)
+        case .siteHome:
+            guard let service = appModel.preferences.addressSearch.service(id: ref.id),
+                  let home = BrowserPreferences.validateWebURL(service.homeURL), let url = URL(string: home) else {
+                return "'\(item.name)' 홈 주소를 열 수 없습니다. 설정을 확인해 주세요."
+            }
+            openMainWindow()
+            showBrowser(urls: [url])
+        case .siteSearch, .directions:
+            // 검색어·도착지가 필요하므로 이름만 채우고 입력을 기다린다(아무것도 보내지 않는다).
+            openBrowser()
+            prepareBrowserForAddressEditing()
+            let text = item.name + " "
+            appModel.displayedBrowser.address = text
+            moveAddressCaretToEnd(text, attempts: 20)
+        }
+        return nil
+    }
+
+    /// 입력란이 포커스를 받으면 전체 선택되므로, 이어 칠 수 있게 커서를 끝으로 옮긴다.
+    private func moveAddressCaretToEnd(_ text: String, attempts: Int) {
+        guard attempts > 0 else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            guard let self, self.appModel.displayedBrowser.address == text else { return }
+            if let editor = NSApp.keyWindow?.firstResponder as? NSTextView, editor.string == text,
+               self.appModel.activeAddressFieldAnchor?.isEditing(editor) == true {
+                editor.setSelectedRange(NSRange(location: (text as NSString).length, length: 0))
+            } else {
+                self.moveAddressCaretToEnd(text, attempts: attempts - 1)
+            }
+        }
+    }
+
+    /// 주소창 설정의 '추가' 화면을 그대로 연다.
+    func addressCommandEditor(_ kind: HTDAddressEditorKind, onClose: @escaping () -> Void) -> AnyView {
+        let store = appModel.preferences.addressSearch
+        let editor: AnyView
+        switch kind {
+        case .app: editor = AnyView(AddressAppEditorSheet(store: store, shortcut: nil, onClose: onClose))
+        case .folder: editor = AnyView(AddressFolderEditorSheet(store: store, shortcut: nil, onClose: onClose))
+        case .site: editor = AnyView(AddressServiceEditorSheet(store: store, serviceID: nil, onClose: onClose))
+        }
+        return AnyView(editor.modifier(AppearanceThemingModifier(appearance: appearance)))
+    }
+}
+
 /// AppearanceStore 관찰을 통해 테마 및 시스템 외형 변경을 뷰 트리에 반응형으로 전파하는 모디파이어
 @MainActor
 struct AppearanceThemingModifier: ViewModifier {

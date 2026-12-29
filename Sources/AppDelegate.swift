@@ -305,8 +305,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
     private let loginItem = LoginItemManager()
     private let updater = UpdaterManager()
     private var hotKey: GlobalHotKey?
-    private var mailHotKey: GlobalHotKey?
-    private var browserHotKey: GlobalHotKey?
     private var appearanceHotKey: GlobalHotKey?
     private static let appearanceIncludeShiftDefaultsKey = "appearanceHotKeyIncludeShift"
     @Published private(set) var appearanceIncludeShift: Bool = (UserDefaults.standard.object(forKey: "appearanceHotKeyIncludeShift") as? Bool) ?? true
@@ -319,8 +317,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
     /// '제스쳐 › 단축키'에 보여 주는 전역 단축키의 지금 등록 상태.
     var globalShortcuts: [(keys: String, title: String, status: String)] {
         [(GlobalHotKey.displayString, "투명 캡처 영역 번역", hotKey?.statusDescription ?? "등록 전"),
-         (GlobalHotKey.mailDisplayString, "메일 번역", mailHotKey?.statusDescription ?? "등록 전"),
-         (GlobalHotKey.browserDisplayString, "한툴 브라우저 열기", browserHotKey?.statusDescription ?? "등록 전"),
          (appearanceDisplayString, "macOS 라이트/다크 모드 전환", appearanceHotKey?.statusDescription ?? "등록 전")]
         + HanCaptureShortcuts.shared.diagnosticItems
     }
@@ -474,28 +470,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
             viewModel.status = .error(hotKey.statusDescription)
         }
 
-        // 선택한 메일 번역 전역 단축키(⌃⌥⇧⌘M). 화면 번역 단축키와 독립적으로 등록·실패 처리한다.
-        // 이 앱을 앞으로 가져오기 전에 Mail의 선택 메시지를 먼저 읽는다(AppModel.translateSelectedMail).
-        let mailHotKey = GlobalHotKey(keyCode: UInt32(kVK_ANSI_M), id: GlobalHotKey.mailHotKeyID,
-                                      display: GlobalHotKey.mailDisplayString) {
-            AppModel.shared.translateSelectedMail()
-        }
-        mailHotKey.register()
-        self.mailHotKey = mailHotKey
-
-        // 브라우저 열기 전역 단축키(⇧⌃⌥⌘B). 다른 앱에서도 HTT 브라우저를 열거나 이미 열려 있으면 앞으로 가져온다.
-        // 다른 앱과 키가 겹치면 등록되지 않으며, 그 사실을 상태 메뉴와 경고에 표시한다(다른 앱 설정은 바꾸지 않는다).
-        let browserHotKey = GlobalHotKey(keyCode: UInt32(kVK_ANSI_B), id: GlobalHotKey.browserHotKeyID,
-                                         display: GlobalHotKey.browserDisplayString) { [weak self] in
-            self?.showDockIconForBrowser()
-            EmbeddedBrowser.open()
-        }
-        browserHotKey.register()
-        self.browserHotKey = browserHotKey
-        if !browserHotKey.isRegistered, case .idle = viewModel.status {
-            viewModel.status = .error(browserHotKey.statusDescription)
-        }
-
         // macOS 전체 라이트↔다크 모드 전환 전역 단축키(⇧⌃⌥⌘D 또는 ⌃⌥⌘D). 시스템 현재 상태 기준으로 매 누름마다 전환한다.
         let includeShift = appearanceIncludeShift
         let appearanceHotKey = GlobalHotKey(keyCode: UInt32(kVK_ANSI_D),
@@ -509,6 +483,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
         if !appearanceHotKey.isRegistered, case .idle = viewModel.status {
             viewModel.status = .error(appearanceHotKey.statusDescription)
         }
+
+        // 창·시스템 전역 단축키(⌃⌥⌘ 조합과 사용자 추가 항목)
+        WindowShortcutManager.shared.start()
 
         // 화면 캡처·녹화 전역 단축키(⇧⌘3 / ⇧⌘4 / ⇧⌘5) 등록 (Carbon 우선, 충돌 시 제한된 이벤트 탭)
         HanCaptureShortcuts.shared.start()
@@ -703,10 +680,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
         viewModel.stop()
         AppModel.shared.closeDocument()
         hotKey?.unregister()
-        mailHotKey?.unregister()
-        browserHotKey?.unregister()
         appearanceHotKey?.unregister()
         HanCaptureShortcuts.shared.stop()
+        WindowShortcutManager.shared.stop()
         overlay.stopMonitoring()
         overlay.hide()
         if shouldRelaunch {
@@ -850,7 +826,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
             // 메뉴 막대 아이콘은 SF Symbol 대신 기존 디자인된 앱 아이콘을 그대로 축소해 쓴다(원본 색 유지).
             button.image = menuBarIconImage()
             button.imagePosition = .imageOnly
-            button.toolTip = "한툴 (화면 \(GlobalHotKey.displayString) · 메일 \(GlobalHotKey.mailDisplayString) · 브라우저 \(GlobalHotKey.browserDisplayString))"
+            button.toolTip = "한툴 (화면 \(GlobalHotKey.displayString))"
             button.target = self
             button.action = #selector(handleStatusItemClick(_:))
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
@@ -1018,9 +994,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
 
         // 2. 한브라 사이드바 9개 목적지를 1단계(최상위 행)에 순서대로 직접 나열 (이동 서브메뉴 없음)
         // 브라우저, 다운로드, 플래너, 번역, 입력 도우미, Mac 관리, USB 드라이브, 서버 현황, 클립보드
-        let browserItem = item("브라우저", #selector(showHome), symbol: "globe")
-        applyKeyEquivalent(browserItem, GlobalHotKey.browserKeyEquivalent, GlobalHotKey.browserModifierMask)
-        menu.addItem(browserItem)
+        menu.addItem(item("브라우저", #selector(showHome), symbol: "globe"))
 
         menu.addItem(item("다운로드", #selector(showDownloads), symbol: "arrow.down.circle"))
         menu.addItem(item("플래너", #selector(showPlanner), symbol: "checklist"))
@@ -1143,9 +1117,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
             title: "메일 번역",
             systemImage: "envelope",
             toolTip: "Mail에서 선택한 메일을 바로 번역한다",
-            shortcutHint: GlobalHotKey.mailDisplayString,
-            keyEquivalent: GlobalHotKey.mailKeyEquivalent,
-            keyEquivalentModifierMask: GlobalHotKey.mailModifierMask,
             perform: { [weak self] in self?.translateSelectedMail() }
         ))
 
@@ -1377,7 +1348,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
 
     /// 실패·조치 필요 상태만 눈에 띄게 올린다(정상일 때는 표시하지 않는다).
     private func actionNeededWarningCommandItem() -> HTDHostCommandItem? {
-        let hotKeyFailed = hotKey?.isRegistered == false || mailHotKey?.isRegistered == false || browserHotKey?.isRegistered == false
+        let hotKeyFailed = hotKey?.isRegistered == false
         let loginNeedsApproval = loginItem.menuStatus == .requiresApproval
         let inputNeedsAccessibility = InputMateCoordinator.shared.settings.preferences.isEnabled &&
             InputMateCoordinator.shared.appState.serviceStatus == .needsAccessibility
@@ -1425,9 +1396,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
     /// 단축키 등록, 로그인 항목, 업데이트의 세부 진단 텍스트(평상시 숨겨둠)
     private func buildDiagnosticsCommandItems() -> [HTDHostCommandItem] {
         var items: [HTDHostCommandItem] = [
-            hotKeyDiagnosticItem(id: "diag.hotKey", titlePrefix: "화면 번역 단축키", hotKey: hotKey),
-            hotKeyDiagnosticItem(id: "diag.mailHotKey", titlePrefix: "메일 번역 단축키", hotKey: mailHotKey),
-            hotKeyDiagnosticItem(id: "diag.browserHotKey", titlePrefix: "브라우저 단축키", hotKey: browserHotKey)
+            hotKeyDiagnosticItem(id: "diag.hotKey", titlePrefix: "화면 번역 단축키", hotKey: hotKey)
         ]
         for (index, captureStatus) in HanCaptureShortcuts.shared.statuses.enumerated() {
             let title = captureStatus.isAvailable
@@ -1604,7 +1573,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
         return image
     }
 
-    /// 전역 단축키(⌃⌥⇧⌘)와 같은 글자·보조키를 메뉴에도 그대로 보여준다(실제 단축키 의미를 바꾸지 않음).
+    /// 명령에 지정된 키 조합을 메뉴에도 그대로 보여준다(실제 단축키 의미를 바꾸지 않음).
     private func applyKeyEquivalent(_ item: NSMenuItem, _ key: String, _ mask: NSEvent.ModifierFlags) {
         item.keyEquivalent = key
         item.keyEquivalentModifierMask = mask
@@ -2392,8 +2361,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
             "loginItemPreference=\(loginItem.preference.map { String($0) } ?? "unset")",
             "loginItemError=\(loginItem.lastError ?? "none")",
             "hotKey=\(hotKey?.statusDescription ?? "none")",
-            "mailHotKey=\(mailHotKey?.statusDescription ?? "none")",
-            "browserHotKey=\(browserHotKey?.statusDescription ?? "none")",
             "appearanceHotKey=\(appearanceHotKey?.statusDescription ?? "none")",
             "captureShortcuts=\(HanCaptureShortcuts.shared.statuses.map { $0.statusDescription }.joined(separator: "; "))",
             "mailToolbarButton=\(MailToolbarButton.shared.isEnabled)",

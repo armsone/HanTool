@@ -64,6 +64,16 @@ public final class UnifiedBrowserManager {
         _ = HTDHostExport.shared
     }
 
+    /// 전역 단축키가 주소창 명령을 읽고 실행할 모듈. 자료 준비가 프롬프트 없이 끝나지 않으면 nil.
+    func addressCommandHost() -> HTDHostExport? {
+        if !isInitialized {
+            guard BrowserDataMigration.isReadyWithoutPrompt else { return nil }
+            isInitialized = true
+            subscribeToHostedToolChanges()
+        }
+        return HTDHostExport.shared
+    }
+
     /// 모듈이 소유한 캐시된 단일 컨트롤러(내부에 통합 바깥 사이드바 + 브라우저/Planner + 주입된 단일 불투명 toolView 포함)를 반환한다.
     public func makeMainBrowserViewController(toolView: AnyView) -> NSViewController? {
         guard ensureReady() else { return nil }

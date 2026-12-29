@@ -127,7 +127,7 @@ struct AISettingsView: View {
             GroupBox("한브라·비서 호출 단축키") {
                 VStack(alignment: .leading, spacing: 8) {
                     DoubleTapShortcutRows()
-                    Text("기존 단축키(⇧⌃⌥⌘B)는 그대로 쓸 수 있습니다. 한브라와 비서에 각각 Shift 두 번 또는 Command 두 번을 정해 두면, 키를 두 번 누를 때마다 바로 열립니다. 둘 다 같은 키로 정하면 누를 때마다 한브라 주소창과 비서 패널이 번갈아 열리고, 비서 키를 한 번 더 누르면 열린 비서 패널이 닫힙니다.")
+                    Text("한브라와 비서에 각각 Shift 두 번 또는 Command 두 번을 정해 두면, 키를 두 번 누를 때마다 바로 열립니다. 둘 다 같은 키로 정하면 누를 때마다 한브라 주소창과 비서 패널이 번갈아 열리고, 비서 키를 한 번 더 누르면 열린 비서 패널이 닫힙니다.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -163,7 +163,7 @@ struct AISettingsView: View {
         } header: {
             Text("한브라·비서 호출 단축키")
         } footer: {
-            Text("기존 단축키(⇧⌃⌥⌘B)는 그대로 쓸 수 있습니다. 한브라와 비서에 각각 Shift 두 번 또는 Command 두 번을 정해 두면, 키를 두 번 누를 때마다 바로 열립니다. 둘 다 같은 키로 정하면 누를 때마다 한브라 주소창과 비서 패널이 번갈아 열리고, 비서 키를 한 번 더 누르면 열린 비서 패널이 닫힙니다.")
+            Text("한브라와 비서에 각각 Shift 두 번 또는 Command 두 번을 정해 두면, 키를 두 번 누를 때마다 바로 열립니다. 둘 다 같은 키로 정하면 누를 때마다 한브라 주소창과 비서 패널이 번갈아 열리고, 비서 키를 한 번 더 누르면 열린 비서 패널이 닫힙니다.")
         }
     }
 

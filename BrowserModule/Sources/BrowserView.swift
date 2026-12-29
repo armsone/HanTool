@@ -3924,6 +3924,7 @@ private struct AddressSlashPicker: View {
                                 .lineLimit(1)
                                 .foregroundColor(palette.mutedColor)
                             Spacer(minLength: 4)
+                            AddressShortcutKeysLabel(key: Self.shortcutRowKey(choice.id))
                             if index == selection {
                                 Image(systemName: "return").font(.caption).foregroundColor(palette.mutedColor)
                             }
@@ -3952,6 +3953,15 @@ private struct AddressSlashPicker: View {
         .overlay(RoundedRectangle(cornerRadius: 6).stroke(palette.border2Color, lineWidth: 0.5))
         .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
         .onHover(perform: onHover)
+    }
+
+    /// `/` 목록 행 id(`app-…`, `folder-…`, 사이트 id)를 단축키 표시 식별자로 바꾼다.
+    private static func shortcutRowKey(_ id: String) -> String {
+        if id == "directions" { return id }
+        for kind in ["app", "folder"] where id.hasPrefix(kind + "-") {
+            return kind + ":" + id.dropFirst(kind.count + 1)
+        }
+        return "service:" + id
     }
 
     @ViewBuilder
@@ -4214,6 +4224,15 @@ private struct AddressLocalAndSearchPicker: View {
         return false
     }
 
+    private static func shortcutRowKey(_ target: AddressLocalTarget) -> String? {
+        switch target {
+        case .appShortcut(let shortcut): return "app:" + shortcut.id
+        case .folderShortcut(let folder): return "folder:" + folder.id
+        case .service(let id, _, _): return "service:" + id
+        default: return nil
+        }
+    }
+
     private func localRow(_ target: AddressLocalTarget, index: Int) -> some View {
         Button {
             onChooseLocal(target)
@@ -4234,6 +4253,9 @@ private struct AddressLocalAndSearchPicker: View {
                         .truncationMode(.middle)
                 }
                 Spacer(minLength: 6)
+                if let key = Self.shortcutRowKey(target) {
+                    AddressShortcutKeysLabel(key: key)
+                }
                 Text(target.badge)
                     .font(.caption2)
                     .padding(.horizontal, 5)
@@ -4273,6 +4295,7 @@ private struct AddressLocalAndSearchPicker: View {
                     .foregroundColor(palette.textColor)
                     .lineLimit(1)
                 Spacer(minLength: 6)
+                AddressShortcutKeysLabel(key: "service:" + service.id)
                 Text("검색")
                     .font(.caption2)
                     .foregroundStyle(.secondary)

@@ -397,14 +397,10 @@ final class InputMateAppState: ObservableObject {
     private func performFourFingerSwipe(_ direction: MultitouchMonitor.SwipeDirection) {
         let prefs = settings.preferences
         guard isStarted, prefs.fourFingerSwipeEnabled else { return }
-        if direction == .down {
-            postKey(13, flags: .maskCommand) // 아래 스와이프는 저장값과 무관하게 항상 ⌘W 한 번 전송
-            return
-        }
         let action: FourFingerSwipeAction
         switch direction {
         case .up: action = prefs.fourFingerSwipeUp
-        case .down: return
+        case .down: action = prefs.fourFingerSwipeDown
         case .left: action = prefs.fourFingerSwipeLeft
         case .right: action = prefs.fourFingerSwipeRight
         }
@@ -412,7 +408,12 @@ final class InputMateAppState: ObservableObject {
         case .none: return
         case .back: postKey(33, flags: .maskCommand) // ⌘[
         case .forward: postKey(30, flags: .maskCommand) // ⌘]
-        case .close: PointerWindowCloser.closeWindowUnderPointer() // 포인터 아래 창에만 ⌘W
+        case .close:
+            if direction == .down {
+                postKey(13, flags: .maskCommand) // 아래 닫기: 활성 창에 ⌘W 한 번
+            } else {
+                PointerWindowCloser.closeWindowUnderPointer() // 포인터 아래 창에만 ⌘W
+            }
         case .missionControl:
             // 시스템이 네 손가락 위 쓸기를 이미 Mission Control로 처리하면 두 번 토글되지 않도록 위쪽에서만 맡긴다.
             if direction == .up, Self.systemHandlesFourFingerUpSwipe() { return }

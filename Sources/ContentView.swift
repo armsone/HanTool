@@ -510,7 +510,7 @@ private struct EmptyStateView: View {
                 Text("2. 창 도구 막대의 ‘선택한 메일 번역’을 누릅니다.")
                 Text("   오른쪽 위 ‘메일 번역’을 열어도 ‘선택한 메일 번역’을 누를 수 있습니다.")
                     .foregroundStyle(.secondary)
-                Text("   메뉴의 ‘Mail에서 선택한 메일 번역’ 또는 전역 단축키 \(GlobalHotKey.mailDisplayString)로도 실행할 수 있습니다.")
+                Text("   메뉴의 ‘Mail에서 선택한 메일 번역’(⇧⌘T)으로도 실행할 수 있습니다.")
                     .foregroundStyle(.secondary)
                 Text("   Mail 메뉴 막대의 Mail › 서비스 › 메일 전체 번역으로도 실행할 수 있습니다.")
                     .foregroundStyle(.secondary)
