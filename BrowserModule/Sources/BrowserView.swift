@@ -2489,6 +2489,10 @@ struct BrowserPane: View {
                             tab.webView?.evaluateJavaScript("window.__htdAutoShorts?.setEnabled(\(enabled));", completionHandler: nil)
                         }
                     }
+                Toggle("YouTube 광고 자동 넘김 (로그아웃 시 자동)", isOn: .constant(true))
+                    .modifier(MenuSwitchRow())
+                    .disabled(true)
+                    .help("항상 켜져 있으며, 로그아웃 상태의 일반 영상에서만 자동으로 동작합니다. 로그인했거나 상태를 확인할 수 없으면 아무것도 바꾸지 않습니다.")
             }
             Button { closeMenu { showingCacheSettings = true } } label: {
                 Label("캐시 정리", systemImage: "externaldrive.badge.xmark")

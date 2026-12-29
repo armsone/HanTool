@@ -54,6 +54,14 @@ enum AutoShorts {
         }
     }
 
+    /// YouTube ad auto-skip: independent from Shorts auto-advance. Always on; it acts only while logged out.
+    /// A previously stored "htd.youtubeAdSkip.enabled" value is ignored and left untouched.
+    static let isAdSkipEnabled = true
+
+    static func adSkipStateJS(_ enabled: Bool) -> String {
+        "window.__htdYouTubeAdSkip?.setEnabled(\(enabled));"
+    }
+
     static func isYouTubeHost(_ host: String?) -> Bool {
         guard let h = host?.lowercased() else { return false }
         return h == "www.youtube.com" || h == "youtube.com" || h == "m.youtube.com"
@@ -275,6 +283,229 @@ enum AutoShorts {
 
         install();
         window.addEventListener("beforeunload", uninstall);
+      } catch (e) {}
+    })();
+    """# + "\n" + adSkipScriptSource
+
+    /// Acts only on a confirmed in-player ad of a `/watch` page, and only while the page is positively logged out.
+    /// Signed-in pages are always left alone: the page offers no reliable proof that an account is free (not
+    /// Premium / Premium Lite). Only booleans are derived from account state; nothing is stored or sent.
+    static let adSkipScriptSource = #"""
+    (function () {
+      try {
+        if (window.top !== window) return;
+        var host = (location.hostname || "").toLowerCase();
+        if (host !== "www.youtube.com" && host !== "youtube.com" && host !== "m.youtube.com") return;
+        if (window.__htdYouTubeAdSkip) return;
+
+        const TICK_MS = 250;
+        const MAX_AD_SECONDS = 360;
+        const SKIP_SELECTOR = ".ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern";
+
+        let enabled = true;      // always on; accountBlockReason() decides whether anything is touched
+        let navigating = false;
+        let navigationTimer = null;
+        let timer = null;
+        let observer = null;
+        let observedPlayer = null;
+        let saved = null;        // { video, rate, muted } while an ad is being fast-forwarded
+        let content = null;      // last { video, rate, muted, duration, page } seen outside ads
+        let candidate = "";      // ad media must be identical on two checks before seeking
+        let lastSkipAt = 0;
+        let skipTried = "";      // ad media for which the player's skipAd() was already tried
+        let holdUntil = 0;       // after a skip attempt, leave the ad untouched until the next tick
+        const SKIP_SETTLE_MS = 200;
+        let reason = "off";
+
+        // Returns "" only for an explicit, uncontradicted logged-out page. Anything else blocks.
+        function accountBlockReason() {
+          const loggedIn = window.ytcfg && typeof window.ytcfg.get === "function"
+            ? window.ytcfg.get("LOGGED_IN") : undefined;
+          if (loggedIn === true) return "signed-in";
+          if (loggedIn !== false) return "login-unknown";
+          const responses = [window.ytInitialPlayerResponse,
+                             document.querySelector("#movie_player")?.getPlayerResponse?.()];
+          if (responses.some((r) => r?.responseContext?.mainAppWebResponseContext?.loggedOut === false)) return "conflict";
+          const masthead = document.querySelector("ytd-masthead");
+          if (!masthead) return "login-unknown";
+          if (masthead.querySelector("#avatar-btn")) return "conflict";
+          const logo = window.ytInitialData?.topbar?.desktopTopbarRenderer?.logo?.topbarLogoRenderer?.iconImage?.iconType;
+          if (typeof logo === "string" && logo.includes("PREMIUM")) return "conflict";
+          return "";
+        }
+
+        function write(video, rate, muted) {
+          try { if (video.playbackRate !== rate) video.playbackRate = rate; } catch (e) {}
+          try { if (video.muted !== muted) video.muted = muted; } catch (e) {}
+        }
+
+        function restore(currentVideo) {
+          candidate = "";
+          skipTried = "";
+          holdUntil = 0;
+          if (!saved) return;
+          const state = saved;
+          saved = null;
+          write(state.video, state.rate, state.muted);
+          const video = currentVideo || document.querySelector("#movie_player video");
+          if (video && video !== state.video) write(video, state.rate, state.muted);
+        }
+
+        function speedUp(video) {
+          for (const rate of [16, 8, 4, 2]) {
+            try { if (video.playbackRate !== rate) video.playbackRate = rate; return; } catch (e) {}
+          }
+        }
+
+        // Tried once per ad media; only called while the player confirms an ad.
+        function skipWithPlayer(player, video) {
+          if (typeof player.skipAd !== "function") return false;
+          const key = video.currentSrc + "|" + video.duration;
+          if (skipTried === key) return false;
+          skipTried = key;
+          try { player.skipAd(); } catch (e) { return false; }
+          return true;
+        }
+
+        function clickSkip(player) {
+          if (Date.now() - lastSkipAt < 500) return false;
+          for (const button of player.querySelectorAll(SKIP_SELECTOR)) {
+            const rect = button.getBoundingClientRect();
+            const style = getComputedStyle(button);
+            if (button.disabled || button.getAttribute("aria-disabled") === "true") continue;
+            if (rect.width <= 0 || rect.height <= 0 || style.display === "none" ||
+                style.visibility === "hidden" || Number(style.opacity) === 0 || style.pointerEvents === "none") continue;
+            lastSkipAt = Date.now();
+            button.click();
+            return true;
+          }
+          return false;
+        }
+
+        // Seek only when the element's media is provably not the video being watched.
+        function seekToAdEnd(player, video) {
+          const duration = Number(video.duration);
+          const contentDuration = Number(player.getDuration?.());
+          if (video.readyState < 1 || !Number.isFinite(duration) || duration <= 0 || duration > MAX_AD_SECONDS) return;
+          if (!Number.isFinite(contentDuration) || contentDuration <= 0) return;
+          if (Math.abs(duration - contentDuration) <= 1) return;
+          if (content && content.page === location.href && Math.abs(duration - content.duration) <= 1) return;
+          const key = video.currentSrc + "|" + duration;
+          if (candidate !== key) { candidate = key; return; }
+          if (duration - video.currentTime > 0.3) {
+            try { video.currentTime = duration - 0.1; } catch (e) {}
+          }
+        }
+
+        function check() {
+          try {
+            if (!enabled) { reason = "off"; restore(); return; }
+            if (navigating) { reason = "navigating"; restore(); return; }
+            if (location.pathname !== "/watch") { reason = "not-watch-page"; restore(); return; }
+            const blocked = accountBlockReason();
+            if (blocked) { reason = blocked; content = null; restore(); return; }
+            const player = document.querySelector("#movie_player");
+            const video = player?.querySelector("video");
+            if (!player || !video) { reason = "no-player"; restore(); return; }
+            observe(player);
+
+            if (!(player.classList.contains("ad-showing") && player.classList.contains("ad-interrupting"))) {
+              reason = "watching";
+              if (saved) restore(video);
+              candidate = "";
+              skipTried = "";
+              holdUntil = 0;
+              content = { video, rate: video.playbackRate, muted: video.muted,
+                          duration: Number(video.duration), page: location.href };
+              return;
+            }
+
+            reason = "ad";
+            if (saved && saved.video !== video) {
+              write(saved.video, saved.rate, saved.muted);
+              saved.video = video;
+              candidate = "";
+            }
+            // A skip may land on the content video, so re-confirm the ad state on a later tick before acting.
+            if (Date.now() < holdUntil) return;
+            if (skipWithPlayer(player, video) || clickSkip(player)) {
+              holdUntil = Date.now() + SKIP_SETTLE_MS;
+              return;
+            }
+            if (!saved) {
+              const before = content && content.video === video && content.page === location.href ? content : null;
+              saved = { video, rate: before ? before.rate : video.playbackRate,
+                        muted: before ? before.muted : video.muted };
+            }
+            if (!video.muted) video.muted = true;
+            speedUp(video);
+            seekToAdEnd(player, video);
+          } catch (e) {
+            reason = "error";
+            restore();
+          }
+        }
+
+        function observe(player) {
+          if (observedPlayer === player) return;
+          observer?.disconnect();
+          observedPlayer = player;
+          observer = new MutationObserver(check);
+          observer.observe(player, { attributes: true, attributeFilter: ["class"] });
+        }
+
+        function stop() {
+          if (timer !== null) { window.clearInterval(timer); timer = null; }
+          observer?.disconnect();
+          observer = null;
+          observedPlayer = null;
+          content = null;
+          restore();
+        }
+
+        function start() {
+          if (timer === null) timer = window.setInterval(check, TICK_MS);
+          check();
+        }
+
+        function setNavigating(value) {
+          window.clearTimeout(navigationTimer);
+          navigating = value;
+          if (value) {
+            content = null;
+            restore();
+            // popstate or an aborted navigation may never report a finish.
+            navigationTimer = window.setTimeout(function () { navigating = false; }, 5000);
+          } else {
+            check();
+          }
+        }
+
+        function requestState() {
+          try { window.webkit?.messageHandlers?.htdAutoShorts?.postMessage({ type: "getState" }); } catch (e) {}
+        }
+
+        window.__htdYouTubeAdSkip = {
+          setEnabled: function (value) {
+            enabled = !!value;
+            if (enabled) { start(); } else { stop(); reason = "off"; }
+          },
+          // Diagnostics: a fixed reason word only, never account data.
+          status: function () { return reason; }
+        };
+
+        window.addEventListener("yt-navigate-start", function () { setNavigating(true); });
+        window.addEventListener("yt-navigate-finish", function () { setNavigating(false); });
+        window.addEventListener("popstate", function () { content = null; restore(); check(); });
+        window.addEventListener("pagehide", stop);
+        window.addEventListener("pageshow", function () {
+          window.clearTimeout(navigationTimer);
+          navigating = false;
+          if (enabled) start();
+          requestState();
+        });
+        start();
+        requestState();
       } catch (e) {}
     })();
     """#

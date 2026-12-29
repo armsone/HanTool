@@ -264,47 +264,40 @@ public struct BrowserTabStrip: View {
     }
 }
 
-/// 놀이터 아이콘(18×18pt): 크기가 다른 두 잎이 하나의 줄기로 이어지는 단색 새싹.
+/// 놀이터 아이콘(12.5×11pt): 크기가 다른 두 잎이 짧은 곡선 줄기로 이어지는 단색 윤곽선 새싹.
+/// 선 굵기는 옆의 11pt semibold SF Symbols에 맞춘다.
 private struct PlaygroundSproutIcon: View {
     let color: Color
 
     var body: some View {
         PlaygroundSproutShape()
-            .fill(color)
-            .frame(width: 18, height: 18)
+            .stroke(color, style: StrokeStyle(lineWidth: 1.05, lineCap: .round, lineJoin: .round))
+            .frame(width: 12.5, height: 11)
     }
 }
 
-/// 18×18 좌표계의 새싹 외곽선. 오른쪽 큰 잎의 잎맥은 투명하게 파낸다.
+/// 12.5×11 좌표계의 새싹 중심선. 선 굵기 절반만큼 안쪽에 두어 전체가 틀 안에 들어온다.
 private struct PlaygroundSproutShape: Shape {
     func path(in rect: CGRect) -> Path {
         func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: x, y: y) }
+        let joint = point(5.5, 7.2)
 
         var sprout = Path()
-        // 살짝 휜 줄기의 왼쪽을 따라 올라간다.
-        sprout.move(to: point(7.2, 16.2))
-        sprout.addCurve(to: point(8.15, 11.9), control1: point(7.35, 14.6), control2: point(7.7, 13.1))
-        // 왼쪽 작은 잎: 둥근 아랫배에서 부드러운 끝을 돌아 안쪽 골로.
-        sprout.addCurve(to: point(1.35, 6.65), control1: point(4.4, 12.5), control2: point(1.75, 10.4))
-        sprout.addQuadCurve(to: point(1.75, 6.1), control: point(1.25, 6.15))
-        sprout.addCurve(to: point(8.85, 10.0), control1: point(5.3, 5.55), control2: point(8.0, 7.1))
-        // 오른쪽 큰 잎: 높이 솟아 끝이 좁아지고, 둥근 배를 지나 줄기로 돌아온다.
-        sprout.addCurve(to: point(16.25, 1.4), control1: point(8.1, 5.0), control2: point(11.1, 1.85))
-        sprout.addQuadCurve(to: point(16.9, 1.95), control: point(16.85, 1.3))
-        sprout.addCurve(to: point(9.75, 11.8), control1: point(17.4, 7.8), control2: point(14.6, 11.8))
-        // 줄기 오른쪽을 따라 내려와 둥글게 닫는다.
-        sprout.addCurve(to: point(9.0, 16.3), control1: point(9.35, 13.1), control2: point(9.05, 14.7))
-        sprout.addCurve(to: point(7.2, 16.2), control1: point(8.95, 17.45), control2: point(7.1, 17.35))
+        // 왼쪽 작은 잎: 둥근 아랫배를 지나 끝을 돌아 연결점으로.
+        sprout.move(to: joint)
+        sprout.addCurve(to: point(0.55, 3.7), control1: point(3.0, 7.6), control2: point(0.7, 6.6))
+        sprout.addCurve(to: joint, control1: point(3.0, 2.6), control2: point(4.5, 6.0))
         sprout.closeSubpath()
+        // 오른쪽 큰 잎: 높이 솟은 끝에서 둥글게 돌아온다.
+        sprout.move(to: joint)
+        sprout.addCurve(to: point(11.95, 0.55), control1: point(5.6, 3.4), control2: point(7.5, 0.7))
+        sprout.addCurve(to: joint, control1: point(12.2, 5.0), control2: point(9.2, 7.6))
+        sprout.closeSubpath()
+        // 살짝 휜 짧은 줄기.
+        sprout.move(to: joint)
+        sprout.addCurve(to: point(5.1, 10.45), control1: point(5.75, 8.4), control2: point(5.5, 9.6))
 
-        var vein = Path()
-        vein.move(to: point(9.45, 11.0))
-        vein.addCurve(to: point(13.9, 4.5), control1: point(9.9, 8.2), control2: point(11.4, 6.0))
-        vein.addCurve(to: point(9.45, 11.0), control1: point(12.2, 6.5), control2: point(10.8, 8.5))
-        vein.closeSubpath()
-
-        return sprout.subtracting(vein)
-            .applying(CGAffineTransform(scaleX: rect.width / 18, y: rect.height / 18))
+        return sprout.applying(CGAffineTransform(scaleX: rect.width / 12.5, y: rect.height / 11))
     }
 }
 

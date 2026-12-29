@@ -1404,6 +1404,7 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         if type == "getState" {
             let enabled = AutoShorts.isEnabled
             wv.evaluateJavaScript("window.__htdAutoShorts?.setEnabled(\(enabled));", completionHandler: nil)
+            wv.evaluateJavaScript(AutoShorts.adSkipStateJS(AutoShorts.isAdSkipEnabled), completionHandler: nil)
         }
     }
 
