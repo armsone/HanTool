@@ -169,6 +169,172 @@ public struct LoginCenterView: View {
     }
 }
 
+// MARK: - 첫 설정용 비서 로그인
+
+public enum FirstRunAssistantState: Equatable {
+    case checking
+    case needsLogin
+    case ready
+}
+
+/// 비서에서 실제로 쓸 수 있는 AI(사용 켬 + 로그인 확인)가 있는지 알려 준다. 사용 켬만으로는 로그인으로 보지 않는다.
+public struct FirstRunAssistantStateBridge: View {
+    private let appModel: AppModel
+    private let probeEnabled: Bool
+    private let onChange: (FirstRunAssistantState) -> Void
+    @ObservedObject private var aiStore: AIServiceStore
+    @ObservedObject private var loginStatusStore = AILoginStatusStore.shared
+    @ObservedObject private var playgroundStore = HanstreePlaygroundStore.shared
+
+    public init(appModel: AppModel, probeEnabled: Bool, onChange: @escaping (FirstRunAssistantState) -> Void) {
+        self.appModel = appModel
+        self.probeEnabled = probeEnabled
+        self.onChange = onChange
+        self.aiStore = appModel.aiServices
+    }
+
+    private var state: FirstRunAssistantState {
+        let enabled = aiStore.enabledServices
+        if enabled.contains(where: { $0.isHana ? playgroundStore.isConnected : loginStatusStore.status(for: $0.id) == .loggedIn }) {
+            return .ready
+        }
+        return enabled.contains(where: { loginStatusStore.status(for: $0.id) == .checking }) ? .checking : .needsLogin
+    }
+
+    public var body: some View {
+        Color.clear
+            .frame(width: 1, height: 1)
+            .overlay(
+                AILoginProbeSurfaceView()
+                    .frame(width: 800, height: 680),
+                alignment: .topLeading
+            )
+            .clipped()
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .onAppear { onChange(state) }
+            .onChange(of: state) { _, next in onChange(next) }
+            .task(id: probeEnabled) {
+                // 일괄 확인하지 않고, 지금 기본으로 켜 둔 서비스 한 곳만 확인한다.
+                // 이미 쓸 수 있는 서비스가 있으면 외부 확인을 요청하지 않는다.
+                guard probeEnabled, state != .ready else { return }
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                let service = aiStore.selectedService
+                guard !Task.isCancelled, state != .ready, !service.isHana, aiStore.isServiceEnabled(id: service.id),
+                      loginStatusStore.status(for: service.id) == .unknown else { return }
+                loginStatusStore.checkStatus(for: service, store: appModel.store(for: service))
+            }
+    }
+}
+
+/// 한 곳을 고르면 기존 공식 로그인 창을 열고, 로그인이 확인되면 비서에서 바로 쓰게 한다.
+public struct FirstRunAssistantLoginView: View {
+    private let appModel: AppModel
+    @ObservedObject private var aiStore: AIServiceStore
+    @ObservedObject private var loginStatusStore = AILoginStatusStore.shared
+    @ObservedObject private var playgroundStore = HanstreePlaygroundStore.shared
+    @State private var pendingServiceID: String?
+
+    public init(appModel: AppModel) {
+        self.appModel = appModel
+        self.aiStore = appModel.aiServices
+    }
+
+    private static let primaryIDs = ["chatgpt", "claude", "gemini"]
+
+    private var primaryServices: [AIService] {
+        aiStore.allServices.filter { Self.primaryIDs.contains($0.id) || ($0.isHana && playgroundStore.isConnected) }
+    }
+
+    private var otherServices: [AIService] {
+        aiStore.allServices.filter { !$0.isHana && !Self.primaryIDs.contains($0.id) }
+    }
+
+    public var body: some View {
+        VStack(spacing: 8) {
+            ForEach(primaryServices) { service in
+                Button {
+                    choose(service)
+                } label: {
+                    Text(title(for: service)).frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+            }
+            Menu("다른 서비스 로그인") {
+                ForEach(otherServices) { service in
+                    Button(title(for: service)) { choose(service) }
+                }
+            }
+            .fixedSize()
+        }
+        .onChange(of: loginStatusStore.statuses) { _, statuses in
+            guard let id = pendingServiceID, statuses[id] == .loggedIn else { return }
+            pendingServiceID = nil
+            Self.activate(id, in: aiStore)
+        }
+    }
+
+    private func title(for service: AIService) -> String {
+        let usable = service.isHana || loginStatusStore.status(for: service.id) == .loggedIn
+        return usable ? "\(service.name) 사용" : "\(service.name) 로그인"
+    }
+
+    private func choose(_ service: AIService) {
+        if service.isHana || loginStatusStore.status(for: service.id) == .loggedIn {
+            Self.activate(service.id, in: aiStore)
+            return
+        }
+        pendingServiceID = service.id
+        let store = aiStore
+        loginStatusStore.openLoginWindow(for: service, store: appModel.store(for: service)) {
+            Task { @MainActor in Self.activate(service.id, in: store) }
+        }
+    }
+
+    /// 실제로 쓸 수 있는(사용 켬 + 로그인 확인) 기본값은 그대로 두고, 아니면 이 서비스를 기본으로 고른다.
+    @MainActor
+    private static func activate(_ id: String, in store: AIServiceStore) {
+        let hasUsableDefault = store.enabledServices.contains {
+            $0.id == store.selectedServiceID
+                && ($0.isHana ? HanstreePlaygroundStore.shared.isConnected
+                              : AILoginStatusStore.shared.status(for: $0.id) == .loggedIn)
+        }
+        store.setServiceEnabled(id: id, enabled: true)
+        if !hasUsableDefault { store.selectService(id: id) }
+    }
+}
+
+/// 첫 설정(호스트 앱)이 모듈 내부 저장소를 직접 다루지 않도록 하는 진입점.
+@MainActor
+public enum FirstRunAssistantDefaults {
+    /// 비서를 한 번도 고르지 않은 상태에서만 하나를 켜고 기본으로 고른다.
+    public static func enableHanaIfUntouched(appModel: AppModel) {
+        let store = appModel.aiServices
+        guard HanstreePlaygroundStore.shared.isConnected,
+              store.selectedServiceID == CuratedAIServices.hanaID,
+              !store.allServices.contains(where: { store.isServiceEnabled(id: $0.id) }) else { return }
+        store.setServiceEnabled(id: CuratedAIServices.hanaID, enabled: true)
+        store.selectService(id: CuratedAIServices.hanaID)
+    }
+}
+
+/// 첫 설정에서 연 놀이터 로그인 창 확인·닫기.
+@MainActor
+public enum FirstRunPlaygroundLoginWindow {
+    public static func matches(_ object: Any?) -> Bool {
+        guard let window = object as? NSWindow, window.contentView is WKWebView,
+              let name = CuratedAIServices.all.first(where: { $0.isHana })?.name else { return false }
+        return window.title == "\(name) 로그인"
+    }
+
+    public static func close() {
+        for window in NSApp.windows where matches(window) && (window.isVisible || window.isMiniaturized) {
+            window.close()
+        }
+    }
+}
+
 /// 로그인 상태를 색 아이콘과 글자로 함께 보여 준다. 확인한 근거가 있는 상태만 ‘로그인됨’으로 표시한다.
 public struct LoginStatusBadge: View {
     public let status: AILoginStatus

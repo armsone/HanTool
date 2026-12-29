@@ -146,6 +146,14 @@ final class HandyDictationController: NSObject {
         onMenuStateChanged?()
     }
 
+    /// 저장된 선택이 없고 기존 설치 모델도 없을 때만 기본 모델을 기록한다(파일을 내려받거나 삭제하지 않는다).
+    func applyPreferredModelIfUnset(_ model: HandyDictationModel) {
+        adoptExistingModelIfUnset()
+        guard savedModel == nil else { return }
+        UserDefaults.standard.set(model.rawValue, forKey: modelKey)
+        onMenuStateChanged?()
+    }
+
     /// 저장된 선택이 없을 때만: 검증된 Small 이 있으면 Small 유지, 아니면 검증된 Turbo 가 있으면 그것, 없으면 저장하지 않는다(새 설치 = Turbo Q5).
     /// 파일을 내려받거나 옮기거나 지우지 않는다.
     private func adoptExistingModelIfUnset() {

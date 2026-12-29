@@ -341,6 +341,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
     private var launchFinished = false
     private var duplicateURLForwarded = false
     private var duplicateForwardedURLs: Set<String> = []
+    private var launchedWithOpenURL = false
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         guard let bundleID = Bundle.main.bundleIdentifier else { return }
@@ -419,6 +420,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
             DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: exit)
             return
         }
+
+        // 기존 설치 여부는 마이그레이션·로그인 항목 등록 등이 저장 흔적을 쓰기 전에 판정한다.
+        FirstRunSetupCoordinator.shared.captureInitialInstallationStateIfNeeded(loginItem: loginItem)
 
         InputDelayDiagnostics.shared.start()
         BundledFonts.registerIfNeeded()
@@ -538,11 +542,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
         writeDiagnostics()
         setupHostCommandBridge()
 
-        // 콜드 유저 론칭(Dock/Finder/수동 실행): 브라우저 메인 창을 열고 Dock 아이콘을 표시한다.
+        // 콜드 유저 론칭(Dock/Finder/수동 실행):
+        // - 새 사용자의 첫 직접 실행(자동 실행/URL·파일 열기/기존 설치 제외)이면 초기 설정을 브라우저보다 먼저 표시한다.
+        // - 그 외에는 브라우저 메인 창을 열고 Dock 아이콘을 표시한다.
         // 로그인 항목·잠자기 헬퍼·브라우저 도우미 백그라운드 시작 시에는 메뉴 막대 전용으로 유지한다.
         if !isBackgroundOrLoginLaunch(notification: notification) {
             showDockIconForBrowser()
-            MailWindowCoordinator.shared.openBrowserMain()
+            if !isURLOrDocumentLaunch(), FirstRunSetupCoordinator.shared.shouldAutoPresentOnFirstLaunch {
+                FirstRunSetupCoordinator.shared.presentForAutomaticFirstRun { [weak self] in
+                    self?.showDockIconForBrowser()
+                    MailWindowCoordinator.shared.openBrowserMain()
+                }
+            } else {
+                MailWindowCoordinator.shared.openBrowserMain()
+            }
         }
     }
 
@@ -606,6 +619,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
             return false
         }
         showDockIconForBrowser()
+        if FirstRunSetupCoordinator.shared.shouldAutoPresentOnFirstLaunch {
+            FirstRunSetupCoordinator.shared.presentForAutomaticFirstRun { [weak self] in
+                self?.showDockIconForBrowser()
+                MailWindowCoordinator.shared.openBrowserMain()
+            }
+            return true
+        }
         MailWindowCoordinator.shared.openBrowserMain()
         return true
     }
@@ -615,6 +635,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
         if duplicateLaunchTarget != nil {
             forwardDuplicateURLs(urls)
             return
+        }
+        if !urls.isEmpty {
+            launchedWithOpenURL = true
         }
         // .torrent 파일 분기: 토렌트 다운로드 전용 페이지(다운로드 > 토렌트)로 연결하고 메일 번역으로 오인식되지 않게 차단
         let torrentURLs = urls.filter { $0.isFileURL && $0.pathExtension.lowercased() == "torrent" }
@@ -1629,6 +1652,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
         return false
     }
 
+    private func isURLOrDocumentLaunch() -> Bool {
+        if launchedWithOpenURL {
+            return true
+        }
+        if let event = NSAppleEventManager.shared().currentAppleEvent {
+            if event.eventID == AEEventID(kAEGetURL) || event.eventID == AEEventID(kAEOpenDocuments) {
+                return true
+            }
+        }
+        for arg in CommandLine.arguments.dropFirst() {
+            if arg.hasPrefix("-") { continue }
+            if let url = URL(string: arg), let scheme = url.scheme?.lowercased(),
+               scheme == "http" || scheme == "https" || scheme == "file" {
+                return true
+            }
+            let path = NSString(string: arg).expandingTildeInPath
+            if FileManager.default.fileExists(atPath: path) {
+                return true
+            }
+        }
+        return false
+    }
+
     private func showDockIconForBrowser() {
         if NSApp.activationPolicy() != .regular {
             NSApp.setActivationPolicy(.regular)
@@ -1647,6 +1693,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
 
     @objc private func showGuide() {
         MailWindowCoordinator.shared.showWorkbench(section: .help)
+    }
+
+    @objc private func showFirstRunSetup() {
+        FirstRunSetupCoordinator.shared.presentFromSettings()
     }
 
     @objc private func showSettings() {
@@ -2075,6 +2125,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
         let settings = NSMenuItem(title: "설정…", action: #selector(showSettings), keyEquivalent: ",")
         settings.target = self
         appMenu.addItem(settings)
+        appMenu.addItem(item("초기 설정…", #selector(showFirstRunSetup)))
         let dockItem = NSMenuItem(title: "Dock 아이콘 표시", action: #selector(toggleDockIcon(_:)), keyEquivalent: "")
         dockItem.target = self
         dockItem.state = DockVisibilityStore.shared.showDockIcon ? .on : .off

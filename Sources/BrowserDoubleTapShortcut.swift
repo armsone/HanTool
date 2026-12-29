@@ -65,7 +65,7 @@ enum ModifierTapGesture {
 
 /// 한브라 및 비서 호출용 전역 보조키 2회 연속 탭 제스처 감지기.
 /// - 한브라 / 비서 각각 Command 두 번, Shift 두 번 또는 사용 안 함 선택 가능.
-/// - 기존 단일 설정(BrowserDoubleTapModifier)에서 양쪽 모두 같은 기존 값으로 기본 설정.
+/// - 개별 유효 저장값 > 기존 단일 설정(BrowserDoubleTapModifier) 유효값 > 기본값(한브라 Shift 두 번, 비서 Command 두 번) 순으로 적용.
 /// - 달리 지정하면 반복해도 항상 지정 기능만 열고 주소줄 또는 비서 명령 입력에 포커스.
 /// - 같은 키면 첫 호출은 항상 주소줄, 다음 호출은 비서, 다음은 주소줄 순환.
 /// - 숨김·다른 앱에서도 창을 열고 정확한 입력을 준비. 한브라 전용 키는 브라우저가 앞에 보일 때 라운지와 번갈아 보임.
@@ -141,15 +141,17 @@ final class BrowserDoubleTapShortcut: ObservableObject {
     private var cycleState: CycleNext = .browserNext
 
     private init() {
-        // 기존 단일 설정에서 양쪽 모두 같은 기존 값으로 기본 설정
-        let legacySaved = UserDefaults.standard.string(forKey: legacyUserDefaultsKey)
-        let defaultVal = legacySaved.flatMap(BrowserDoubleTapModifier.init(rawValue:)) ?? .command
+        // 우선순위: 개별 유효 저장값 > 기존 legacy 단일 유효값 > 신규 기본값(브라우저 Shift 두 번, 비서 Command 두 번)
+        let legacyModifier = UserDefaults.standard.string(forKey: legacyUserDefaultsKey)
+            .flatMap(BrowserDoubleTapModifier.init(rawValue:))
 
         let savedBrowser = UserDefaults.standard.string(forKey: browserUserDefaultsKey)
-        let bMod = savedBrowser.flatMap(BrowserDoubleTapModifier.init(rawValue:)) ?? defaultVal
+            .flatMap(BrowserDoubleTapModifier.init(rawValue:))
+        let bMod = savedBrowser ?? legacyModifier ?? .shift
 
         let savedAssistant = UserDefaults.standard.string(forKey: assistantUserDefaultsKey)
-        let aMod = savedAssistant.flatMap(BrowserDoubleTapModifier.init(rawValue:)) ?? defaultVal
+            .flatMap(BrowserDoubleTapModifier.init(rawValue:))
+        let aMod = savedAssistant ?? legacyModifier ?? .command
 
         self.browserModifier = bMod
         self.assistantModifier = aMod

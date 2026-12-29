@@ -118,6 +118,8 @@ final class LoungeStore: NSObject, ObservableObject, WKHTTPCookieStoreObserver {
     /// 모음마다 이 Mac 의 연속 시계로 정한 만료 시점. 벽시계를 바꾸거나 잠들어도 서버가 정한 남은 시간을 따른다.
     private var deadlines: [String: ContinuousClock.Instant] = [:]
     private var expiryTask: Task<Void, Never>?
+    private var noticeGeneration: UInt64 = 0
+    private var noticeDismissTask: Task<Void, Never>?
     /// 직접 올리기가 성공한 횟수. 그보다 먼저 요청한 목록으로는 공유 분류를 맞추지 않는다.
     private var shareWrites = 0
     /// 서버가 마지막으로 확인해 준 보기 설정.
@@ -213,6 +215,7 @@ final class LoungeStore: NSObject, ObservableObject, WKHTTPCookieStoreObserver {
     private func handleStoreSwitch(_ newStore: WKWebsiteDataStore) {
         bindCookieStore(newStore.httpCookieStore)
         epoch &+= 1
+        dismissNotice()
         account = nil
         threads = []
         session = .checking
@@ -277,15 +280,32 @@ final class LoungeStore: NSObject, ObservableObject, WKHTTPCookieStoreObserver {
         isExpanded = false
     }
 
-    func dismissNotice() { notice = nil }
+    func dismissNotice() {
+        noticeDismissTask?.cancel()
+        noticeDismissTask = nil
+        noticeGeneration &+= 1
+        notice = nil
+    }
 
-    private func say(_ text: String) {
-        notice = Notice(text: text, isError: false)
+    private func showNotice(_ text: String, isError: Bool) {
+        noticeDismissTask?.cancel()
+        noticeGeneration &+= 1
+        let mine = noticeGeneration
+        notice = Notice(text: text, isError: isError)
+        noticeDismissTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(5), clock: .continuous)
+            guard !Task.isCancelled, let self, self.noticeGeneration == mine else { return }
+            self.notice = nil
+            self.noticeDismissTask = nil
+        }
         if !isOpen { onNotice?(text) }
     }
+
+    private func say(_ text: String) {
+        showNotice(text, isError: false)
+    }
     private func warn(_ text: String) {
-        notice = Notice(text: text, isError: true)
-        if !isOpen { onNotice?(text) }
+        showNotice(text, isError: true)
     }
 
     // MARK: - 읽기
@@ -367,7 +387,7 @@ final class LoungeStore: NSObject, ObservableObject, WKHTTPCookieStoreObserver {
         expiryTask?.cancel()
         weather = nil
         weatherMessage = ""
-        notice = nil
+        dismissNotice()
         shelfProblem = nil
         collectionDrag = nil
         collectionLayout = LoungeCollectionLayout()

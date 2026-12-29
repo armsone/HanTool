@@ -238,6 +238,15 @@ final class ProfileSyncCoordinator: ObservableObject {
     @Published private(set) var heldCount = 0
     /// 이 Mac 에만 두는 설정의 이름(값은 담지 않는다).
     @Published private(set) var heldSettingNames: [String] = []
+    /// 가장 최근 성공한 동기화의 계정 식별자.
+    @Published private(set) var lastSyncedAccount: String?
+    /// 가장 최근 성공한 동기화의 첫 유효 fetch에서 원격 백업 문서가 있었는지 여부.
+    @Published private(set) var lastSyncedHadRemoteBackup: Bool?
+    /// 가장 최근 성공한 동기화 완료 시각.
+    @Published private(set) var lastSyncedAt: Date?
+    /// 이 실행에서 백업이 없던 계정에 우리가 만든 원격 문서. 이것은 '기존 백업'으로 세지 않는다.
+    private struct OwnUpload { let account: String; let epoch: String; let revision: Int }
+    private var ownUpload: OwnUpload?
     let credentialSync: SiteCredentialSyncCoordinator
     /// 사이트별 맞춤 설정·앱 별명 동기화. 앱이 만든 뒤 넣어 준다.
     var siteCustomization: SiteCustomizationSync? {
@@ -413,6 +422,9 @@ final class ProfileSyncCoordinator: ObservableObject {
         guard save(ProfileSyncState(enabled: true, owner: account, userPaused: false)) else { _ = report(failure); return false }
         record.stash = nil
         _ = save(record)
+        lastSyncedAccount = nil
+        lastSyncedHadRemoteBackup = nil
+        lastSyncedAt = nil
         accountName = remote.accountName
         status = .ready
         refreshCredentialSyncGate()
@@ -523,6 +535,7 @@ final class ProfileSyncCoordinator: ObservableObject {
         }
         let mine = generation
         guard checkHealth() else { _ = report(Self.damagedStatus); return }
+        var sawRemoteBackupDocument = false
         for _ in 0..<4 {
             status = .syncing
             let result = await transport.fetch(expected: owner)
@@ -530,6 +543,11 @@ final class ProfileSyncCoordinator: ObservableObject {
             guard case .ok(let remote) = result else { _ = report(Self.status(for: result)); return }
             guard remote.account == owner else { _ = report(.otherAccount); return }
             if let document = remote.document, !ProfileSchema.isValid(document) { _ = report(Self.invalidStatus); return }
+            let isOwnUpload = ownUpload?.account == owner && ownUpload?.epoch == remote.epoch
+                && ownUpload?.revision == remote.revision
+            if remote.document != nil && !isOwnUpload {
+                sawRemoteBackupDocument = true
+            }
             accountName = remote.accountName
 
             let record: ProfileAccountRecord?
@@ -555,7 +573,9 @@ final class ProfileSyncCoordinator: ObservableObject {
                 let pushed = await transport.push(expected: owner, baseRevision: remote.revision, document: data)
                 guard mine == generation else { return }
                 switch pushed {
-                case .saved(let r, let e): revision = r; epoch = e
+                case .saved(let r, let e):
+                    revision = r; epoch = e
+                    ownUpload = remote.document == nil || isOwnUpload ? OwnUpload(account: owner, epoch: e, revision: r) : nil
                 case .conflict: continue
                 case .signedOut: _ = report(.signedOut); return
                 case .accountChanged: _ = report(.otherAccount); return
@@ -593,7 +613,11 @@ final class ProfileSyncCoordinator: ObservableObject {
             heldSettingNames = held.settings.sorted().map(ProfileSchema.settingDisplayName)
             // 방금 적용한 상태. 왕복 중에 바꾼 것이 남아 있으면 곧 다시 보낸다.
             if current != snapshot { again = true; lastSettled = nil } else { lastSettled = local.snapshot() }
-            status = .synced(Date())
+            let syncedDate = Date()
+            lastSyncedAccount = owner
+            lastSyncedHadRemoteBackup = sawRemoteBackupDocument
+            lastSyncedAt = syncedDate
+            status = .synced(syncedDate)
             refreshCredentialSyncGate()
             if credentialSync.isSyncPermitted, mine == generation {
                 await credentialSync.sync()

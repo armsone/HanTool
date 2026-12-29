@@ -1018,9 +1018,37 @@ struct AppSettingsToolPane: View {
         }
     }
 
+    @State private var showFirstRunAdvancedSettings = false
+
     var body: some View {
         HostPaneScaffold(maxContentWidth: 680) {
-            // 0. 놀이터·하나 로그인과 비서 설정을 최상단에 바로 노출
+            // 0. 초기 설정 다시 열기
+            WarmSettingsCard(title: "초기 설정", systemImage: "sparkles") {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("놀이터 연결과 권한을 다시 확인합니다.")
+                            .font(.callout)
+                            .foregroundStyle(secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 12)
+                    Button("세부 설정") {
+                        showFirstRunAdvancedSettings = true
+                    }
+                    .buttonStyle(.bordered)
+                    Button("초기 설정 열기") {
+                        FirstRunSetupCoordinator.shared.presentFromSettings()
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .sheet(isPresented: $showFirstRunAdvancedSettings) {
+                    FirstRunAdvancedSettingsSheet(coordinator: FirstRunSetupCoordinator.shared)
+                }
+            }
+
+            // 1. 놀이터·하나 로그인과 비서 설정
             PlaygroundLoginSettingsCard()
 
             ProfileSyncSettingsCard(appModel: hostExport.appModel)
@@ -1423,12 +1451,15 @@ struct AppSettingsToolPane: View {
     }
 }
 
-private struct PlaygroundLoginSettingsCard: View {
+struct PlaygroundLoginSettingsCard: View {
+    var showExternalShortcuts: Bool = true
+
     @ObservedObject private var playground = HanstreePlaygroundStore.shared
     @ObservedObject private var appearance = HTTAppearanceStore.shared
     @State private var address = ""
     @State private var validationMessage: String?
     @State private var showDetails = false
+    @State private var awaitingWebAuthReturn = false
     @Environment(\.httPalette) private var envPalette
 
     private var palette: HTTThemePalette {
@@ -1447,43 +1478,110 @@ private struct PlaygroundLoginSettingsCard: View {
             LoginStatusBadge(status: status, font: .callout.weight(.semibold))
         }) {
             VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 10) {
+                if showExternalShortcuts {
+                    HStack(spacing: 10) {
+                        if playground.isConnected {
+                            Button("하나 열기") {
+                                HTDHostExport.shared.showHanaInBrowser()
+                            }
+                            .buttonStyle(.bordered)
+                            Button("놀이터 열기") {
+                                HTDHostExport.shared.openPlaygroundWeb()
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                        Button("비서 설정 열기") {
+                            HTDHostExport.shared.openAssistantSettings()
+                        }
+                        .buttonStyle(.bordered)
+                        Spacer(minLength: 0)
+                    }
                     if playground.isConnected {
-                        Button("하나 열기") {
-                            HTDHostExport.shared.showHanaInBrowser()
+                        DisclosureGroup("다시 로그인·서버 주소 입력", isExpanded: $showDetails) {
+                            addressForm(canSignIn: canSignIn)
+                                .padding(.top, 6)
                         }
-                        .buttonStyle(.bordered)
-                        Button("놀이터 열기") {
-                            HTDHostExport.shared.openPlaygroundWeb()
-                        }
-                        .buttonStyle(.bordered)
+                        .font(.callout)
+                    } else {
+                        addressForm(canSignIn: canSignIn)
                     }
-                    Button("비서 설정 열기") {
-                        HTDHostExport.shared.openAssistantSettings()
-                    }
-                    .buttonStyle(.bordered)
-                    Spacer(minLength: 0)
-                }
+                } else {
+                    inlineStatusBanner
 
-                if playground.isConnected {
-                    DisclosureGroup("서버 주소·다시 로그인", isExpanded: $showDetails) {
+                    if !playground.isConnected {
+                        HStack(spacing: 10) {
+                            Button(action: signInWithCanonicalOrigin) {
+                                Text("하나 로그인")
+                                    .foregroundStyle(playground.isChecking ? palette.muted : palette.onAccent)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(playground.isChecking)
+
+                            if awaitingWebAuthReturn {
+                                Text("인증 창을 닫았다면 ‘하나 로그인’으로 다시 시도할 수 있습니다.")
+                                    .font(.caption)
+                                    .foregroundStyle(palette.text2)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                    }
+
+                    DisclosureGroup("서버 주소 직접 입력 (고급)", isExpanded: $showDetails) {
                         addressForm(canSignIn: canSignIn)
                             .padding(.top, 6)
                     }
-                    .font(.callout)
-                } else {
-                    addressForm(canSignIn: canSignIn)
+                    .font(.caption)
                 }
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .onChange(of: playground.isConnected) { _, connected in
+            if connected {
+                awaitingWebAuthReturn = false
+                validationMessage = nil
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if awaitingWebAuthReturn && !playground.isConnected {
+                awaitingWebAuthReturn = false
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var inlineStatusBanner: some View {
+        if playground.isChecking {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("놀이터 연결 상태를 확인하고 있습니다…")
+                    .font(.callout)
+                    .foregroundStyle(palette.text2)
+            }
+        } else if playground.isConnected {
+            Label("놀이터·하나에 연결되어 있습니다.", systemImage: "checkmark.circle.fill")
+                .font(.callout)
+                .foregroundStyle(Color.green)
+                .fixedSize(horizontal: false, vertical: true)
+        } else if awaitingWebAuthReturn {
+            Label("공식 웹 로그인 창이 열렸습니다. 로그인을 마치면 연결 상태가 자동으로 반영됩니다.", systemImage: "arrow.uturn.backward.circle")
+                .font(.callout)
+                .foregroundStyle(palette.accent)
+                .fixedSize(horizontal: false, vertical: true)
+        } else {
+            Text("‘하나 로그인’을 누르면 공식 웹 로그인 창으로 바로 연결됩니다. 비밀번호는 공식 페이지에서만 입력합니다.")
+                .font(.callout)
+                .foregroundStyle(palette.text2)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
     private func addressForm(canSignIn: Bool) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
-                TextField("서버 주소 입력", text: $address)
+                TextField("서버 주소 입력 (예: example.synology.me)", text: $address)
                     .textFieldStyle(.roundedBorder)
                     .accessibilityLabel("놀이터 서버 주소")
                     .autocorrectionDisabled()
@@ -1494,21 +1592,56 @@ private struct PlaygroundLoginSettingsCard: View {
                         .foregroundStyle(canSignIn ? palette.onAccent : palette.muted)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(!canSignIn)
+                .disabled(!canSignIn || playground.isChecking)
             }
+            Text("프로토콜(https://)과 포트 없이 호스트 이름만 입력하세요. 예: example.synology.me")
+                .font(.caption)
+                .foregroundStyle(palette.text2)
+                .fixedSize(horizontal: false, vertical: true)
             if let validationMessage {
                 Label(validationMessage, systemImage: "exclamationmark.triangle")
                     .font(.callout)
                     .foregroundStyle(HTTStyle(.warn))
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
 
+    private func signInWithCanonicalOrigin() {
+        guard !playground.isConnected, !playground.isChecking else { return }
+        guard let host = HanstreePlaygroundStore.canonicalOrigin.host, !host.isEmpty else {
+            validationMessage = "공식 서버 주소를 확인할 수 없습니다."
+            return
+        }
+        switch playground.beginLogin(host: host, onSuccess: {
+            awaitingWebAuthReturn = false
+        }) {
+        case .empty:
+            awaitingWebAuthReturn = false
+            validationMessage = "서버 주소를 확인할 수 없습니다."
+        case .invalid(let message):
+            awaitingWebAuthReturn = false
+            validationMessage = message
+        case .valid:
+            validationMessage = nil
+            awaitingWebAuthReturn = true
+        }
+    }
+
     private func signIn() {
-        switch playground.beginLogin(host: address, onSuccess: { address = "" }) {
-        case .empty: validationMessage = "서버 주소를 입력해 주세요."
-        case .invalid(let message): validationMessage = message
-        case .valid: validationMessage = nil
+        switch playground.beginLogin(host: address, onSuccess: {
+            address = ""
+            awaitingWebAuthReturn = false
+        }) {
+        case .empty:
+            awaitingWebAuthReturn = false
+            validationMessage = "서버 주소를 입력해 주세요."
+        case .invalid(let message):
+            awaitingWebAuthReturn = false
+            validationMessage = message
+        case .valid:
+            validationMessage = nil
+            awaitingWebAuthReturn = true
         }
     }
 }

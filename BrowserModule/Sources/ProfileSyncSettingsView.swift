@@ -41,6 +41,119 @@ public struct ProfileSyncAppSettingsContent: View {
     }
 }
 
+/// 초기 설정에서 기존 `ProfileSyncCoordinator`의 동기화 진행 상태와 원격 백업 유무를 전달한다.
+public enum FirstRunProfileSyncPhase: Equatable {
+    case unavailable
+    case idle
+    case syncing
+    case synced(account: String?, hasRemoteBackup: Bool, syncedAt: Date)
+    case signedOut
+    case otherAccount
+    case paused
+    case failed(String)
+}
+
+/// 초기 설정의 놀이터 연결 단계에서 기존 `appModel.profileSync.coordinator`를 관찰·호출하는 작은 브리지 뷰.
+public struct FirstRunProfileSyncBridgeView: View {
+    @ObservedObject var appModel: AppModel
+    var autoSyncEnabled: Bool
+    var retryTrigger: Int
+    var onPhaseChange: (FirstRunProfileSyncPhase) -> Void
+
+    public init(
+        appModel: AppModel,
+        autoSyncEnabled: Bool,
+        retryTrigger: Int,
+        onPhaseChange: @escaping (FirstRunProfileSyncPhase) -> Void
+    ) {
+        self.appModel = appModel
+        self.autoSyncEnabled = autoSyncEnabled
+        self.retryTrigger = retryTrigger
+        self.onPhaseChange = onPhaseChange
+    }
+
+    public var body: some View {
+        if let sync = appModel.profileSync {
+            FirstRunProfileSyncObserver(
+                coordinator: sync.coordinator,
+                autoSyncEnabled: autoSyncEnabled,
+                retryTrigger: retryTrigger,
+                onPhaseChange: onPhaseChange
+            )
+        } else {
+            Color.clear
+                .frame(width: 0, height: 0)
+                .onAppear { onPhaseChange(.unavailable) }
+        }
+    }
+}
+
+private struct FirstRunProfileSyncObserver: View {
+    @ObservedObject var coordinator: ProfileSyncCoordinator
+    let autoSyncEnabled: Bool
+    let retryTrigger: Int
+    let onPhaseChange: (FirstRunProfileSyncPhase) -> Void
+
+    private var currentPhase: FirstRunProfileSyncPhase {
+        if !coordinator.isEnabled && coordinator.isExplicitlyPaused {
+            return .paused
+        }
+        switch coordinator.status {
+        case .off:
+            return coordinator.isExplicitlyPaused ? .paused : .idle
+        case .ready, .syncing:
+            return .syncing
+        case .synced(let date):
+            let hadBackup = coordinator.lastSyncedHadRemoteBackup ?? true
+            return .synced(
+                account: coordinator.lastSyncedAccount,
+                hasRemoteBackup: hadBackup,
+                syncedAt: coordinator.lastSyncedAt ?? date
+            )
+        case .signedOut:
+            return .signedOut
+        case .otherAccount:
+            return .otherAccount
+        case .offline, .unsupported, .recordDamaged, .failed:
+            return .failed(coordinator.status.message)
+        }
+    }
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .onAppear {
+                onPhaseChange(currentPhase)
+                triggerAutoSyncIfNeeded()
+            }
+            .onChange(of: currentPhase) { _, next in
+                onPhaseChange(next)
+            }
+            .onChange(of: autoSyncEnabled) { _, enabled in
+                if enabled {
+                    triggerAutoSyncIfNeeded()
+                }
+            }
+            .onChange(of: retryTrigger) { _, _ in
+                triggerSyncExplicitly()
+            }
+    }
+
+    private func triggerAutoSyncIfNeeded() {
+        guard autoSyncEnabled else { return }
+        guard coordinator.status != .syncing else { return }
+        if case .synced = coordinator.status { return }
+        if !coordinator.isEnabled && !coordinator.canAutoEnable { return }
+        Task { await coordinator.syncOrAutoEnable() }
+    }
+
+    private func triggerSyncExplicitly() {
+        guard coordinator.status != .syncing else { return }
+        if !coordinator.isEnabled && !coordinator.canAutoEnable { return }
+        Task { await coordinator.syncOrAutoEnable() }
+    }
+}
+
 private struct ProfileSyncCompactBody: View {
     @ObservedObject var coordinator: ProfileSyncCoordinator
     @State private var replacement: (account: String, name: String)?
