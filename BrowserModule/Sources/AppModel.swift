@@ -861,6 +861,43 @@ public final class AppModel: ObservableObject, FileDownloadHosting {
         if let tab = newTab(explicitURL: supportsFavoritesHome) { requestAddressFocus(for: tab, isNewTab: true, isExplicit: true) }
     }
 
+    /// 탭 줄 놀이터 버튼이 이 창에서 연 탭(저장하지 않는다).
+    @Published private var playgroundTabID: UUID?
+    /// 그 탭의 주소가 바뀌면 버튼 표시도 다시 그린다.
+    private var playgroundURLObservation: AnyCancellable?
+
+    /// 그 탭이 이 창에 남아 있고 지금도 공식 놀이터 origin 일 때만 돌려준다.
+    var playgroundTab: LoginBrowserModel? {
+        pageTabs.first {
+            $0.tabID == playgroundTabID
+                && HanstreePlaygroundStore.isCanonicalOrigin($0.currentURL ?? URL(string: $0.address))
+        }
+    }
+
+    /// 놀이터 고정 주소를 이 창의 보통 탭으로 열고, 이미 열어 둔 탭이 있으면 그 자리로 돌아간다.
+    /// 쿠키·세션은 읽거나 바꾸지 않는다.
+    func openPlaygroundTab() {
+        guard HanstreePlaygroundStore.shared.isConnected else { return }
+        resetEmptyBrowserWindowClose()
+        restoreBrowserSessionIfNeeded()
+        selectedTab = .browser
+        if let tab = playgroundTab {
+            selectTab(tab.tabID)
+            return
+        }
+        guard pageTabs.count < Self.maxTabs else {
+            displayedBrowser.notice = "더 이상 탭을 열 수 없습니다. (최대 \(Self.maxTabs)개)"
+            return
+        }
+        guard let tab = newTab(explicitURL: true) else { return }
+        playgroundTabID = tab.tabID
+        playgroundURLObservation = tab.$currentURL.removeDuplicates().sink { [weak self] _ in
+            MainActor.assumeIsolated { self?.objectWillChange.send() }
+        }
+        clearAddressFocusRequest()
+        tab.open(HanstreePlaygroundStore.canonicalOriginString)
+    }
+
     /// A valid navigation promotes the draft itself to a page, preserving its address and navigation request.
     func beginFavoritesNavigation(_ tab: LoginBrowserModel) -> Bool {
         resetEmptyBrowserWindowClose()

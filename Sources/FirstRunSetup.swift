@@ -63,6 +63,8 @@ final class FirstRunSetupCoordinator: NSObject, NSWindowDelegate, ObservableObje
     private static let dismissedKey = "HanTool.firstRunSetup.dismissed"
     private static let pendingKey = "HanTool.firstRunSetup.pending"
     private static let modeKey = "HanTool.firstRunSetup.mode"
+    /// 권한 단계 진행 중 표시. 값은 이미 지나간(건너뛴) 항목 목록이며, 키가 있으면 다음 실행에 권한 화면을 복원한다.
+    private static let permissionsProgressKey = "HanTool.firstRunSetup.permissionsProgress.v1"
     /// 신규 설치 1회 추천 기본값 적용 마커(초기 설정 pending 마커와 분리).
     private static let recommendedDefaultsAppliedKey = "HanTool.firstRunSetup.recommendedDefaultsApplied.v1"
     /// 신규 설치 여부 영구 기록(계정 확인 후 추천 기본값 및 서버 현황 1회 적용 판정용).
@@ -130,14 +132,16 @@ final class FirstRunSetupCoordinator: NSObject, NSWindowDelegate, ObservableObje
         didCaptureInitialState = true
 
         let defaults = UserDefaults.standard
+        // 완료한 뒤 메뉴에서 다시 연 수동 초기 설정도 권한 단계에서 종료됐다면 복원한다.
+        let isResumingPermissions = permissionsProgress != nil
         if defaults.bool(forKey: Self.completedKey) || defaults.bool(forKey: Self.dismissedKey) {
             defaults.removeObject(forKey: Self.pendingKey)
             consumeAutomaticRecommendation()
-            shouldAutoPresentOnFirstLaunch = false
+            shouldAutoPresentOnFirstLaunch = isResumingPermissions
             return
         }
 
-        if defaults.bool(forKey: Self.pendingKey) {
+        if isResumingPermissions || defaults.bool(forKey: Self.pendingKey) {
             shouldAutoPresentOnFirstLaunch = true
             return
         }
@@ -160,6 +164,25 @@ final class FirstRunSetupCoordinator: NSObject, NSWindowDelegate, ObservableObje
         defaults.set(true, forKey: Self.pendingKey)
         defaults.set(true, forKey: Self.isNewInstallKey)
         shouldAutoPresentOnFirstLaunch = true
+    }
+
+    var permissionsProgress: [String]? {
+        UserDefaults.standard.stringArray(forKey: Self.permissionsProgressKey)
+    }
+
+    /// nil 이면 진행 중 표시를 지운다.
+    func savePermissionsProgress(_ passed: [String]?) {
+        if let passed {
+            UserDefaults.standard.set(passed, forKey: Self.permissionsProgressKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: Self.permissionsProgressKey)
+        }
+    }
+
+    /// 로그인 창이 닫힌 뒤 열려 있는 초기 설정 창을 다시 앞으로 가져온다.
+    func refocusWindow() {
+        guard let window, window.isVisible else { return }
+        window.makeKeyAndOrderFront(nil)
     }
 
     /// 신규 설치에서 로컬 직접 선택 시 또는 놀이터 로그인 후 백업 없음 확인 시에만 1회 추천 기본값을 적용한다.
@@ -371,6 +394,7 @@ final class FirstRunSetupCoordinator: NSObject, NSWindowDelegate, ObservableObje
     }
 
     private func finishAndClose() {
+        savePermissionsProgress(nil)
         consumeAutomaticRecommendation()
         let completion = onFirstRunFinish
         let wasAuto = isAutomaticFirstRunSession
@@ -447,6 +471,8 @@ final class FirstRunSetupCoordinator: NSObject, NSWindowDelegate, ObservableObje
     }
 
     func windowWillClose(_ notification: Notification) {
+        // 사용자가 창을 직접 닫은 경우(앱 종료 때는 호출되지 않음)에는 다시 복원하지 않는다.
+        savePermissionsProgress(nil)
         consumeAutomaticRecommendation()
         guard isAutomaticFirstRunSession else { return }
         UserDefaults.standard.set(true, forKey: Self.dismissedKey)
@@ -695,7 +721,7 @@ private final class FirstRunPermissionsModel: ObservableObject {
 }
 
 /// 하단 버튼이 하나씩 진행하는 권한 항목(표시 순서).
-private enum FirstRunPermissionItem: CaseIterable {
+private enum FirstRunPermissionItem: String, CaseIterable {
     case accessibility, screenRecording, microphone, notifications, contacts, loginItem
     case filesAndFolders, fullDisk, automation
 
@@ -824,6 +850,7 @@ private struct FirstRunSetupView: View {
                 awaitingWebAuthReturn = false
                 loginAttemptFailedNotice = nil
                 pendingCanonicalLoginAfterCheck = false
+                if step == .playgroundConnect { coordinator.refocusWindow() }
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -856,12 +883,18 @@ private struct FirstRunSetupView: View {
         passedPermissions = []
         openedSettingsItem = nil
         readyCameFromAssistant = false
+        // 권한 단계에서 종료된 경우에는 계정·추천 설정을 다시 적용하지 않고 그 화면만 복원한다.
+        if let saved = coordinator.permissionsProgress {
+            passedPermissions = saved.compactMap(FirstRunPermissionItem.init(rawValue:))
+            step = .permissions
+        }
         permissions.refresh()
         doubleTapShortcut.updateAccessibilityStatus()
         hostExport.refreshHostCommands()
     }
 
     private func moveTo(_ next: FirstRunStep) {
+        coordinator.savePermissionsProgress(next == .permissions ? passedPermissions.map(\.rawValue) : nil)
         if reduceMotion {
             step = next
         } else {
@@ -1196,6 +1229,9 @@ private struct FirstRunSetupView: View {
 
     private func passPermission(_ item: FirstRunPermissionItem) {
         if !passedPermissions.contains(item) { passedPermissions.append(item) }
+        if step == .permissions {
+            coordinator.savePermissionsProgress(passedPermissions.map(\.rawValue))
+        }
     }
 
     private func actionLabel(for item: FirstRunPermissionItem) -> String {
@@ -1711,6 +1747,8 @@ private struct FirstRunSetupView: View {
             openedSettingsItem = nil
             if passedPermissions.popLast() == nil {
                 moveTo(coordinator.selectedMode == .playground ? .playgroundConnect : .welcome)
+            } else {
+                coordinator.savePermissionsProgress(passedPermissions.map(\.rawValue))
             }
         case .assistant:
             moveTo(.permissions)

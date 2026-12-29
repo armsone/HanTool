@@ -98,6 +98,15 @@ public final class AILoginStatusStore: ObservableObject {
 
         PageAudioController.shared.prepareConfiguration(config)
         ScrollGestureWeb.prepare(config)
+        // 공식 놀이터 로그인 창에서만 ‘자동 로그인’을 기본 선택한다(다른 서비스 로그인에는 넣지 않는다).
+        if service.isHana {
+            config.userContentController.addUserScript(WKUserScript(
+                source: PlaygroundAutoLoginDefault.script,
+                injectionTime: .atDocumentEnd,
+                forMainFrameOnly: true,
+                in: HanstreePlaygroundStore.probeWorld
+            ))
+        }
         let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 800, height: 680), configuration: config)
         let coordinator = AILoginWindowCoordinator(service: service, store: store, webView: webView)
 
@@ -652,6 +661,49 @@ private enum GrokAuthVerifier {
     """
 }
 
+// MARK: - Playground Auto-Login Default
+
+/// 공식 놀이터 로그인 양식의 ‘이 기기에 로그인 정보 저장’(`#loginForm #rememberLoginInfo`)을
+/// 양식이 실제로 표시될 때 한 번만 켠다. 사용자가 직접 해제하면 같은 창에서는 다시 켜지 않는다.
+/// 입력값은 읽거나 보관하지 않는다.
+private enum PlaygroundAutoLoginDefault {
+    static let script = """
+    (() => {
+      if (window.location.origin !== "\(HanstreePlaygroundStore.canonicalOriginString)") return;
+      const optOutKey = "hantool.autoLogin.optOut";
+      const selector = '#loginForm #rememberLoginInfo';
+      const handled = new WeakSet();
+      let optedOut = false;
+      try { optedOut = sessionStorage.getItem(optOutKey) === "1"; } catch (_) {}
+
+      // 양식은 처음에 hidden 이므로 화면에 실제로 그려진 뒤에만 처리한다.
+      const isShown = (el) => {
+        const form = el.closest('#loginForm');
+        return !!form && form.getClientRects().length > 0 && window.getComputedStyle(form).visibility !== "hidden";
+      };
+
+      document.addEventListener("change", (event) => {
+        const el = event.target;
+        if (!event.isTrusted || !(el instanceof Element) || !el.matches(selector)) return;
+        handled.add(el);
+        optedOut = !el.checked;
+        try { sessionStorage.setItem(optOutKey, optedOut ? "1" : "0"); } catch (_) {}
+      }, true);
+
+      const apply = () => {
+        const el = document.querySelector(selector);
+        if (!el || handled.has(el) || el.disabled || !isShown(el)) return;
+        handled.add(el);
+        if (!optedOut && !el.checked) el.click();
+      };
+      new MutationObserver(apply).observe(document.documentElement, {
+        childList: true, subtree: true, attributes: true, attributeFilter: ["hidden", "style", "class", "disabled"]
+      });
+      apply();
+    })();
+    """
+}
+
 // MARK: - Login Window Coordinator (WebKit Child Popup & Positive Auth Dismissal)
 
 final class AILoginWindowCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
@@ -665,6 +717,8 @@ final class AILoginWindowCoordinator: NSObject, WKNavigationDelegate, WKUIDelega
     private var generation: Int = 0
     private var childPopups: [NSWindow] = []
     private var checkTimer: Timer?
+    /// 앞선 인증 확인이 끝나기 전에는 새 확인 요청을 보내지 않는다.
+    private var isCheckingAuth = false
 
     init(service: AIService, store: WKWebsiteDataStore, webView: WKWebView) {
         self.service = service
@@ -706,6 +760,15 @@ final class AILoginWindowCoordinator: NSObject, WKNavigationDelegate, WKUIDelega
         scheduleCheck()
     }
 
+    // 놀이터 창은 취소·실패한 이동 뒤에도 현재 화면의 로그인 확인을 이어 간다(성공 판정은 서버 세션만 사용).
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        if service.isHana { scheduleCheck() }
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        if service.isHana { scheduleCheck() }
+    }
+
     private func scheduleCheck() {
         guard !hasSucceeded, !isClosed else { return }
         checkTimer?.invalidate()
@@ -716,8 +779,11 @@ final class AILoginWindowCoordinator: NSObject, WKNavigationDelegate, WKUIDelega
                 timer.invalidate()
                 return
             }
+            guard !self.isCheckingAuth else { return }
+            self.isCheckingAuth = true
             count += 1
             Task { @MainActor in
+                defer { self.isCheckingAuth = false }
                 guard !self.isClosed, !self.hasSucceeded, self.generation == currentGen else { return }
                 let res = await self.checkAuth()
                 guard !self.isClosed, !self.hasSucceeded, self.generation == currentGen else { return }
@@ -725,7 +791,8 @@ final class AILoginWindowCoordinator: NSObject, WKNavigationDelegate, WKUIDelega
                     timer.invalidate()
                     self.hasSucceeded = true
                     self.onSuccess?()
-                } else if count >= 10 {
+                } else if count >= 10, !self.service.isHana {
+                    // 놀이터는 화면 이동 없이 로그인되고 입력이 오래 걸릴 수 있어, 창이 열려 있는 동안 계속 확인한다.
                     timer.invalidate()
                 }
             }
@@ -832,7 +899,7 @@ final class AILoginWindowCoordinator: NSObject, WKNavigationDelegate, WKUIDelega
             let js = """
             return await (async () => {
               if (location.origin !== "\(HanstreePlaygroundStore.canonicalOriginString)") return false;
-              const res = await fetch("/api/session", { credentials: "same-origin", redirect: "error", cache: "no-store" });
+              const res = await fetch("/api/session", { credentials: "same-origin", redirect: "error", cache: "no-store", signal: AbortSignal.timeout(10000) });
               if (!res.ok) return false;
               const data = await res.json();
               return Boolean(data && data.authenticated === true && data.supportVerification !== true);

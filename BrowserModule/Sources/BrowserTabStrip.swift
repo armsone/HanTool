@@ -41,17 +41,19 @@ public struct BrowserTabStrip: View {
     }
 
     public var body: some View {
-        let strip = HStack(alignment: .center, spacing: 4) {
+        let strip = HStack(alignment: .center, spacing: 2) {
             if !usesMeasuredContainerWidth {
                 Color.clear.frame(width: leadingInset, height: 1)
             }
-            if playgroundStore.isConnected && appModel.lounge != nil {
-                loungeButton
-            }
             // 고정 버튼 묶음: 좁은 창에서도 압축되지 않는다(남는 폭만 탭 스크롤이 줄어든다).
-            HStack(spacing: 4) {
+            HStack(spacing: 2) {
+                if playgroundStore.isConnected {
+                    if appModel.lounge != nil {
+                        loungeButton
+                    }
+                    playgroundButton
+                }
                 tabOverviewButton
-                newTabButton
             }
             .fixedSize()
             ScrollView(.horizontal, showsIndicators: false) {
@@ -65,9 +67,7 @@ public struct BrowserTabStrip: View {
                             bookmarkAppearance: bookmarkAppearance
                         )
                     }
-                    if !appModel.pageTabs.isEmpty {
-                        trailingNewTabButton
-                    }
+                    trailingNewTabButton
                 }
             }
             .frame(height: Self.tabStripHeight)
@@ -108,15 +108,7 @@ public struct BrowserTabStrip: View {
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundColor(isActive ? palette.accentColor : palette.mutedColor)
                 .frame(width: 24, height: 24)
-                .background(
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(isActive ? palette.accentSoftColor : palette.surfaceColor.opacity(0.6))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6)
-                        .stroke(isActive ? palette.accentColor.opacity(0.45) : Color.clear, lineWidth: 0.75)
-                )
-                .contentShape(RoundedRectangle(cornerRadius: 6))
+                .modifier(TitlebarButtonChrome(isActive: isActive))
         }
         .buttonStyle(.plain)
         .background(rollingAnchor(.tabOverview))
@@ -161,10 +153,7 @@ public struct BrowserTabStrip: View {
     private var loungeButtonLabel: some View {
         let isActive: Bool = isLoungeActive
         let iconColor: Color = isActive ? palette.accentColor : palette.mutedColor
-        let fillColor: Color = isActive ? palette.accentSoftColor : palette.surfaceColor.opacity(0.6)
-        let strokeColor: Color = isActive ? palette.accentColor.opacity(0.45) : Color.clear
-        let shape = RoundedRectangle(cornerRadius: 6)
-        return HStack(spacing: 6) {
+        return HStack(spacing: 4) {
             Image(systemName: "sofa")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundColor(iconColor)
@@ -175,12 +164,11 @@ public struct BrowserTabStrip: View {
                     .foregroundColor(palette.accentColor)
             }
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 6)
         .fixedSize(horizontal: true, vertical: false)
+        .frame(minWidth: 24)
         .frame(height: 24)
-        .background(shape.fill(fillColor))
-        .overlay(shape.stroke(strokeColor, lineWidth: 0.75))
-        .contentShape(shape)
+        .modifier(TitlebarButtonChrome(isActive: isActive))
     }
 
     /// 고정 라운지: 닫을 수 없는 아이콘 버튼. 다시 누르면 보던 페이지로 돌아간다.
@@ -198,51 +186,158 @@ public struct BrowserTabStrip: View {
         .accessibilityAddTraits(loungeTraits)
     }
 
-    private var newTabButton: some View {
-        let active = appModel.isFavoritesHomeVisible
-        let label = active || !appModel.supportsFavoritesHome ? "새 탭 열기" : "즐겨찾기 홈 열기"
-        let baseHelp: String = active ? "즐겨찾기 홈 · 새 탭 열기 (⌘T)" : label
-        let helpText: String = appModel.supportsFavoritesHome ? baseHelp + "\n우클릭으로 롤링 탭 설정" : baseHelp
+    private var playgroundButton: some View {
+        let openTab: LoginBrowserModel? = appModel.playgroundTab
+        let isOpen: Bool = openTab != nil
+        let isActive: Bool = openTab?.tabID == appModel.selectedTabID && appModel.selectedTab == .browser
+            && !appModel.isLoungePresented && !appModel.isTabOverviewPresented && !appModel.isFavoritesHomeVisible
+        let valueText: String = isActive ? "선택됨" : (isOpen ? "열림" : "닫힘")
+        let traits: AccessibilityTraits = isActive ? [.isButton, .isSelected] : [.isButton]
         return Button {
-            appModel.pressFavoritesButton()
+            showBrowserIfNeeded()
+            appModel.openPlaygroundTab()
         } label: {
-            Image(systemName: active ? "bookmark.fill" : "plus")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundColor(active ? palette.accentColor : palette.mutedColor)
-                .frame(width: 24, height: 24)
-                .background(RoundedRectangle(cornerRadius: 6)
-                    .fill(active ? palette.accentSoftColor : palette.surfaceColor.opacity(0.6)))
-                .contentShape(RoundedRectangle(cornerRadius: 6))
+            PlaygroundTreeIcon(lineColor: isActive ? palette.accentColor : palette.mutedColor)
+            .frame(width: 24, height: 24)
+            .modifier(TitlebarButtonChrome(isActive: isActive))
+            .overlay(alignment: .bottom) {
+                if isOpen && !isActive {
+                    Circle()
+                        .fill(palette.accentColor)
+                        .frame(width: 3, height: 3)
+                        .allowsHitTesting(false)
+                }
+            }
         }
         .buttonStyle(.plain)
-        .background {
-            if appModel.supportsFavoritesHome { rollingAnchor(.home) }
-        }
-        .accessibilityAction(named: "롤링 탭 메뉴 열기") { showRollingMenu(.home) }
-        .help(helpText)
-        .accessibilityLabel(label)
-        .accessibilityValue(active ? "즐겨찾기 홈 선택됨" : "")
-        .accessibilityAddTraits(active ? [.isButton, .isSelected] : [.isButton])
+        .help(isOpen ? "열어 둔 놀이터 탭으로 이동" : "놀이터 열기")
+        .accessibilityLabel("놀이터")
+        .accessibilityValue(valueText)
+        .accessibilityAddTraits(traits)
     }
 
+    /// 마지막 탭 뒤(탭이 없으면 첫 자리)의 유일한 새 탭 버튼. 우클릭 메뉴가 즐겨찾기 홈·롤링 홈 설정을 맡는다.
     private var trailingNewTabButton: some View {
-        Button {
+        let hasHome: Bool = appModel.supportsFavoritesHome
+        let helpText: String = "새 탭 열기 (⌘T)"
+        return Button {
             appModel.openExplicitBlankTab()
         } label: {
             Image(systemName: "plus")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundColor(palette.mutedColor)
                 .frame(width: 24, height: 24)
-                .background(
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(palette.surfaceColor.opacity(0.6))
-                )
-                .contentShape(RoundedRectangle(cornerRadius: 6))
+                .modifier(TitlebarButtonChrome(isActive: false))
         }
         .buttonStyle(.plain)
-        .help("마지막 탭 뒤에 새 탭 열기")
-        .accessibilityLabel("마지막 탭 뒤에 새 탭 열기")
+        .background {
+            if hasHome {
+                TitlebarRollingMenuAnchor(appModel: appModel, screen: .home, accent: palette.accentColor, offersFavoritesHome: true)
+            }
+        }
+        .accessibilityAction(named: "즐겨찾기 홈 열기") { appModel.selectFavoritesHome() }
+        .accessibilityAction(named: "롤링 탭 메뉴 열기") { showRollingMenu(.home) }
+        .help(hasHome ? helpText + "\n우클릭으로 즐겨찾기 홈·롤링 탭 설정" : helpText)
+        .accessibilityLabel("새 탭 열기")
         .accessibilityAddTraits([.isButton])
+    }
+
+    /// 다른 메뉴·호스트 도구를 보는 중이면 먼저 브라우저로 돌아온다(추가 창에는 그런 화면이 없다).
+    private func showBrowserIfNeeded() {
+        guard !appModel.isSatellite else { return }
+        #if HTT_HOST
+        let isInHostedTool = HTDHostExport.shared.hostedToolID != nil
+        #else
+        let isInHostedTool = false
+        #endif
+        guard UnifiedNavigationModel.shared.destination != .browser || isInHostedTool else { return }
+        UnifiedNavigationModel.shared.navigateTo(
+            destination: .browser,
+            appModel: appModel,
+            selectTool: { _ in },
+            clearTool: {
+                #if HTT_HOST
+                HTDHostExport.shared.clearHostedTool()
+                #endif
+            }
+        )
+    }
+}
+
+/// 놀이터 아이콘(18×18pt): 세로 육각 잎과 줄기·가지, 끝의 청록 점 3개. 안쪽은 투명하다.
+private struct PlaygroundTreeIcon: View {
+    let lineColor: Color
+
+    private static let dotColor = Color(.sRGB, red: 0.04, green: 0.70, blue: 0.70)
+    private static let dotCenters = [
+        CGPoint(x: 5.6, y: 6.7),
+        CGPoint(x: 12.5, y: 6.8),
+        CGPoint(x: 11.9, y: 10.9),
+    ]
+
+    var body: some View {
+        ZStack {
+            PlaygroundTreeShape()
+                .stroke(lineColor, style: StrokeStyle(lineWidth: 1.45, lineCap: .round, lineJoin: .round))
+            ForEach(Self.dotCenters.indices, id: \.self) { index in
+                Circle()
+                    .fill(Self.dotColor)
+                    .frame(width: 3, height: 3)
+                    .position(Self.dotCenters[index])
+            }
+        }
+        .frame(width: 18, height: 18)
+    }
+}
+
+/// 18×18 좌표계의 외곽선·줄기·가지.
+private struct PlaygroundTreeShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        // 육각 외곽선
+        path.addLines([
+            CGPoint(x: 9, y: 1.5),
+            CGPoint(x: 15.75, y: 5),
+            CGPoint(x: 15.75, y: 11.9),
+            CGPoint(x: 9, y: 15.4),
+            CGPoint(x: 2.25, y: 11.9),
+            CGPoint(x: 2.25, y: 5),
+        ])
+        path.closeSubpath()
+        // 중앙 줄기: 위 꼭짓점에서 아래 꼭짓점을 지나 조금 더 뻗는다.
+        path.move(to: CGPoint(x: 9, y: 1.5))
+        path.addLine(to: CGPoint(x: 9, y: 16.8))
+        // 왼쪽 위 가지
+        path.move(to: CGPoint(x: 9, y: 8.8))
+        path.addLine(to: CGPoint(x: 5.6, y: 6.7))
+        // 오른쪽 가지
+        path.move(to: CGPoint(x: 9, y: 9.6))
+        path.addLine(to: CGPoint(x: 12.5, y: 6.8))
+        // 오른쪽 가지 중간에서 아래로 뻗는 짧은 가지
+        path.move(to: CGPoint(x: 10.75, y: 8.2))
+        path.addLine(to: CGPoint(x: 11.9, y: 10.9))
+        return path.applying(CGAffineTransform(scaleX: rect.width / 18, y: rect.height / 18))
+    }
+}
+
+/// 타이틀바 고정 버튼의 공통 바탕. 포인터를 올리면 은은하게 강조하고, 활성 상태는 강조색·테두리로 구분한다.
+private struct TitlebarButtonChrome: ViewModifier {
+    let isActive: Bool
+    @Environment(\.bkPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovering = false
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 6)
+        content
+            .background {
+                shape.fill(isActive ? palette.accentSoftColor : palette.surfaceColor.opacity(0.6))
+                shape.fill(palette.textColor.opacity(isHovering ? 0.1 : 0))
+            }
+            .overlay(shape.stroke(isActive ? palette.accentColor.opacity(0.45) : Color.clear, lineWidth: 0.75))
+            .contentShape(shape)
+            .onHover { isHovering = $0 }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isHovering)
     }
 }
 
@@ -254,6 +349,8 @@ final class TitlebarRollingMenuAnchorView: NSView {
     weak var appModel: AppModel?
     var screen: RollingScreen = .lounge
     var accent: Color = .accentColor
+    /// 탭 줄의 + 자리: 메뉴에 '즐겨찾기 홈 열기'를 함께 둔다.
+    var offersFavoritesHome = false
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
@@ -269,6 +366,7 @@ struct TitlebarRollingMenuAnchor: NSViewRepresentable {
     let appModel: AppModel
     let screen: RollingScreen
     let accent: Color
+    var offersFavoritesHome = false
 
     func makeNSView(context: Context) -> TitlebarRollingMenuAnchorView {
         let view = TitlebarRollingMenuAnchorView()
@@ -284,6 +382,7 @@ struct TitlebarRollingMenuAnchor: NSViewRepresentable {
         view.appModel = appModel
         view.screen = screen
         view.accent = accent
+        view.offersFavoritesHome = offersFavoritesHome
     }
 }
 
@@ -346,9 +445,11 @@ private final class TitlebarRollingMenuController: NSObject, NSPopoverDelegate {
 
     /// 손쉬운 사용 동작: 해당 항목 아래에 같은 메뉴를 연다.
     func showMenu(appModel: AppModel, screen: RollingScreen) {
-        guard let view = anchors.lazy.compactMap(\.view).first(where: {
+        let matches = anchors.compactMap(\.view).filter {
             $0.appModel === appModel && $0.screen == screen && $0.window != nil
-        }), let window = view.window else { return }
+        }
+        guard let view = matches.first(where: { $0.offersFavoritesHome }) ?? matches.first,
+              let window = view.window else { return }
         let rect = window.convertToScreen(view.convert(view.bounds, to: nil))
         popUpMenu(for: view, at: NSPoint(x: rect.minX, y: rect.minY))
     }
@@ -390,6 +491,9 @@ private final class TitlebarRollingMenuController: NSObject, NSPopoverDelegate {
         let screen = view.screen
         if case .tab = screen {
             add("새 탭") { [weak appModel] in appModel?.openExplicitBlankTab() }
+        }
+        if view.offersFavoritesHome {
+            add("즐겨찾기 홈 열기") { [weak appModel] in appModel?.selectFavoritesHome() }
         }
         // 선택 중인 화면이 아니라 우클릭한 이 항목만 넣거나 뺀다.
         let included = rollingTabs.isIncluded(screen)

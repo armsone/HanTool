@@ -546,7 +546,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
         // - 새 사용자의 첫 직접 실행(자동 실행/URL·파일 열기/기존 설치 제외)이면 초기 설정을 브라우저보다 먼저 표시한다.
         // - 그 외에는 브라우저 메인 창을 열고 Dock 아이콘을 표시한다.
         // 로그인 항목·잠자기 헬퍼·브라우저 도우미 백그라운드 시작 시에는 메뉴 막대 전용으로 유지한다.
-        if !isBackgroundOrLoginLaunch(notification: notification) {
+        // 예외: 권한 단계에서 macOS가 종료 후 다시 연 실행은 '기본 실행'이 아닐 수 있어, 초기 설정만 복구한다.
+        let isBackground = isBackgroundOrLoginLaunch(notification: notification)
+        if isBackground, FirstRunSetupCoordinator.shared.permissionsProgress != nil,
+           FirstRunSetupCoordinator.shared.shouldAutoPresentOnFirstLaunch,
+           !isExplicitBackgroundLaunch(), !isLoginOrServiceItemLaunch(), !isURLOrDocumentLaunch() {
+            showDockIconForBrowser()
+            FirstRunSetupCoordinator.shared.presentForAutomaticFirstRun { [weak self] in
+                self?.showDockIconForBrowser()
+                MailWindowCoordinator.shared.openBrowserMain()
+            }
+        } else if !isBackground {
             showDockIconForBrowser()
             if !isURLOrDocumentLaunch(), FirstRunSetupCoordinator.shared.shouldAutoPresentOnFirstLaunch {
                 FirstRunSetupCoordinator.shared.presentForAutomaticFirstRun { [weak self] in
@@ -1628,12 +1638,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
     // 아래 메뉴 동작은 모두 HTT 메인 창(하나뿐인 일반 창)의 해당 섹션을 연다. 별도 창을 만들지 않는다.
 
     private func isBackgroundOrLoginLaunch(notification: Notification) -> Bool {
-        if BrowserIntegration.shared.launchedByBrowser {
-            return true
-        }
-        let args = CommandLine.arguments
-        if args.contains("-login") || args.contains("--login") ||
-           args.contains("-background") || args.contains("--background") {
+        if isExplicitBackgroundLaunch() {
             return true
         }
         if let isDefault = (notification.userInfo?[NSApplication.launchIsDefaultUserInfoKey] as? Bool) ??
@@ -1641,6 +1646,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
             if !isDefault {
                 return true
             }
+        }
+        return false
+    }
+
+    /// 브라우저 도우미·백그라운드 인자·로그인 항목처럼 근거가 분명한 자동 실행.
+    private func isExplicitBackgroundLaunch() -> Bool {
+        if BrowserIntegration.shared.launchedByBrowser {
+            return true
+        }
+        let args = CommandLine.arguments
+        if args.contains("-login") || args.contains("--login") ||
+           args.contains("-background") || args.contains("--background") {
+            return true
         }
         if let event = NSAppleEventManager.shared().currentAppleEvent {
             let lginKeyword = AEKeyword(0x6c67696e)
@@ -1650,6 +1668,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
             }
         }
         return false
+    }
+
+    /// 로그인 항목·서비스 항목 실행의 표준 표시(keyAEPropData). 권한 화면 복구에서 제외할 때만 쓴다.
+    private func isLoginOrServiceItemLaunch() -> Bool {
+        guard let reason = NSAppleEventManager.shared().currentAppleEvent?
+            .paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue else { return false }
+        return reason == OSType(keyAELaunchedAsLogInItem) || reason == OSType(keyAELaunchedAsServiceItem)
     }
 
     private func isURLOrDocumentLaunch() -> Bool {
