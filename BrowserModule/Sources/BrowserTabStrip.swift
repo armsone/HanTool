@@ -197,7 +197,7 @@ public struct BrowserTabStrip: View {
             showBrowserIfNeeded()
             appModel.openPlaygroundTab()
         } label: {
-            PlaygroundTreeIcon(lineColor: isActive ? palette.accentColor : palette.mutedColor)
+            PlaygroundSproutIcon(color: isActive ? palette.accentColor : palette.mutedColor)
             .frame(width: 24, height: 24)
             .modifier(TitlebarButtonChrome(isActive: isActive))
             .overlay(alignment: .bottom) {
@@ -264,59 +264,47 @@ public struct BrowserTabStrip: View {
     }
 }
 
-/// 놀이터 아이콘(18×18pt): 세로 육각 잎과 줄기·가지, 끝의 청록 점 3개. 안쪽은 투명하다.
-private struct PlaygroundTreeIcon: View {
-    let lineColor: Color
-
-    private static let dotColor = Color(.sRGB, red: 0.04, green: 0.70, blue: 0.70)
-    private static let dotCenters = [
-        CGPoint(x: 5.6, y: 6.7),
-        CGPoint(x: 12.5, y: 6.8),
-        CGPoint(x: 11.9, y: 10.9),
-    ]
+/// 놀이터 아이콘(18×18pt): 크기가 다른 두 잎이 하나의 줄기로 이어지는 단색 새싹.
+private struct PlaygroundSproutIcon: View {
+    let color: Color
 
     var body: some View {
-        ZStack {
-            PlaygroundTreeShape()
-                .stroke(lineColor, style: StrokeStyle(lineWidth: 1.45, lineCap: .round, lineJoin: .round))
-            ForEach(Self.dotCenters.indices, id: \.self) { index in
-                Circle()
-                    .fill(Self.dotColor)
-                    .frame(width: 3, height: 3)
-                    .position(Self.dotCenters[index])
-            }
-        }
-        .frame(width: 18, height: 18)
+        PlaygroundSproutShape()
+            .fill(color)
+            .frame(width: 18, height: 18)
     }
 }
 
-/// 18×18 좌표계의 외곽선·줄기·가지.
-private struct PlaygroundTreeShape: Shape {
+/// 18×18 좌표계의 새싹 외곽선. 오른쪽 큰 잎의 잎맥은 투명하게 파낸다.
+private struct PlaygroundSproutShape: Shape {
     func path(in rect: CGRect) -> Path {
-        var path = Path()
-        // 육각 외곽선
-        path.addLines([
-            CGPoint(x: 9, y: 1.5),
-            CGPoint(x: 15.75, y: 5),
-            CGPoint(x: 15.75, y: 11.9),
-            CGPoint(x: 9, y: 15.4),
-            CGPoint(x: 2.25, y: 11.9),
-            CGPoint(x: 2.25, y: 5),
-        ])
-        path.closeSubpath()
-        // 중앙 줄기: 위 꼭짓점에서 아래 꼭짓점을 지나 조금 더 뻗는다.
-        path.move(to: CGPoint(x: 9, y: 1.5))
-        path.addLine(to: CGPoint(x: 9, y: 16.8))
-        // 왼쪽 위 가지
-        path.move(to: CGPoint(x: 9, y: 8.8))
-        path.addLine(to: CGPoint(x: 5.6, y: 6.7))
-        // 오른쪽 가지
-        path.move(to: CGPoint(x: 9, y: 9.6))
-        path.addLine(to: CGPoint(x: 12.5, y: 6.8))
-        // 오른쪽 가지 중간에서 아래로 뻗는 짧은 가지
-        path.move(to: CGPoint(x: 10.75, y: 8.2))
-        path.addLine(to: CGPoint(x: 11.9, y: 10.9))
-        return path.applying(CGAffineTransform(scaleX: rect.width / 18, y: rect.height / 18))
+        func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: x, y: y) }
+
+        var sprout = Path()
+        // 살짝 휜 줄기의 왼쪽을 따라 올라간다.
+        sprout.move(to: point(7.2, 16.2))
+        sprout.addCurve(to: point(8.15, 11.9), control1: point(7.35, 14.6), control2: point(7.7, 13.1))
+        // 왼쪽 작은 잎: 둥근 아랫배에서 부드러운 끝을 돌아 안쪽 골로.
+        sprout.addCurve(to: point(1.35, 6.65), control1: point(4.4, 12.5), control2: point(1.75, 10.4))
+        sprout.addQuadCurve(to: point(1.75, 6.1), control: point(1.25, 6.15))
+        sprout.addCurve(to: point(8.85, 10.0), control1: point(5.3, 5.55), control2: point(8.0, 7.1))
+        // 오른쪽 큰 잎: 높이 솟아 끝이 좁아지고, 둥근 배를 지나 줄기로 돌아온다.
+        sprout.addCurve(to: point(16.25, 1.4), control1: point(8.1, 5.0), control2: point(11.1, 1.85))
+        sprout.addQuadCurve(to: point(16.9, 1.95), control: point(16.85, 1.3))
+        sprout.addCurve(to: point(9.75, 11.8), control1: point(17.4, 7.8), control2: point(14.6, 11.8))
+        // 줄기 오른쪽을 따라 내려와 둥글게 닫는다.
+        sprout.addCurve(to: point(9.0, 16.3), control1: point(9.35, 13.1), control2: point(9.05, 14.7))
+        sprout.addCurve(to: point(7.2, 16.2), control1: point(8.95, 17.45), control2: point(7.1, 17.35))
+        sprout.closeSubpath()
+
+        var vein = Path()
+        vein.move(to: point(9.45, 11.0))
+        vein.addCurve(to: point(13.9, 4.5), control1: point(9.9, 8.2), control2: point(11.4, 6.0))
+        vein.addCurve(to: point(9.45, 11.0), control1: point(12.2, 6.5), control2: point(10.8, 8.5))
+        vein.closeSubpath()
+
+        return sprout.subtracting(vein)
+            .applying(CGAffineTransform(scaleX: rect.width / 18, y: rect.height / 18))
     }
 }
 
