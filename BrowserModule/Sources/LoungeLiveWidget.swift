@@ -1151,6 +1151,43 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
         }
     }
 
+    /// 브라우저의 사이트별 자동 번역 예외가 바뀌면 같은 호스트의 라이브위젯에도 알린다.
+    static func notifySiteAutoTranslateChanged(forHost host: String, appModel: AppModel) {
+        for session in all.allObjects {
+            guard session.appModel === appModel,
+                  !session.isRetired,
+                  let webView = session.webView,
+                  BrowserExtensionManager.normalizedSiteHost(for: webView.url) == host else { continue }
+            webView.evaluateJavaScript("document.dispatchEvent(new CustomEvent('htd-page-auto-changed'));", completionHandler: nil)
+        }
+    }
+
+    /// 번역 확장이 연결되기 전에 만들어진 라이브위젯을 한 번만 다시 불러와 자동 번역 스크립트를 적용한다.
+    static func handleExtensionConnected(appModel: AppModel) {
+        for session in all.allObjects {
+            guard session.appModel === appModel,
+                  !session.showsViewport, !session.isRetired,
+                  session.webView != nil,
+                  !session.attachedWithConnectedExtension else { continue }
+            session.attachedWithConnectedExtension = true
+            guard !session.status.isUnavailable, !session.used, !session.touched else { continue }
+            if session.isCurrent { session.loadPinned() } else { session.reset() }
+        }
+    }
+
+    /// 번역 확장 연결이 꺼지거나 제거되면 활성 라이브위젯을 원문 상태로 다시 불러온다.
+    static func handleExtensionDisconnected(appModel: AppModel) {
+        for session in all.allObjects {
+            guard session.appModel === appModel,
+                  !session.showsViewport, !session.isRetired,
+                  session.webView != nil,
+                  session.attachedWithConnectedExtension else { continue }
+            session.attachedWithConnectedExtension = false
+            guard !session.status.isUnavailable, !session.used, !session.touched else { continue }
+            if session.isCurrent { session.loadPinned() } else { session.reset() }
+        }
+    }
+
     @Published private(set) var status = Status()
 
     fileprivate let cropView = LiveWidgetCropView(frame: .zero)
@@ -1256,6 +1293,8 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
     private var provenFreshEmptyBootstrap = false
     /// 첫 저장 요청이 로그인 증명 자격을 아직 유지하는지.
     private var firstSavedRequestEligibleForLoginProof = false
+    /// 현재 웹뷰가 번역 확장 연결 완료 상태에서 생성되었는지.
+    private var attachedWithConnectedExtension = false
 
     init(widget: LiveWidget, showsViewport: Bool = false) {
         self.widget = widget
@@ -2084,12 +2123,14 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
         hasUsedServiceEntry = false
         confirmedSignedInDashboard = false
         provenFreshEmptyBootstrap = false
+        attachedWithConnectedExtension = false
         isAutoRefreshing = false
         autoRefreshLoadsSinceCreate = 0
         widgetReloadCount = 0
         widgetBackItems.removeAllObjects()
         if !keepingCover { removeCover() }
         guard let webView else { return }
+        appModel?.extensions.widgetClosed(webView)
         webView.stopLoading()
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
@@ -2151,6 +2192,8 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
                 return
             }
             ScrollGestureWeb.prepare(configuration)
+            appModel.extensions.attach(to: configuration)
+            attachedWithConnectedExtension = appModel.extensions.isConnected
             configuration.userContentController.addUserScript(WKUserScript(
                 source: Self.linkScript, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: Self.linkWorld))
             configuration.userContentController.add(LiveWidgetLinkRelay(self), contentWorld: Self.linkWorld,
@@ -2179,6 +2222,8 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
                 cropView.addSubview(view)
             }
             webView = view
+            // 첫 로드 전에 확장 탭으로 알려야 로딩 완료 때 자동 번역이 적용된다. 영역 편집 창은 원문을 유지한다.
+            if !showsViewport { appModel.extensions.widgetOpened(view) }
             if cover == nil { status.hasPage = false }
             layoutWeb()
             loadPinned()
@@ -2750,11 +2795,15 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
             view.onClick = nil
             view.menuProvider = nil
             view.removeFromSuperview()
+            appModel.extensions.widgetClosed(view) // 같은 웹뷰가 두 탭이 되지 않게 먼저 뗀다.
             view.alphaValue = 1
             view.pageZoom = 1
             return tab.adoptLiveView(view, mode: mode, route: currentRoute, primaryStore: primary, method: method)
         }
-        guard tab != nil else { return false }
+        guard tab != nil else {
+            appModel.extensions.widgetOpened(view)
+            return false
+        }
         lastTransfer = Date()
         urlObservation = nil
         webView = nil

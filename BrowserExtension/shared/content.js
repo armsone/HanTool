@@ -750,8 +750,15 @@
   // 캡처하는 동안은 원문/번역 전환(setView)이나 덮개 생성(layer)이 덮개를 다시 보이게 하지 않는다(캡처에 자기 덮개가 찍히지 않게).
   let captureHidden = false;
 
+  function hasSingleImageOverlay() {
+    for (const record of imageRecords.values()) {
+      if (record.singleImage) return true;
+    }
+    return false;
+  }
+
   function applyLayerVisibility() {
-    if (layerHost) layerHost.style.visibility = state.view === "translated" && !captureHidden ? "visible" : "hidden";
+    if (layerHost) layerHost.style.visibility = (state.view === "translated" || hasSingleImageOverlay()) && !captureHidden ? "visible" : "hidden";
   }
 
   // MARK: 캡처 밝기 보정 견본 — 보이는 탭 캡처가 화면보다 어둡게 찍히는 환경이 있어(원인 미확정) 캡처하는 동안만 화면
@@ -3231,7 +3238,11 @@
     if (!manual && !isAutoLike()) return;
     // 시간 한도를 넘겨 중단한 이 문서는 사용자가 다시 누를 때까지 자동으로 다시 하지 않는다(재시도·다른 엔진 대체 없음).
     if (!manual && state.holdUrl === location.href) return;
-    if (document.visibilityState !== "visible") return;
+    if (document.visibilityState !== "visible") {
+      // 가려진 채 로드된 문서(가려진 창의 라이브위젯 등): 첫 글자 패스를 잃지 않고 다시 보일 때 한다.
+      if (manual) state.needsTextPass = true;
+      return;
+    }
     checkNavigation();
     if (manual) state.holdUrl = null;
     const includeText = manual || state.needsTextPass;
@@ -3549,6 +3560,7 @@
       }
     }
     if (isAutoLike()) schedule();
+    else if (hasSingleImageOverlay()) repositionOverlays();
   }
 
   // 전체화면 들어가기/나가기: 좌표 기준(뷰포트 또는 전체화면 요소)이 바뀌므로 덮개 호스트를 그 아래로 옮기고,
@@ -3564,6 +3576,7 @@
     // 그대로 다시 보여줄 수 있다). 페이지 이동 때(checkNavigation)처럼 완전히 지우고 다음 통과에서 새로 그린다.
     clearImageOverlays();
     if (isAutoLike()) schedule();
+    else if (hasSingleImageOverlay()) repositionOverlays();
   }
 
   addEventListener("scroll", onScroll, { passive: true, capture: true });
@@ -3573,6 +3586,7 @@
   function onHistoryChange() {
     checkNavigation();
     if (isAutoLike()) schedule();
+    else if (hasSingleImageOverlay()) repositionOverlays();
   }
   addEventListener("popstate", onHistoryChange);
   addEventListener("hashchange", onHistoryChange);
@@ -4206,6 +4220,166 @@
     window.addEventListener("hashchange", handleSpaUrlChange);
   }
 
+  function findClickedImageElement(clientX, clientY, imageSrc) {
+    const isUsable = (el) => {
+      if (!el || el.nodeType !== 1 || !el.isConnected) return false;
+      if (el.tagName === "IMG") {
+        if (!el.complete || !(el.naturalWidth > 0 && el.naturalHeight > 0)) return false;
+        const r = el.getBoundingClientRect();
+        return r.width >= 20 && r.height >= 20 && isImageVisible(el);
+      }
+      if (el.tagName === "CANVAS" && el.matches(COMIC_CANVAS_SELECTOR)) {
+        if (!(el.width >= 64 && el.height >= 32)) return false;
+        const r = el.getBoundingClientRect();
+        return r.width >= 40 && r.height >= 20 && isImageVisible(el);
+      }
+      return false;
+    };
+    if (typeof document.elementsFromPoint === "function" && Number.isFinite(clientX) && Number.isFinite(clientY)) {
+      const stack = document.elementsFromPoint(clientX, clientY);
+      let firstUsable = null;
+      for (const el of stack) {
+        if (el.nodeName.startsWith("SMT-TRANSLATOR-")) continue;
+        if (!isUsable(el)) continue;
+        if (!firstUsable) firstUsable = el;
+        if (imageSrc && el.tagName === "IMG" && (el.currentSrc || el.src) === imageSrc) return el;
+      }
+      if (firstUsable) return firstUsable;
+    }
+    if (imageSrc) {
+      let best = null;
+      let bestDist = Infinity;
+      for (const img of document.images) {
+        if ((img.currentSrc || img.src) !== imageSrc || !isUsable(img)) continue;
+        const r = img.getBoundingClientRect();
+        if (r.bottom <= 0 || r.top >= innerHeight || r.right <= 0 || r.left >= innerWidth) continue;
+        const cx = r.left + r.width / 2;
+        const cy = r.top + r.height / 2;
+        const dist = Number.isFinite(clientX) && Number.isFinite(clientY)
+          ? Math.hypot(cx - clientX, cy - clientY) : 0;
+        if (dist < bestDist) {
+          bestDist = dist;
+          best = img;
+        }
+      }
+      if (best) return best;
+    }
+    return null;
+  }
+
+  function buildSingleImageCandidate(img) {
+    if (!img || !img.isConnected || !isImageVisible(img) || !isImageCaptureReady(img)) return null;
+    const own = img.getBoundingClientRect();
+    if (own.bottom <= 0 || own.top >= innerHeight || own.right <= 0 || own.left >= innerWidth) return null;
+    const clip = {
+      x: Math.max(0, own.left),
+      y: Math.max(0, own.top),
+      r: Math.min(innerWidth, own.right),
+      b: Math.min(innerHeight, own.bottom)
+    };
+    const w = clip.r - clip.x;
+    const h = clip.b - clip.y;
+    if (w < 16 || h < 16) return null;
+    const members = [img];
+    const rects = [own];
+    return {
+      img,
+      members,
+      rects,
+      key: membersKey(members),
+      rect: own,
+      clip: { x: clip.x, y: clip.y, w, h },
+      area: w * h,
+      stable: false
+    };
+  }
+
+  /** 우클릭 '이미지 번역': 한글 많은 페이지 자동 감지를 무시하고 클릭한 이미지 한 장만 기존 OCR·번역·오버레이로 번역한다.
+   *  본문·다른 이미지·자동 설정은 건드리지 않으며, 원문 보기(toggleOriginal)로 원본 복원된다. */
+  async function translateSingleImage(message) {
+    if (contextDead || document.visibilityState !== "visible") return;
+    checkNavigation();
+    if (typeof message.target === "string" && message.target) state.target = message.target;
+    if (typeof message.engine === "string" && message.engine) state.engine = message.engine;
+    if (typeof message.fontStyle === "string" && FONT_STYLES.includes(message.fontStyle)) {
+      state.fontStyle = message.fontStyle;
+    }
+    const img = findClickedImageElement(message.clientX, message.clientY, message.imageSrc);
+    if (!img) return;
+    let candidate = buildSingleImageCandidate(img);
+    if (!candidate) return;
+    const pageGen = state.pageGen;
+    const scrollGen = state.scrollGen;
+    const sx = scrollX;
+    const sy = scrollY;
+    const viewport = { w: innerWidth, h: innerHeight };
+    const override = state.pageEngineOverride;
+    const target = override ? override.target : state.target;
+    const engine = override ? override.engine : state.engine;
+    setObserving(true);
+    ocrInFlight = true;
+    try {
+      await Promise.all(candidate.members.map((m) => memberDecoded(m))).catch(() => {});
+      if (!stillCurrent(pageGen) || scrollGen !== state.scrollGen || scrollX !== sx || scrollY !== sy) return;
+      candidate = buildSingleImageCandidate(img);
+      if (!candidate) return;
+      captureHidden = true;
+      applyLayerVisibility();
+      const spot = calibrationSpot([candidate]);
+      const swatch = spot ? showCalibration(spot) : null;
+      let capture;
+      try {
+        await nextFrames(2);
+        if (!stillCurrent(pageGen) || scrollGen !== state.scrollGen || !candidateUnchanged(candidate)) return;
+        const calibration = swatch && calibrationPlaced(swatch, spot)
+          ? { x: spot.x, y: spot.y, w: spot.w, h: spot.h } : null;
+        capture = await send({ cmd: "capture", ...(calibration ? { calibration } : {}) });
+      } finally {
+        removeCalibration();
+        captureHidden = false;
+        applyLayerVisibility();
+      }
+      if (!stillCurrent(pageGen) || scrollGen !== state.scrollGen || scrollX !== sx || scrollY !== sy) return;
+      if (!candidateUnchanged(candidate)) return;
+      const regions = [{ k: "i0", x: candidate.clip.x, y: candidate.clip.y, w: candidate.clip.w, h: candidate.clip.h }];
+      const response = await send({
+        cmd: override ? "ocrPageExternal" : "ocr",
+        captureId: capture.captureId,
+        target,
+        engine,
+        viewport,
+        regions,
+        pageTitle: String(document.title || "").slice(0, 300),
+        ...(override ? { token: override.token } : {})
+      });
+      if (!stillCurrent(pageGen) || scrollGen !== state.scrollGen || state.pageEngineOverride !== override ||
+          scrollX !== sx || scrollY !== sy) return;
+      if (typeof response.aiRefine === "boolean") state.aiRefine = response.aiRefine;
+      const image = Array.isArray(response.images) ? response.images.find((it) => it && it.k === "i0") : null;
+      if (!image || !candidateUnchanged(candidate)) return;
+      candidate.fx = Array.isArray(image.fx) ? image.fx : [];
+      const imageRefineCandidates = [];
+      await renderImage(
+        candidate,
+        uniqueImageItems(withoutImageNames(candidate.img, image.items)),
+        image.langs,
+        isExternal() ? null : imageRefineCandidates
+      );
+      const rendered = imageRecords.get(candidate.img);
+      if (rendered) {
+        rendered.singleImage = true;
+        applyLayerVisibility();
+      }
+      if (imageRefineCandidates.length && pageGen === state.pageGen && !isExternal() && state.aiRefine) {
+        refinePageCandidates({ candidates: imageRefineCandidates, scrollGen }, [], pageGen).catch(() => {});
+      }
+    } catch {
+      // 취소·오류는 기존 페이지 번역/자동 설정에 영향을 주지 않고 조용히 종료한다.
+    } finally {
+      ocrInFlight = false;
+    }
+  }
+
   api.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (contextDead || sender.id !== api.runtime.id || !message || typeof message.cmd !== "string") return false;
     switch (message.cmd) {
@@ -4375,6 +4549,17 @@
         clearTimeout(state.timer);
         state.timer = 0;
         runPass(true);
+        sendResponse(snapshot());
+        return false;
+      }
+      case "translateSingleImage": {
+        if (!Number.isFinite(message.epoch) || message.epoch < state.stopEpoch ||
+            typeof message.url !== "string" || message.url !== location.href ||
+            !Number.isFinite(message.clientX) || !Number.isFinite(message.clientY)) {
+          sendResponse(snapshot());
+          return false;
+        }
+        translateSingleImage(message).catch(() => {});
         sendResponse(snapshot());
         return false;
       }

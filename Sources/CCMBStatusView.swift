@@ -19,10 +19,10 @@ public struct CCMBStatusView: View {
             headerView
             Divider()
             GeometryReader { proxy in
-                let contentWidth = min(1500, max(320, proxy.size.width - 32))
+                let contentWidth = min(1600, max(320, proxy.size.width - 32))
                 ScrollViewReader { scrollProxy in
                     ScrollView(.vertical) {
-                        VStack(alignment: .leading, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 14) {
                             if integration.isEnabled && !isNASUnconfigured {
                                 connectionErrorBanner
                             }
@@ -128,17 +128,19 @@ public struct CCMBStatusView: View {
     }
 
     private var optionsSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
                 Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.httMuted)
                 Text("연결 및 표시 옵션")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(.primary)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.httMuted)
             }
             CCMBInlineOptionsView()
         }
-        .padding(12)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
         .background(.httCard)
         .clipShape(RoundedRectangle(cornerRadius: 10))
         .overlay(

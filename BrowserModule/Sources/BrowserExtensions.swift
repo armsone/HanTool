@@ -262,6 +262,9 @@ final class BrowserExtensionManager: ObservableObject {
            let webView = tabModel.webView, Self.normalizedSiteHost(for: webView.url) == host {
             webView.evaluateJavaScript("document.dispatchEvent(new CustomEvent('htd-page-auto-changed'));", completionHandler: nil)
         }
+        if let appModel {
+            LiveWidgetSession.notifySiteAutoTranslateChanged(forHost: host, appModel: appModel)
+        }
     }
 
     func toggleSiteAutoTranslateOptOut(for url: URL, tabModel: LoginBrowserModel?) {
@@ -336,6 +339,7 @@ final class BrowserExtensionManager: ObservableObject {
     }
 
     func dismissNotice() { notice = nil }
+    func setNotice(_ text: String?) { notice = text }
 
     // MARK: Attaching to web views
 
@@ -412,6 +416,9 @@ final class BrowserExtensionManager: ObservableObject {
         } else {
             unloadCurrent()
             status = .notConnected
+            if let appModel {
+                LiveWidgetSession.handleExtensionDisconnected(appModel: appModel)
+            }
             notice = "한툴 번역 확장 연결을 껐습니다. 한툴 앱 파일은 그대로입니다."
         }
     }
@@ -429,6 +436,9 @@ final class BrowserExtensionManager: ObservableObject {
             d.removeObject(forKey: Self.approvedKey)
         }
         status = .notConnected
+        if let appModel {
+            LiveWidgetSession.handleExtensionDisconnected(appModel: appModel)
+        }
         notice = "한툴 번역 확장 등록을 지웠습니다. 한툴 앱 파일은 그대로입니다."
     }
 
@@ -473,6 +483,33 @@ final class BrowserExtensionManager: ObservableObject {
         }
         notice = nil
         if let problem = rt.performOriginalAction() { notice = problem }
+    }
+
+    /// Context menu '이미지 번역': translates only the right-clicked image on the active tab via the trusted extension path.
+    func performImageTranslationAction(clientX: Double, clientY: Double, imageSrc: String?) {
+        guard #available(macOS 15.4, *) else {
+            notice = "이 기능은 macOS 15.4 이상에서만 쓸 수 있습니다."
+            return
+        }
+        guard isConnected, let rt = currentRuntime else {
+            if installedAppAvailable {
+                notice = "설치된 한툴 번역 확장을 연결하는 중입니다…"
+                connectInstalledApp()
+            } else if !isInsideHTT {
+                chooseAppAndConnect()
+            } else {
+                notice = "확장이 아직 연결되지 않았습니다."
+            }
+            return
+        }
+        guard isBrowserVisiblyActive else {
+            notice = "브라우저 화면에서 실행해 주세요."
+            return
+        }
+        notice = nil
+        if let problem = rt.performImageTranslationAction(clientX: clientX, clientY: clientY, imageSrc: imageSrc) {
+            notice = problem
+        }
     }
 
     func openSettingsMenu(anchor: NSView? = nil) {
@@ -574,6 +611,9 @@ final class BrowserExtensionManager: ObservableObject {
                 self.extensionVersion = summary.version
                 self.issues = rt.currentIssues()
                 self.status = .connected
+                if let appModel = self.appModel {
+                    LiveWidgetSession.handleExtensionConnected(appModel: appModel)
+                }
                 self.notice = firstConnection
                     ? "\(summary.name) 확장을 불러왔습니다.\(autoAccess ? " 알려진 기능과 http/https 사이트 접근은 자동으로 허용했습니다." : "") 번역이 실제로 되는지는 '한툴 번역'을 실행해 확인해 주세요."
                     : nil
@@ -708,6 +748,17 @@ final class BrowserExtensionManager: ObservableObject {
         rt.forget(tab)
     }
 
+    /// 라운지 라이브위젯의 웹뷰를 확장 탭으로 알린다(컨트롤러 연결만으로는 번역이 시작되지 않는다).
+    func widgetOpened(_ webView: WKWebView) {
+        guard #available(macOS 15.4, *), let rt = currentRuntime else { return }
+        rt.openWidget(webView)
+    }
+
+    func widgetClosed(_ webView: WKWebView) {
+        guard #available(macOS 15.4, *), let rt = currentRuntime else { return }
+        rt.closeWidget(webView)
+    }
+
     func tabChanged(_ tab: LoginBrowserModel, _ change: ExtensionTabChange) {
         guard #available(macOS 15.4, *), let rt = currentRuntime else { return }
         let props: WKWebExtension.TabChangedProperties
@@ -755,6 +806,7 @@ final class ExtensionRuntime: NSObject, WKWebExtensionControllerDelegate, NSPopo
     private var windowAdapter: ExtensionWindowAdapter!
     private var tabAdapters: [UUID: ExtensionTabAdapter] = [:]
     private var announced = Set<UUID>()
+    fileprivate private(set) var widgetAdapters: [LiveWidgetTabAdapter] = []
     private var errorObserver: NSObjectProtocol?
     private var candidateAppURL: URL?
     private var helperAppURL: URL?
@@ -762,6 +814,30 @@ final class ExtensionRuntime: NSObject, WKWebExtensionControllerDelegate, NSPopo
     /// When the user last pressed the HTT button/menu item; the popup asks once ("htdHostIntent") whether to start translating.
     private var translateIntentAt: Date?
     private var originalIntentAt: Date?
+    private struct PendingImageTranslateIntent {
+        let tabID: UUID
+        let url: URL
+        let clientX: Double
+        let clientY: Double
+        let imageSrc: String?
+        let createdAt: Date
+    }
+    @MainActor
+    private final class ImageTranslateNavDelegate: NSObject, WKNavigationDelegate {
+        private var onFinish: (() -> Void)?
+        init(onFinish: @escaping () -> Void) { self.onFinish = onFinish }
+        private func fire() {
+            let cb = onFinish
+            onFinish = nil
+            cb?()
+        }
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { fire() }
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) { fire() }
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: any Error) { fire() }
+    }
+    private var pendingImageTranslateIntent: PendingImageTranslateIntent?
+    private var imageTranslatePage: WKWebView?
+    private var imageTranslateNavDelegate: ImageTranslateNavDelegate?
     private var pendingReplies: [String: PendingReply] = [:]
     private var partialTranslations: [String: [[String: Any]]] = [:]
     private weak var activePopover: NSPopover?
@@ -881,6 +957,8 @@ final class ExtensionRuntime: NSObject, WKWebExtensionControllerDelegate, NSPopo
         discardCandidate()
         controller.delegate = nil
         tabAdapters = [:]
+        widgetAdapters.forEach { $0.stopObserving() }
+        widgetAdapters = []
     }
 
     func adapter(for tab: LoginBrowserModel) -> ExtensionTabAdapter {
@@ -896,6 +974,29 @@ final class ExtensionRuntime: NSObject, WKWebExtensionControllerDelegate, NSPopo
     }
 
     var window: ExtensionWindowAdapter { windowAdapter }
+
+    // 원인: 라이브위젯 웹뷰는 컨트롤러만 붙고 확장의 '탭'이 아니어서 tabs.onUpdated 가 오지 않아 content.js 가
+    // 주입되지 않았고, 메시지의 sender.tab 도 없었다. 탭으로 알리면 보통 탭과 같은 경로가 그대로 적용된다
+    // (자동 번역 OFF·사이트 예외 판단은 background.js 가 한다. 권한은 늘리지 않는다).
+    func openWidget(_ webView: WKWebView) {
+        guard webView.configuration.webExtensionController === controller,
+              !widgetAdapters.contains(where: { $0.page === webView }) else { return }
+        for dead in widgetAdapters where dead.page == nil {
+            controller.didCloseTab(dead, windowIsClosing: false)
+        }
+        widgetAdapters.removeAll { $0.page == nil }
+        let adapter = LiveWidgetTabAdapter(webView: webView, runtime: self)
+        widgetAdapters.append(adapter)
+        controller.didOpenTab(adapter)
+        adapter.startObserving()
+    }
+
+    func closeWidget(_ webView: WKWebView) {
+        guard let index = widgetAdapters.firstIndex(where: { $0.page === webView }) else { return }
+        let adapter = widgetAdapters.remove(at: index)
+        adapter.stopObserving()
+        controller.didCloseTab(adapter, windowIsClosing: false)
+    }
 
     // MARK: Loading
 
@@ -969,6 +1070,9 @@ final class ExtensionRuntime: NSObject, WKWebExtensionControllerDelegate, NSPopo
 
     func unloadCurrent() {
         closeActionPopover()
+        pendingImageTranslateIntent = nil
+        imageTranslatePage = nil
+        imageTranslateNavDelegate = nil
         stopHelper(reason: "확장을 내렸습니다.")
         helperAppURL = nil
         if let token = errorObserver { NotificationCenter.default.removeObserver(token) }
@@ -1040,6 +1144,64 @@ final class ExtensionRuntime: NSObject, WKWebExtensionControllerDelegate, NSPopo
         popupTargetTabID = app.browser.tabID
         popupTargetURL = app.browser.webView?.url
         return loadToolbarPage(context: ctx, anchor: nil)
+    }
+
+    /// Context menu '이미지 번역': arms a one-shot host-verified intent and wakes the extension's background script.
+    func performImageTranslationAction(clientX: Double, clientY: Double, imageSrc: String?) -> String? {
+        guard let ctx = context, ctx.isLoaded else { return "확장이 불러와져 있지 않습니다." }
+        guard let manager = manager, manager.isBrowserVisiblyActive, let tab = activeAdapter() else {
+            return "브라우저 화면에서 실행해 주세요."
+        }
+        guard let app = appModel,
+              !app.browser.isShowingHome,
+              let url = app.browser.webView?.url,
+              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            return "이미지 번역은 웹 페이지에서만 사용할 수 있습니다."
+        }
+        guard let config = ctx.webViewConfiguration else {
+            return "이미지 번역을 준비하지 못했습니다."
+        }
+        ctx.userGesturePerformed(in: tab)
+        pendingImageTranslateIntent = PendingImageTranslateIntent(
+            tabID: app.browser.tabID,
+            url: url,
+            clientX: clientX,
+            clientY: clientY,
+            imageSrc: imageSrc,
+            createdAt: Date()
+        )
+        let page = WKWebView(frame: .zero, configuration: config)
+        let navDelegate = ImageTranslateNavDelegate { [weak self, weak page] in
+            guard let self, let page, self.imageTranslatePage === page else { return }
+            Task { @MainActor [weak self, weak page] in
+                guard let self, let page, self.imageTranslatePage === page else { return }
+                defer {
+                    if self.imageTranslatePage === page {
+                        self.imageTranslatePage = nil
+                        self.imageTranslateNavDelegate = nil
+                    }
+                }
+                do {
+                    let raw = try await page.callAsyncJavaScript(
+                        "return await (globalThis.browser ?? globalThis.chrome).runtime.sendMessage({ cmd: 'htdTranslateClickedImage' });",
+                        arguments: [:],
+                        in: nil,
+                        contentWorld: .page
+                    )
+                    if let dict = raw as? [String: Any], dict["ok"] as? Bool != true,
+                       let msg = dict["message"] as? String, !msg.isEmpty {
+                        self.manager?.setNotice(msg)
+                    }
+                } catch {
+                    self.manager?.setNotice("이미지 번역을 시작하지 못했습니다.")
+                }
+            }
+        }
+        page.navigationDelegate = navDelegate
+        imageTranslatePage = page
+        imageTranslateNavDelegate = navDelegate
+        page.load(URLRequest(url: ctx.baseURL.appendingPathComponent("popup.html")))
+        return nil
     }
 
     func popoverDidClose(_ notification: Notification) {
@@ -1283,6 +1445,32 @@ final class ExtensionRuntime: NSObject, WKWebExtensionControllerDelegate, NSPopo
             translateIntentAt = nil
             originalIntentAt = nil
             replyHandler(["id": id, "ok": true, "translate": fresh, "original": freshOriginal], nil)
+            return
+        }
+        if dict["type"] as? String == "htdConsumeImageTranslateIntent" {
+            let intent = pendingImageTranslateIntent
+            pendingImageTranslateIntent = nil
+            guard let intent,
+                  Date().timeIntervalSince(intent.createdAt) < 10,
+                  let app = appModel,
+                  manager?.isBrowserVisiblyActive == true,
+                  app.browser.tabID == intent.tabID,
+                  !app.browser.isShowingHome,
+                  app.browser.webView?.url == intent.url else {
+                replyHandler(["id": id, "ok": false], nil)
+                return
+            }
+            var payload: [String: Any] = [
+                "id": id,
+                "ok": true,
+                "url": intent.url.absoluteString,
+                "clientX": intent.clientX,
+                "clientY": intent.clientY
+            ]
+            if let src = intent.imageSrc, !src.isEmpty {
+                payload["imageSrc"] = src
+            }
+            replyHandler(payload, nil)
             return
         }
         if dict["type"] as? String == "htdBookmarkTranslation" {
@@ -1699,6 +1887,77 @@ final class ExtensionTabAdapter: NSObject, WKWebExtensionTab {
     }
 }
 
+/// 라이브위젯 웹뷰 하나를 나타내는 '선택되지 않은' 탭. 확장이 화면 이동·선택·닫기를 할 수 없고,
+/// 선택 탭이 아니므로 화면 캡처(이미지 번역) 대상도 아니다. 글자 번역만 적용된다.
+@available(macOS 15.4, *)
+@MainActor
+final class LiveWidgetTabAdapter: NSObject, WKWebExtensionTab {
+    private(set) weak var page: WKWebView?
+    private weak var runtime: ExtensionRuntime?
+    private var observations: [NSKeyValueObservation] = []
+
+    init(webView: WKWebView, runtime: ExtensionRuntime) {
+        self.page = webView
+        self.runtime = runtime
+    }
+
+    func startObserving() {
+        guard let page else { return }
+        observations = [
+            page.observe(\.isLoading) { [weak self] _, _ in MainActor.assumeIsolated { self?.changed(.loading) } },
+            page.observe(\.url) { [weak self] _, _ in MainActor.assumeIsolated { self?.changed(.URL) } },
+            page.observe(\.title) { [weak self] _, _ in MainActor.assumeIsolated { self?.changed(.title) } }
+        ]
+    }
+
+    func stopObserving() { observations = [] }
+
+    private func changed(_ properties: WKWebExtension.TabChangedProperties) {
+        runtime?.controller.didChangeTabProperties(properties, for: self)
+    }
+
+    func window(for context: WKWebExtensionContext) -> (any WKWebExtensionWindow)? { runtime?.window }
+
+    func indexInWindow(for context: WKWebExtensionContext) -> Int {
+        guard let runtime else { return 0 }
+        let live = runtime.widgetAdapters.filter { $0.page != nil }
+        return (runtime.appModel?.tabs.count ?? 0) + (live.firstIndex { $0 === self } ?? 0)
+    }
+
+    func webView(for context: WKWebExtensionContext) -> WKWebView? {
+        guard let page, page.configuration.webExtensionController === context.webExtensionController else { return nil }
+        return page
+    }
+
+    func title(for context: WKWebExtensionContext) -> String? { page?.title }
+
+    func url(for context: WKWebExtensionContext) -> URL? {
+        guard let url = webView(for: context)?.url,
+              ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return nil }
+        return url
+    }
+
+    func isLoadingComplete(for context: WKWebExtensionContext) -> Bool { !(page?.isLoading ?? false) }
+    func isSelected(for context: WKWebExtensionContext) -> Bool { false }
+    func size(for context: WKWebExtensionContext) -> CGSize { page?.bounds.size ?? .zero }
+    func shouldGrantPermissionsOnUserGesture(for context: WKWebExtensionContext) -> Bool { false }
+
+    private func refuse(_ completionHandler: @escaping ((any Error)?) -> Void) {
+        completionHandler(ExtensionUIError(message: "라이브위젯에서는 지원하지 않는 동작입니다."))
+    }
+
+    func activate(for context: WKWebExtensionContext, completionHandler: @escaping ((any Error)?) -> Void) { refuse(completionHandler) }
+    func loadURL(_ url: URL, for context: WKWebExtensionContext, completionHandler: @escaping ((any Error)?) -> Void) { refuse(completionHandler) }
+    func reload(fromOrigin: Bool, for context: WKWebExtensionContext, completionHandler: @escaping ((any Error)?) -> Void) { refuse(completionHandler) }
+    func goBack(for context: WKWebExtensionContext, completionHandler: @escaping ((any Error)?) -> Void) { refuse(completionHandler) }
+    func goForward(for context: WKWebExtensionContext, completionHandler: @escaping ((any Error)?) -> Void) { refuse(completionHandler) }
+    func close(for context: WKWebExtensionContext, completionHandler: @escaping ((any Error)?) -> Void) { refuse(completionHandler) }
+
+    func takeSnapshot(using configuration: WKSnapshotConfiguration, for context: WKWebExtensionContext, completionHandler: @escaping (NSImage?, (any Error)?) -> Void) {
+        completionHandler(nil, ExtensionUIError(message: "라이브위젯은 캡처하지 않습니다."))
+    }
+}
+
 @available(macOS 15.4, *)
 @MainActor
 final class ExtensionWindowAdapter: NSObject, WKWebExtensionWindow {
@@ -1717,7 +1976,10 @@ final class ExtensionWindowAdapter: NSObject, WKWebExtensionWindow {
 
     func tabs(for context: WKWebExtensionContext) -> [any WKWebExtensionTab] {
         guard let app = app, let runtime = runtime else { return [] }
-        return app.tabs.map { runtime.adapter(for: $0) }
+        // 위젯은 보통 탭 뒤에 둔다(보통 탭의 순번은 그대로).
+        var tabs: [any WKWebExtensionTab] = app.tabs.map { runtime.adapter(for: $0) }
+        for widget in runtime.widgetAdapters where widget.page != nil { tabs.append(widget) }
+        return tabs
     }
 
     func activeTab(for context: WKWebExtensionContext) -> (any WKWebExtensionTab)? {

@@ -2620,6 +2620,18 @@ final class PinnedUsageWindowController: NSWindowController, NSWindowDelegate {
     /// Holds every content view, layered on top of `containerView`, so fading
     /// the background never fades what's drawn on top of it.
     private let contentContainer = NSView()
+    /// Everything below the fixed header. It scrolls only when the transient
+    /// dropdown is taller than the screen space below its anchor.
+    private let bodyScrollView = NSScrollView()
+    private let bodyView = NSView()
+    /// Top-left point requested by the status item (transient dropdown only).
+    private var anchorPoint: NSPoint?
+    /// Anchor relative to the status button, to follow it across display changes.
+    private var anchorOffset: NSPoint?
+    /// Decided once per opening or display change, so later data updates
+    /// never flip the layout back and forth.
+    private var resolvedColumnCount: Int?
+    nonisolated(unsafe) private var screenObserver: NSObjectProtocol?
     private var hasPositionedWindow = false
     private var isSettingsExpanded = false
     private var lastModel: UsagePanelModel?
@@ -2649,6 +2661,8 @@ final class PinnedUsageWindowController: NSWindowController, NSWindowDelegate {
     private var outsideClickMonitor: Any?
     private var localClickMonitor: Any?
     private var keyMonitor: Any?
+    nonisolated(unsafe) private var maxRelayObserver: NSObjectProtocol?
+    private var isObservingMaxRelay = false
     /// The status-item button that opens this transient dropdown, so a click
     /// back on that same button toggles the dropdown closed through
     /// `AppDelegate`'s own action instead of the dismiss monitor closing it
@@ -2716,7 +2730,9 @@ final class PinnedUsageWindowController: NSWindowController, NSWindowDelegate {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
-        panel.isMovableByWindowBackground = true
+        // The dropdown stays at its status-item anchor, which its height and
+        // column choice are computed from; only the pinned panel is draggable.
+        panel.isMovableByWindowBackground = !transient
         panel.becomesKeyOnlyIfNeeded = true
 
         let rootView = NSView(frame: panel.contentRect(forFrameRect: panel.frame))
@@ -2736,15 +2752,46 @@ final class PinnedUsageWindowController: NSWindowController, NSWindowDelegate {
         super.init(window: panel)
         panel.delegate = self
         contentContainer.addSubview(headerView)
-        headerView.onRefresh = { [weak self] in self?.onRefreshAll?() }
+        headerView.onRefresh = { [weak self] in
+            MaxRelayStore.shared.refreshIfNeeded(force: true)
+            self?.onRefreshAll?()
+        }
         headerView.onSelectTheme = { [weak self] theme in self?.onThemeChange?(theme) }
         headerView.onToggleSettings = { [weak self] in self?.toggleSettings() }
-        contentContainer.addSubview(compactDashboardView)
-        contentContainer.addSubview(refreshIntervalControlsView)
-        contentContainer.addSubview(usagePageButtonsView)
-        contentContainer.addSubview(shareActionsView)
-        contentContainer.addSubview(updateVersionView)
-        contentContainer.addSubview(lifecycleActionsView)
+        maxRelayObserver = NotificationCenter.default.addObserver(
+            forName: MaxRelayStore.didUpdateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleMaxRelayUpdate()
+            }
+        }
+        bodyScrollView.drawsBackground = false
+        bodyScrollView.borderType = .noBorder
+        bodyScrollView.scrollerStyle = .overlay
+        bodyScrollView.autohidesScrollers = true
+        bodyScrollView.hasHorizontalScroller = false
+        bodyScrollView.horizontalScrollElasticity = .none
+        bodyScrollView.documentView = bodyView
+        contentContainer.addSubview(bodyScrollView)
+        bodyView.addSubview(compactDashboardView)
+        bodyView.addSubview(refreshIntervalControlsView)
+        bodyView.addSubview(usagePageButtonsView)
+        bodyView.addSubview(shareActionsView)
+        bodyView.addSubview(updateVersionView)
+        bodyView.addSubview(lifecycleActionsView)
+        if transient {
+            screenObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didChangeScreenParametersNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handleScreenChange()
+                }
+            }
+        }
 
         usagePageButtonsView.codexButton.target = self
         usagePageButtonsView.codexButton.action = #selector(openCodexUsagePage)
@@ -2789,6 +2836,147 @@ final class PinnedUsageWindowController: NSWindowController, NSWindowDelegate {
         fatalError("init(coder:) has not been implemented")
     }
 
+    deinit {
+        if let maxRelayObserver {
+            NotificationCenter.default.removeObserver(maxRelayObserver)
+        }
+        if let screenObserver {
+            NotificationCenter.default.removeObserver(screenObserver)
+        }
+    }
+
+    private func handleMaxRelayUpdate() {
+        compactDashboardView.applyMaxRelay(MaxRelayStore.shared.state)
+        relayoutWindowForCurrentContent()
+    }
+
+    private func statusButtonRect() -> NSRect? {
+        guard let view = dismissalExcludedView, let window = view.window else { return nil }
+        return window.convertToScreen(view.convert(view.bounds, to: nil))
+    }
+
+    /// Visible area of the screen that actually holds the clicked menu item.
+    private func anchorVisibleFrame(_ anchor: NSPoint) -> NSRect? {
+        let screen = dismissalExcludedView?.window?.screen
+            ?? NSScreen.screens.first { $0.frame.contains(NSPoint(x: anchor.x, y: anchor.y - 1)) }
+            ?? window?.screen
+            ?? NSScreen.main
+        return screen?.visibleFrame
+    }
+
+    private func handleScreenChange() {
+        guard anchorPoint != nil else { return }
+        if let button = statusButtonRect(), let offset = anchorOffset {
+            anchorPoint = NSPoint(x: button.minX + offset.x, y: button.minY + offset.y)
+        }
+        resolvedColumnCount = nil
+        relayoutWindowForCurrentContent()
+    }
+
+    private func relayoutWindowForCurrentContent() {
+        let showsSettings = isSettingsExpanded
+        let buttonsHeight = showsSettings ? usagePageButtonsView.frame.height : 0
+        let shareHeight = showsSettings ? shareActionsView.frame.height : 0
+        let controlsHeight = showsSettings ? refreshIntervalControlsView.frame.height : 0
+        let versionHeight = showsSettings ? updateVersionView.frame.height : 0
+        let lifecycleHeight = showsSettings ? lifecycleActionsView.frame.height : 0
+        let settingsGaps = showsSettings ? (Self.sectionGap * 5) : 0
+
+        let headerHeight = UsagePanelHeaderView.viewHeight
+        // The dashboard already carries its own bottom padding, so only the
+        // expanded settings stack needs the outer one.
+        let bottomInset = showsSettings ? Self.bottomPadding : 0
+        let chromeHeight = Self.topPadding + headerHeight
+
+        // Without an anchor (the pinned panel) the layout stays one column at
+        // its natural height.
+        let visible = anchorPoint.flatMap { anchorVisibleFrame($0) }
+        var availableHeight = CGFloat.greatestFiniteMagnitude
+        var columns = 1
+        if let anchor = anchorPoint, let visible {
+            availableHeight = max(chromeHeight + 1, floor(min(anchor.y, visible.maxY) - visible.minY))
+            if let resolvedColumnCount {
+                columns = resolvedColumnCount
+            } else {
+                let oneColumnFits = chromeHeight + compactDashboardView.naturalHeight(columns: 1) <= availableHeight
+                let twoColumnsFitWidth = CompactDashboardView.width(columns: 2) <= visible.width
+                columns = !oneColumnFits && twoColumnsFitWidth ? 2 : 1
+                // Card heights are only meaningful once real data is applied.
+                if lastModel != nil { resolvedColumnCount = columns }
+            }
+        }
+
+        // Read before anything moves: how far the user has scrolled from the top.
+        let clip = bodyScrollView.contentView
+        let scrolledFromTop = max(0, bodyView.frame.height - clip.bounds.maxY)
+
+        compactDashboardView.columnCount = columns
+        let dashboardHeight = compactDashboardView.frame.height
+        let bodyHeight = bottomInset + settingsGaps + controlsHeight + buttonsHeight
+            + shareHeight + versionHeight + lifecycleHeight + dashboardHeight
+        let contentWidth = CompactDashboardView.width(columns: columns) + Self.horizontalPadding * 2
+        let contentHeight = min(chromeHeight + bodyHeight, availableHeight)
+        let viewportHeight = contentHeight - chromeHeight
+        let overflows = bodyHeight > viewportHeight
+
+        var y = bottomInset
+        if showsSettings {
+            // The settings rows keep their own width, centred under two columns.
+            let settingsX = Self.horizontalPadding
+                + floor((CompactDashboardView.width(columns: columns) - CompactDashboardView.viewWidth) / 2)
+            lifecycleActionsView.frame.origin = NSPoint(x: settingsX, y: y)
+            y += lifecycleHeight + Self.sectionGap
+            updateVersionView.frame.origin = NSPoint(x: settingsX, y: y)
+            y += versionHeight + Self.sectionGap
+            shareActionsView.frame.origin = NSPoint(x: settingsX, y: y)
+            y += shareHeight + Self.sectionGap
+            usagePageButtonsView.frame.origin = NSPoint(x: settingsX, y: y)
+            y += buttonsHeight + Self.sectionGap
+            refreshIntervalControlsView.frame.origin = NSPoint(x: settingsX, y: y)
+            y += controlsHeight + Self.sectionGap
+        }
+        compactDashboardView.frame.origin = NSPoint(x: Self.horizontalPadding, y: y)
+
+        bodyView.frame = NSRect(x: 0, y: 0, width: contentWidth, height: bodyHeight)
+        bodyScrollView.frame = NSRect(x: 0, y: 0, width: contentWidth, height: viewportHeight)
+        // Overlay scrollers take no width from the cards.
+        bodyScrollView.scrollerStyle = .overlay
+        bodyScrollView.hasVerticalScroller = overflows
+        bodyScrollView.verticalScrollElasticity = overflows ? .allowed : .none
+        let scrollY = max(0, bodyHeight - viewportHeight - scrolledFromTop)
+        clip.scroll(to: NSPoint(x: 0, y: scrollY))
+        bodyScrollView.reflectScrolledClipView(clip)
+
+        headerView.frame = NSRect(
+            x: Self.horizontalPadding,
+            y: viewportHeight,
+            width: CompactDashboardView.width(columns: columns),
+            height: headerHeight
+        )
+        headerView.needsLayout = true
+
+        if let window {
+            let topLeft = NSPoint(x: window.frame.minX, y: window.frame.maxY)
+            naturalContentSize = NSSize(width: contentWidth, height: contentHeight)
+            let scale = isTransient ? 1 : contentScale
+            window.aspectRatio = naturalContentSize
+            window.contentMinSize = scaledContentSize(scale: isTransient ? 1 : Self.minimumContentScale)
+            window.contentMaxSize = scaledContentSize(scale: isTransient ? 1 : Self.maximumContentScale)
+            isApplyingWindowSize = true
+            window.setContentSize(scaledContentSize(scale: scale))
+            isApplyingWindowSize = false
+            updateScaledContentLayout()
+            if let anchor = anchorPoint, let visible {
+                window.setFrameTopLeftPoint(NSPoint(
+                    x: max(visible.minX, min(anchor.x, visible.maxX - contentWidth)),
+                    y: min(anchor.y, visible.maxY)
+                ))
+            } else if hasPositionedWindow {
+                window.setFrameTopLeftPoint(topLeft)
+            }
+        }
+    }
+
     private func toggleSettings() {
         isSettingsExpanded.toggle()
         headerView.setSettingsExpanded(isSettingsExpanded)
@@ -2804,6 +2992,10 @@ final class PinnedUsageWindowController: NSWindowController, NSWindowDelegate {
                 geminiRefreshInterval: lastGeminiRefreshInterval,
                 grokRefreshInterval: lastGrokRefreshInterval
             )
+        }
+        // Hint that the newly added rows are reachable by scrolling.
+        if isSettingsExpanded, bodyScrollView.hasVerticalScroller {
+            bodyScrollView.flashScrollers()
         }
     }
 
@@ -2837,6 +3029,9 @@ final class PinnedUsageWindowController: NSWindowController, NSWindowDelegate {
             claudeHistory: claudeHistory,
             geminiHistory: geminiHistory
         )
+        if isVisible {
+            MaxRelayStore.shared.refreshIfNeeded(force: false)
+        }
         refreshIntervalControlsView.apply(
             codex: codexRefreshInterval,
             claude: claudeRefreshInterval,
@@ -2851,67 +3046,9 @@ final class PinnedUsageWindowController: NSWindowController, NSWindowDelegate {
         updateVersionView.isHidden = !showsSettings
         lifecycleActionsView.isHidden = !showsSettings
 
-        let buttonsHeight = showsSettings ? usagePageButtonsView.frame.height : 0
-        let shareHeight = showsSettings ? shareActionsView.frame.height : 0
-        let controlsHeight = showsSettings ? refreshIntervalControlsView.frame.height : 0
-        let versionHeight = showsSettings ? updateVersionView.frame.height : 0
-        let lifecycleHeight = showsSettings ? lifecycleActionsView.frame.height : 0
-        let settingsGaps = showsSettings ? (Self.sectionGap * 5) : 0
-
         headerView.applyThemeState()
         headerView.setSettingsExpanded(showsSettings)
-        let headerHeight = UsagePanelHeaderView.viewHeight
-        // The dashboard already carries its own bottom padding, so only the
-        // expanded settings stack needs the outer one.
-        let bottomInset = showsSettings ? Self.bottomPadding : 0
-        let contentHeight = Self.topPadding + bottomInset
-            + headerHeight
-            + compactDashboardView.frame.height
-            + settingsGaps
-            + controlsHeight
-            + buttonsHeight
-            + shareHeight
-            + versionHeight
-            + lifecycleHeight
-        let contentWidth = CompactDashboardView.viewWidth + Self.horizontalPadding * 2
-
-        var y = bottomInset
-        if showsSettings {
-            lifecycleActionsView.frame.origin = NSPoint(x: Self.horizontalPadding, y: y)
-            y += lifecycleHeight + Self.sectionGap
-            updateVersionView.frame.origin = NSPoint(x: Self.horizontalPadding, y: y)
-            y += versionHeight + Self.sectionGap
-            shareActionsView.frame.origin = NSPoint(x: Self.horizontalPadding, y: y)
-            y += shareHeight + Self.sectionGap
-            usagePageButtonsView.frame.origin = NSPoint(x: Self.horizontalPadding, y: y)
-            y += buttonsHeight + Self.sectionGap
-            refreshIntervalControlsView.frame.origin = NSPoint(x: Self.horizontalPadding, y: y)
-            y += controlsHeight + Self.sectionGap
-        }
-        compactDashboardView.frame.origin = NSPoint(x: Self.horizontalPadding, y: y)
-        y += compactDashboardView.frame.height
-        headerView.frame = NSRect(
-            x: Self.horizontalPadding,
-            y: y,
-            width: CompactDashboardView.viewWidth,
-            height: headerHeight
-        )
-
-        if let window {
-            let topLeft = NSPoint(x: window.frame.minX, y: window.frame.maxY)
-            naturalContentSize = NSSize(width: contentWidth, height: contentHeight)
-            let scale = isTransient ? 1 : contentScale
-            window.aspectRatio = naturalContentSize
-            window.contentMinSize = scaledContentSize(scale: isTransient ? 1 : Self.minimumContentScale)
-            window.contentMaxSize = scaledContentSize(scale: isTransient ? 1 : Self.maximumContentScale)
-            isApplyingWindowSize = true
-            window.setContentSize(scaledContentSize(scale: scale))
-            isApplyingWindowSize = false
-            updateScaledContentLayout()
-            if hasPositionedWindow {
-                window.setFrameTopLeftPoint(topLeft)
-            }
-        }
+        relayoutWindowForCurrentContent()
     }
 
     /// Syncs the parts of the lower controls that are not covered by `apply`
@@ -2961,6 +3098,12 @@ final class PinnedUsageWindowController: NSWindowController, NSWindowDelegate {
     func show() {
         HTTThemeCenter.shared.requestAccountRefresh()
         refreshTheme()
+        if !isObservingMaxRelay {
+            isObservingMaxRelay = true
+            MaxRelayStore.shared.beginObserving()
+        } else {
+            MaxRelayStore.shared.refreshIfNeeded(force: false)
+        }
         if !hasPositionedWindow {
             window?.center()
             hasPositionedWindow = true
@@ -2981,6 +3124,16 @@ final class PinnedUsageWindowController: NSWindowController, NSWindowDelegate {
     func positionTopLeft(_ point: NSPoint) {
         window?.setFrameTopLeftPoint(point)
         hasPositionedWindow = true
+        guard isTransient else { return }
+        anchorPoint = point
+        anchorOffset = statusButtonRect().map { NSPoint(x: point.x - $0.minX, y: point.y - $0.minY) }
+        resolvedColumnCount = nil
+        // A fresh opening starts at the top of the content.
+        bodyScrollView.contentView.scroll(to: NSPoint(
+            x: 0,
+            y: max(0, bodyView.frame.height - bodyScrollView.contentView.bounds.height)
+        ))
+        relayoutWindowForCurrentContent()
     }
 
     func updateRefreshCountdown(codex: Int?, claude: Int?, gemini: Int?, grok: Int?) {
@@ -3003,6 +3156,10 @@ final class PinnedUsageWindowController: NSWindowController, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         removeDismissMonitors()
+        if isObservingMaxRelay {
+            isObservingMaxRelay = false
+            MaxRelayStore.shared.endObserving()
+        }
         onClose?()
     }
 
@@ -4426,26 +4583,45 @@ public struct HTTCCMBInlineDashboard: View {
         InlineUsagePanelView(state: state, availableWidth: width)
             .onAppear {
                 HTTCCMBRuntime.attachInlineState(state)
+                MaxRelayStore.shared.beginObserving()
+            }
+            .onDisappear {
+                MaxRelayStore.shared.endObserving()
             }
     }
 }
 
 private enum InlineDashboardCard {
-    case service(UsagePanelColumn)
+    case codex(UsagePanelColumn)
+    case claude(UsagePanelColumn)
+    case geminiAccount(InlineGeminiAccountData)
     case exaone(EXAONEQuotaSnapshot?, samples: [UsageConsumptionSample])
+    case maxRelay(MaxRelayDisplayState)
+}
+
+private struct InlineGeminiAccountData {
+    let accountTitle: String
+    let serviceID: NASServiceID?
+    let accentColor: NSColor
+    let accountLine: String?
+    let refreshLine: String?
+    let quotas: [UsagePanelQuota]
+    let resetHints: [String]
+    let statusLines: [String]
+    let statusColor: NSColor
+    let extraRows: [UsagePanelRow]
 }
 
 struct InlineUsagePanelView: View {
     @ObservedObject var state: InlineUsagePanelState
+    @ObservedObject private var maxRelayStore = MaxRelayStore.shared
     let availableWidth: CGFloat
 
     private func columnCount(for itemCount: Int) -> Int {
         let maxColumns: Int
-        if availableWidth >= 1500 {
-            maxColumns = 4
-        } else if availableWidth >= 1300 {
+        if availableWidth >= 1040 {
             maxColumns = 3
-        } else if availableWidth >= 980 {
+        } else if availableWidth >= 680 {
             maxColumns = 2
         } else {
             maxColumns = 1
@@ -4466,7 +4642,7 @@ struct InlineUsagePanelView: View {
                         HStack(alignment: .top, spacing: gap) {
                             ForEach(Array(rowCards.enumerated()), id: \.offset) { _, card in
                                 cardView(card)
-                                    .frame(width: cardWidth, alignment: .topLeading)
+                                    .frame(minWidth: cardWidth, maxWidth: cardWidth, maxHeight: .infinity, alignment: .topLeading)
                             }
                             if rowCards.count < columns {
                                 ForEach(0..<(columns - rowCards.count), id: \.self) { _ in
@@ -4475,6 +4651,7 @@ struct InlineUsagePanelView: View {
                                 }
                             }
                         }
+                        .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             } else {
@@ -4495,28 +4672,338 @@ struct InlineUsagePanelView: View {
     }
 
     private func cardItems(from model: UsagePanelModel) -> [InlineDashboardCard] {
-        [
-            .service(model.codex),
-            .service(model.claude),
-            .service(model.gemini),
-            .exaone(state.exaone, samples: state.exaoneSamples)
+        let geminiAccounts = splitGeminiAccounts(from: model.gemini)
+        var items: [InlineDashboardCard] = [
+            .codex(model.codex),
+            .claude(model.claude)
         ]
+        if let main = geminiAccounts.first {
+            items.append(.geminiAccount(main))
+        }
+        if geminiAccounts.count > 1 {
+            items.append(.geminiAccount(geminiAccounts[1]))
+        }
+        items.append(.exaone(state.exaone, samples: state.exaoneSamples))
+        items.append(.maxRelay(maxRelayStore.state))
+        if geminiAccounts.count > 2 {
+            for extra in geminiAccounts.dropFirst(2) {
+                items.append(.geminiAccount(extra))
+            }
+        }
+        return items
+    }
+
+    private func splitGeminiAccounts(from column: UsagePanelColumn) -> [InlineGeminiAccountData] {
+        func resetValue(_ keys: [String]) -> String {
+            column.allRows.first(where: { row in keys.contains(where: { row.label.contains($0) }) })?.value ?? ""
+        }
+
+        let mainAccountLine = column.accountLines.first(where: { $0.contains("본") })
+            ?? column.accountLines.first
+        let secondAccountLine = column.accountLines.first(where: { $0.contains("부") || $0.contains("제2") })
+            ?? (column.accountLines.count > 1 ? column.accountLines[1] : nil)
+
+        let mainStatus = column.statusLines.filter { $0.contains("본계정") || (!$0.contains("부계정") && !$0.contains("제2")) }
+        let secondStatus = column.statusLines.filter { $0.contains("부계정") || $0.contains("제2") }
+
+        let mainQuotas: [UsagePanelQuota]
+        let mainResets: [String]
+        let secondQuotas: [UsagePanelQuota]
+        let secondResets: [String]
+
+        if !column.quotaGroups.isEmpty {
+            let firstGroup = column.quotaGroups[0]
+            mainQuotas = firstGroup.quotas
+            mainResets = firstGroup.detailLines
+            if column.quotaGroups.count > 1 {
+                let secondGroup = column.quotaGroups[1]
+                secondQuotas = secondGroup.quotas
+                secondResets = secondGroup.detailLines
+            } else {
+                secondQuotas = [column.tertiaryQuota, column.quaternaryQuota].compactMap { $0 }
+                secondResets = [resetValue(["부 세션 초기화", "O세션 초기화"]), resetValue(["부 주간 초기화", "O주간 초기화"])]
+            }
+        } else {
+            mainQuotas = [column.quota, column.secondaryQuota].compactMap { $0 }
+            mainResets = [resetValue(["본 세션 초기화", "C세션 초기화"]), resetValue(["본 주간 초기화", "C주간 초기화"])]
+            secondQuotas = [column.tertiaryQuota, column.quaternaryQuota].compactMap { $0 }
+            secondResets = [resetValue(["부 세션 초기화", "O세션 초기화"]), resetValue(["부 주간 초기화", "O주간 초기화"])]
+        }
+
+        let resetKeys = ["세션 초기화", "주간 초기화", "잔여율"]
+        let extraRows = column.allRows.filter { row in
+            !resetKeys.contains(where: { row.label.contains($0) })
+        }
+
+        var accounts: [InlineGeminiAccountData] = [
+            InlineGeminiAccountData(
+                accountTitle: "본계정",
+                serviceID: .gemini,
+                accentColor: UsageBrandColors.geminiMainAccount,
+                accountLine: mainAccountLine,
+                refreshLine: column.refreshLine,
+                quotas: mainQuotas,
+                resetHints: mainResets,
+                statusLines: mainStatus,
+                statusColor: column.statusColor,
+                extraRows: extraRows.filter { !$0.label.contains("부 ") && !$0.label.contains("제2") }
+            ),
+            InlineGeminiAccountData(
+                accountTitle: "제2계정",
+                serviceID: .gemini2,
+                accentColor: UsageBrandColors.geminiSecondAccount,
+                accountLine: secondAccountLine,
+                refreshLine: column.refreshLine,
+                quotas: secondQuotas,
+                resetHints: secondResets,
+                statusLines: secondStatus,
+                statusColor: column.statusColor,
+                extraRows: extraRows.filter { $0.label.contains("부 ") || $0.label.contains("제2") }
+            )
+        ]
+
+        if !column.supplementalQuotas.isEmpty {
+            let thirdLine = column.accountLines.count > 2 ? column.accountLines[2] : nil
+            accounts.append(
+                InlineGeminiAccountData(
+                    accountTitle: "제3계정",
+                    serviceID: nil,
+                    accentColor: UsageBrandColors.geminiThirdAccount,
+                    accountLine: thirdLine,
+                    refreshLine: column.refreshLine,
+                    quotas: column.supplementalQuotas,
+                    resetHints: [resetValue(["3 세션 초기화"]), resetValue(["3 주간 초기화"])],
+                    statusLines: [],
+                    statusColor: column.statusColor,
+                    extraRows: []
+                )
+            )
+        }
+
+        return accounts
     }
 
     @ViewBuilder
     private func cardView(_ card: InlineDashboardCard) -> some View {
         switch card {
-        case .service(let column):
-            InlineServiceCard(column: column)
+        case .codex(let column):
+            InlineServiceCard(column: column, iconKind: .codex, nasServiceID: .codex)
+        case .claude(let column):
+            InlineServiceCard(column: column, iconKind: .claude, nasServiceID: .claude)
+        case .geminiAccount(let account):
+            InlineGeminiAccountCard(account: account)
         case .exaone(let snapshot, let samples):
             InlineExaoneCard(snapshot: snapshot, samples: samples)
+        case .maxRelay(let relayState):
+            InlineMaxRelayCard(state: relayState)
         }
+    }
+}
+
+private struct InlineServiceSymbolView: NSViewRepresentable {
+    let kind: CompactServiceIconView.IconKind
+
+    func makeNSView(context: Context) -> CompactServiceIconView {
+        let view = CompactServiceIconView()
+        view.kind = kind
+        return view
+    }
+
+    func updateNSView(_ nsView: CompactServiceIconView, context: Context) {
+        nsView.kind = kind
+    }
+}
+
+private struct InlineCardHeaderView: View {
+    let iconKind: CompactServiceIconView.IconKind
+    let title: String
+    let subtitle: String?
+    let subtitleColor: Color?
+    let trailingText: String?
+
+    init(
+        iconKind: CompactServiceIconView.IconKind,
+        title: String,
+        subtitle: String? = nil,
+        subtitleColor: Color? = nil,
+        trailingText: String? = nil
+    ) {
+        self.iconKind = iconKind
+        self.title = title
+        self.subtitle = subtitle
+        self.subtitleColor = subtitleColor
+        self.trailingText = trailingText
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 10) {
+            InlineServiceSymbolView(kind: iconKind)
+                .frame(width: 28, height: 28)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundColor(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(subtitleColor ?? Color(nsColor: CCMBDashPalette.muted))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            if let trailingText, !trailingText.isEmpty {
+                Text(trailingText)
+                    .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(.httMuted)
+                    .multilineTextAlignment(.trailing)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
+private struct InlineTrendSeriesData {
+    let samples: [UsageConsumptionSample]
+    let segmentKeys: [Int]?
+    let gapSeconds: TimeInterval
+    let accentColor: Color
+    let emptyMessage: String
+
+    static func loadNAS(serviceID: NASServiceID, accentColor: Color) -> InlineTrendSeriesData {
+        let defaultGap: TimeInterval = 900
+        guard let historyData = CCMBPreferences.shared.defaults.data(forKey: CCMBPreferences.nasHistoryV2DefaultsKey),
+              let history = NASHistoryV2Core.parse(historyData) else {
+            return InlineTrendSeriesData(
+                samples: [],
+                segmentKeys: nil,
+                gapSeconds: defaultGap,
+                accentColor: accentColor,
+                emptyMessage: "기록 없음"
+            )
+        }
+        guard let serviceData = CCMBPreferences.shared.defaults.data(forKey: CCMBPreferences.nasServiceCacheDefaultsKey),
+              let nasState = NASFourServiceState.decodeCache(serviceData),
+              let entry = nasState.slot(serviceID).lastGood else {
+            return InlineTrendSeriesData(
+                samples: [],
+                segmentKeys: nil,
+                gapSeconds: defaultGap,
+                accentColor: accentColor,
+                emptyMessage: "기록 없음"
+            )
+        }
+        let raw = history.series[serviceID.rawValue]
+        if let expected = entry.historyIdentity, raw?.identityGeneration != expected {
+            return InlineTrendSeriesData(
+                samples: [],
+                segmentKeys: nil,
+                gapSeconds: defaultGap,
+                accentColor: accentColor,
+                emptyMessage: "기록 없음"
+            )
+        }
+        if entry.historyIdentity == nil,
+           let actualRef = entry.actualAccountRef,
+           actualRef != serviceID.accountRef {
+            return InlineTrendSeriesData(
+                samples: [],
+                segmentKeys: nil,
+                gapSeconds: defaultGap,
+                accentColor: accentColor,
+                emptyMessage: "기록 없음"
+            )
+        }
+        let samples = NASHistoryChartCore.samples(raw, unit: .percent)
+        let segmentKeys = NASHistoryChartCore.segmentKeys(raw, unit: .percent)
+        let gapSeconds = history.window?.gapSeconds ?? defaultGap
+        return InlineTrendSeriesData(
+            samples: samples,
+            segmentKeys: segmentKeys,
+            gapSeconds: gapSeconds,
+            accentColor: accentColor,
+            emptyMessage: "기록 없음"
+        )
+    }
+}
+
+private struct InlineMetricTileView: View {
+    let caption: String
+    let valueText: String
+    let accentColor: Color
+    let fraction: Double?
+    let resetHint: String?
+    let isUnknown: Bool
+
+    init(
+        caption: String,
+        valueText: String,
+        accentColor: Color,
+        fraction: Double? = nil,
+        resetHint: String? = nil,
+        isUnknown: Bool = false
+    ) {
+        self.caption = caption
+        self.valueText = valueText
+        self.accentColor = accentColor
+        self.fraction = fraction
+        self.resetHint = resetHint
+        self.isUnknown = isUnknown
+    }
+
+    private var formattedResetHint: String? {
+        guard let resetHint else { return nil }
+        let trimmed = resetHint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return trimmed
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(caption)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.httMuted)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text(isUnknown ? "—" : valueText)
+                .font(.system(size: 20, weight: .bold).monospacedDigit())
+                .foregroundColor(isUnknown ? .secondary : accentColor)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if let fraction, !isUnknown {
+                GeometryReader { proxy in
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(Color.primary.opacity(0.09))
+                        Capsule()
+                            .fill(accentColor)
+                            .frame(width: max(0, proxy.size.width * min(max(fraction, 0), 1)))
+                    }
+                }
+                .frame(height: 4)
+            }
+
+            if let formattedResetHint {
+                Text(formattedResetHint)
+                    .font(.system(size: 10.5).monospacedDigit())
+                    .foregroundStyle(.httMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(caption)
+        .accessibilityValue(isUnknown ? "미확인" : valueText)
     }
 }
 
 private struct InlineServiceCard: View {
     let column: UsagePanelColumn
-    @State private var isDetailsExpanded = false
+    let iconKind: CompactServiceIconView.IconKind
+    let nasServiceID: NASServiceID
 
     private var allQuotas: [UsagePanelQuota] {
         var items: [UsagePanelQuota] = []
@@ -4537,116 +5024,10 @@ private struct InlineServiceCard: View {
         return items
     }
 
-    private var isNasGemini: Bool {
-        column.allRows.contains(where: { $0.label.contains("본 세션 초기화") })
-    }
-
     private func resetValue(_ keys: [String]) -> String? {
         let value = column.allRows.first(where: { row in keys.contains(where: { row.label.contains($0) }) })?.value
         guard let value, !value.isEmpty else { return nil }
         return value
-    }
-
-    private func trendForGroup(at index: Int, title: String) -> InlineGeminiAccountTrend? {
-        guard isNasGemini, column.quotaGroups.isEmpty else { return nil }
-        switch index {
-        case 0 where title == "본계정":
-            return Self.loadGeminiTrend(
-                serviceID: .gemini,
-                accentColor: Color(nsColor: UsageBrandColors.geminiMainAccount)
-            )
-        case 1 where title == "제2계정":
-            return Self.loadGeminiTrend(
-                serviceID: .gemini2,
-                accentColor: Color(nsColor: UsageBrandColors.geminiSecondAccount)
-            )
-        default:
-            return nil
-        }
-    }
-
-    private static func loadGeminiTrend(
-        serviceID: NASServiceID,
-        accentColor: Color
-    ) -> InlineGeminiAccountTrend {
-        let defaultGap: TimeInterval = 900
-        guard let historyData = CCMBPreferences.shared.defaults.data(forKey: CCMBPreferences.nasHistoryV2DefaultsKey),
-              let history = NASHistoryV2Core.parse(historyData) else {
-            return InlineGeminiAccountTrend(
-                samples: [],
-                segmentKeys: nil,
-                gapSeconds: defaultGap,
-                accentColor: accentColor,
-                emptyMessage: "기록 없음 · NAS 24시간 소비 기록이 아직 없습니다"
-            )
-        }
-        guard let serviceData = CCMBPreferences.shared.defaults.data(forKey: CCMBPreferences.nasServiceCacheDefaultsKey),
-              let nasState = NASFourServiceState.decodeCache(serviceData),
-              let entry = nasState.slot(serviceID).lastGood else {
-            return InlineGeminiAccountTrend(
-                samples: [],
-                segmentKeys: nil,
-                gapSeconds: defaultGap,
-                accentColor: accentColor,
-                emptyMessage: "기록 없음 · 해당 계정 수집 정보가 없습니다"
-            )
-        }
-        let raw = history.series[serviceID.rawValue]
-        if let expected = entry.historyIdentity, raw?.identityGeneration != expected {
-            return InlineGeminiAccountTrend(
-                samples: [],
-                segmentKeys: nil,
-                gapSeconds: defaultGap,
-                accentColor: accentColor,
-                emptyMessage: "기록 없음 · 계정 기록 일치 확인 중입니다"
-            )
-        }
-        if entry.historyIdentity == nil,
-           let actualRef = entry.actualAccountRef,
-           actualRef != serviceID.accountRef {
-            return InlineGeminiAccountTrend(
-                samples: [],
-                segmentKeys: nil,
-                gapSeconds: defaultGap,
-                accentColor: accentColor,
-                emptyMessage: "기록 없음 · 계정 기록 일치 확인 중입니다"
-            )
-        }
-        let samples = NASHistoryChartCore.samples(raw, unit: .percent)
-        let segmentKeys = NASHistoryChartCore.segmentKeys(raw, unit: .percent)
-        let gapSeconds = history.window?.gapSeconds ?? defaultGap
-        return InlineGeminiAccountTrend(
-            samples: samples,
-            segmentKeys: segmentKeys,
-            gapSeconds: gapSeconds,
-            accentColor: accentColor,
-            emptyMessage: "기록 없음 · 아직 24시간 소비 기록이 없습니다"
-        )
-    }
-
-    private var nasGeminiGroups: [UsagePanelQuotaGroup] {
-        var groups: [UsagePanelQuotaGroup] = [
-            UsagePanelQuotaGroup(
-                title: "본계정",
-                quotas: [column.quota, column.secondaryQuota].compactMap { $0 },
-                detailLines: [resetValue(["본 세션 초기화"]) ?? "", resetValue(["본 주간 초기화"]) ?? ""]
-            ),
-            UsagePanelQuotaGroup(
-                title: "제2계정",
-                quotas: [column.tertiaryQuota, column.quaternaryQuota].compactMap { $0 },
-                detailLines: [resetValue(["부 세션 초기화"]) ?? "", resetValue(["부 주간 초기화"]) ?? ""]
-            )
-        ]
-        if !column.supplementalQuotas.isEmpty {
-            groups.append(
-                UsagePanelQuotaGroup(
-                    title: "제3계정",
-                    quotas: column.supplementalQuotas,
-                    detailLines: [resetValue(["3 세션 초기화"]) ?? "", resetValue(["3 주간 초기화"]) ?? ""]
-                )
-            )
-        }
-        return groups
     }
 
     private func resetHint(for quota: UsagePanelQuota, at index: Int) -> String? {
@@ -4672,10 +5053,6 @@ private struct InlineServiceCard: View {
         formatter.usesGroupingSeparator = true
         formatter.maximumFractionDigits = 2
         return formatter.string(from: NSNumber(value: number)) ?? raw
-    }
-
-    private var alwaysShowsDetails: Bool {
-        column.title.contains("Codex") || column.title.contains("Claude")
     }
 
     private var hasErrorStatus: Bool {
@@ -4734,44 +5111,46 @@ private struct InlineServiceCard: View {
         }
     }
 
-    private var hasDetails: Bool {
-        !column.accountLines.isEmpty
+    private var primarySubtitle: String? {
+        column.accountLines.first
+    }
+
+    private var remainingAccountLines: [String] {
+        Array(column.accountLines.dropFirst())
+    }
+
+    private var hasExtraDetails: Bool {
+        !remainingAccountLines.isEmpty
             || !filteredRowGroups.isEmpty
             || (!column.statusLines.isEmpty && !hasErrorStatus)
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            // Card Header
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Circle()
-                    .fill(Color(nsColor: column.accentColor))
-                    .frame(width: 8, height: 8)
-                Text(column.title)
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundColor(.primary)
-                    .fixedSize(horizontal: true, vertical: false)
-                Text("남은 한도")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.httMuted)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(.httSurface2)
-                    .clipShape(RoundedRectangle(cornerRadius: 4))
-                    .fixedSize(horizontal: true, vertical: false)
-                Spacer(minLength: 8)
-                if let refreshLine = column.refreshLine, !refreshLine.isEmpty {
-                    Text(refreshLine)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.httMuted)
-                        .multilineTextAlignment(.trailing)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
+    private func isUnknownPercent(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty || trimmed == "?" || trimmed == "-" || trimmed == "—" || trimmed == "미확인" || trimmed == "알 수 없음"
+    }
 
-            // Real errors stay expanded at the top of the card
+    var body: some View {
+        let ringQuotas = allQuotas.filter { $0.displayStyle == .ring }
+        let prominentQuotas = allQuotas.filter { $0.displayStyle == .prominentValue }
+        let codexCreditRow: UsagePanelRow? = (column.title.contains("Codex") && prominentQuotas.isEmpty)
+            ? column.allRows.first(where: { $0.label.contains("남은 크레딧") })
+            : nil
+        let trend = InlineTrendSeriesData.loadNAS(
+            serviceID: nasServiceID,
+            accentColor: Color(nsColor: column.accentColor)
+        )
+
+        VStack(alignment: .leading, spacing: 12) {
+            InlineCardHeaderView(
+                iconKind: iconKind,
+                title: column.title,
+                subtitle: primarySubtitle,
+                trailingText: column.refreshLine
+            )
+
             if hasErrorStatus && !column.statusLines.isEmpty {
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 2) {
                     ForEach(Array(column.statusLines.enumerated()), id: \.offset) { _, line in
                         Text(line)
                             .font(.system(size: 11, weight: .semibold))
@@ -4779,219 +5158,192 @@ private struct InlineServiceCard: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                .padding(8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(.httSurface)
-                .clipShape(RoundedRectangle(cornerRadius: 6))
             }
 
-            // Quotas: either grouped (Gemini 본계정/제2계정/제3계정) or flat list
-            let displayGroups = !column.quotaGroups.isEmpty ? column.quotaGroups : (isNasGemini ? nasGeminiGroups : [])
-            if !displayGroups.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(Array(displayGroups.enumerated()), id: \.offset) { idx, group in
-                        InlineQuotaGroupView(
-                            group: group,
-                            trend: trendForGroup(at: idx, title: group.title)
+            if !ringQuotas.isEmpty || !prominentQuotas.isEmpty || codexCreditRow != nil {
+                HStack(alignment: .top, spacing: 12) {
+                    ForEach(Array(ringQuotas.enumerated()), id: \.offset) { idx, quota in
+                        InlineMetricTileView(
+                            caption: quota.caption,
+                            valueText: quota.percentText,
+                            accentColor: Color(nsColor: quota.color),
+                            fraction: quota.fraction,
+                            resetHint: resetHint(for: quota, at: idx),
+                            isUnknown: isUnknownPercent(quota.percentText)
+                        )
+                    }
+                    ForEach(Array(prominentQuotas.enumerated()), id: \.offset) { _, quota in
+                        InlineMetricTileView(
+                            caption: quota.caption,
+                            valueText: quota.percentText,
+                            accentColor: .primary,
+                            fraction: nil,
+                            resetHint: nil,
+                            isUnknown: isUnknownPercent(quota.percentText)
+                        )
+                    }
+                    if let creditRow = codexCreditRow {
+                        InlineMetricTileView(
+                            caption: creditRow.label,
+                            valueText: formattedCreditValue(creditRow.value),
+                            accentColor: .primary,
+                            fraction: nil,
+                            resetHint: creditRow.detail,
+                            isUnknown: isUnknownPercent(creditRow.value)
                         )
                     }
                 }
-            } else if !allQuotas.isEmpty {
-                let ringQuotas = allQuotas.filter { $0.displayStyle == .ring }
-                let prominentQuotas = allQuotas.filter { $0.displayStyle == .prominentValue }
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(Array(ringQuotas.enumerated()), id: \.offset) { idx, quota in
-                        InlineQuotaBarRow(quota: quota, resetHint: resetHint(for: quota, at: idx))
-                    }
-                    ForEach(Array(prominentQuotas.enumerated()), id: \.offset) { _, quota in
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Text(quota.caption)
-                                .font(.system(size: 12))
-                                .foregroundStyle(.httMuted)
-                            Spacer(minLength: 8)
-                            Text(quota.percentText)
-                                .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                                .foregroundColor(.primary)
-                        }
-                    }
-                    if column.title.contains("Codex"),
-                       let creditRow = column.allRows.first(where: { $0.label.contains("남은 크레딧") }),
-                       prominentQuotas.isEmpty {
-                        InlineMetricRowView(row: creditRow, valueOverride: formattedCreditValue(creditRow.value))
-                    }
-                }
             }
 
-            // Account email/plan, long model details, and non-error debug lines
-            if hasDetails {
-                if alwaysShowsDetails {
-                    Divider()
-                    detailsContent
-                } else {
-                    DisclosureGroup("상세 정보", isExpanded: $isDetailsExpanded) {
-                        detailsContent
-                            .padding(.top, 6)
-                    }
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.httMuted)
-                }
-            }
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .topLeading)
-        .background(.httCard)
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
-        )
-    }
-
-    @ViewBuilder
-    private var detailsContent: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if !column.accountLines.isEmpty {
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(Array(column.accountLines.enumerated()), id: \.offset) { _, line in
+            if hasExtraDetails {
+                Divider()
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(remainingAccountLines.enumerated()), id: \.offset) { _, line in
                         Text(line)
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(.httMuted)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                }
-            }
-
-            if !filteredRowGroups.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
                     ForEach(Array(filteredRowGroups.enumerated()), id: \.offset) { _, group in
-                        VStack(alignment: .leading, spacing: 4) {
-                            if let title = group.title, !title.isEmpty {
-                                Text(title)
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(.httMuted)
-                            }
-                            ForEach(Array(group.rows.enumerated()), id: \.offset) { _, row in
-                                InlineMetricRowView(row: row)
-                            }
+                        ForEach(Array(group.rows.enumerated()), id: \.offset) { _, row in
+                            InlineMetricRowView(row: row)
+                        }
+                    }
+                    if !hasErrorStatus {
+                        ForEach(Array(column.statusLines.enumerated()), id: \.offset) { _, line in
+                            Text(line)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.httMuted)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                 }
             }
 
-            if !hasErrorStatus && !column.statusLines.isEmpty {
-                VStack(alignment: .leading, spacing: 3) {
-                    ForEach(Array(column.statusLines.enumerated()), id: \.offset) { _, line in
-                        Text(line)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.httMuted)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
+            Spacer(minLength: 0)
+
+            Divider()
+            InlineTrendChartView(trend: trend, title: "24시간 소비")
         }
+        .padding(14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(.httCard)
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+        )
     }
 }
 
-private struct InlineGeminiAccountTrend {
-    let samples: [UsageConsumptionSample]
-    let segmentKeys: [Int]?
-    let gapSeconds: TimeInterval
-    let accentColor: Color
-    let emptyMessage: String
-}
-
-private struct InlineQuotaGroupView: View {
-    let group: UsagePanelQuotaGroup
-    var trend: InlineGeminiAccountTrend? = nil
+private struct InlineGeminiAccountCard: View {
+    let account: InlineGeminiAccountData
 
     private func displayCaption(for quota: UsagePanelQuota) -> String {
-        guard group.title == "제3계정" else { return quota.caption }
-        switch quota.caption {
-        case "3 세션": return "세션"
-        case "3 주간": return "주간"
-        default: return quota.caption
+        let cleaned = quota.caption
+            .replacingOccurrences(of: "본 ", with: "")
+            .replacingOccurrences(of: "부 ", with: "")
+            .replacingOccurrences(of: "3 ", with: "")
+        return cleaned.isEmpty ? quota.caption : cleaned
+    }
+
+    private func isUnknownPercent(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty || trimmed == "?" || trimmed == "-" || trimmed == "—" || trimmed == "미확인" || trimmed == "알 수 없음"
+    }
+
+    private var subtitleText: String {
+        if let line = account.accountLine, !line.isEmpty {
+            let clean = line
+                .replacingOccurrences(of: "본계정 ", with: "")
+                .replacingOccurrences(of: "부계정 ", with: "")
+                .replacingOccurrences(of: "제2계정 ", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty && clean != account.accountTitle {
+                return "\(account.accountTitle) · \(clean)"
+            }
         }
+        return account.accountTitle
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Text(group.title)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(.primary)
-                if let context = group.contextLabel, !context.isEmpty {
-                    Text(context)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.httMuted)
-                }
-                if let badge = group.badgeText, !badge.isEmpty {
-                    Text(badge)
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.httSuccess)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(.httSurface2)
-                        .clipShape(RoundedRectangle(cornerRadius: 4))
-                }
-                Spacer(minLength: 4)
-                if let action = group.action {
-                    Button(action.title) { action.handler() }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                        .accessibilityLabel(action.accessibilityLabel)
-                }
+        let accent = Color(nsColor: account.accentColor)
+        let trend: InlineTrendSeriesData = {
+            if let serviceID = account.serviceID {
+                return InlineTrendSeriesData.loadNAS(serviceID: serviceID, accentColor: accent)
             }
+            return InlineTrendSeriesData(
+                samples: [],
+                segmentKeys: nil,
+                gapSeconds: 900,
+                accentColor: accent,
+                emptyMessage: "기록 없음"
+            )
+        }()
 
-            if group.quotas.count == 2 {
-                HStack(alignment: .top, spacing: 10) {
-                    ForEach(Array(group.quotas.enumerated()), id: \.offset) { idx, quota in
-                        let hint = idx < group.detailLines.count ? group.detailLines[idx] : nil
-                        InlineQuotaBarRow(quota: quota, resetHint: hint, captionOverride: displayCaption(for: quota))
-                            .frame(maxWidth: .infinity, alignment: .topLeading)
-                    }
-                }
-                if group.detailLines.count > group.quotas.count {
-                    ForEach(Array(group.detailLines.dropFirst(group.quotas.count).enumerated()), id: \.offset) { _, detail in
-                        Text(detail)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.httMuted)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            } else {
-                ForEach(Array(group.quotas.enumerated()), id: \.offset) { idx, quota in
-                    let hint = idx < group.detailLines.count ? group.detailLines[idx] : nil
-                    InlineQuotaBarRow(quota: quota, resetHint: hint, captionOverride: displayCaption(for: quota))
-                }
-                if group.detailLines.count > group.quotas.count {
-                    ForEach(Array(group.detailLines.dropFirst(group.quotas.count).enumerated()), id: \.offset) { _, detail in
-                        Text(detail)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.httMuted)
+        VStack(alignment: .leading, spacing: 12) {
+            InlineCardHeaderView(
+                iconKind: .gemini(color: account.accentColor),
+                title: "Gemini",
+                subtitle: subtitleText,
+                trailingText: account.refreshLine
+            )
+
+            if !account.statusLines.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(Array(account.statusLines.enumerated()), id: \.offset) { _, line in
+                        Text(line)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(Color(nsColor: account.statusColor))
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
 
-            if let statusLine = group.statusLine, !statusLine.isEmpty {
-                Text(statusLine)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundColor(Color(nsColor: group.statusColor))
-                    .fixedSize(horizontal: false, vertical: true)
+            if !account.quotas.isEmpty {
+                HStack(alignment: .top, spacing: 12) {
+                    ForEach(Array(account.quotas.enumerated()), id: \.offset) { idx, quota in
+                        let hint = idx < account.resetHints.count ? account.resetHints[idx] : nil
+                        InlineMetricTileView(
+                            caption: displayCaption(for: quota),
+                            valueText: quota.percentText,
+                            accentColor: accent,
+                            fraction: quota.fraction,
+                            resetHint: hint,
+                            isUnknown: isUnknownPercent(quota.percentText)
+                        )
+                    }
+                }
             }
 
-            if let trend {
-                InlineGeminiTrendChart(trend: trend)
+            if !account.extraRows.isEmpty {
+                Divider()
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(account.extraRows.enumerated()), id: \.offset) { _, row in
+                        InlineMetricRowView(row: row)
+                    }
+                }
             }
+
+            Spacer(minLength: 0)
+
+            Divider()
+            InlineTrendChartView(trend: trend, title: "24시간 소비")
         }
-        .padding(10)
-        .background(.httSurface)
-        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .padding(14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(.httCard)
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+        )
     }
 }
 
-private struct InlineGeminiTrendChart: View {
-    let trend: InlineGeminiAccountTrend
+private struct InlineTrendChartView: View {
+    let trend: InlineTrendSeriesData
+    let title: String
 
     private static let windowDuration: TimeInterval = 24 * 60 * 60
 
@@ -5029,28 +5381,22 @@ private struct InlineGeminiTrendChart: View {
 
         VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text("24시간 소비")
+                Text(title)
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(.primary)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+                    .foregroundStyle(.httMuted)
                 Spacer(minLength: 4)
                 Text(buckets.isEmpty
-                    ? "기록 없음"
+                    ? trend.emptyMessage
                     : "최대 \(Self.formatPercent(peak)) · \(buckets.count)구간")
                     .font(.system(size: 10, weight: .medium).monospacedDigit())
                     .foregroundStyle(.httMuted)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
             }
 
             if buckets.isEmpty {
                 Text(trend.emptyMessage)
                     .font(.system(size: 10.5))
                     .foregroundStyle(.httMuted)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, minHeight: 46, alignment: .center)
+                    .frame(maxWidth: .infinity, minHeight: 52, alignment: .center)
             } else {
                 GeometryReader { proxy in
                     let width = max(1, proxy.size.width)
@@ -5133,89 +5479,19 @@ private struct InlineGeminiTrendChart: View {
                         }
                     }
                 }
-                .frame(height: 48)
-
-                HStack(spacing: 4) {
-                    Text("지금")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(.httMuted)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    Text("24시간 전")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(.httMuted)
-                        .lineLimit(1)
-                }
-            }
-        }
-        .padding(8)
-        .background(.httCard)
-        .clipShape(RoundedRectangle(cornerRadius: 6))
-    }
-}
-
-private struct InlineQuotaBarRow: View {
-    let quota: UsagePanelQuota
-    let resetHint: String?
-    var captionOverride: String? = nil
-
-    private var displayCaption: String {
-        captionOverride ?? quota.caption
-    }
-
-    private var formattedResetHint: String? {
-        guard let resetHint else { return nil }
-        let trimmed = resetHint.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        return trimmed.hasPrefix("초기화") ? trimmed : "초기화 \(trimmed)"
-    }
-
-    private var isUnknown: Bool {
-        let trimmed = quota.percentText.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty || trimmed == "?" || trimmed == "-" || trimmed == "—" || trimmed == "미확인" || trimmed == "알 수 없음"
-    }
-
-    private var clampedFraction: Double {
-        min(max(quota.fraction, 0), 1)
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(displayCaption)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.httMuted)
-                .fixedSize(horizontal: false, vertical: true)
-
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(isUnknown ? "미확인" : quota.percentText)
-                    .font(.system(size: 22, weight: .bold).monospacedDigit())
-                    .foregroundColor(isUnknown ? .secondary : Color(nsColor: quota.color))
-                Spacer(minLength: 0)
+                .frame(height: 52)
             }
 
-            if quota.displayStyle == .ring && !isUnknown {
-                GeometryReader { proxy in
-                    ZStack(alignment: .leading) {
-                        Capsule()
-                            .fill(Color.primary.opacity(0.1))
-                        Capsule()
-                            .fill(Color(nsColor: quota.color))
-                            .frame(width: max(0, proxy.size.width * clampedFraction))
-                    }
-                }
-                .frame(height: 5)
-            }
-
-            if let formattedResetHint {
-                Text(formattedResetHint)
-                    .font(.system(size: 11))
+            HStack(spacing: 4) {
+                Text("지금")
+                    .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(.httMuted)
-                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                Text("24시간 전")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.httMuted)
             }
         }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(displayCaption)
-        .accessibilityValue(isUnknown ? "미확인" : quota.accessibilityValue)
     }
 }
 
@@ -5227,12 +5503,12 @@ private struct InlineMetricRowView: View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(row.label)
-                    .font(.system(size: 12))
+                    .font(.system(size: 11.5))
                     .foregroundStyle(.httMuted)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 8)
                 Text(valueOverride ?? row.value)
-                    .font(.system(size: 12, weight: row.isEmphasized ? .semibold : .medium).monospacedDigit())
+                    .font(.system(size: 11.5, weight: row.isEmphasized ? .semibold : .medium).monospacedDigit())
                     .foregroundColor(row.valueColor.map { Color(nsColor: $0) } ?? .primary)
                     .fixedSize(horizontal: false, vertical: true)
                 if let action = row.action {
@@ -5244,7 +5520,7 @@ private struct InlineMetricRowView: View {
             }
             if let detail = row.detail, !detail.isEmpty {
                 Text(detail)
-                    .font(.system(size: 11))
+                    .font(.system(size: 10.5).monospacedDigit())
                     .foregroundStyle(.httMuted)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -5296,137 +5572,73 @@ private struct InlineExaoneCard: View {
     var body: some View {
         let now = Date()
         let isExpired = snapshot?.isExpired(at: now) ?? false
-        let remainingFraction: Double = {
-            guard let snapshot, snapshot.total > 0 else { return 0 }
+        let remainingFraction: Double? = {
+            guard let snapshot, snapshot.total > 0 else { return nil }
             return min(max(Double(snapshot.left) / Double(snapshot.total), 0), 1)
         }()
         let percentText: String = {
-            guard let percentInt = snapshot?.remainingPercentInt() else { return "미수집" }
+            guard let percentInt = snapshot?.remainingPercentInt() else { return "—" }
             return "\(percentInt)%"
         }()
         let timestampText: String = {
             guard let snapshot else { return "미수집" }
-            let base = "업데이트 \(Self.relativeFormatter.localizedString(for: snapshot.observedAt, relativeTo: now))"
-            guard let extra = CompactExaoneCardView.sinceObservedText(snapshot.sinceObserved) else { return base }
-            return "\(base) · \(extra)"
+            return "업데이트 \(Self.relativeFormatter.localizedString(for: snapshot.observedAt, relativeTo: now))"
+        }()
+        let sinceText = snapshot.flatMap { CompactExaoneCardView.sinceObservedText($0.sinceObserved) }
+        let resetText: String? = {
+            guard let snapshot else { return "수집된 정보 없음" }
+            return snapshot.validUntil.map {
+                "\(Self.resetDateTimeTitle($0, now: now))\(isExpired ? " (만료)" : "")"
+            } ?? "초기화 정보 없음"
         }()
 
-        VStack(alignment: .leading, spacing: 10) {
-            // Card Header (Gemini card style with purple point)
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Circle()
-                    .fill(accentColor)
-                    .frame(width: 8, height: 8)
-                Text("EXAONE")
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundColor(.primary)
-                    .fixedSize(horizontal: true, vertical: false)
-                Text("남은 한도")
-                    .font(.system(size: 10, weight: .semibold))
+        VStack(alignment: .leading, spacing: 12) {
+            InlineCardHeaderView(
+                iconKind: .exaone,
+                title: "EXAONE",
+                subtitle: isExpired ? "유효 기한 만료" : "일일 요청 한도",
+                subtitleColor: isExpired ? Color(nsColor: CCMBColors.warn) : nil,
+                trailingText: timestampText
+            )
+
+            HStack(alignment: .top, spacing: 12) {
+                InlineMetricTileView(
+                    caption: "일일 남음",
+                    valueText: percentText,
+                    accentColor: isExpired ? Color(nsColor: CCMBColors.warn) : accentColor,
+                    fraction: remainingFraction,
+                    resetHint: resetText,
+                    isUnknown: snapshot == nil
+                )
+                InlineMetricTileView(
+                    caption: "남은 요청",
+                    valueText: snapshot.map { Self.formattedDecimal($0.left) } ?? "—",
+                    accentColor: isExpired ? Color(nsColor: CCMBColors.warn) : accentColor,
+                    fraction: nil,
+                    resetHint: snapshot.map { "/ \(Self.formattedDecimal($0.total))건" },
+                    isUnknown: snapshot == nil
+                )
+            }
+
+            if let sinceText, !sinceText.isEmpty {
+                Divider()
+                Text(sinceText)
+                    .font(.system(size: 11).monospacedDigit())
                     .foregroundStyle(.httMuted)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(.httSurface2)
-                    .clipShape(RoundedRectangle(cornerRadius: 4))
-                    .fixedSize(horizontal: true, vertical: false)
-                Spacer(minLength: 8)
-                Text(timestampText)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.httMuted)
-                    .multilineTextAlignment(.trailing)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            if isExpired {
-                HStack(spacing: 6) {
-                    Text("만료")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(Color(nsColor: CCMBColors.warn))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color(nsColor: CCMBColors.warn).opacity(0.14))
-                        .clipShape(RoundedRectangle(cornerRadius: 4))
-                        .fixedSize(horizontal: true, vertical: false)
-                    Text("유효 기한이 지나 갱신이 필요합니다")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(Color(nsColor: CCMBColors.warn))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(.httSurface)
-                .clipShape(RoundedRectangle(cornerRadius: 6))
-            }
+            Spacer(minLength: 0)
 
-            // Daily quota gauge block (Gemini gauge style)
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text("일일 남음")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.httMuted)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 4)
-                    if let snapshot {
-                        Text("\(Self.formattedDecimal(snapshot.left)) / \(Self.formattedDecimal(snapshot.total))건")
-                            .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(.httMuted)
-                            .fixedSize(horizontal: false, vertical: true)
-                    } else {
-                        Text("미수집")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.httMuted)
-                    }
-                }
-
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(percentText)
-                        .font(.system(size: 22, weight: .bold).monospacedDigit())
-                        .foregroundColor(snapshot == nil ? .secondary : (isExpired ? Color(nsColor: CCMBColors.warn) : accentColor))
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                }
-
-                if snapshot != nil {
-                    GeometryReader { proxy in
-                        ZStack(alignment: .leading) {
-                            Capsule()
-                                .fill(Color.primary.opacity(0.1))
-                            Capsule()
-                                .fill(isExpired ? Color(nsColor: CCMBColors.warn) : accentColor)
-                                .frame(width: max(0, proxy.size.width * remainingFraction))
-                        }
-                    }
-                    .frame(height: 5)
-                }
-
-                if let snapshot {
-                    let resetText = snapshot.validUntil.map {
-                        "초기화 \(Self.resetDateTimeTitle($0, now: now))\(isExpired ? " (만료)" : "")"
-                    } ?? "초기화 정보 없음"
-                    Text(resetText)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.httMuted)
-                        .fixedSize(horizontal: false, vertical: true)
-                } else {
-                    Text("수집된 EXAONE 한도 정보가 없습니다")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.httMuted)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .padding(10)
-            .background(.httSurface)
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-
-            // 24-hour request usage dashed line chart
+            Divider()
             InlineExaoneTrendChart(samples: samples, accentColor: accentColor)
         }
         .padding(14)
-        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(.httCard)
-        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
         .overlay(
-            RoundedRectangle(cornerRadius: 10)
+            RoundedRectangle(cornerRadius: 12)
                 .stroke(Color.primary.opacity(0.08), lineWidth: 1)
         )
     }
@@ -5455,29 +5667,24 @@ private struct InlineExaoneTrendChart: View {
         let peak = recentSamples.map { max(0, $0.amount) }.max() ?? 0
         let yMax = max(1, peak)
 
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text("24시간 요청 사용량")
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(.primary)
-                    .fixedSize(horizontal: true, vertical: false)
+                    .foregroundStyle(.httMuted)
                 Spacer(minLength: 4)
                 Text(recentSamples.isEmpty
-                    ? "기록 부족"
-                    : "최대 \(Self.formattedDecimal(Int(ceil(peak))))건 · 관측 \(recentSamples.count)건")
+                    ? "기록 없음"
+                    : "최대 \(Self.formattedDecimal(Int(ceil(peak))))건 · \(recentSamples.count)건")
                     .font(.system(size: 10, weight: .medium).monospacedDigit())
                     .foregroundStyle(.httMuted)
-                    .multilineTextAlignment(.trailing)
-                    .fixedSize(horizontal: false, vertical: true)
             }
 
             if recentSamples.isEmpty {
-                Text("기록 부족 · 아직 24시간 요청 관측 기록이 없습니다")
+                Text("기록 없음")
                     .font(.system(size: 10.5))
                     .foregroundStyle(.httMuted)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, minHeight: 56, alignment: .center)
+                    .frame(maxWidth: .infinity, minHeight: 52, alignment: .center)
             } else {
                 GeometryReader { proxy in
                     let width = max(1, proxy.size.width)
@@ -5492,7 +5699,6 @@ private struct InlineExaoneTrendChart: View {
                     }
 
                     ZStack {
-                        // Horizontal reference lines (top, mid, bottom)
                         Path { path in
                             for step in [0.0, 0.5, 1.0] {
                                 let lineY = height * CGFloat(step)
@@ -5523,28 +5729,272 @@ private struct InlineExaoneTrendChart: View {
                         }
                     }
                 }
-                .frame(height: 54)
+                .frame(height: 52)
+            }
 
-                HStack {
-                    Text("지금")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(.httMuted)
-                    Spacer(minLength: 4)
-                    if recentSamples.count < 2 {
-                        Text("관측 부족 · 2건 이상 시 점선 연결")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.httMuted)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 4)
-                    }
-                    Text("24시간 전")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(.httMuted)
-                }
+            HStack {
+                Text("지금")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.httMuted)
+                Spacer(minLength: 4)
+                Text("24시간 전")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.httMuted)
             }
         }
-        .padding(10)
-        .background(.httSurface)
-        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+private struct InlineMaxRelayCard: View {
+    let state: MaxRelayDisplayState
+
+    private let accentColor = Color(nsColor: CCMBDashPalette.maxRelay)
+
+    private static let relativeFormatter: RelativeDateTimeFormatter = {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.locale = Locale(identifier: "ko_KR")
+        formatter.unitsStyle = .full
+        return formatter
+    }()
+
+    private static func formattedDecimal(_ value: Int) -> String {
+        let formatter = NumberFormatter()
+        formatter.locale = Locale(identifier: "ko_KR")
+        formatter.numberStyle = .decimal
+        formatter.usesGroupingSeparator = true
+        return formatter.string(from: NSNumber(value: value)) ?? "\(value)"
+    }
+
+    var body: some View {
+        let now = Date()
+        let snapshot = state.snapshot
+        let runningText = snapshot.map { "\(Self.formattedDecimal($0.running))건" } ?? "—"
+        let todayText = snapshot.map { "\(Self.formattedDecimal($0.today))건" } ?? "—"
+        let rateText = snapshot?.successRatePercent.map { "\($0)%" } ?? "—"
+        let trailingTime: String? = {
+            if case .connected(_, let fetchedAt) = state {
+                return "업데이트 \(Self.relativeFormatter.localizedString(for: fetchedAt, relativeTo: now))"
+            }
+            return nil
+        }()
+
+        VStack(alignment: .leading, spacing: 12) {
+            InlineCardHeaderView(
+                iconKind: .maxRelay,
+                title: "Max Relay",
+                subtitle: state.statusTitle,
+                subtitleColor: statusForeground,
+                trailingText: trailingTime
+            )
+
+            if case .disconnected(let reason) = state {
+                Text(reason)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(Color(nsColor: CCMBColors.warn))
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if case .unconfigured = state {
+                Text("Max Relay 설정이 없습니다")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.httMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack(alignment: .top, spacing: 12) {
+                InlineMetricTileView(
+                    caption: "진행 중",
+                    valueText: runningText,
+                    accentColor: accentColor,
+                    isUnknown: snapshot == nil
+                )
+                InlineMetricTileView(
+                    caption: "오늘 처리",
+                    valueText: todayText,
+                    accentColor: accentColor,
+                    isUnknown: snapshot == nil
+                )
+                InlineMetricTileView(
+                    caption: "오늘 성공률",
+                    valueText: rateText,
+                    accentColor: accentColor,
+                    isUnknown: snapshot?.successRatePercent == nil
+                )
+            }
+
+            Spacer(minLength: 0)
+
+            Divider()
+            InlineMaxRelayTrendChart(state: state, accentColor: accentColor, now: now)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(.httCard)
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    private var statusForeground: Color {
+        switch state {
+        case .connected:
+            return accentColor
+        case .disconnected:
+            return Color(nsColor: CCMBColors.warn)
+        case .idle, .loading, .unconfigured:
+            return Color(nsColor: CCMBDashPalette.muted)
+        }
+    }
+}
+
+private struct InlineMaxRelayTrendChart: View {
+    let state: MaxRelayDisplayState
+    let accentColor: Color
+    let now: Date
+
+    private static let windowDuration: TimeInterval = 24 * 60 * 60
+
+    var body: some View {
+        let samples = MaxRelayHistory.samples(from: state.snapshot, now: now)
+        let windowStart = now.addingTimeInterval(-Self.windowDuration)
+        let paired: [(sample: UsageConsumptionSample, segment: Int?)] = samples.map { ($0, nil) }
+        let earliest = samples.map(\.at).min() ?? windowStart
+        let buckets = UsageTrendBucketing.buckets(
+            paired,
+            gap: 3_600,
+            now: now,
+            windowStart: windowStart,
+            earliest: earliest
+        )
+        let peak = buckets.map(\.amount).filter { $0.isFinite && $0 > 0 }.max() ?? 0
+        let yMax = peak > 0 ? peak : 1.0
+        let runs = UsageTrendBucketing.runs(buckets, gap: 3_600)
+
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text("24시간 처리 건수")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.httMuted)
+                Spacer(minLength: 4)
+                Text(buckets.isEmpty
+                    ? (state.snapshot == nil ? "미연결" : "기록 없음")
+                    : "최대 \(Int(ceil(peak)))건")
+                    .font(.system(size: 10, weight: .medium).monospacedDigit())
+                    .foregroundStyle(.httMuted)
+            }
+
+            if buckets.isEmpty {
+                Text(emptyMessage)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.httMuted)
+                    .frame(maxWidth: .infinity, minHeight: 52, alignment: .center)
+            } else {
+                GeometryReader { proxy in
+                    let width = max(1, proxy.size.width)
+                    let height = max(1, proxy.size.height)
+
+                    ZStack {
+                        Path { path in
+                            for step in [0.0, 0.5, 1.0] {
+                                let lineY = height * CGFloat(step)
+                                path.move(to: CGPoint(x: 0, y: lineY))
+                                path.addLine(to: CGPoint(x: width, y: lineY))
+                            }
+                        }
+                        .stroke(Color.primary.opacity(0.08), lineWidth: 0.5)
+
+                        ForEach(Array(runs.enumerated()), id: \.offset) { _, run in
+                            let pts: [(point: CGPoint, isEdge: Bool, isPositive: Bool)] = run.map { bucket in
+                                let fractionX = min(max(now.timeIntervalSince(bucket.midpoint) / Self.windowDuration, 0), 1)
+                                let fractionY = min(max(bucket.amount, 0) / yMax, 1)
+                                return (
+                                    point: CGPoint(
+                                        x: CGFloat(fractionX) * width,
+                                        y: height - CGFloat(fractionY) * height
+                                    ),
+                                    isEdge: bucket.isEdge,
+                                    isPositive: bucket.amount > 0
+                                )
+                            }
+                            let completePts = pts.filter { !$0.isEdge }.map(\.point)
+
+                            if completePts.count >= 2, let head = completePts.first, let tail = completePts.last {
+                                Path { path in
+                                    path.move(to: head)
+                                    for pt in completePts.dropFirst() {
+                                        path.addLine(to: pt)
+                                    }
+                                    path.addLine(to: CGPoint(x: tail.x, y: height))
+                                    path.addLine(to: CGPoint(x: head.x, y: height))
+                                    path.closeSubpath()
+                                }
+                                .fill(
+                                    LinearGradient(
+                                        colors: [accentColor.opacity(0.20), accentColor.opacity(0.015)],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                )
+                            }
+
+                            if pts.count >= 2 {
+                                ForEach(0..<(pts.count - 1), id: \.self) { index in
+                                    let newer = pts[index]
+                                    let older = pts[index + 1]
+                                    Path { path in
+                                        path.move(to: newer.point)
+                                        path.addLine(to: older.point)
+                                    }
+                                    .stroke(
+                                        accentColor,
+                                        style: (newer.isEdge || older.isEdge)
+                                            ? StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round, dash: [3, 2.5])
+                                            : StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round)
+                                    )
+                                }
+                            }
+
+                            ForEach(Array(pts.enumerated()), id: \.offset) { _, pt in
+                                if pt.isEdge && pt.isPositive {
+                                    Circle()
+                                        .stroke(accentColor, lineWidth: 1.4)
+                                        .frame(width: 4.5, height: 4.5)
+                                        .position(x: pt.point.x, y: pt.point.y)
+                                } else if pt.isPositive {
+                                    Circle()
+                                        .fill(accentColor)
+                                        .frame(width: 4.5, height: 4.5)
+                                        .position(x: pt.point.x, y: pt.point.y)
+                                }
+                            }
+                        }
+                    }
+                }
+                .frame(height: 52)
+            }
+
+            HStack {
+                Text("지금")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.httMuted)
+                Spacer(minLength: 4)
+                Text("24시간 전")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.httMuted)
+            }
+        }
+    }
+
+    private var emptyMessage: String {
+        switch state {
+        case .idle, .loading:
+            return "확인 중"
+        case .unconfigured:
+            return "설정 없음"
+        case .disconnected:
+            return "연결 끊김"
+        case .connected:
+            return "기록 없음"
+        }
     }
 }

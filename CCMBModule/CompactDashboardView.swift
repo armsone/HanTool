@@ -20,6 +20,7 @@ enum CCMBDashPalette {
     static let geminiMain = UsageBrandColors.geminiMainAccount
     static let geminiSecond = UsageBrandColors.geminiSecondAccount
     static let exaone = UsageBrandColors.exaone
+    static let maxRelay = NSColor(srgbRed: 0.90, green: 0.68, blue: 0.08, alpha: 1.0)
     static let cardRadius: CGFloat = 8.0
 }
 /// Thin horizontal remaining fill bar (height 7pt, rounded capsule).
@@ -62,6 +63,7 @@ final class CompactServiceIconView: NSView {
         case claude
         case gemini(color: NSColor)
         case exaone
+        case maxRelay
     }
 
     var kind: IconKind = .codex {
@@ -165,6 +167,22 @@ final class CompactServiceIconView: NSView {
 
             let mark = "EX" as NSString
             let font = NSFont.systemFont(ofSize: bounds.width * 0.39, weight: .heavy)
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: NSColor.white
+            ]
+            let size = mark.size(withAttributes: attrs)
+            mark.draw(
+                at: NSPoint(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2),
+                withAttributes: attrs
+            )
+
+        case .maxRelay:
+            CCMBDashPalette.maxRelay.setFill()
+            bgPath.fill()
+
+            let mark = "MR" as NSString
+            let font = NSFont.systemFont(ofSize: bounds.width * 0.37, weight: .heavy)
             let attrs: [NSAttributedString.Key: Any] = [
                 .font: font,
                 .foregroundColor: NSColor.white
@@ -1151,12 +1169,173 @@ final class CompactExaoneCardView: CompactAccountCardBaseView {
     }
 }
 
+/// Max Relay Card: 130pt / 144pt target height (matching Codex/Claude/EXAONE cards).
+/// Displays connection status, 진행 중, 오늘 처리, 오늘 성공률, and 24h processed count yellow chart.
+@MainActor
+final class CompactMaxRelayCardView: CompactAccountCardBaseView {
+    private let runningColumn = CompactQuotaMetricColumnView()
+    private let todayColumn = CompactQuotaMetricColumnView()
+    private let successRateColumn = CompactQuotaMetricColumnView()
+    private let divider1 = NSView()
+    private let divider2 = NSView()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        iconView.kind = .maxRelay
+        titleLabel.stringValue = "Max Relay"
+        accountLabel.stringValue = "확인 중…"
+
+        divider1.wantsLayer = true
+        divider1.layer?.backgroundColor = CCMBDashPalette.divider.cgColor
+        divider2.wantsLayer = true
+        divider2.layer?.backgroundColor = CCMBDashPalette.divider.cgColor
+
+        plotView.marksOnlyPositive = true
+        plotView.pastEmptyStateMessage = nil
+        plotView.centersPastEmptyStateMessage = false
+        plotView.emptyStateMessage = "Max Relay 상태를 확인 중입니다"
+
+        [runningColumn, divider1, todayColumn, divider2, successRateColumn].forEach(addSubview)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        divider1.layer?.backgroundColor = CCMBDashPalette.divider.cgColor
+        divider2.layer?.backgroundColor = CCMBDashPalette.divider.cgColor
+        super.draw(dirtyRect)
+    }
+
+    func apply(state: MaxRelayDisplayState, now: Date = Date()) {
+        accountLabel.stringValue = state.statusTitle
+
+        switch state {
+        case .idle, .loading:
+            runningColumn.apply(label: "진행 중", value: "—", color: CCMBDashPalette.muted, reset: "", showsBar: false)
+            todayColumn.apply(label: "오늘 처리", value: "—", color: CCMBDashPalette.muted, reset: "", showsBar: false)
+            successRateColumn.apply(label: "오늘 성공률", value: "—", color: CCMBDashPalette.muted, reset: "", showsBar: false)
+            noticeLabel.isHidden = true
+            plotView.emptyStateMessage = "Max Relay 상태를 확인 중입니다"
+            plotView.strip = UsageHistoryStrip(
+                caption: "Max Relay",
+                series: [UsageHistorySeries(label: "Max Relay", samples: [], color: CCMBDashPalette.maxRelay)],
+                slotCount: 48,
+                unitSuffix: "건",
+                accessibilityValue: "Max Relay 24시간 처리 건수"
+            )
+            setAccessibilityLabel("Max Relay 확인 중")
+
+        case .unconfigured:
+            runningColumn.apply(label: "진행 중", value: "—", color: CCMBDashPalette.muted, reset: "", showsBar: false)
+            todayColumn.apply(label: "오늘 처리", value: "—", color: CCMBDashPalette.muted, reset: "", showsBar: false)
+            successRateColumn.apply(label: "오늘 성공률", value: "—", color: CCMBDashPalette.muted, reset: "", showsBar: false)
+            noticeLabel.stringValue = "Max Relay 설정이 없습니다"
+            noticeLabel.textColor = CCMBDashPalette.muted
+            noticeLabel.isHidden = false
+            plotView.emptyStateMessage = "Max Relay 설정이 없습니다"
+            plotView.strip = UsageHistoryStrip(
+                caption: "Max Relay",
+                series: [UsageHistorySeries(label: "Max Relay", samples: [], color: CCMBDashPalette.maxRelay)],
+                slotCount: 48,
+                unitSuffix: "건",
+                accessibilityValue: "Max Relay 설정 없음"
+            )
+            setAccessibilityLabel("Max Relay 설정 없음")
+
+        case .disconnected(let reason):
+            runningColumn.apply(label: "진행 중", value: "—", color: CCMBDashPalette.muted, reset: "", showsBar: false)
+            todayColumn.apply(label: "오늘 처리", value: "—", color: CCMBDashPalette.muted, reset: "", showsBar: false)
+            successRateColumn.apply(label: "오늘 성공률", value: "—", color: CCMBDashPalette.muted, reset: "", showsBar: false)
+            noticeLabel.stringValue = reason
+            noticeLabel.textColor = CCMBColors.warn
+            noticeLabel.isHidden = false
+            plotView.emptyStateMessage = "연결 끊김 · 서버에서 기록을 읽을 수 없습니다"
+            plotView.strip = UsageHistoryStrip(
+                caption: "Max Relay",
+                series: [UsageHistorySeries(label: "Max Relay", samples: [], color: CCMBDashPalette.maxRelay)],
+                slotCount: 48,
+                unitSuffix: "건",
+                accessibilityValue: "Max Relay 연결 끊김"
+            )
+            setAccessibilityLabel("Max Relay 연결 끊김, \(reason)")
+
+        case .connected(let snapshot, _):
+            let runningText = "\(CompactDashboardView.formatGroupedInteger(Double(snapshot.running)))건"
+            let todayText = "\(CompactDashboardView.formatGroupedInteger(Double(snapshot.today)))건"
+            let rateText = snapshot.successRatePercent.map { "\($0)%" } ?? "—"
+            let rateColor = snapshot.successRatePercent == nil ? CCMBDashPalette.muted : CCMBDashPalette.maxRelay
+
+            runningColumn.apply(label: "진행 중", value: runningText, color: CCMBDashPalette.maxRelay, reset: "", showsBar: false)
+            todayColumn.apply(label: "오늘 처리", value: todayText, color: CCMBDashPalette.maxRelay, reset: "", showsBar: false)
+            successRateColumn.apply(label: "오늘 성공률", value: rateText, color: rateColor, reset: "", showsBar: false)
+            noticeLabel.isHidden = true
+
+            let samples = MaxRelayHistory.samples(from: snapshot, now: now)
+            plotView.emptyStateMessage = "집계된 24시간 처리 기록이 없습니다"
+            plotView.strip = UsageHistoryStrip(
+                caption: "Max Relay",
+                series: [UsageHistorySeries(label: "Max Relay", samples: samples, color: CCMBDashPalette.maxRelay)],
+                slotCount: 48,
+                unitSuffix: "건",
+                accessibilityValue: "Max Relay 24시간 처리 건수"
+            )
+            setAccessibilityLabel("Max Relay 정상 연결, 진행 중 \(runningText), 오늘 처리 \(todayText), 오늘 성공률 \(rateText)")
+        }
+
+        needsLayout = true
+        needsDisplay = true
+    }
+
+    override func layout() {
+        super.layout()
+        let w = bounds.width
+        let pad: CGFloat = 12
+        iconView.frame = NSRect(x: pad, y: 8, width: 32, height: 32)
+
+        let blockW: CGFloat = 236
+        let blockX = w - pad - blockW
+        let colW = (blockW - 2) / 3.0
+
+        let headerTextW = max(80, blockX - (pad + 40) - 8)
+        titleLabel.frame = NSRect(x: pad + 40, y: 7, width: headerTextW, height: 20)
+        accountLabel.frame = NSRect(x: pad + 40, y: 27, width: headerTextW, height: 15)
+
+        runningColumn.frame = NSRect(x: blockX, y: 5, width: colW, height: 70)
+        divider1.frame = NSRect(x: blockX + colW, y: 8, width: 1, height: 48)
+
+        todayColumn.frame = NSRect(x: blockX + colW + 1, y: 5, width: colW, height: 70)
+        divider2.frame = NSRect(x: blockX + colW * 2 + 1, y: 8, width: 1, height: 48)
+
+        successRateColumn.frame = NSRect(x: blockX + colW * 2 + 2, y: 5, width: colW, height: 70)
+
+        var plotY: CGFloat = 76
+        if !noticeLabel.isHidden {
+            noticeLabel.frame = NSRect(x: pad, y: 76, width: w - pad * 2, height: 14)
+            plotY = 90
+        }
+        plotView.frame = NSRect(x: 6, y: plotY, width: w - 12, height: max(1, bounds.height - plotY - 3))
+    }
+}
+
 /// The entire narrow 440pt pale ice blue dashboard view containing stacked white cards.
 @MainActor
 final class CompactDashboardView: NSView {
     static let viewWidth: CGFloat = 440.0
     static let cardGap: CGFloat = 6.0
     static let sidePadding: CGFloat = 10.0
+    /// Two 420pt cards, one gap and both side paddings.
+    static let twoColumnViewWidth: CGFloat = viewWidth * 2 - sidePadding * 2 + cardGap
+
+    static func width(columns: Int) -> CGFloat {
+        columns == 2 ? twoColumnViewWidth : viewWidth
+    }
+
+    /// 1 (stacked) or 2 (three rows of pairs). Card sizes are the same in both.
+    var columnCount = 1 {
+        didSet { if columnCount != oldValue { layoutCards() } }
+    }
 
     let nasBannerView = CompactNASBannerView()
     let codexCard = CompactCodexCardView()
@@ -1164,14 +1343,15 @@ final class CompactDashboardView: NSView {
     let geminiMainCard = CompactGeminiCardView(frame: .zero, accountTitle: "본계정", color: CCMBDashPalette.geminiMain)
     let geminiSecondCard = CompactGeminiCardView(frame: .zero, accountTitle: "부계정", color: CCMBDashPalette.geminiSecond)
     let exaoneCard = CompactExaoneCardView()
+    let maxRelayCard = CompactMaxRelayCardView()
     var nasOverlayOverride: CCMBNASDashboardOverlayStore.State?
 
     override var isFlipped: Bool { true }
     override var intrinsicContentSize: NSSize { frame.size }
 
     override init(frame frameRect: NSRect) {
-        super.init(frame: NSRect(x: 0, y: 0, width: Self.viewWidth, height: 840))
-        [nasBannerView, codexCard, claudeCard, geminiMainCard, geminiSecondCard, exaoneCard].forEach(addSubview)
+        super.init(frame: NSRect(x: 0, y: 0, width: Self.viewWidth, height: 976))
+        [nasBannerView, codexCard, claudeCard, geminiMainCard, geminiSecondCard, exaoneCard, maxRelayCard].forEach(addSubview)
     }
 
     required init?(coder: NSCoder) {
@@ -1225,6 +1405,8 @@ final class CompactDashboardView: NSView {
         }
         exaoneCard.isHidden = false
         exaoneCard.apply(snapshot: overlay.exaone)
+        maxRelayCard.isHidden = false
+        maxRelayCard.apply(state: MaxRelayStore.shared.state)
 
         // 1. Codex Card
         codexCard.apply(column: model.codex, historyStrip: codexHistory)
@@ -1268,6 +1450,12 @@ final class CompactDashboardView: NSView {
         layoutCards()
     }
 
+    func applyMaxRelay(_ state: MaxRelayDisplayState) {
+        maxRelayCard.isHidden = false
+        maxRelayCard.apply(state: state)
+        layoutCards()
+    }
+
     private func splitGeminiStrip(_ full: UsageHistoryStrip?) -> (main: UsageHistoryStrip?, second: UsageHistoryStrip?) {
         guard let full else { return (nil, nil) }
         guard full.series.count > 1 else {
@@ -1298,42 +1486,64 @@ final class CompactDashboardView: NSView {
         return (main, second)
     }
 
+    /// Cards in reading order; with two columns each consecutive pair is a row.
+    private var visibleCards: [CompactAccountCardBaseView] {
+        let cards: [CompactAccountCardBaseView] = [
+            codexCard, claudeCard, geminiMainCard, geminiSecondCard, exaoneCard, maxRelayCard
+        ]
+        return cards.filter { !$0.isHidden }
+    }
+
+    private func cardHeight(_ card: CompactAccountCardBaseView) -> CGFloat {
+        card.hasNotice ? 144 : 130
+    }
+
+    private func cardRows(columns: Int) -> [[CompactAccountCardBaseView]] {
+        let cards = visibleCards
+        return stride(from: 0, to: cards.count, by: columns).map {
+            Array(cards[$0..<min($0 + columns, cards.count)])
+        }
+    }
+
+    private func bannerHeight(columns: Int) -> CGFloat {
+        nasBannerView.isHidden
+            ? 0
+            : nasBannerView.requiredHeight(forWidth: Self.width(columns: columns) - Self.sidePadding * 2)
+    }
+
+    /// Height the current content takes with the given column count, without
+    /// moving any view.
+    func naturalHeight(columns: Int) -> CGFloat {
+        let rows = cardRows(columns: columns)
+        let banner = bannerHeight(columns: columns)
+        let rowsHeight = rows.reduce(CGFloat(0)) { $0 + ($1.map(cardHeight).max() ?? 0) }
+        return 6 + (banner > 0 ? banner + Self.cardGap : 0)
+            + rowsHeight + Self.cardGap * CGFloat(max(0, rows.count - 1)) + 6
+    }
+
     private func layoutCards() {
+        let width = Self.width(columns: columnCount)
         let cardW = Self.viewWidth - Self.sidePadding * 2
         var y: CGFloat = 6
 
-        if !nasBannerView.isHidden {
-            let bannerH = nasBannerView.requiredHeight(forWidth: cardW)
-            nasBannerView.frame = NSRect(x: Self.sidePadding, y: y, width: cardW, height: bannerH)
+        let bannerH = bannerHeight(columns: columnCount)
+        if bannerH > 0 {
+            nasBannerView.frame = NSRect(x: Self.sidePadding, y: y, width: width - Self.sidePadding * 2, height: bannerH)
             y += bannerH + Self.cardGap
         }
 
-        let codexH: CGFloat = codexCard.hasNotice ? 144 : 130
-        codexCard.frame = NSRect(x: Self.sidePadding, y: y, width: cardW, height: codexH)
-        y += codexH + Self.cardGap
-
-        let claudeH: CGFloat = claudeCard.hasNotice ? 144 : 130
-        claudeCard.frame = NSRect(x: Self.sidePadding, y: y, width: cardW, height: claudeH)
-        y += claudeH + Self.cardGap
-
-        let geminiMainH: CGFloat = geminiMainCard.hasNotice ? 144 : 130
-        geminiMainCard.frame = NSRect(x: Self.sidePadding, y: y, width: cardW, height: geminiMainH)
-        y += geminiMainH + Self.cardGap
-
-        let geminiSecondH: CGFloat = geminiSecondCard.hasNotice ? 144 : 130
-        geminiSecondCard.frame = NSRect(x: Self.sidePadding, y: y, width: cardW, height: geminiSecondH)
-        y += geminiSecondH
-
-        if !exaoneCard.isHidden {
-            y += Self.cardGap
-            let exaoneH: CGFloat = exaoneCard.hasNotice ? 144 : 130
-            exaoneCard.frame = NSRect(x: Self.sidePadding, y: y, width: cardW, height: exaoneH)
-            y += exaoneH
+        for (rowIndex, row) in cardRows(columns: columnCount).enumerated() {
+            if rowIndex > 0 { y += Self.cardGap }
+            for (column, card) in row.enumerated() {
+                let x = Self.sidePadding + CGFloat(column) * (cardW + Self.cardGap)
+                card.frame = NSRect(x: x, y: y, width: cardW, height: cardHeight(card))
+            }
+            y += row.map(cardHeight).max() ?? 0
         }
 
         y += 6
 
-        frame = NSRect(x: 0, y: 0, width: Self.viewWidth, height: y)
+        frame = NSRect(origin: frame.origin, size: NSSize(width: width, height: y))
         invalidateIntrinsicContentSize()
         needsDisplay = true
     }

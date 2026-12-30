@@ -298,12 +298,58 @@ private enum BatteryChargingInfo {
     }
 }
 
+/// Finder 표시 옵션. 현재 사용자의 ~/Library 숨김 속성과 Finder의 AppleShowAllFiles만 다룬다.
+private enum FinderVisibility {
+    private static let finderDomain = "com.apple.finder" as CFString
+    private static let showAllKey = "AppleShowAllFiles" as CFString
+
+    private static var libraryPath: String {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library").path
+    }
+
+    /// 읽지 못하면 nil. 매번 새 URL로 읽어 캐시된 값을 쓰지 않는다.
+    static var isLibraryVisible: Bool? {
+        let url = URL(fileURLWithPath: libraryPath)
+        guard let hidden = try? url.resourceValues(forKeys: [.isHiddenKey]).isHidden else { return nil }
+        return !hidden
+    }
+
+    /// ~/Library 자체의 UF_HIDDEN만 바꾸고 다른 플래그는 그대로 둔다(하위 항목은 건드리지 않음). 실패하면 이유를 돌려준다.
+    static func setLibraryVisible(_ visible: Bool) -> String? {
+        var status = stat()
+        guard lstat(libraryPath, &status) == 0 else { return String(cString: strerror(errno)) }
+        let hiddenFlag = UInt32(UF_HIDDEN)
+        let flags = visible ? status.st_flags & ~hiddenFlag : status.st_flags | hiddenFlag
+        guard lchflags(libraryPath, flags) == 0 else { return String(cString: strerror(errno)) }
+        guard isLibraryVisible == visible else {
+            return "숨김 속성을 바꿨지만 폴더의 표시 상태가 달라지지 않았습니다. Finder에서 홈 폴더의 '보기 옵션'을 확인해 주세요."
+        }
+        return nil
+    }
+
+    static var showsHiddenFiles: Bool {
+        CFPreferencesAppSynchronize(finderDomain)
+        let value = CFPreferencesCopyAppValue(showAllKey, finderDomain)
+        if let text = value as? String { return (text as NSString).boolValue }
+        return (value as? NSNumber)?.boolValue ?? false
+    }
+
+    static func setShowsHiddenFiles(_ shows: Bool) -> String? {
+        CFPreferencesSetAppValue(showAllKey, shows ? kCFBooleanTrue : kCFBooleanFalse, finderDomain)
+        guard CFPreferencesAppSynchronize(finderDomain), showsHiddenFiles == shows else {
+            return "Finder 설정을 저장하지 못했습니다."
+        }
+        return nil
+    }
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, ObservableObject {
     private var overlay: OverlayPanelController!
     private let viewModel = AppViewModel()
     private let loginItem = LoginItemManager()
     private let updater = UpdaterManager()
+    private let keepAwake = KeepAwakeController()
     private var hotKey: GlobalHotKey?
     private var appearanceHotKey: GlobalHotKey?
     private static let appearanceIncludeShiftDefaultsKey = "appearanceHotKeyIncludeShift"
@@ -664,6 +710,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
             duplicateLaunchExit?.cancel()
             return
         }
+        keepAwake.shutdown()
         // 어떤 탭·웹 보기도 해제하기 전에 저장한다(상태 메뉴 종료·로그아웃·재시동·업데이트 설치).
         UnifiedBrowserManager.shared.saveBrowserSession()
         BrowserDoubleTapShortcut.shared.stop()
@@ -700,7 +747,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
         }
     }
 
-    /// 앱 아이콘 전체를 메뉴 막대 크기(18pt)로 축소한 이미지.
+    /// 앱 아이콘 전체를 메뉴 막대 크기(20pt)로 축소한 이미지.
     /// 기존의 8.5% 모서리 크롭을 제거하여 앱 아이콘 본래의 둥근 모서리 실루엣과 투명 여백을 그대로 보존한다.
     private func menuBarIconImage(isLocked: Bool = false) -> NSImage? {
         if isLocked {
@@ -713,7 +760,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
 
         if let cachedNormalMenuBarIcon { return cachedNormalMenuBarIcon }
         guard let icon = NSApp.applicationIconImage else { return nil }
-        let size = NSSize(width: 18, height: 18)
+        let size = NSSize(width: 20, height: 20)
         let sourceRect = NSRect(origin: .zero, size: icon.size)
         let image = NSImage(size: size)
         image.lockFocus()
@@ -826,10 +873,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
             // 메뉴 막대 아이콘은 SF Symbol 대신 기존 디자인된 앱 아이콘을 그대로 축소해 쓴다(원본 색 유지).
             button.image = menuBarIconImage()
             button.imagePosition = .imageOnly
+            // 20pt 아이콘이 버튼 안쪽 여백 때문에 자동 축소되지 않게 원래 크기로 그린다.
+            button.imageScaling = .scaleNone
             button.toolTip = "한툴 (화면 \(GlobalHotKey.displayString))"
             button.target = self
             button.action = #selector(handleStatusItemClick(_:))
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+
+            // '화면 켜 두기' 작동 테두리. 아이콘 이미지(트랙패드 잠금 표시 포함)와 별개로 버튼 위에 겹친다.
+            let ring = KeepAwakeRingView(frame: button.bounds)
+            ring.autoresizingMask = [.width, .height]
+            button.addSubview(ring)
+            keepAwake.onAssertionStateChange = { [weak ring] active in ring?.setActive(active) }
         }
         let menu = NSMenu()
         menu.delegate = self
@@ -843,6 +898,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
 
     @objc private func handleStatusItemClick(_ sender: NSStatusBarButton) {
         guard let menu = mainStatusMenu else { return }
+        // 실제 우클릭만 빠른 켜기/해제. 접근성 누르기에 남아 있는 지난 이벤트는 제외하고 메뉴를 연다.
+        if let event = NSApp.currentEvent, event.type == .rightMouseUp,
+           ProcessInfo.processInfo.systemUptime - event.timestamp < 1 {
+            if let failure = keepAwake.quickToggle() {
+                showStatusMenuAlert("화면 켜 두기를 바꾸지 못했습니다", failure)
+            }
+            return
+        }
         isExplicitlyPopulatingStatusMenu = true
         menuNeedsUpdate(menu)
         isExplicitlyPopulatingStatusMenu = false
@@ -991,6 +1054,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
         // 1. 헤더 (앱 이름 & 버전)
         menu.addItem(headerItem())
         menu.addItem(.separator())
+        if menu === mainStatusMenu {
+            populateMainStatusMenu(menu)
+            return
+        }
 
         // 2. 한브라 사이드바 9개 목적지를 1단계(최상위 행)에 순서대로 직접 나열 (이동 서브메뉴 없음)
         // 브라우저, 다운로드, 플래너, 번역, 입력 도우미, Mac 관리, USB 드라이브, 서버 현황, 클립보드
@@ -1013,13 +1080,94 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
         let sections = buildHostCommandSections()
         HTDHostExport.shared.applyHostCommandSections(sections)
         populateMenu(menu, with: sections)
+    }
 
-        if menu === mainStatusMenu, let chargingLines = BatteryChargingInfo.currentMenuLines() {
+    /// 메인 아이콘 전용 간결한 메뉴. 창 사이드바·다른 아이콘 메뉴가 쓰는 공용 명령은 바꾸지 않는다.
+    private func populateMainStatusMenu(_ menu: NSMenu) {
+        menu.addItem(keepAwake.makeMenuItem())
+        let library = item("사용자 라이브러리 보기", #selector(toggleUserLibraryVisibility))
+        if let visible = FinderVisibility.isLibraryVisible {
+            library.state = visible ? .on : .off
+        } else {
+            library.state = .mixed
+        }
+        menu.addItem(library)
+        let hiddenFiles = item("숨김 파일 보기", #selector(toggleShowHiddenFiles))
+        hiddenFiles.state = FinderVisibility.showsHiddenFiles ? .on : .off
+        menu.addItem(hiddenFiles)
+        menu.addItem(.separator())
+        menu.addItem(item("한툴 열기", #selector(openHanToolWindow), symbol: "macwindow"))
+        menu.addItem(.separator())
+
+        let sections = buildHostCommandSections()
+        HTDHostExport.shared.applyHostCommandSections(sections)
+        populateMenu(menu, with: mainStatusMenuSections(from: sections))
+
+        if let chargingLines = BatteryChargingInfo.currentMenuLines() {
             menu.addItem(.separator())
             for line in chargingLines {
                 menu.addItem(info(line))
             }
         }
+    }
+
+    /// 즉시 쓰는 동작, 진행 중 취소·종료, 상태·경고, 종료만 남긴다. 빈 묶음과 앞머리 구분선은 뺀다.
+    private func mainStatusMenuSections(from sections: [HTDHostCommandSection]) -> [HTDHostCommandSection] {
+        let overlayVisible = overlay.isVisible
+        let externalRunning = viewModel.isExternalRunning
+        return sections.compactMap { section -> HTDHostCommandSection? in
+            var items = section.items.filter { command in
+                switch command.id {
+                case "tools.screenCaptureToggle": return overlayVisible // '번역 종료'
+                case "tools.primaryAction": return externalRunning // 'AI 번역 취소'
+                case "tools.translateMail", "tools.dictationModel", "app.settings", "app.defaultBrowser",
+                     "app.diagnostics", "app.checkUpdates": return false
+                default: return true
+                }
+            }
+            if let first = items.first, case .separator = first.kind {
+                items.removeFirst()
+            }
+            guard !items.isEmpty else { return nil }
+            return HTDHostCommandSection(id: section.id, title: section.title,
+                                         systemImage: section.systemImage, items: items)
+        }
+    }
+
+    /// 보던 창·탭·섹션을 그대로 두고 한툴 창을 앞으로 가져온다.
+    @objc private func openHanToolWindow() {
+        showDockIconForBrowser()
+        MailWindowCoordinator.shared.presentWorkbenchPreservingSelection()
+    }
+
+    // MARK: - Finder 표시 옵션
+
+    @objc private func toggleUserLibraryVisibility() {
+        guard let visible = FinderVisibility.isLibraryVisible else {
+            showStatusMenuAlert("사용자 라이브러리 상태를 읽지 못했습니다", "값을 바꾸지 않았습니다.")
+            return
+        }
+        if let failure = FinderVisibility.setLibraryVisible(!visible) {
+            showStatusMenuAlert("사용자 라이브러리 표시를 바꾸지 못했습니다", failure)
+        }
+    }
+
+    @objc private func toggleShowHiddenFiles() {
+        if let failure = FinderVisibility.setShowsHiddenFiles(!FinderVisibility.showsHiddenFiles) {
+            showStatusMenuAlert("숨김 파일 표시를 바꾸지 못했습니다", failure)
+            return
+        }
+        showStatusMenuAlert("숨김 파일 설정을 저장했습니다",
+                            "Finder에 바로 반영되지 않으면, 작업 중인 파일 복사·이동이 끝난 뒤 Option 키를 누른 채 Dock의 Finder 아이콘을 우클릭해 '다시 열기'를 선택해 주세요.")
+    }
+
+    private func showStatusMenuAlert(_ title: String, _ message: String) {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: "확인")
+        alert.runModal()
     }
 
     private func setupHostCommandBridge() {

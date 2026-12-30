@@ -1389,9 +1389,15 @@ final class LoginBrowserModel: NSObject, ObservableObject, WKNavigationDelegate,
         }
         var link: String? = nil
         if let raw = body["link"] as? String, raw.count <= 4096 { link = raw }
+        let hasImage = (body["hasImage"] as? Bool) ?? false
+        let imageX = (body["imageX"] as? NSNumber)?.doubleValue
+        let imageY = (body["imageY"] as? NSNumber)?.doubleValue
+        var imageSrc: String? = nil
+        if let rawSrc = body["imageSrc"] as? String, rawSrc.count <= 2048 { imageSrc = rawSrc }
         guard let ms = (body["time"] as? NSNumber)?.doubleValue, ms.isFinite else { return }
         wv.receiveLinkCapture(link, page: body["page"] as? String, eventTime: ms / 1000,
-                              origin: message.frameInfo.securityOrigin)
+                              origin: message.frameInfo.securityOrigin,
+                              hasImage: hasImage, imageX: imageX, imageY: imageY, imageSrc: imageSrc)
     }
 
     /// AutoShorts state queries from the main frame on YouTube.
@@ -4939,9 +4945,42 @@ enum LinkMenuCapture {
             } catch (err) {}
           }
           window.addEventListener('click', handleClick, true);
+          function findContextImage(e) {
+            try {
+              if (window !== window.top) return null;
+              if (location.protocol !== 'http:' && location.protocol !== 'https:') return null;
+              function isUsableImage(n) {
+                if (!n || n.nodeType !== 1 || !n.isConnected) return false;
+                if (n.tagName === 'IMG') {
+                  if (!n.complete || !(n.naturalWidth > 0 && n.naturalHeight > 0)) return false;
+                  var r = n.getBoundingClientRect();
+                  return r.width >= 20 && r.height >= 20;
+                }
+                if (n.tagName === 'CANVAS' && n.matches && n.matches('canvas.page-image, .page-image canvas, .js-page-area canvas')) {
+                  if (!(n.width >= 64 && n.height >= 32)) return false;
+                  var cr = n.getBoundingClientRect();
+                  return cr.width >= 40 && cr.height >= 20;
+                }
+                return false;
+              }
+              var path = e.composedPath ? e.composedPath() : [e.target];
+              for (var i = 0; i < path.length && i < 15; i++) {
+                if (isUsableImage(path[i])) return path[i];
+              }
+              if (typeof document.elementsFromPoint === 'function' && Number.isFinite(e.clientX) && Number.isFinite(e.clientY)) {
+                var stack = document.elementsFromPoint(e.clientX, e.clientY);
+                for (var j = 0; j < stack.length && j < 15; j++) {
+                  var el = stack[j];
+                  if (el && el.nodeName && el.nodeName.indexOf('SMT-TRANSLATOR-') === 0) continue;
+                  if (isUsableImage(el)) return el;
+                }
+              }
+            } catch (err) {}
+            return null;
+          }
           window.addEventListener('contextmenu', function (e) {
             if (!e.isTrusted) return;
-            var link = null, page = null, time = 0;
+            var link = null, page = null, time = 0, hasImage = false, imageX = null, imageY = null, imageSrc = null;
             try { page = window.top.location.href; } catch (err) { page = null; }
             try {
               var ts = e.timeStamp;
@@ -4961,7 +5000,24 @@ enum LinkMenuCapture {
                 }
               }
             } catch (err) { link = null; }
-            try { window.webkit.messageHandlers.\(handlerName).postMessage({ link: link, page: page, time: time }); } catch (err) {}
+            try {
+              var imgEl = findContextImage(e);
+              if (imgEl && Number.isFinite(e.clientX) && Number.isFinite(e.clientY)) {
+                hasImage = true;
+                imageX = e.clientX;
+                imageY = e.clientY;
+                if (imgEl.tagName === 'IMG') {
+                  var rawSrc = imgEl.currentSrc || imgEl.src || '';
+                  if (typeof rawSrc === 'string' && rawSrc.length > 0) imageSrc = rawSrc.slice(0, 2048);
+                }
+              }
+            } catch (err) { hasImage = false; }
+            try {
+              window.webkit.messageHandlers.\(handlerName).postMessage({
+                link: link, page: page, time: time,
+                hasImage: hasImage, imageX: imageX, imageY: imageY, imageSrc: imageSrc
+              });
+            } catch (err) {}
           }, true);
         } catch (e) {} })();
         """
@@ -4993,15 +5049,28 @@ class LinkMenuWebView: WKWebView {
     weak var owner: LoginBrowserModel?
     private static let itemID = NSUserInterfaceItemIdentifier("com.hanstree.HttpsDown.sendLinkToDownloads")
     private static let translateItemID = NSUserInterfaceItemIdentifier("com.hanstree.HttpsDown.translatePage")
+    private static let translateImageItemID = NSUserInterfaceItemIdentifier("com.hanstree.HttpsDown.translateImage")
     private static let captureAreaItemID = NSUserInterfaceItemIdentifier("com.hanstree.HttpsDown.captureArea")
     private static let captureFullItemID = NSUserInterfaceItemIdentifier("com.hanstree.HttpsDown.captureFull")
-    private struct Capture { let link: String?; let page: URL; let eventTime: TimeInterval; let uptime: TimeInterval }
+    private struct ImageTarget { let clientX: Double; let clientY: Double; let imageSrc: String?; let page: URL }
+    private struct Capture {
+        let link: String?
+        let page: URL
+        let eventTime: TimeInterval
+        let uptime: TimeInterval
+        let hasImage: Bool
+        let imageX: Double?
+        let imageY: Double?
+        let imageSrc: String?
+    }
     private static let eventTolerance: TimeInterval = 0.5
     private var clickGeneration = 0
     private var resolvedLink: String?
     private var resolvedPage: URL?
+    private var resolvedImage: ImageTarget?
     private var capture: Capture?
     private weak var pendingItem: NSMenuItem?
+    private weak var pendingImageItem: NSMenuItem?
     private var pendingEventTime: TimeInterval = 0
     private var pendingPage: URL?
 
@@ -5013,27 +5082,60 @@ class LinkMenuWebView: WKWebView {
     /// `page` is the main-page address the script saw (nil: cross-origin, unverifiable), `eventTime` the page event's
     /// creation time (epoch seconds). A report for another document, another origin, or a stale/future time is dropped
     /// or, for a foreign origin, turned into "no link"; it never carries an older link forward.
-    func receiveLinkCapture(_ link: String?, page: String?, eventTime: TimeInterval, origin: WKSecurityOrigin) {
+    func receiveLinkCapture(_ link: String?, page: String?, eventTime: TimeInterval, origin: WKSecurityOrigin,
+                            hasImage: Bool = false, imageX: Double? = nil, imageY: Double? = nil, imageSrc: String? = nil) {
         guard let current = url, owner?.webView === self else { return }
         let now = Date().timeIntervalSince1970
         guard eventTime <= now + 1, now - eventTime < 3 else { return }
         var link = link
+        var hasImage = hasImage
         if let page = page {
             guard page == current.absoluteString else { return }
         } else {
             link = nil
+            hasImage = false
         }
         if origin.`protocol`.lowercased() != current.scheme?.lowercased() || origin.host.lowercased() != current.host?.lowercased()
             || origin.port != (current.port ?? 0) {
             link = nil
+            hasImage = false
         }
-        let c = Capture(link: link, page: current, eventTime: eventTime, uptime: ProcessInfo.processInfo.systemUptime)
-        if let item = pendingItem, c.page == pendingPage, abs(eventTime - pendingEventTime) <= Self.eventTolerance {
-            pendingItem = nil
-            apply(c.link, page: c.page, to: item)
+        let c = Capture(
+            link: link, page: current, eventTime: eventTime, uptime: ProcessInfo.processInfo.systemUptime,
+            hasImage: hasImage, imageX: imageX, imageY: imageY, imageSrc: imageSrc
+        )
+        if (pendingItem != nil || pendingImageItem != nil), c.page == pendingPage, abs(eventTime - pendingEventTime) <= Self.eventTolerance {
+            if let item = pendingItem {
+                pendingItem = nil
+                apply(c.link, page: c.page, to: item)
+            }
+            if let imageItem = pendingImageItem {
+                pendingImageItem = nil
+                applyImage(c, to: imageItem)
+            }
         } else {
             capture = c
         }
+    }
+
+    private func applyImage(_ c: Capture, to item: NSMenuItem) {
+        guard c.hasImage,
+              let x = c.imageX, x.isFinite,
+              let y = c.imageY, y.isFinite,
+              let model = owner, let app = model.appModel,
+              app.selectedTab == .browser, app.browser === model,
+              model.webView === self, !model.isShowingHome,
+              url == c.page,
+              let scheme = c.page.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            item.isHidden = true
+            return
+        }
+        let target = ImageTarget(clientX: x, clientY: y, imageSrc: c.imageSrc, page: c.page)
+        resolvedImage = target
+        item.representedObject = target
+        item.action = #selector(LinkMenuWebView.translateClickedImage(_:))
+        item.isEnabled = true
+        item.isHidden = false
     }
 
     private func apply(_ raw: String?, page: URL, to item: NSMenuItem) {
@@ -5057,10 +5159,13 @@ class LinkMenuWebView: WKWebView {
         let generation = clickGeneration
         resolvedLink = nil
         resolvedPage = nil
+        resolvedImage = nil
         pendingItem = nil
+        pendingImageItem = nil
         // A reused menu object must never collect a second copy of our item from an earlier click.
         for old in menu.items where old.identifier == Self.itemID { menu.removeItem(old) }
         for old in menu.items where old.identifier == Self.translateItemID { menu.removeItem(old) }
+        for old in menu.items where old.identifier == Self.translateImageItemID { menu.removeItem(old) }
         for old in menu.items where old.identifier == Self.captureAreaItemID { menu.removeItem(old) }
         for old in menu.items where old.identifier == Self.captureFullItemID { menu.removeItem(old) }
         for old in menu.items where old.identifier == AutoShorts.menuItemID { menu.removeItem(old) }
@@ -5069,6 +5174,7 @@ class LinkMenuWebView: WKWebView {
             model.commentSuggestions.willOpenMenu(menu, with: event, in: self)
         }
 
+        var imageTranslateItem: NSMenuItem? = nil
         if let model = owner, let app = model.appModel, app.selectedTab == .browser,
            app.browser === model, model.webView === self {
             let translateItem = NSMenuItem(title: "번역", action: #selector(translateCurrentPage(_:)), keyEquivalent: "")
@@ -5080,6 +5186,18 @@ class LinkMenuWebView: WKWebView {
             translateItem.isEnabled = true
             translateItem.isHidden = false
             menu.addItem(translateItem)
+
+            let imgItem = NSMenuItem(title: "이미지 번역", action: nil, keyEquivalent: "")
+            imgItem.identifier = Self.translateImageItemID
+            imgItem.target = self
+            if let img = NSImage(systemSymbolName: "photo.badge.arrow.down", accessibilityDescription: "이미지 번역")
+                ?? NSImage(systemSymbolName: "translate", accessibilityDescription: "이미지 번역") {
+                imgItem.image = img
+            }
+            imgItem.isEnabled = false
+            imgItem.isHidden = true
+            menu.addItem(imgItem)
+            imageTranslateItem = imgItem
 
             let isCaptureBusy = BrowserScreenshotManager.shared.isCapturing
             let isHomeOrNoWeb = model.isShowingHome || model.webView == nil
@@ -5157,17 +5275,26 @@ class LinkMenuWebView: WKWebView {
         if let c = c, c.page == page, abs(c.eventTime - eventWall) <= Self.eventTolerance,
            ProcessInfo.processInfo.systemUptime - c.uptime < 3 {
             apply(c.link, page: c.page, to: item)
+            if let imgItem = imageTranslateItem {
+                applyImage(c, to: imgItem)
+            }
             return
         }
         // The report for this click has not arrived (yet): wait briefly for it, then give up (item hidden).
         pendingItem = item
+        pendingImageItem = imageTranslateItem
         pendingEventTime = eventWall
         pendingPage = page
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self, weak item] in
-            guard let self = self, let item = item, generation == self.clickGeneration,
-                  self.pendingItem === item else { return }
-            self.pendingItem = nil
-            item.isHidden = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self, weak item, weak imageTranslateItem] in
+            guard let self = self, generation == self.clickGeneration else { return }
+            if let item = item, self.pendingItem === item {
+                self.pendingItem = nil
+                item.isHidden = true
+            }
+            if let imgItem = imageTranslateItem, self.pendingImageItem === imgItem {
+                self.pendingImageItem = nil
+                imgItem.isHidden = true
+            }
         }
     }
 
@@ -5177,6 +5304,7 @@ class LinkMenuWebView: WKWebView {
         // item's action (which may be delivered after the menu closed) still has its exact address.
         clickGeneration += 1
         pendingItem = nil
+        pendingImageItem = nil
         capture = nil
         owner?.commentSuggestions.didCloseMenu()
     }
@@ -5212,6 +5340,23 @@ class LinkMenuWebView: WKWebView {
               app.selectedTab == .browser, app.browser === model,
               model.webView === self else { return }
         app.extensions.performAction()
+    }
+
+    @objc private func translateClickedImage(_ sender: Any?) {
+        guard let target = resolvedImage,
+              target.page == url,
+              let model = owner, let app = model.appModel,
+              app.selectedTab == .browser, app.browser === model,
+              model.webView === self, !model.isShowingHome else {
+            owner?.notice = "이미지를 확인하지 못했습니다. 다시 한 번 우클릭해 주세요."
+            return
+        }
+        resolvedImage = nil
+        app.extensions.performImageTranslationAction(
+            clientX: target.clientX,
+            clientY: target.clientY,
+            imageSrc: target.imageSrc
+        )
     }
 
     @objc private func captureAreaPage(_ sender: Any?) {

@@ -1708,6 +1708,9 @@ async function applyAutoToTab(tabId, epoch, options = {}) {
   }
   if (!origin) return null;
   if (IS_HTD) {
+    // 라운지 라이브위젯도 앱이 '선택되지 않은 탭'으로 알려 이 경로를 탄다. 원인: 탭으로 알리기 전에는 onUpdated 와
+    // sender.tab 이 없어 자동 번역 ON 이어도 원문이었다. 동의·자동 번역 OFF·사이트 예외는 보통 탭과 같이 적용하고,
+    // 선택 탭이 아니므로 그림은 캡처하지 않는다(글자만 번역).
     const settings = await loadSettings(tabId);
     const host = hostOf(url);
     if (!settings.consent || !settings.userAutoMode || !host) return null;
@@ -2124,6 +2127,46 @@ async function handlePopup(message) {
         await Promise.all(tabs.map((tab) => sendToTab(tab.id, { cmd: "disarmAutoDetectKo", epoch: nextTabEpoch(tab.id) }).catch(() => null)));
       }
       return { ok: true, userAutoMode: enabled, page };
+    }
+    case "htdTranslateClickedImage": {
+      if (!IS_HTD) throw codedError("bad_request", "지원하지 않는 환경입니다.");
+      if (!settings.consent) throw codedError("consent_required", "먼저 동의해 주세요.");
+      const intent = await api.runtime.sendNativeMessage(SAFARI_APP_ID, {
+        v: 1,
+        type: "htdConsumeImageTranslateIntent",
+        id: native.nextId("imgi")
+      });
+      if (!intent || intent.ok !== true || typeof intent.url !== "string" ||
+          !Number.isFinite(intent.clientX) || !Number.isFinite(intent.clientY)) {
+        throw codedError("bad_request", "이미지 번역 요청을 확인하지 못했습니다. 다시 우클릭해 주세요.");
+      }
+      let activeTabs = [];
+      try { activeTabs = await api.tabs.query({ active: true }); } catch { activeTabs = []; }
+      const targetTab = activeTabs.find((t) => Number.isInteger(t?.id) && t.url === intent.url) || null;
+      const targetOrigin = targetTab ? originOf(targetTab.url) : null;
+      if (!targetTab || !targetOrigin) {
+        throw codedError("restricted_page", "이미지 번역 대상을 찾지 못했습니다.");
+      }
+      const epoch = getTabEpoch(targetTab.id);
+      const present = await sendToTab(targetTab.id, { cmd: "state" });
+      if (!present) {
+        await injectContent(targetTab.id, targetOrigin);
+      }
+      const latest = await loadSettings(targetTab.id);
+      if (!latest.consent) throw codedError("consent_required", "먼저 동의해 주세요.");
+      const page = await sendIfCurrent(targetTab.id, epoch, {
+        cmd: "translateSingleImage",
+        epoch,
+        url: intent.url,
+        clientX: intent.clientX,
+        clientY: intent.clientY,
+        imageSrc: typeof intent.imageSrc === "string" ? intent.imageSrc : null,
+        target: latest.target,
+        engine: latest.engine,
+        fontStyle: latest.fontStyle
+      }, { url: intent.url });
+      if (!page) throw codedError("bad_response", "이미지 번역을 시작하지 못했습니다.");
+      return { ok: true, page };
     }
     default:
       throw codedError("bad_request", "알 수 없는 요청입니다.");
