@@ -248,7 +248,7 @@ private let hanCaptureShortcutTapCallback: CGEventTapCallBack = { _, type, event
 /// 기본 탭(defaultTap)은 시스템 전체의 모든 키 입력을 콜백이 끝날 때까지 붙잡아 두므로,
 /// 메인 스레드 런루프에 올리면 메인이 바쁠 때 모든 키 입력이 같이 밀린다. 콜백은 잠금만 쓰는 순수 판정이라
 /// 전용 스레드에서 처리하고, 실제 캡처 실행만 메인으로 넘긴다.
-private final class CaptureTapRunLoopThread: @unchecked Sendable {
+final class CaptureTapRunLoopThread: @unchecked Sendable {
     private let lock = NSLock()
     private var runLoop: CFRunLoop?
     private var thread: Thread?

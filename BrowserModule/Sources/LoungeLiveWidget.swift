@@ -30,6 +30,10 @@ struct LiveWidget: Codable, Identifiable, Equatable {
     /// 라운지 본문 흐름 안의 자리와 크기. 없으면 기본 자리(날씨·플레이어 아래)에 기본 크기로 둔다.
     /// 같은 자리 안의 순서는 저장 배열의 순서다.
     var dock: LiveWidgetDock? = nil
+    /// 라운지 색상 맞춤 여부. nil(기존·신규 기본값)이면 켬.
+    var matchLoungeColors: Bool? = nil
+
+    var matchesLoungeColors: Bool { matchLoungeColors ?? true }
 
     /// 열 때 쓰는 주소: 이전에 저장한 기록의 경로에 남은 `;…SESSIONID=…` 같은 지난 세션 값만 덜어낸다.
     /// 그 밖의 경로 매개변수·질의·조각과 저장 파일은 그대로다.
@@ -252,7 +256,9 @@ final class LiveWidgetStore: ObservableObject {
 
     /// 직접 정한 크기. `span` 은 한 줄에 나눠 놓는 수(1·2·3·4)이며 창 폭에 따라 다시 계산한다.
     /// 같은 자리의 자동 정렬 카드는 지금 모양(`frozen`)으로 굳혀 한 장을 바꿔도 나머지가 움직이지 않게 한다.
-    func setSize(_ id: UUID, width: Double?, span: Int? = nil, freezing frozen: [UUID: Int] = [:]) {
+    /// `partners` 는 같은 줄의 다른 카드들을 함께 나눈 폭으로 바꿀 때 쓴다(한 번에 저장).
+    func setSize(_ id: UUID, width: Double?, span: Int? = nil, freezing frozen: [UUID: Int] = [:],
+                 partners: [(id: UUID, width: Double)] = []) {
         guard let index = widgets.firstIndex(where: { $0.id == id }) else { return }
         var next = widgets
         for other in next.indices where next[other].dock?.auto == true {
@@ -263,6 +269,11 @@ final class LiveWidgetStore: ObservableObject {
         }
         next[index].dock = LiveWidgetDock(slot: next[index].dock?.slot ?? next[index].slot.rawValue,
                                           width: width, span: span)
+        for partner in partners {
+            guard let other = next.firstIndex(where: { $0.id == partner.id }) else { continue }
+            next[other].dock = LiveWidgetDock(slot: next[other].dock?.slot ?? next[other].slot.rawValue,
+                                              width: partner.width, span: span)
+        }
         saveLayout(next)
     }
 
@@ -284,6 +295,13 @@ final class LiveWidgetStore: ObservableObject {
         for index in next.indices {
             next[index].dock = LiveWidgetDock(slot: LiveWidgetSlot.belowWeather.rawValue, width: nil)
         }
+        saveLayout(next)
+    }
+
+    func setMatchLoungeColors(_ id: UUID, enabled: Bool) {
+        guard let index = widgets.firstIndex(where: { $0.id == id }) else { return }
+        var next = widgets
+        next[index].matchLoungeColors = enabled
         saveLayout(next)
     }
 
@@ -975,6 +993,169 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
     private static let all = NSHashTable<LiveWidgetSession>.weakObjects()
     private static let linkHandlerName = "hanLiveWidgetLink"
     private static let linkWorld = WKContentWorld.world(name: "HanLiveWidgetLink")
+    private static let themeWorld = WKContentWorld.world(name: "HanLiveWidgetTheme")
+
+    private static let themeScript = """
+    const STYLE_ID = 'han-live-widget-theme';
+    const ATTR = 'data-han-lw-theme';
+    const BG_ATTR = 'data-han-lw-bg';
+    const root = document.documentElement;
+    if (!root) return;
+    const gen = (window.__hanLWThemeGen = (window.__hanLWThemeGen || 0) + 1);
+    if (window.__hanLWThemeRaf) {
+        cancelAnimationFrame(window.__hanLWThemeRaf);
+        window.__hanLWThemeRaf = 0;
+    }
+    if (window.__hanLWThemeObserver) {
+        window.__hanLWThemeObserver.disconnect();
+        window.__hanLWThemeObserver = null;
+    }
+    if (!enabled || window.hanLiveWidgetThemeOff) {
+        root.removeAttribute(ATTR);
+        const existing = document.getElementById(STYLE_ID);
+        if (existing) existing.remove();
+        for (const el of document.querySelectorAll('[' + BG_ATTR + ']')) {
+            el.removeAttribute(BG_ATTR);
+        }
+        for (const key of ['card', 'surface', 'surface2', 'text', 'text2', 'muted', 'accent', 'on-accent', 'border']) {
+            root.style.removeProperty('--han-lw-' + key);
+        }
+        return;
+    }
+    const mode = isDark ? 'dark' : 'light';
+    const css = `
+    :root[${ATTR}] {
+        color-scheme: ${mode} !important;
+    }
+    :root[${ATTR}],
+    :root[${ATTR}] body {
+        background-color: var(--han-lw-card) !important;
+        color: var(--han-lw-text) !important;
+    }
+    :root[${ATTR}] :where(div, section, article, main, aside, header, footer, nav, ul, ol, li, dl, dt, dd, table, thead, tbody, tfoot, tr, th, td, form, fieldset, blockquote, pre, figure, figcaption, p, span, h1, h2, h3, h4, h5, h6, label, strong, b, em, i, small, time, address) {
+        color: var(--han-lw-text) !important;
+        border-color: var(--han-lw-border) !important;
+    }
+    :root[${ATTR}] [${BG_ATTR}="card"] {
+        background-color: var(--han-lw-card) !important;
+    }
+    :root[${ATTR}] :where(thead, th, pre, code, blockquote) {
+        background-color: var(--han-lw-surface) !important;
+    }
+    :root[${ATTR}] :where(a, a *) {
+        color: var(--han-lw-accent) !important;
+    }
+    :root[${ATTR}] :where(button, input[type="button"], input[type="submit"], input[type="reset"], [role="button"]) {
+        background-color: var(--han-lw-accent) !important;
+        color: var(--han-lw-on-accent) !important;
+        border-color: var(--han-lw-accent) !important;
+    }
+    :root[${ATTR}] :where(button *, [role="button"] *) {
+        color: var(--han-lw-on-accent) !important;
+    }
+    :root[${ATTR}] :where(button:hover, input[type="button"]:hover, input[type="submit"]:hover, input[type="reset"]:hover, [role="button"]:hover) {
+        opacity: 0.88 !important;
+    }
+    :root[${ATTR}] :where(input:not([type="button"]):not([type="submit"]):not([type="reset"]):not([type="checkbox"]):not([type="radio"]), textarea, select) {
+        background-color: var(--han-lw-surface) !important;
+        color: var(--han-lw-text) !important;
+        border-color: var(--han-lw-border) !important;
+    }
+    :root[${ATTR}] ::placeholder {
+        color: var(--han-lw-muted) !important;
+    }
+    :root[${ATTR}] hr {
+        border-color: var(--han-lw-border) !important;
+        background-color: var(--han-lw-border) !important;
+    }
+    `;
+    const bgSelector = 'div, section, article, main, aside, header, footer, nav, ul, ol, li, table, tbody, tfoot, tr, td, form, fieldset';
+    const isOpaqueBg = (raw) => {
+        if (!raw || raw === 'transparent') return false;
+        const m = raw.match(/^rgba?\\(([^)]+)\\)$/);
+        if (!m) return false;
+        const parts = m[1].split(',').map((s) => parseFloat(s.trim()));
+        if (parts.length < 3) return false;
+        return parts.length < 4 || parts[3] >= 0.5;
+    };
+    const markOne = (el) => {
+        if (el.hasAttribute(BG_ATTR)) return;
+        if (el.closest('button, [role="button"]')) return;
+        const st = getComputedStyle(el);
+        if (st.backgroundImage && st.backgroundImage !== 'none') return;
+        if (isOpaqueBg(st.backgroundColor)) el.setAttribute(BG_ATTR, 'card');
+    };
+    const markAllBackgrounds = () => {
+        if (window.__hanLWThemeGen !== gen || window.hanLiveWidgetThemeOff) return;
+        for (const el of document.querySelectorAll(bgSelector)) {
+            markOne(el);
+        }
+    };
+    const markTreeBackgrounds = (el) => {
+        if (el.matches && el.matches(bgSelector)) markOne(el);
+        for (const child of el.querySelectorAll(bgSelector)) {
+            markOne(child);
+        }
+    };
+    const applyVars = () => {
+        root.setAttribute(ATTR, mode);
+        root.style.setProperty('--han-lw-card', card);
+        root.style.setProperty('--han-lw-surface', surface);
+        root.style.setProperty('--han-lw-surface2', surface2);
+        root.style.setProperty('--han-lw-text', text);
+        root.style.setProperty('--han-lw-text2', text2);
+        root.style.setProperty('--han-lw-muted', muted);
+        root.style.setProperty('--han-lw-accent', accent);
+        root.style.setProperty('--han-lw-on-accent', onAccent);
+        root.style.setProperty('--han-lw-border', border);
+    };
+    const ensureStyle = () => {
+        if (window.__hanLWThemeGen !== gen || window.hanLiveWidgetThemeOff) return;
+        let style = document.getElementById(STYLE_ID);
+        if (!style) {
+            style = document.createElement('style');
+            style.id = STYLE_ID;
+            (document.head || root).appendChild(style);
+        }
+        if (style.textContent !== css) style.textContent = css;
+        if (root.getAttribute(ATTR) !== mode) applyVars();
+    };
+    applyVars();
+    markAllBackgrounds();
+    ensureStyle();
+    const pendingNodes = new Set();
+    const obs = new MutationObserver((mutations) => {
+        if (window.__hanLWThemeGen !== gen || window.hanLiveWidgetThemeOff) return;
+        for (const m of mutations) {
+            for (const node of m.addedNodes) {
+                if (node.nodeType === 1 && node.id !== STYLE_ID) {
+                    pendingNodes.add(node);
+                }
+            }
+        }
+        const needStyle = !document.getElementById(STYLE_ID) || root.getAttribute(ATTR) !== mode;
+        if (pendingNodes.size === 0 && !needStyle) return;
+        if (window.__hanLWThemeRaf) return;
+        window.__hanLWThemeRaf = requestAnimationFrame(() => {
+            window.__hanLWThemeRaf = 0;
+            if (window.__hanLWThemeGen !== gen || window.hanLiveWidgetThemeOff) {
+                pendingNodes.clear();
+                return;
+            }
+            ensureStyle();
+            if (pendingNodes.size > 0) {
+                const batch = Array.from(pendingNodes);
+                pendingNodes.clear();
+                for (const el of batch) {
+                    if (!el.isConnected) continue;
+                    markTreeBackgrounds(el);
+                }
+            }
+        });
+    });
+    obs.observe(root, { childList: true, subtree: true });
+    window.__hanLWThemeObserver = obs;
+    """
 
     /// 카드에서 사람이 누른 페이지 링크만 가로챈다. 페이지 처리기(SPA 라우터 포함)보다 먼저 받아 카드를 그대로 둔다.
     /// 단추·메뉴·양식 요청처럼 쓰는 링크, 같은 문서의 조각(#) 이동, 새 창(`_blank`) 링크는 건드리지 않는다.
@@ -1295,6 +1476,8 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
     private var firstSavedRequestEligibleForLoginProof = false
     /// 현재 웹뷰가 번역 확장 연결 완료 상태에서 생성되었는지.
     private var attachedWithConnectedExtension = false
+    /// 라운지 색상 맞춤이 켜져 있을 때 적용할 현재 테마.
+    private var activeTheme: LiveWidgetTheme?
 
     init(widget: LiveWidget, showsViewport: Bool = false) {
         self.widget = widget
@@ -1329,6 +1512,24 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
     func dismissError() { status.error = nil }
 
     func dismissNotice() { status.notice = nil }
+
+    func updateTheme(_ theme: LiveWidgetTheme?) {
+        guard !showsViewport else { return }
+        guard activeTheme != theme else { return }
+        activeTheme = theme
+        if let webView { applyTheme(theme, to: webView) }
+    }
+
+    private func applyTheme(_ theme: LiveWidgetTheme?, to webView: WKWebView) {
+        guard !showsViewport else { return }
+        let args: [String: Any] = theme?.arguments ?? [
+            "enabled": false, "isDark": false,
+            "card": "", "surface": "", "surface2": "",
+            "text": "", "text2": "", "muted": "",
+            "accent": "", "onAccent": "", "border": ""
+        ]
+        webView.callAsyncJavaScript(Self.themeScript, arguments: args, in: nil, in: Self.themeWorld) { _ in }
+    }
 
     private static func isWindowOnScreen(_ window: NSWindow?) -> Bool {
         guard let window else { return false }
@@ -2791,6 +2992,8 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
             view.configuration.userContentController.removeScriptMessageHandler(forName: Self.linkHandlerName,
                                                                               contentWorld: Self.linkWorld)
             view.evaluateJavaScript("window.hanLiveWidgetOff = true;", in: nil, in: Self.linkWorld) { _ in }
+            view.evaluateJavaScript("window.hanLiveWidgetThemeOff = true;", in: nil, in: Self.themeWorld) { _ in }
+            self.applyTheme(nil, to: view)
             view.onUse = nil
             view.onClick = nil
             view.menuProvider = nil
@@ -2981,7 +3184,13 @@ final class LiveWidgetSession: NSObject, ObservableObject, WKNavigationDelegate,
         mask()
         if cover == nil, status.hasPage { status.hasPage = false }
         status.isLoading = true
+        if let activeTheme { applyTheme(activeTheme, to: webView) }
         settle()
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard webView === self.webView else { return }
+        if let activeTheme { applyTheme(activeTheme, to: webView) }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -3492,6 +3701,56 @@ private final class LiveWidgetMountView: NSView {
     }
 }
 
+struct LiveWidgetTheme: Equatable {
+    let isDark: Bool
+    let card: String
+    let surface: String
+    let surface2: String
+    let text: String
+    let text2: String
+    let muted: String
+    let accent: String
+    let onAccent: String
+    let border: String
+
+    init(palette: Palette) {
+        isDark = palette.isDark
+        card = Self.cssHex(palette.cardColor, fallback: palette.isDark ? "#1e1e1e" : "#ffffff")
+        surface = Self.cssHex(palette.surfaceColor, fallback: palette.isDark ? "#2a2a2a" : "#f5f5f5")
+        surface2 = Self.cssHex(palette.surface2Color, fallback: palette.isDark ? "#333333" : "#ebebeb")
+        text = Self.cssHex(palette.textColor, fallback: palette.isDark ? "#f0f0f0" : "#1a1a1a")
+        text2 = Self.cssHex(palette.text2Color, fallback: palette.isDark ? "#cccccc" : "#444444")
+        muted = Self.cssHex(palette.mutedColor, fallback: palette.isDark ? "#999999" : "#666666")
+        accent = Self.cssHex(palette.accentColor, fallback: palette.isDark ? "#66aaff" : "#0066cc")
+        onAccent = Self.cssHex(palette.onAccentColor, fallback: "#ffffff")
+        border = Self.cssHex(palette.borderColor, fallback: palette.isDark ? "#3a3a3a" : "#dcdcdc")
+    }
+
+    var arguments: [String: Any] {
+        [
+            "enabled": true,
+            "isDark": isDark,
+            "card": card,
+            "surface": surface,
+            "surface2": surface2,
+            "text": text,
+            "text2": text2,
+            "muted": muted,
+            "accent": accent,
+            "onAccent": onAccent,
+            "border": border
+        ]
+    }
+
+    private static func cssHex(_ color: Color, fallback: String) -> String {
+        guard let rgb = NSColor(color).usingColorSpace(.sRGB) else { return fallback }
+        let r = Int(round(max(0, min(1, rgb.redComponent)) * 255))
+        let g = Int(round(max(0, min(1, rgb.greenComponent)) * 255))
+        let b = Int(round(max(0, min(1, rgb.blueComponent)) * 255))
+        return String(format: "#%02x%02x%02x", r, g, b)
+    }
+}
+
 private struct LiveWidgetWebHost: NSViewRepresentable {
     let session: LiveWidgetSession
     let generation: Int
@@ -3499,6 +3758,7 @@ private struct LiveWidgetWebHost: NSViewRepresentable {
     let appModel: AppModel
     let isVisible: Bool
     let isEditing: Bool
+    let theme: LiveWidgetTheme?
     let menu: () -> NSMenu
 
     func makeNSView(context: Context) -> LiveWidgetMountView { LiveWidgetMountView(frame: .zero) }
@@ -3510,6 +3770,7 @@ private struct LiveWidgetWebHost: NSViewRepresentable {
         }
         nsView.session = session
         session.menuProvider = menu
+        session.updateTheme(theme)
         session.updateHost(nsView, appModel: appModel, isVisible: isVisible, isEditing: isEditing)
     }
 
@@ -4033,23 +4294,44 @@ private enum LiveWidgetLayout {
     static func rowHeights(_ items: [LiveWidget], spans: [UUID: Int], column: CGFloat,
                            canvasWidth: CGFloat) -> [UUID: CGFloat] {
         var result: [UUID: CGFloat] = [:]
-        var row: [UUID] = []
-        var x: CGFloat = 0, height: CGFloat = 0
-        func flush() {
-            row.forEach { result[$0] = height }
-            row = []
-            x = 0
-            height = 0
+        for row in rows(items, spans: spans, column: column, canvasWidth: canvasWidth) {
+            let height = row.map { widget in
+                imageHeight(widget, width: cardWidth(widget, column: column, canvasWidth: canvasWidth,
+                                                     autoSpan: spans[widget.id]))
+            }.max() ?? 0
+            row.forEach { result[$0.id] = height }
         }
+        return result
+    }
+
+    /// 지금 화면의 줄 나눔.
+    static func rows(_ items: [LiveWidget], spans: [UUID: Int], column: CGFloat,
+                     canvasWidth: CGFloat) -> [[LiveWidget]] {
+        var result: [[LiveWidget]] = []
+        var row: [LiveWidget] = []
+        var x: CGFloat = 0
         for widget in items {
             let width = cardWidth(widget, column: column, canvasWidth: canvasWidth, autoSpan: spans[widget.id])
-            if x > 0, x + width > column + 0.5 { flush() }
-            row.append(widget.id)
-            height = max(height, imageHeight(widget, width: width))
+            if x > 0, x + width > column + 0.5 {
+                result.append(row)
+                row = []
+                x = 0
+            }
+            row.append(widget)
             x += width + spacing
         }
-        flush()
+        if !row.isEmpty { result.append(row) }
         return result
+    }
+
+    /// ½·⅓ 을 함께 적용할 같은 줄의 다른 카드들. 그 줄의 장수가 나누는 수(2 또는 3)와 같을 때만 있다.
+    static func rowPartners(of id: UUID, span: Int, in items: [LiveWidget], spans: [UUID: Int], column: CGFloat,
+                            canvasWidth: CGFloat) -> [LiveWidget] {
+        guard span == 2 || span == 3 else { return [] }
+        let row = rows(items, spans: spans, column: column, canvasWidth: canvasWidth)
+            .first { $0.contains { $0.id == id } }
+        guard let row, row.count == span else { return [] }
+        return row.filter { $0.id != id }
     }
 
     static func imageHeight(_ widget: LiveWidget, width: CGFloat) -> CGFloat {
@@ -4467,6 +4749,9 @@ private struct LiveWidgetCard: View {
                 docking.openLinks([LoungeLink(title: widget.title, url: widget.pageAddress)])
             }),
             .action(LiveWidgetMenuAction(title: "가져올 영역 편집") { editRegion() }),
+            .action(LiveWidgetMenuAction(title: "테마 맞추기", checked: widget.matchesLoungeColors) {
+                store.setMatchLoungeColors(widget.id, enabled: !widget.matchesLoungeColors)
+            }),
             .divider,
             .submenu("위치", places),
             .action(LiveWidgetMenuAction(title: "순서 앞으로", enabled: peers.first?.id != widget.id) {
@@ -4564,8 +4849,15 @@ private struct LiveWidgetCard: View {
     private func resize(span: Int) {
         // 이전 버전도 비슷한 크기로 보이도록 지금 폭의 비율을 같이 남긴다.
         let width = LiveWidgetLayout.presetWidth(span, widget: widget, column: columnWidth)
+        // ½·⅓ 은 누르기 직전에 그 수만큼 한 줄이던 다른 카드들도 함께 같은 크기로 저장한다.
+        let partners = LiveWidgetLayout.rowPartners(of: widget.id, span: span, in: store.widgets(in: widget.slot),
+                                                    spans: autoSpans, column: columnWidth,
+                                                    canvasWidth: docking.canvasWidth)
         store.setSize(widget.id, width: LiveWidgetLayout.widthShare(width, canvasWidth: docking.canvasWidth),
-                      span: span, freezing: autoSpans)
+                      span: span, freezing: autoSpans, partners: partners.map { other in
+            let otherWidth = LiveWidgetLayout.presetWidth(span, widget: other, column: columnWidth)
+            return (other.id, LiveWidgetLayout.widthShare(otherWidth, canvasWidth: docking.canvasWidth))
+        })
     }
 
     /// 선택 영역 비율의 칸에 살아 있는 웹 화면을 잘라 보인다.
@@ -4579,7 +4871,9 @@ private struct LiveWidgetCard: View {
             if hasBeenVisible {
                 LiveWidgetWebHost(session: session, generation: status.generation, isUnavailable: status.isUnavailable,
                                   appModel: docking.appModel, isVisible: isVisible,
-                                  isEditing: isEditing || draggedWidth != nil, menu: { makeMenu() })
+                                  isEditing: isEditing || draggedWidth != nil,
+                                  theme: widget.matchesLoungeColors ? LiveWidgetTheme(palette: palette) : nil,
+                                  menu: { makeMenu() })
                     // 영역을 바꿔 세션이 새로 생기면 이전 웹뷰 칸을 남기지 않는다.
                     .id(ObjectIdentifier(session))
                     .frame(width: shownWidth, height: imageHeight)
@@ -4644,7 +4938,7 @@ private struct LiveWidgetCard: View {
         .background {
             if status.hasPage, status.problem == nil {
                 RoundedRectangle(cornerRadius: LiveWidgetLayout.cornerRadius, style: .continuous)
-                    .fill(status.surround ?? .white)
+                    .fill(widget.matchesLoungeColors ? palette.cardColor : (status.surround ?? .white))
             }
         }
         .overlay {

@@ -8,6 +8,10 @@
 - 앱 번들에는 `Contents/Frameworks/Sparkle.framework`로 심볼릭 링크를 보존(ditto)해 포함되고,
   내부 XPC/Autoupdate/Updater.app → 프레임워크 → 앱 순서로 같은 Developer ID로 재서명됩니다.
 
+| tinyasr | commit c2e03f26442a | 받아쓰기 TinyASR 한국어 도우미(`Contents/Helpers/tinyasr-cli`) | https://github.com/dkaraush/tinyasr | 소스에서 `scripts/build-tinyasr.sh`로 빌드 | Apache-2.0 (TinyASR/LICENSE) |
+| TinyASR 한국어 모델 | 리비전 0b8ad96c (37,771,646바이트) | 앱 리소스 내장 기본 받아쓰기 모델 | https://huggingface.co/TelegramMessenger/TinyASR | 90628502ceb88b0d06f7d47a0d01f2a2c5be7ff5df940050c8a58837396a24f0 | Apache-2.0 (YODAS v3 CC BY 3.0 학습, TinyASR/NOTICE) |
+| Silero VAD | tinyasr 저장소 배포본 | TinyASR 음성 구간 검출 | https://github.com/snakers4/silero-vad | 4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13 (gz) | MIT (TinyASR/silero-vad-LICENSE) |
+
 ## 번들 데이터
 
 | 이름 | 버전 | 용도 | 출처 | SHA256 | 라이선스 |

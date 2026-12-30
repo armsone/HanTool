@@ -401,7 +401,7 @@ struct DictationToolPane: View {
                             .font(.callout)
                             .foregroundStyle(secondary)
                     } else {
-                        Text("설치되지 않은 모델을 고르면 내려받기 확인창이 나타납니다. 저장 공간 제한(1GB) 때문에 모델은 하나만 설치됩니다.")
+                        Text("설치되지 않은 모델을 고르면 내려받기 확인창이 나타납니다. TinyASR 한국어는 앱에 포함돼 있습니다. Whisper 모델은 고를 때만 내려받으며, 저장 공간 제한(1GB) 때문에 하나만 설치됩니다.")
                             .font(.callout)
                             .foregroundStyle(secondary)
                     }
@@ -416,7 +416,7 @@ struct DictationToolPane: View {
             GroupBox {
                 VStack(alignment: .leading, spacing: 10) {
                     Picker("인식 언어", selection: Binding<HandyDictationLanguage>(
-                        get: { controller.selectedLanguage },
+                        get: { selected.isTinyASR ? .korean : controller.selectedLanguage },
                         set: { language in
                             controller.selectLanguage(language)
                             hostExport.refreshHostCommands()
@@ -428,6 +428,13 @@ struct DictationToolPane: View {
                     }
                     .pickerStyle(.radioGroup)
                     .labelsHidden()
+                    .disabled(selected.isTinyASR)
+
+                    if selected.isTinyASR {
+                        Text("TinyASR는 한국어 전용입니다. Whisper 모델에서 고른 언어 설정은 그대로 보관됩니다.")
+                            .font(.callout)
+                            .foregroundStyle(secondary)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(8)

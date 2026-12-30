@@ -347,8 +347,8 @@ final class FirstRunSetupCoordinator: NSObject, NSWindowDelegate, ObservableObje
             btn.model.fileCare.isAutoScanEnabled = true
         }
 
-        // 7. 받아쓰기 신규 기본 Turbo Q8 (확인 없이 대용량 내려받지 않음)
-        HandyDictationController.shared.applyPreferredModelIfUnset(.turboQ8)
+        // 7. 받아쓰기 기본 TinyASR 한국어(앱에 포함, 내려받기 없음). 사용자가 고른 값과 끈 설정은 바꾸지 않는다.
+        HandyDictationController.shared.applyTinyDefaultOnce()
     }
 
     /// 첫 직접 실행 시 브라우저보다 먼저 첫 설정 창을 띄운다.
@@ -1455,9 +1455,6 @@ private struct FirstRunSetupView: View {
                         }
                         Spacer(minLength: 8)
                         Button(dictationSetupButtonTitle(dictation)) {
-                            if dictation.canChangeModel {
-                                dictation.applyPreferredModelIfUnset(.turboQ8)
-                            }
                             dictation.toggleEnabled()
                             hostExport.refreshHostCommands()
                         }
@@ -1475,7 +1472,7 @@ private struct FirstRunSetupView: View {
     private func dictationSetupDetail(_ dictation: HandyDictationController) -> String {
         if case .downloading(let percent) = dictation.state { return "음성 모델 받는 중 \(percent)%" }
         if !dictation.canChangeModel { return "준비 중" }
-        return "켜면 필요한 음성 모델을 받습니다."
+        return "앱에 포함된 한국어 모델로 바로 씁니다. 🌐 Fn 두 번."
     }
 
     private func dictationSetupButtonTitle(_ dictation: HandyDictationController) -> String {
@@ -2052,9 +2049,6 @@ struct FirstRunAdvancedSettingsSheet: View {
                         get: { dictation.menuIsOn },
                         set: { next in
                             guard next != dictation.menuIsOn else { return }
-                            if next && dictation.canChangeModel {
-                                dictation.applyPreferredModelIfUnset(.turboQ8)
-                            }
                             dictation.toggleEnabled()
                             hostExport.refreshHostCommands()
                         }

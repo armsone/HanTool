@@ -540,7 +540,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
         // 클립보드 히스토리 및 단축키(Shift 유지 + Command 2회 탭) 감시 시작
         ClipboardHistoryStore.shared.start()
         ClipboardHistoryShortcut.shared.start()
-        // 오프라인 받아쓰기(선택 기능, 기본 꺼짐): 켜져 있을 때만 🌐/Fn 두 번 탭 감시를 등록
+        // 오프라인 받아쓰기(기본 켜짐, 사용자가 끈 설정 보존): 켜져 있을 때만 🌐/Fn 두 번 탭 감시를 등록
         HandyDictationController.shared.start()
 
         // 메일 번역: Mail › 서비스 메뉴, Mail 위 번역 버튼(기본 켜짐)
@@ -1304,7 +1304,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
             id: "tools.dictationModel",
             title: "받아쓰기 모델",
             systemImage: "slider.horizontal.3",
-            toolTip: "음성 받아쓰기에 쓸 모델과 언어를 고릅니다. 용량 제한(1GB) 때문에 모델은 한 번에 하나만 저장됩니다.",
+            toolTip: "음성 받아쓰기에 쓸 모델과 언어를 고릅니다. 용량 제한(1GB) 때문에 Whisper 모델은 한 번에 하나만 저장되며, TinyASR는 함께 저장됩니다.",
             kind: .submenu(buildDictationModelCommandItems())
         ))
 
@@ -1423,7 +1423,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
             items.append(HTDHostCommandItem(
                 id: "tools.dictationLanguage.\(language.rawValue)",
                 title: language.koreanName,
-                isChecked: language == selectedLanguage,
+                toolTip: selected.isTinyASR ? "TinyASR는 한국어 전용입니다. Whisper 모델의 언어 설정은 그대로 보관됩니다." : nil,
+                isEnabled: !selected.isTinyASR,
+                isChecked: language == (selected.isTinyASR ? .korean : selectedLanguage),
                 perform: { HandyDictationController.shared.selectLanguage(language) }
             ))
         }

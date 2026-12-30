@@ -27,6 +27,11 @@ Public Suffix List    https://publicsuffix.org/list/public_suffix_list.dat   MPL
                      a saved login for example.com may also be offered on www.example.com (never across co.kr, github.io,
                      surge.sh or any other public/shared suffix); if the file is missing or altered, nothing is offered.
 
+Offline dictation (TinyASR Korean): tinyasr https://github.com/dkaraush/tinyasr (Apache-2.0); Silero VAD
+https://github.com/snakers4/silero-vad (MIT). The Korean model bundled with the app, from
+https://huggingface.co/TelegramMessenger/TinyASR (Apache-2.0) was trained primarily on YODAS v3 (CC BY 3.0).
+Full license texts are in Contents/Resources/Licenses/TinyASR/.
+
 Other Python packages pulled in by yt-dlp[default] (for example brotli, certifi, mutagen, requests, urllib3,
 websockets) are listed with their own licenses in EngineRuntime/licenses/ when the installed package shipped one.
 Some of them may be copyleft (for example mutagen); check the copied license files.

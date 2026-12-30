@@ -6,9 +6,11 @@ import CryptoKit
 import OSLog
 
 /// 시스템 전체 오프라인 받아쓰기 컨트롤러.
-/// - 선택 기능(기본 꺼짐). 켜면 단독 🌐/Fn 키를 두 번 탭(누름·뗌 ×2)해 녹음을 시작하고, 녹음 중 한 번 탭하면 바로 끝내고 받아쓴다. 녹음·변환 중 Esc 는 취소한다.
-/// - 인식은 앱 번들의 Contents/Helpers/whisper-cli 와, 사용자가 고른 다국어 모델 하나(HandyDictationModel: small / turbo-q5 / turbo-q8)만 사용한다. 온라인 인식 없음.
-/// - 모델은 사용자 확인 후 내려받고(크기·SHA-256 검증), 이후에는 네트워크 없이 동작한다. 설치·이어받기 파일의 총합은 1,000,000,000바이트를 넘지 않으므로 모델은 한 번에 하나만 저장한다.
+/// - 기본 켜짐(사용자가 끈 설정은 보존). 기본 모델은 앱에 포함된 TinyASR 한국어이며 녹음 중 중간 결과를 상태 패널에 보여 준다.
+///   켜져 있으면 단독 🌐/Fn 키를 두 번 탭(누름·뗌 ×2)해 녹음을 시작하고, 녹음 중 한 번 탭하면 바로 끝내고 받아쓴다. 녹음·변환 중 Esc 는 취소한다.
+/// - 인식은 앱 번들의 Contents/Helpers/whisper-cli(Whisper: small / turbo-q5 / turbo-q8) 또는 tinyasr-cli(TinyASR 한국어: tiny-ko)와,
+///   사용자가 고른 모델 하나만 사용한다. 온라인 인식 없음.
+/// - Whisper 모델은 사용자가 고를 때만 확인 후 내려받고(크기·SHA-256 검증), 이후에는 네트워크 없이 동작한다. 설치·이어받기 파일의 총합은 1,000,000,000바이트를 넘지 않으므로 Whisper 모델은 한 번에 하나만 저장하고, 작은 TinyASR 모델은 함께 둔다.
 /// - 입력된 글자는 읽지 않는다. 키 이벤트는 제스처 무효화 용도로만 쓰고 characters 는 접근하지 않는다.
 /// - 모든 비동기 결과(권한 콜백·내려받기·변환·정리)는 고유 토큰(세대)에 묶여, 끄기/중지로 무효화된 뒤에는 아무 영향도 주지 못한다.
 @MainActor
@@ -23,6 +25,7 @@ final class HandyDictationController: NSObject {
     private let modelKey = "HandyDictationModel"
     private let languageKey = "HandyDictationLanguage"
     private let pendingModelKey = "HandyDictationPendingModel" // 전환 중 이전 모델을 지운 뒤 아직 끝나지 않은 목표
+    private let tinyDefaultKey = "HandyDictationTinyDefaultApplied" // TinyASR 기본 전환은 한 번만
     private let fnKeyCode: UInt16 = 63
     private let escKeyCode: UInt16 = 53
     private let maxTapDuration: TimeInterval = 0.45
@@ -54,12 +57,14 @@ final class HandyDictationController: NSObject {
     var onMenuStateChanged: (() -> Void)?
     private(set) var state: State = .off {
         didSet {
+            updateGlobeArm()
             guard state != oldValue else { return }
             updateHUD()
             onMenuStateChanged?()
         }
     }
-    var isEnabled: Bool { UserDefaults.standard.bool(forKey: enabledKey) }
+    /// 저장값이 없으면(한 번도 끄거나 켜지 않음) 켜진 것으로 본다.
+    var isEnabled: Bool { UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true }
     private(set) var lastTranscript: String? {
         didSet {
             if (oldValue == nil) != (lastTranscript == nil) { onMenuStateChanged?() }
@@ -87,7 +92,10 @@ final class HandyDictationController: NSObject {
         let wav: URL
         var target: DictationTarget
         var job: WhisperJob?
+        var preview: TinyASRLivePreview?
     }
+    private var previewText = ""
+    private var accessibilityWatch: Timer?
     private var session: Session?
 
     private var recorder: AVAudioRecorder?
@@ -130,8 +138,8 @@ final class HandyDictationController: NSObject {
     private var savedModel: HandyDictationModel? {
         UserDefaults.standard.string(forKey: modelKey).flatMap(HandyDictationModel.init(rawValue:))
     }
-    /// 저장된 선택. 저장값이 없으면 새 설치는 Turbo Q5 이며, 기존 설치는 start() 에서 검증된 파일에 맞춰 저장된다.
-    var selectedModel: HandyDictationModel { savedModel ?? .turboQ5 }
+    /// 저장된 선택. 저장값이 없으면 앱에 포함된 TinyASR 한국어.
+    var selectedModel: HandyDictationModel { savedModel ?? .tinyKo }
     private var pendingModel: HandyDictationModel? {
         UserDefaults.standard.string(forKey: pendingModelKey).flatMap(HandyDictationModel.init(rawValue:))
     }
@@ -146,22 +154,12 @@ final class HandyDictationController: NSObject {
         onMenuStateChanged?()
     }
 
-    /// 저장된 선택이 없고 기존 설치 모델도 없을 때만 기본 모델을 기록한다(파일을 내려받거나 삭제하지 않는다).
-    func applyPreferredModelIfUnset(_ model: HandyDictationModel) {
-        adoptExistingModelIfUnset()
-        guard savedModel == nil else { return }
-        UserDefaults.standard.set(model.rawValue, forKey: modelKey)
-        onMenuStateChanged?()
-    }
-
-    /// 저장된 선택이 없을 때만: 검증된 Small 이 있으면 Small 유지, 아니면 검증된 Turbo 가 있으면 그것, 없으면 저장하지 않는다(새 설치 = Turbo Q5).
-    /// 파일을 내려받거나 옮기거나 지우지 않는다.
-    private func adoptExistingModelIfUnset() {
-        guard savedModel == nil else { return }
-        for m in [HandyDictationModel.small, .turboQ5, .turboQ8] where Storage.quickReady(m) {
-            UserDefaults.standard.set(m.rawValue, forKey: modelKey)
-            return
-        }
+    /// 신규 설치와 이전 설치 모두 한 번만 TinyASR 한국어로 맞춘다. 이후의 선택은 그대로 둔다.
+    /// 모델 파일을 내려받거나 옮기거나 지우지 않으며, 켜짐/꺼짐과 언어 설정은 바꾸지 않는다.
+    func applyTinyDefaultOnce() {
+        guard !UserDefaults.standard.bool(forKey: tinyDefaultKey), Storage.bundledTinyModel != nil else { return }
+        setSelected(.tinyKo)
+        UserDefaults.standard.set(true, forKey: tinyDefaultKey)
     }
 
     var canChangeModel: Bool {
@@ -192,19 +190,14 @@ final class HandyDictationController: NSObject {
         guard !started else { return }
         started = true
         Storage.removeStalePartials() // 이 프로세스에 진행 중인 내려받기가 없으므로 앱 이름 규칙의 .part 만 정리
-        adoptExistingModelIfUnset()
+        applyTinyDefaultOnce()
         guard isEnabled else { state = .off; return }
 
-        // 시작 시점에 실제 권한·모델을 확인한다. 하나라도 빠지면 켜진 척하지 않고 끈 뒤 이유를 알린다.
-        func fail(_ message: String) {
-            setEnabled(false); state = .off
-            flash(message, isError: true)
-        }
-        guard Self.accessibilityReady() else {
-            fail("손쉬운 사용 권한이 없어 받아쓰기를 껐습니다. 시스템 설정에서 한툴을 허용한 뒤 메뉴에서 다시 켜 주세요."); return
-        }
-        guard helperURL != nil else {
-            fail("받아쓰기 도우미를 찾지 못해 받아쓰기를 껐습니다. 앱을 다시 설치해 주세요."); return
+        // 권한이 아직 없어도 켜짐 설정은 유지하고 정식 안내만 한다. 시스템 설정은 바꾸지 않는다.
+        guard helperURL(for: selectedModel) != nil else {
+            state = .off
+            flash("받아쓰기 도우미를 찾지 못했습니다. 앱을 다시 설치해 주세요.", isError: true)
+            return
         }
         guard modelIsReady(selectedModel) else {
             // 켜 둔 의도는 유지한 채 복구 경로를 안내한다(모델 전환이 중단된 경우 포함).
@@ -218,7 +211,12 @@ final class HandyDictationController: NSObject {
         }
         installMonitors()
         state = .idle
-        if AVCaptureDevice.authorizationStatus(for: .audio) != .authorized {
+        if !Self.accessibilityReady() {
+            flash("받아쓰기를 쓰려면 시스템 설정 › 개인정보 보호 및 보안 › 손쉬운 사용에서 한툴을 허용해 주세요.", isError: true)
+            watchAccessibility()
+        } else if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+            flash("🌐(Fn)를 두 번 누르면 마이크 권한을 요청합니다.", isError: false)
+        } else if AVCaptureDevice.authorizationStatus(for: .audio) != .authorized {
             flash("받아쓰기 켜짐 — 마이크 권한이 꺼져 있습니다. 시스템 설정 › 마이크를 확인해 주세요.", isError: true)
         } else if Self.globeMayConflict {
             flash("받아쓰기 켜짐 — 🌐 키가 다른 동작과 겹칠 수 있습니다(시스템 설정 › 키보드).", isError: true)
@@ -227,12 +225,42 @@ final class HandyDictationController: NSObject {
         }
     }
 
+    /// 손쉬운 사용이 나중에 허용되면 앱을 다시 켜지 않아도 키 감시를 새로 등록한다.
+    private func watchAccessibility() {
+        accessibilityWatch?.invalidate()
+        accessibilityWatch = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.accessibilityWatch != nil, AXIsProcessTrusted() else { return }
+                self.accessibilityWatch?.invalidate(); self.accessibilityWatch = nil
+                guard self.isEnabled, self.state == .idle else { return }
+                self.removeMonitors()
+                self.installMonitors()
+                HotKeyPriorityTap.shared.ensureInstalled()
+            }
+        }
+    }
+
+    /// 🌐 두 번째(녹음 중에는 한 번째) 단독 탭을 한툴이 실제로 처리할 때만 시스템의 🌐 동작을 막는다.
+    private func updateGlobeArm() {
+        var taps: Int?
+        if isEnabled, !monitors.isEmpty {
+            if state == .recording {
+                taps = 1
+            } else if state == .idle, AXIsProcessTrusted(), AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
+                taps = 2
+            }
+        }
+        if taps != nil { HotKeyPriorityTap.shared.ensureInstalled() }
+        HotKeyPriorityTap.shared.filter.setGlobeArm(taps)
+    }
+
     func stop() {
         setupToken = 0
         modelRequestToken = 0
         activeDownload?.downloader.cancel(); activeDownload = nil
         cancelSession()
         removeMonitors()
+        accessibilityWatch?.invalidate(); accessibilityWatch = nil
         hud?.orderOut(nil)
         started = false
         state = .off
@@ -353,8 +381,8 @@ final class HandyDictationController: NSObject {
     // MARK: - 켜기 절차 (명시적 사용자 동작에서만 권한·다운로드 요청)
 
     private func enableWithSetup() {
-        guard helperURL != nil else {
-            alert("받아쓰기 도우미를 찾을 수 없습니다", "앱 안에 whisper-cli 도우미가 없습니다. 앱을 다시 설치해 주세요.")
+        guard helperURL(for: selectedModel) != nil else {
+            alert("받아쓰기 도우미를 찾을 수 없습니다", "앱 안에 \(selectedModel.helperName) 도우미가 없습니다. 앱을 다시 설치해 주세요.")
             return
         }
         let token = newToken()
@@ -437,8 +465,8 @@ final class HandyDictationController: NSObject {
 
     // MARK: - 모델 저장소·검증
 
-    private var helperURL: URL? {
-        let url = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/whisper-cli")
+    private func helperURL(for model: HandyDictationModel) -> URL? {
+        let url = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/\(model.helperName)")
         return FileManager.default.isExecutableFile(atPath: url.path) ? url : nil
     }
 
@@ -552,7 +580,7 @@ final class HandyDictationController: NSObject {
             let names = deleting.map { "'\($0.shortName)'" }.joined(separator: ", ")
             a.alertStyle = .warning
             a.messageText = "\(names)을(를) 지우고 '\(target.shortName)'(으)로 바꿀까요?"
-            a.informativeText = "저장 공간이 제한되어 두 모델을 함께 둘 수 없습니다. 먼저 기존 \(names) 파일을 지운 뒤 '\(target.shortName)'(\(target.sizeLabel))을 내려받습니다.\n\n내려받는 동안이나 취소·실패 시에는 새 모델이 준비될 때까지 오프라인 받아쓰기를 쓸 수 없습니다. 선택은 새 모델을 다 받은 뒤에 바뀌며, 실패하면 다시 시도하거나 이전 모델을 다시 받을 수 있습니다."
+            a.informativeText = "저장 공간이 제한되어 두 Whisper 모델을 함께 둘 수 없습니다. 먼저 기존 \(names) 파일을 지운 뒤 '\(target.shortName)'(\(target.sizeLabel))을 내려받습니다.\n\n내려받는 동안이나 취소·실패 시에는 새 모델이 준비될 때까지 오프라인 받아쓰기를 쓸 수 없습니다. 선택은 새 모델을 다 받은 뒤에 바뀌며, 실패하면 다시 시도하거나 이전 모델을 다시 받을 수 있습니다."
             a.addButton(withTitle: "삭제하고 내려받기")
         }
         a.addButton(withTitle: "취소")
@@ -653,8 +681,10 @@ final class HandyDictationController: NSObject {
                 state = .idle
                 flash("받아쓰기 모델: \(model.shortName) — \(verb).", isError: false)
             } else {
-                setEnabled(false); state = .off
-                flash("모델은 준비됐지만 손쉬운 사용 권한이 없어 받아쓰기를 껐습니다.", isError: true)
+                installMonitors()
+                state = .idle
+                watchAccessibility()
+                flash("모델은 준비됐습니다. 받아쓰기를 쓰려면 손쉬운 사용에서 한툴을 허용해 주세요.", isError: true)
             }
         } else {
             state = .off
@@ -722,16 +752,19 @@ final class HandyDictationController: NSObject {
         if let m = NSEvent.addGlobalMonitorForEvents(matching: mouse, handler: { [weak self] _ in
             self?.phase = .idle
         }) { monitors.append(m) }
+        updateGlobeArm()
     }
 
     private func removeMonitors() {
         monitors.forEach { NSEvent.removeMonitor($0) }
         monitors.removeAll()
         phase = .idle
+        updateGlobeArm()
     }
 
     /// 키 입력은 제스처 무효화에만 쓰고, 보조키 없는 단독 Esc(반복 제외)만 녹음·변환 취소로 처리한다. 문자 값은 읽지 않는다.
     private func handleKeyDown(_ event: NSEvent) {
+        if event.keyCode == UInt16(HotKeyPriorityFilter.globeKeyCode) { return } // 🌐 단독 탭의 부속 이벤트
         phase = .idle
         guard isEnabled, event.keyCode == escKeyCode, !event.isARepeat else { return }
         guard event.modifierFlags.intersection([.command, .shift, .option, .control, .function]).isEmpty else { return }
@@ -808,13 +841,21 @@ final class HandyDictationController: NSObject {
             logger.error("Dictation start failed: stage=secure_text_field")
             flash("비밀번호 칸에는 받아쓰기를 사용할 수 없습니다.", isError: true); return
         }
+        if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+            // 첫 사용: 표준 시스템 대화상자로 요청만 한다.
+            flash("마이크 권한 요청에 응답한 뒤 🌐(Fn)를 다시 두 번 눌러 주세요.", isError: false)
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] _ in
+                Task { @MainActor in self?.updateGlobeArm() }
+            }
+            return
+        }
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
             logger.error("Dictation start failed: stage=mic_permission_denied")
             flash("마이크 권한이 꺼져 있습니다. 시스템 설정 › 개인정보 보호 및 보안 › 마이크를 확인해 주세요.", isError: true); return
         }
-        guard helperURL != nil else {
+        guard helperURL(for: selectedModel) != nil else {
             logger.error("Dictation start failed: stage=helper_missing")
-            setEnabled(false); removeMonitors(); state = .off
+            removeMonitors(); state = .off
             flash("받아쓰기 도우미를 찾을 수 없습니다. 앱을 다시 설치해 주세요.", isError: true)
             return
         }
@@ -846,8 +887,10 @@ final class HandyDictationController: NSObject {
             }
             let token = newToken()
             recorder = r; recordingStart = Date()
-            session = Session(token: token, dir: dir, wav: url, target: t, job: nil)
+            previewText = ""
+            session = Session(token: token, dir: dir, wav: url, target: t, job: nil, preview: nil)
             state = .recording
+            startLivePreview(token: token, wav: url)
             if t.isCopyOnly, !t.isNonEditable,
                NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.openai.codex",
                let initialWindow = DictationTarget.focusedWindow(for: t.pid) {
@@ -865,6 +908,25 @@ final class HandyDictationController: NSObject {
             try? FileManager.default.removeItem(at: dir)
             flash("녹음을 시작하지 못했습니다.", isError: true)
         }
+    }
+
+    /// TinyASR 선택 시에만 녹음 중 중간 결과를 보여 준다. 실패하면 조용히 최종 변환만 쓴다.
+    private func startLivePreview(token: UInt64, wav: URL) {
+        let model = selectedModel
+        guard model.isTinyASR, let helper = helperURL(for: model),
+              let vad = Bundle.main.url(forResource: "silero_vad.onnx", withExtension: "gz", subdirectory: "TinyASR") else { return }
+        let preview = TinyASRLivePreview(helper: helper, model: Storage.runtimeURL(for: model), vad: vad, wav: wav,
+                                         threads: max(2, min(4, ProcessInfo.processInfo.activeProcessorCount - 2)))
+        let started = preview.start { [weak self] text in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.session?.token == token, self.state == .recording else { return }
+                    self.previewText = text
+                    self.updateHUD()
+                }
+            }
+        }
+        if started { session?.preview = preview } else { logger.error("Dictation preview failed: stage=launch") }
     }
 
     /// com.openai.codex 에서 AXManualAccessibility 활성화 직후 지연 노출되는 입력 요소를 비동기로 재확인한다.
@@ -905,7 +967,9 @@ final class HandyDictationController: NSObject {
         recordingTimer?.invalidate(); recordingTimer = nil
         recorder?.stop(); recorder = nil
         recordingStart = nil
+        previewText = ""
         if let s = session {
+            s.preview?.stop()
             s.job?.cancel()
             try? FileManager.default.removeItem(at: s.dir)
         }
@@ -918,6 +982,8 @@ final class HandyDictationController: NSObject {
         let duration = recordingStart.map { Date().timeIntervalSince($0) } ?? 0
         recorder?.stop(); recorder = nil
         recordingStart = nil
+        s.preview?.stop() // 최종 결과는 전체 녹음을 다시 인식해 만든다.
+        session?.preview = nil
         if duration < minRecordingSeconds {
             cancelSession(); state = isEnabled ? .idle : .off
             flash("녹음이 너무 짧습니다.", isError: true); return
@@ -929,13 +995,20 @@ final class HandyDictationController: NSObject {
     // MARK: - 변환 (오프라인 whisper-cli)
 
     private func transcribe(_ s: Session) {
-        guard let helper = helperURL else {
+        let selected = selectedModel
+        guard let helper = helperURL(for: selected) else {
             cancelSession(); state = isEnabled ? .idle : .off
             flash("받아쓰기 도우미를 찾을 수 없습니다.", isError: true); return
         }
         // 변환 시작 시점의 정확한 모델과 언어를 고정한다. 폴백(GPU 끔)에서도 같은 값을 쓴다.
-        let model = Storage.url(for: selectedModel)
-        let language = selectedLanguage.whisperCode
+        let model = Storage.runtimeURL(for: selected)
+        // TinyASR는 한국어 전용이다. 저장된 언어 설정은 바꾸지 않는다.
+        let language = selected.isTinyASR ? HandyDictationLanguage.korean.whisperCode : selectedLanguage.whisperCode
+        let vad = selected.isTinyASR ? Bundle.main.url(forResource: "silero_vad.onnx", withExtension: "gz", subdirectory: "TinyASR") : nil
+        if selected.isTinyASR && vad == nil {
+            cancelSession(); state = isEnabled ? .idle : .off
+            flash("TinyASR 구성 파일이 없습니다. 앱을 다시 설치해 주세요.", isError: true); return
+        }
         let timeout = transcribeTimeout
         let threads = max(2, min(8, ProcessInfo.processInfo.activeProcessorCount - 1))
         let job = WhisperJob()
@@ -943,10 +1016,11 @@ final class HandyDictationController: NSObject {
         let token = s.token, dir = s.dir, wav = s.wav
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            var result = HandyDictationController.runWhisper(job: job, helper: helper, model: model, wav: wav,
+            var result = HandyDictationController.runWhisper(job: job, helper: helper, model: model, vad: vad, wav: wav,
                                                              language: language, threads: threads, noGPU: false, timeout: timeout)
-            if case .failure(.exitCode) = result, !job.isCancelled {
-                result = HandyDictationController.runWhisper(job: job, helper: helper, model: model, wav: wav,
+            // GPU를 끄고 다시 시도하는 것은 whisper-cli에만 해당한다.
+            if vad == nil, case .failure(.exitCode) = result, !job.isCancelled {
+                result = HandyDictationController.runWhisper(job: job, helper: helper, model: model, vad: nil, wav: wav,
                                                              language: language, threads: threads, noGPU: true, timeout: timeout)
             }
             Task { @MainActor in self?.transcriptionFinished(token: token, dir: dir, result) }
@@ -979,12 +1053,13 @@ final class HandyDictationController: NSObject {
         }
     }
 
-    private nonisolated static func runWhisper(job: WhisperJob, helper: URL, model: URL, wav: URL, language: String, threads: Int,
+    private nonisolated static func runWhisper(job: WhisperJob, helper: URL, model: URL, vad: URL?, wav: URL, language: String, threads: Int,
                                                noGPU: Bool, timeout: TimeInterval) -> Result<String, WhisperFailure> {
         if job.isCancelled { return .failure(.cancelled) }
         let p = Process()
         p.executableURL = helper
-        var args = ["-m", model.path, "-f", wav.path, "-l", language, "-nt", "-np", "-t", String(threads)]
+        var args = ["-m", model.path, "-f", wav.path, "-l", language, "-t", String(threads)]
+        if let vad { args += ["-v", vad.path] } else { args += ["-nt", "-np"] }
         if noGPU { args.append("-ng") }
         p.arguments = args
         p.environment = ["PATH": "/usr/bin:/bin", "LANG": "ko_KR.UTF-8"]
@@ -1032,6 +1107,7 @@ final class HandyDictationController: NSObject {
         // 끄기/중지/취소로 무효화됐거나 새 세션으로 대체됐다면 결과를 버린다(입력·상태 변경 없음).
         guard let s = session, s.token == token else { return }
         session = nil
+        previewText = ""
         state = isEnabled ? .idle : .off
         guard isEnabled else { return }
         switch result {
@@ -1244,8 +1320,10 @@ final class HandyDictationController: NSObject {
 
     private func updateHUD() {
         switch state {
-        case .recording: showHUD("녹음 중 — 🌐(Fn)를 한 번 눌러 끝내기 · Esc 취소", color: .systemRed, sticky: true)
-        case .transcribing: showHUD("글자로 바꾸는 중… · Esc 취소", color: .systemBlue, sticky: true)
+        case .recording: showHUD("녹음 중 — 🌐(Fn)를 한 번 눌러 끝내기 · Esc 취소", color: .systemRed, sticky: true, preview: previewText)
+        case .transcribing:
+            showHUD(previewText.isEmpty ? "글자로 바꾸는 중… · Esc 취소" : "전체 녹음을 최종 확인하는 중… · Esc 취소",
+                    color: .systemBlue, sticky: true, preview: previewText)
         case .downloading(let p): showHUD("모델 내려받는 중 \(p)%", color: .systemBlue, sticky: true)
         case .idle, .off, .needsModel:
             hudHideWork?.cancel()
@@ -1259,10 +1337,10 @@ final class HandyDictationController: NSObject {
         showHUD(message, color: isError ? .systemOrange : .systemGreen, sticky: false)
     }
 
-    private func showHUD(_ text: String, color: NSColor, sticky: Bool) {
+    private func showHUD(_ text: String, color: NSColor, sticky: Bool, preview: String = "") {
         hudHideWork?.cancel()
         if hud == nil { hud = DictationHUD() }
-        hud?.show(text: text, dotColor: color)
+        hud?.show(text: text, dotColor: color, preview: preview)
         if !sticky {
             let work = DispatchWorkItem { [weak self] in
                 guard let self else { return }
@@ -1592,6 +1670,7 @@ private struct DictationTarget {
 private final class DictationHUD: NSPanel {
     private let label = NSTextField(labelWithString: "")
     private let dot = NSView()
+    private let previewLabel = NSTextField(wrappingLabelWithString: "")
 
     init() {
         super.init(contentRect: NSRect(x: 0, y: 0, width: 360, height: 40),
@@ -1622,20 +1701,34 @@ private final class DictationHUD: NSPanel {
         label.lineBreakMode = .byTruncatingTail
         label.frame = NSRect(x: 34, y: 10, width: 316, height: 20)
         effect.addSubview(label)
+
+        previewLabel.font = .systemFont(ofSize: 15)
+        previewLabel.maximumNumberOfLines = 3
+        previewLabel.isSelectable = false
+        previewLabel.isHidden = true
+        effect.addSubview(previewLabel)
     }
 
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
-    func show(text: String, dotColor: NSColor) {
+    /// preview 가 있으면 상태 줄 아래에 최근에 말한 부분을 최대 세 줄로 보여 준다. 키 창이 되지 않아 입력 위치는 그대로다.
+    func show(text: String, dotColor: NSColor, preview: String = "") {
         label.stringValue = text
         dot.layer?.backgroundColor = dotColor.cgColor
-        let width = min(max(label.attributedStringValue.size().width + 56, 200), 640)
+        let hasPreview = !preview.isEmpty
+        previewLabel.isHidden = !hasPreview
+        previewLabel.stringValue = preview.count > 90 ? "…" + String(preview.suffix(90)) : preview
+        let natural = min(max(label.attributedStringValue.size().width + 56, 200), 640)
+        let width: CGFloat = hasPreview ? 560 : natural
+        let height: CGFloat = hasPreview ? 112 : 40
         let screen = NSScreen.main ?? NSScreen.screens.first
         let frame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 800, height: 600)
-        setFrame(NSRect(x: frame.midX - width / 2, y: frame.maxY - 80, width: width, height: 40), display: false)
-        contentView?.frame = NSRect(x: 0, y: 0, width: width, height: 40)
-        label.frame = NSRect(x: 34, y: 10, width: width - 50, height: 20)
+        setFrame(NSRect(x: frame.midX - width / 2, y: frame.maxY - 40 - height, width: width, height: height), display: false)
+        contentView?.frame = NSRect(x: 0, y: 0, width: width, height: height)
+        dot.frame = NSRect(x: 16, y: height - 25, width: 10, height: 10)
+        label.frame = NSRect(x: 34, y: height - 30, width: width - 50, height: 20)
+        previewLabel.frame = NSRect(x: 34, y: 12, width: width - 50, height: 64)
         orderFrontRegardless()
     }
 }

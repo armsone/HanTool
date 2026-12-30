@@ -3,7 +3,8 @@ import Carbon.HIToolbox
 
 /// Carbon RegisterEventHotKey로 등록하는 전역 단축키 하나. 화면 번역(⌃⌥⇧⌘T), 창·시스템 단축키(WindowShortcuts) 등이
 /// 각자 인스턴스를 가지며, 등록 실패(다른 앱과 충돌)와 해제를 따로 처리한다.
-/// 모든 키를 감시하지 않으므로 손쉬운 사용/입력 모니터링 권한이 필요 없다.
+/// Carbon 등록만으로는 같은 키의 macOS 단축키를 앞설 수 없으므로, 손쉬운 사용 권한이 있으면 HotKeyPriorityTap이
+/// 등록된 조합만 먼저 처리한다(그때 Carbon 콜백은 오지 않아 두 번 실행되지 않는다). 권한이 없으면 Carbon만 동작한다.
 /// 콜백에는 자기 자신을 unretained로 넘기므로, 소유자(AppDelegate)가 앱 수명 동안
 /// 이 객체를 강하게 붙잡고 종료 시 unregister()를 호출해야 한다.
 @MainActor
@@ -84,14 +85,27 @@ final class GlobalHotKey {
 
         let id = EventHotKeyID(signature: Self.signature, id: hotKeyID)
         let status = RegisterEventHotKey(keyCode, modifiers, id, GetApplicationEventTarget(), 0, &hotKeyRef)
-        if status == noErr {
-            lastOSStatus = nil
-            isRegistered = true
-            statusDescription = "\(display) 사용 중"
-        } else {
+        if status != noErr {
             if let handlerRef { RemoveEventHandler(handlerRef) }
             handlerRef = nil
             hotKeyRef = nil
+        }
+
+        let priority = HotKeyPriorityTap.shared
+        priority.filter.add(owner: ObjectIdentifier(self), keyCode: keyCode, carbonModifiers: modifiers) { [weak self] in
+            guard let self else { return }
+            self.immediate?()
+            CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) {
+                MainActor.assumeIsolated { self.action() }
+            }
+            CFRunLoopWakeUp(CFRunLoopGetMain())
+        }
+        if priority.ensureInstalled() || status == noErr {
+            lastOSStatus = status == noErr ? nil : status
+            isRegistered = true
+            statusDescription = "\(display) 사용 중"
+        } else {
+            priority.filter.remove(owner: ObjectIdentifier(self))
             lastOSStatus = status
             if status == OSStatus(eventHotKeyExistsErr) {
                 statusDescription = "\(display) 다른 앱에서 이미 쓰고 있습니다. 그 앱의 단축키를 바꾼 뒤 한툴을 다시 열어 주세요."
@@ -102,6 +116,7 @@ final class GlobalHotKey {
     }
 
     func unregister() {
+        HotKeyPriorityTap.shared.filter.remove(owner: ObjectIdentifier(self))
         if let hotKeyRef { UnregisterEventHotKey(hotKeyRef) }
         if let handlerRef { RemoveEventHandler(handlerRef) }
         hotKeyRef = nil

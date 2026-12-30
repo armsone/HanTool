@@ -437,6 +437,35 @@ chmod 755 "$APP_BUNDLE/Contents/Helpers/whisper-cli"
 mkdir -p "$APP_BUNDLE/Contents/Resources/Licenses/HandyDictation"
 cp "$HANDY_DIR/LICENSE" "$HANDY_DIR/NOTICE" "$APP_BUNDLE/Contents/Resources/Licenses/HandyDictation/"
 
+step "TinyASR 받아쓰기 도우미 복사 (tinyasr-cli)"
+TINYASR_DIR="$ROOT_DIR/ThirdParty/TinyASR"
+TINY_MODEL="$TINYASR_DIR/tinyasr-ko.tzf.gz"
+TINY_MODEL_SHA256="90628502ceb88b0d06f7d47a0d01f2a2c5be7ff5df940050c8a58837396a24f0"
+if [ ! -f "$TINY_MODEL" ]; then
+  curl -fL --proto '=https' -o "$TINY_MODEL.part" \
+    "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/ko.tzf.gz"
+  mv "$TINY_MODEL.part" "$TINY_MODEL"
+fi
+if [ "$(shasum -a 256 "$TINY_MODEL" | awk '{print $1}')" != "$TINY_MODEL_SHA256" ]; then
+  echo "오류: TinyASR 한국어 모델의 SHA-256이 고정값과 다릅니다: $TINY_MODEL" >&2
+  exit 1
+fi
+for f in tinyasr-cli silero_vad.onnx.gz LICENSE NOTICE silero-vad-LICENSE; do
+  if [ ! -f "$TINYASR_DIR/$f" ]; then
+    echo "오류: $TINYASR_DIR/$f 가 없습니다. scripts/build-tinyasr.sh 로 준비하세요." >&2
+    exit 1
+  fi
+done
+if otool -L "$TINYASR_DIR/tinyasr-cli" | awk '/^[[:space:]]/{print $1}' | grep -v -E '^(/usr/lib/|/System/Library/)' | grep -q .; then
+  echo "오류: tinyasr-cli가 시스템 외 동적 라이브러리에 의존합니다(정적 연결 필요)." >&2
+  exit 1
+fi
+cp "$TINYASR_DIR/tinyasr-cli" "$APP_BUNDLE/Contents/Helpers/tinyasr-cli"
+chmod 755 "$APP_BUNDLE/Contents/Helpers/tinyasr-cli"
+mkdir -p "$APP_BUNDLE/Contents/Resources/TinyASR" "$APP_BUNDLE/Contents/Resources/Licenses/TinyASR"
+cp "$TINYASR_DIR/silero_vad.onnx.gz" "$TINY_MODEL" "$APP_BUNDLE/Contents/Resources/TinyASR/"
+cp "$TINYASR_DIR/LICENSE" "$TINYASR_DIR/NOTICE" "$TINYASR_DIR/silero-vad-LICENSE" "$APP_BUNDLE/Contents/Resources/Licenses/TinyASR/"
+
 step "토렌트 도우미 빌드 (HTTTorrentHelper)"
 TORRENT_ENGINE_DIR="$ROOT_DIR/BrowserModule/TorrentPeerEngine"
 GO_CMD="${GO_BINARY:-go}"
@@ -798,6 +827,7 @@ if [ -d "$OVERLAY_RUNTIME" ]; then
 fi
 codesign "${SIGN_ARGS[@]}" --identifier "com.local.screentranslator.webapp-runner" "$APP_BUNDLE/Contents/Helpers/HanToolWebAppRunner"
 codesign "${SIGN_ARGS[@]}" --identifier "com.local.screentranslator.whisper-cli" "$APP_BUNDLE/Contents/Helpers/whisper-cli"
+codesign "${SIGN_ARGS[@]}" --identifier "com.local.screentranslator.tinyasr-cli" "$APP_BUNDLE/Contents/Helpers/tinyasr-cli"
 # 독립 기법 실행기: 권한 없음(hardened runtime), 각각 자기 식별자로 서명
 for tech_bin in "$APP_BUNDLE/Contents/Helpers/TechniqueExecutors"/htd-tech-*; do
   [ -f "$tech_bin" ] || continue

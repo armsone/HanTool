@@ -1,0 +1,4 @@
+tinyasr-cli is built by scripts/build-tinyasr.sh from tinyasr (https://github.com/dkaraush/tinyasr, commit c2e03f26442ab2e4b9e14c3919a85eede2f86d84, Apache License 2.0) and the HanTool wrapper tinyasr-cli.c.
+silero_vad.onnx.gz is the Silero VAD model (https://github.com/snakers4/silero-vad, MIT, silero-vad-LICENSE) as distributed in the tinyasr repository (SHA-256 4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13).
+The Korean model tinyasr-ko.tzf.gz is bundled unmodified (Contents/Resources/TinyASR/). It comes from https://huggingface.co/TelegramMessenger/TinyASR (revision 0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239, models/ko.tzf.gz, 37771646 bytes, SHA-256 90628502ceb88b0d06f7d47a0d01f2a2c5be7ff5df940050c8a58837396a24f0, Apache License 2.0).
+The models were trained primarily on YODAS v3 (ESPnet, CC BY 3.0, https://huggingface.co/datasets/espnet/yodas3).
