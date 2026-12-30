@@ -77,10 +77,14 @@
 	<string>com.local.screentranslator</string>
 	<key>CFBundleName</key>
 	<string>한툴</string>
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>ko</string>
+	</array>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.82.8</string>
+	<string>1.82.10</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
@@ -96,7 +100,7 @@
 		</dict>
 	</array>
 	<key>CFBundleVersion</key>
-	<string>202612301449</string>
+	<string>202612302051</string>
 	<key>HTDBuildStamp</key>
 	<string>202612210002</string>
 	<key>LSApplicationCategoryType</key>

@@ -1121,7 +1121,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
                 case "tools.screenCaptureToggle": return overlayVisible // '번역 종료'
                 case "tools.primaryAction": return externalRunning // 'AI 번역 취소'
                 case "tools.translateMail", "tools.dictationModel", "app.settings", "app.defaultBrowser",
-                     "app.diagnostics", "app.checkUpdates": return false
+                     "app.diagnostics": return false
                 default: return true
                 }
             }
@@ -1349,7 +1349,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
 
         appItems.append(HTDHostCommandItem(
             id: "app.checkUpdates",
-            title: "업데이트 확인…",
+            title: "업데이트 확인",
             systemImage: "arrow.down.circle",
             perform: { [weak self] in self?.checkForUpdates() }
         ))

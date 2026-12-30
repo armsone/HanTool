@@ -576,6 +576,32 @@ mkdir -p "$APP_BUNDLE/Contents/Resources/Licenses/HaneulKeyboard"
 cp "$HANEUL_DIR/LICENSE" "$HANEUL_DIR/NOTICE" "$HANEUL_DIR/ACKNOWLEDGEMENTS.md" "$HANEUL_DIR/HaneulKeyboard-MIT-legacy.txt" "$APP_BUNDLE/Contents/Resources/Licenses/HaneulKeyboard/"
 ditto "$SPARKLE_DIR/Sparkle.framework" "$APP_BUNDLE/Contents/Frameworks/Sparkle.framework"
 
+step "Sparkle 한국어 업데이트 문자열 적용"
+SPARKLE_STRINGS="$APP_BUNDLE/Contents/Frameworks/Sparkle.framework/Resources/ko.lproj/Sparkle.strings"
+if [ ! -f "$SPARKLE_STRINGS" ]; then
+  echo "오류: Sparkle 한국어 문자열 파일이 없습니다: $SPARKLE_STRINGS" >&2
+  exit 1
+fi
+python3 -I - "$SPARKLE_STRINGS" <<'PY'
+import plistlib, sys
+
+path = sys.argv[1]
+with open(path, "rb") as f:
+    raw = f.read()
+data = plistlib.loads(raw)
+
+data["You’re up to date!"] = "현재 최신 버전을 사용하고 있습니다."
+
+prefix = "%@ %@ is currently the newest version available."
+for key in list(data):
+    if key.startswith(prefix):
+        data[key] = ""
+
+fmt = plistlib.FMT_BINARY if raw.startswith(b"bplist00") else plistlib.FMT_XML
+with open(path, "wb") as f:
+    plistlib.dump(data, f, fmt=fmt)
+PY
+
 # 브라우저 엔진 런타임 및 에셋 복사
 # 사전 검증된 EngineRuntime을 서명 상태 유지하며 루트 Resources로 복사
 step "검증된 브라우저 엔진 런타임(EngineRuntime) 복사"
