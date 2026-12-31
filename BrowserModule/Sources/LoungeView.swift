@@ -2543,6 +2543,8 @@ final class LoungePpabangPlayerController: NSObject, ObservableObject {
     private static let siteURL = URL(string: "https://ppabang.net/")!
     private static let allowedHost = "ppabang.net"
     private static let handlerName = "loungePlayer"
+    /// 사용자가 고른 마지막 카테고리의 ID만 담는 앱 전용 저장소 키.
+    private static let lastFeedDefaultsKey = "lounge.ppabang.lastFeedID"
 
     private override init() {
         super.init()
@@ -2558,6 +2560,9 @@ final class LoungePpabangPlayerController: NSObject, ObservableObject {
         let userContentController = WKUserContentController()
         let script = WKUserScript(source: Self.bridgeScript, injectionTime: .atDocumentEnd, forMainFrameOnly: true)
         userContentController.addUserScript(script)
+        userContentController.addUserScript(WKUserScript(source: Self.feedSelectionSeedScript,
+                                                        injectionTime: .atDocumentStart,
+                                                        forMainFrameOnly: true))
         userContentController.addUserScript(YouTubeLink.disableCaptionsScript)
         configuration.userContentController = userContentController
 
@@ -2662,6 +2667,9 @@ final class LoungePpabangPlayerController: NSObject, ObservableObject {
     }
 
     func selectFeed(_ feedID: String) {
+        guard !feedID.isEmpty else { return }
+        // 사이트의 기본 탭이 다음에 덮어쓰지 않도록, 사용자가 직접 고른 ID를 앱 저장소에 남긴다.
+        UserDefaults.standard.set(feedID, forKey: Self.lastFeedDefaultsKey)
         let js = """
         const tabs = document.querySelectorAll('.feed-tabs [data-feed]');
         for (const tab of tabs) {
@@ -2672,6 +2680,15 @@ final class LoungePpabangPlayerController: NSObject, ObservableObject {
         }
         """
         webView?.callAsyncJavaScript(js, arguments: ["feedID": feedID], in: nil, in: .page, completionHandler: nil)
+    }
+
+    /// 저장된 카테고리로 첫 문서를 연다. 값은 쿼리로 안전하게 인코딩하고, 문서 시작 스크립트가
+    /// 사이트의 기존 localStorage 키로 같은 값을 옮겨 앱의 초기화와 순서를 맞추게 한다.
+    private static func siteURL(for feedID: String?) -> URL {
+        guard let feedID, !feedID.isEmpty else { return siteURL }
+        var components = URLComponents(url: siteURL, resolvingAgainstBaseURL: false)
+        components?.queryItems = [URLQueryItem(name: "category", value: feedID)]
+        return components?.url ?? siteURL
     }
 
     /// 토글이 아니라 ‘재생 상태로 만들기’라서 여러 번 실행해도 멈추지 않는다.
@@ -2723,7 +2740,8 @@ final class LoungePpabangPlayerController: NSObject, ObservableObject {
         isPlayerReady = false
         isPlaying = false
         isLoading = true
-        webView.load(URLRequest(url: Self.siteURL))
+        let storedFeedID = UserDefaults.standard.string(forKey: Self.lastFeedDefaultsKey)
+        webView.load(URLRequest(url: Self.siteURL(for: storedFeedID)))
         readinessTimeoutTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 12_000_000_000)
             guard !Task.isCancelled, let self, !self.isPlayerReady, self.errorMessage == nil else { return }
@@ -2731,6 +2749,19 @@ final class LoungePpabangPlayerController: NSObject, ObservableObject {
             self.errorMessage = "플레이어 준비 시간이 초과되었습니다."
         }
     }
+
+    /// 문서 초기화보다 먼저 URL의 ?category= 값을 사이트의 기존 복원 키로 복사한다.
+    /// 값은 이 스크립트에 굽지 않고 매 로드의 URL에서 읽으므로 첫 값으로 고정되지 않으며,
+    /// URLSearchParams와 localStorage API만 사용해 JS 문자열 조합도 피한다.
+    private static let feedSelectionSeedScript = """
+    (() => {
+        try {
+            if (location.hostname !== "ppabang.net") return;
+            const feedID = new URLSearchParams(location.search).get("category");
+            if (feedID) localStorage.setItem("ppabang.last-feed.v1", feedID);
+        } catch (_) {}
+    })();
+    """
 
     private static let bridgeScript = """
     (() => {
