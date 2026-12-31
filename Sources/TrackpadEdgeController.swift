@@ -12,7 +12,7 @@ final class TrackpadEdgeController: ObservableObject {
 
     let display = TrackpadDisplayControl()
     private let preferences = TrackpadEdgePreferences.shared
-    private let hud = TrackpadEdgeHUD()
+    private let hud = TrackpadEdgeHUD.shared
     private let clickGuard = TrackpadEdgeClickGuard()
     private let pointerLock = TrackpadPointerLock.shared
     private var cancellable: AnyCancellable?
@@ -225,7 +225,10 @@ final class TrackpadEdgeController: ObservableObject {
             } else {
                 let level = min(1, max(0, current.volumeBase + Float(delta)))
                 let ok = TrackpadAudioControl.setVolume(level, unmute: delta > 0)
-                hud.show(ok ? "음량 \(Int((level * 100).rounded()))%" : "음량을 바꿀 수 없습니다.")
+                if ok, TrackpadEdgeHUD.showBuiltInVolume() {
+                } else {
+                    hud.show(ok ? "음량 \(Int((level * 100).rounded()))%" : "음량을 바꿀 수 없습니다.")
+                }
             }
         }
         session = current
@@ -313,7 +316,8 @@ final class TrackpadEdgeController: ObservableObject {
     private func toggleMute() {
         let result = TrackpadAudioControl.toggleMute()
         let state = result.muted.map { $0 ? "음소거 켜짐" : "음소거 해제" }
-        if result.changed, let state {
+        if result.changed, TrackpadEdgeHUD.showBuiltInVolume() {
+        } else if result.changed, let state {
             hud.show(state)
         } else {
             hud.show("이 출력 장치는 음소거를 바꿀 수 없습니다." + (state.map { " (현재: \($0))" } ?? ""))
@@ -386,19 +390,41 @@ private final class TrackpadEdgeClickGuard {
 
 /// 값과 오류를 잠깐 보여 주는 클릭 통과 표시.
 @MainActor
-private final class TrackpadEdgeHUD {
+final class TrackpadEdgeHUD {
+    static let shared = TrackpadEdgeHUD()
     private var panel: NSPanel?
+    private let track = NSView()
+    private let fill = NSView()
     private let label = NSTextField(labelWithString: "")
     private var hideWork: DispatchWorkItem?
 
-    func show(_ text: String, duration: TimeInterval = 1.2) {
+    /// 지금 조절한 출력에 내장 스피커가 있으면 macOS가 띄우지 않는 조절바를 내장 화면에 보인다.
+    /// 외장 화면·TV는 자체 표시가 있어 내장 스피커가 없으면 아무것도 하지 않고 false.
+    @discardableResult
+    static func showBuiltInVolume() -> Bool {
+        guard let state = MultiSpeakerController.shared.builtInOutputState() else { return false }
+        let percent = Int((state.level * 100).rounded())
+        shared.show(state.muted ? "맥북 스피커 음소거" : "맥북 스피커 \(percent)%",
+                    level: state.muted ? 0 : state.level)
+        return true
+    }
+
+    func show(_ text: String, duration: TimeInterval = 1.2, level: Float? = nil) {
         let panel = panel ?? makePanel()
         label.stringValue = text
         let size = label.intrinsicContentSize
-        let frame = NSScreen.main?.visibleFrame ?? .zero
-        let width = size.width + 40, height = size.height + 24
+        let builtIn = level == nil ? nil : NSScreen.screens.first {
+            let id = $0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
+            return id.map { CGDisplayIsBuiltin($0) != 0 } ?? false
+        }
+        let frame = (builtIn ?? NSScreen.main)?.visibleFrame ?? .zero
+        let barSpace: CGFloat = level == nil ? 0 : 18
+        let width = max(size.width + 40, level == nil ? 0 : 240), height = size.height + 24 + barSpace
         panel.setFrame(NSRect(x: frame.midX - width / 2, y: frame.minY + 80, width: width, height: height), display: true)
-        label.frame = NSRect(x: 20, y: 12, width: size.width, height: size.height)
+        label.frame = NSRect(x: (width - size.width) / 2, y: 12 + barSpace, width: size.width, height: size.height)
+        track.isHidden = level == nil
+        track.frame = NSRect(x: 20, y: 14, width: width - 40, height: 6)
+        fill.frame = NSRect(x: 0, y: 0, width: track.frame.width * CGFloat(min(1, max(0, level ?? 0))), height: 6)
         panel.orderFrontRegardless()
         hideWork?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.hide() }
@@ -427,6 +453,13 @@ private final class TrackpadEdgeHUD {
         label.alignment = .center
         label.maximumNumberOfLines = 0
         background.addSubview(label)
+        for (view, alpha) in [(track, 0.3), (fill, 1.0)] {
+            view.wantsLayer = true
+            view.layer?.backgroundColor = NSColor.white.withAlphaComponent(alpha).cgColor
+            view.layer?.cornerRadius = 3
+        }
+        track.addSubview(fill)
+        background.addSubview(track)
         panel.contentView = background
         self.panel = panel
         return panel

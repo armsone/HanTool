@@ -1176,6 +1176,23 @@ final class MultiSpeakerController: ObservableObject {
         publishVideoSync()
     }
 
+    /// 지금 조절 대상에 든 내장 스피커의 실제 음량. 함께 재생 중이면 듣는 내장 출력, 아니면 기본 출력이 내장일 때.
+    func builtInOutputState() -> (level: Float, muted: Bool)? {
+        let device: AudioDeviceID?
+        var silenced = false
+        if isPlaying {
+            let member = members.first { isListening(uid: $0.uid) && deviceVolumeTarget(uid: $0.uid) != nil }
+            device = member?.id
+            if let uid = member?.uid {
+                silenced = muted || preference(for: uid).muted || (soloUID != nil && soloUID != uid)
+            }
+        } else {
+            device = MultiSpeakerHAL.defaultOutput().flatMap { MultiSpeakerHAL.isBuiltIn($0) ? $0 : nil }
+        }
+        guard let device, let level = coreVolume(of: device) else { return nil }
+        return (level, silenced || MultiSpeakerHAL.isMuted(device) == true)
+    }
+
     // MARK: 키보드 음량 키
 
     /// 동시 재생 기기와 음량 속성이 없는 단일 출력은 macOS가 음량 키를 처리하지 못해 한툴이 처리한다.
@@ -1273,6 +1290,8 @@ final class MultiSpeakerController: ObservableObject {
             case MediaKeyGate.volumeDown: setMasterVolume(steppedMaster(-1 / 16), unmute: false)
             default: _ = toggleMute()
             }
+            // 한툴이 키를 소비해 macOS 표시가 없으므로 직접 보인다.
+            TrackpadEdgeHUD.showBuiltInVolume()
         case .single(let uid):
             guard let device = MultiSpeakerHAL.defaultOutput() else { return }
             if monitorState(device, uid: uid) == .probing {
