@@ -128,7 +128,7 @@ final class MultitouchMonitor {
     private var isArmed = false
     private var activationEarliestUptime: Double = 0
     private var lastContactTime: Double = 0
-    private var recentContactGraceSeconds: Double = 0.080
+    private var recentContactGraceSeconds: Double = 0.300
 
     private var frameworkHandle: UnsafeMutableRawPointer?
     private var device: UnsafeMutableRawPointer?
@@ -153,7 +153,7 @@ final class MultitouchMonitor {
     var hasActiveTouches: Bool {
         lock.withLock {
             if !activeFingerIDs.isEmpty { return true }
-            // Grace window (80ms): preserves trackpad contact briefly across frame gaps or lift
+            // Grace window (300ms, 타이핑 잠금 중에만 조회됨): preserves trackpad contact briefly across frame gaps or lift
             // so physical tap/click tail is still reliably classified as trackpad without blocking mice.
             let now = ProcessInfo.processInfo.systemUptime
             return (now - lastContactTime) < recentContactGraceSeconds
@@ -526,7 +526,8 @@ final class MultitouchMonitor {
         lock.withLock {
             let currentTouches = touches.filter { $0.state == 3 || $0.state == 4 }
             let currentIDs = Set(currentTouches.map(\.fingerID))
-            if currentIDs.isEmpty && !activeFingerIDs.isEmpty {
+            // 접촉 시작·해제 중(state 1~5) 프레임도 기록해 첫 포인터 이벤트가 새지 않게 한다.
+            if touches.contains(where: { (1...5).contains($0.state) }) || !activeFingerIDs.isEmpty {
                 lastContactTime = now
             }
             ignoredFingerIDs.formIntersection(currentIDs)

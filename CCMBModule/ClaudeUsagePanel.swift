@@ -2841,7 +2841,9 @@ final class PinnedUsageWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func handleMaxRelayUpdate() {
-        compactDashboardView.applyMaxRelay(MaxRelayStore.shared.state)
+        let relayState = MaxRelayStore.shared.state
+        DiagnosticLog.shared.log("max_relay_card_apply", ["state": .string(relayState.diagnosticName)])
+        compactDashboardView.applyMaxRelay(relayState)
         relayoutWindowForCurrentContent()
     }
 
@@ -3151,9 +3153,10 @@ final class PinnedUsageWindowController: NSWindowController, NSWindowDelegate {
         if !isObservingMaxRelay {
             isObservingMaxRelay = true
             MaxRelayStore.shared.beginObserving()
-        } else {
-            MaxRelayStore.shared.refreshIfNeeded(force: false)
         }
+        // Show the store's current state at once, then re-read the config.
+        handleMaxRelayUpdate()
+        MaxRelayStore.shared.refreshIfNeeded(force: true)
         if !hasPositionedWindow {
             // Size first (pinned), so centering uses the final layout.
             if !isTransient, lastModel != nil { relayoutWindowForCurrentContent() }
@@ -5840,16 +5843,19 @@ private struct InlineMaxRelayCard: View {
                 trailingText: trailingTime
             )
 
-            if case .disconnected(let reason) = state {
+            switch state {
+            case .invalidConfig(let reason), .disconnected(let reason):
                 Text(reason)
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(Color(nsColor: CCMBColors.warn))
                     .fixedSize(horizontal: false, vertical: true)
-            } else if case .unconfigured = state {
+            case .unconfigured:
                 Text("Max Relay 설정이 없습니다")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.httMuted)
                     .fixedSize(horizontal: false, vertical: true)
+            case .idle, .loading, .connected:
+                EmptyView()
             }
 
             HStack(alignment: .top, spacing: 12) {
@@ -5892,7 +5898,7 @@ private struct InlineMaxRelayCard: View {
         switch state {
         case .connected:
             return accentColor
-        case .disconnected:
+        case .invalidConfig, .disconnected:
             return Color(nsColor: CCMBColors.warn)
         case .idle, .loading, .unconfigured:
             return Color(nsColor: CCMBDashPalette.muted)
@@ -6044,6 +6050,8 @@ private struct InlineMaxRelayTrendChart: View {
             return "확인 중"
         case .unconfigured:
             return "설정 없음"
+        case .invalidConfig:
+            return "설정 오류"
         case .disconnected:
             return "연결 끊김"
         case .connected:

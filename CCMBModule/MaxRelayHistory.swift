@@ -23,6 +23,9 @@ enum MaxRelayDisplayState: Equatable, Sendable {
     case idle
     case loading
     case unconfigured
+    /// The config file is present but cannot be read or used. `reason` must never
+    /// contain file contents, the token or the endpoint.
+    case invalidConfig(reason: String)
     case connected(MaxRelayStatsSnapshot, fetchedAt: Date)
     case disconnected(reason: String)
 
@@ -32,10 +35,24 @@ enum MaxRelayDisplayState: Equatable, Sendable {
             return "확인 중…"
         case .unconfigured:
             return "설정 없음"
+        case .invalidConfig:
+            return "설정 오류"
         case .connected:
             return "정상 연결"
         case .disconnected:
             return "연결 끊김"
+        }
+    }
+
+    /// Case name only, safe for diagnostics (no reasons, counts or times).
+    var diagnosticName: String {
+        switch self {
+        case .idle: return "idle"
+        case .loading: return "loading"
+        case .unconfigured: return "unconfigured"
+        case .invalidConfig: return "invalidConfig"
+        case .connected: return "connected"
+        case .disconnected: return "disconnected"
         }
     }
 
@@ -131,7 +148,14 @@ final class MaxRelayStore: ObservableObject {
     private var activeObserverCount = 0
     private var refreshTimer: Timer?
 
-    private static let configURL = FileManager.default.homeDirectoryForCurrentUser
+    /// The login account's home from the user database. Unlike Foundation's
+    /// home lookup it does not follow a home override in the app's environment.
+    private static let accountHomeURL: URL? = {
+        guard let entry = getpwuid(getuid()), let directory = entry.pointee.pw_dir else { return nil }
+        return URL(fileURLWithFileSystemRepresentation: directory, isDirectory: true, relativeTo: nil)
+    }()
+
+    private static let configURL = (accountHomeURL ?? FileManager.default.homeDirectoryForCurrentUser)
         .appendingPathComponent(".config")
         .appendingPathComponent("max-relay")
         .appendingPathComponent("client.json")
@@ -186,6 +210,7 @@ final class MaxRelayStore: ObservableObject {
 
     private func updateState(_ newState: MaxRelayDisplayState) {
         state = newState
+        DiagnosticLog.shared.log("max_relay_state", ["state": .string(newState.diagnosticName)])
         NotificationCenter.default.post(name: Self.didUpdateNotification, object: nil)
     }
 
@@ -209,17 +234,48 @@ final class MaxRelayStore: ObservableObject {
         return components.url
     }
 
+    /// Domain and code only: descriptions and userInfo can carry paths or URLs.
+    private static func logError(stage: String, _ error: Error) {
+        let nsError = error as NSError
+        DiagnosticLog.shared.log("max_relay_error", [
+            "stage": .string(stage),
+            "domain": .string(nsError.domain),
+            "code": .int(nsError.code)
+        ])
+    }
+
     private static func performFetch(configURL: URL) async -> MaxRelayDisplayState {
-        guard FileManager.default.fileExists(atPath: configURL.path) else {
+        let homeMatches = accountHomeURL?.standardizedFileURL.path
+            == FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
+        DiagnosticLog.shared.log("max_relay_config_path", [
+            "foundationHomeMatchesAccount": .string(homeMatches ? "yes" : "no"),
+            "fileFound": .string(FileManager.default.fileExists(atPath: configURL.path) ? "yes" : "no"),
+            "fileReadable": .string(FileManager.default.isReadableFile(atPath: configURL.path) ? "yes" : "no")
+        ])
+
+        let configData: Data
+        do {
+            configData = try Data(contentsOf: configURL)
+        } catch CocoaError.fileReadNoSuchFile {
+            logError(stage: "config_read", CocoaError(.fileReadNoSuchFile))
             return .unconfigured
+        } catch {
+            logError(stage: "config_read", error)
+            return .invalidConfig(reason: "설정 파일을 읽을 수 없습니다")
         }
-        guard let configData = try? Data(contentsOf: configURL),
-              let config = try? JSONDecoder().decode(MaxRelayClientConfig.self, from: configData),
-              let urlString = config.url,
-              let token = config.token?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !token.isEmpty,
-              let statsURL = buildStatsURL(from: urlString) else {
-            return .unconfigured
+        let config: MaxRelayClientConfig
+        do {
+            config = try JSONDecoder().decode(MaxRelayClientConfig.self, from: configData)
+        } catch {
+            logError(stage: "config_decode", error)
+            return .invalidConfig(reason: "설정 파일 형식이 올바르지 않습니다")
+        }
+        guard let statsURL = buildStatsURL(from: config.url ?? "") else {
+            return .invalidConfig(reason: "설정의 HTTPS 주소를 확인하세요")
+        }
+        guard let token = config.token?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !token.isEmpty else {
+            return .invalidConfig(reason: "설정에 인증 토큰이 없습니다")
         }
 
         let sessionConfig = URLSessionConfiguration.ephemeral
@@ -247,13 +303,18 @@ final class MaxRelayStore: ObservableObject {
             guard let http = response as? HTTPURLResponse else {
                 return .disconnected(reason: "응답을 확인할 수 없습니다")
             }
+            DiagnosticLog.shared.log("max_relay_response", ["status": .int(http.statusCode)])
             guard http.statusCode == 200 else {
                 if http.statusCode == 401 || http.statusCode == 403 {
                     return .disconnected(reason: "인증 오류")
                 }
                 return .disconnected(reason: "서버 응답 오류 (\(http.statusCode))")
             }
-            guard let decoded = try? JSONDecoder().decode(MaxRelayStatsResponse.self, from: data) else {
+            let decoded: MaxRelayStatsResponse
+            do {
+                decoded = try JSONDecoder().decode(MaxRelayStatsResponse.self, from: data)
+            } catch {
+                logError(stage: "response_decode", error)
                 return .disconnected(reason: "응답 형식 오류")
             }
             let snapshot = MaxRelayStatsSnapshot(
@@ -265,6 +326,7 @@ final class MaxRelayStore: ObservableObject {
             )
             return .connected(snapshot, fetchedAt: Date())
         } catch {
+            logError(stage: "request", error)
             return .disconnected(reason: "서버에 연결할 수 없습니다")
         }
     }

@@ -1247,7 +1247,7 @@ final class CompactMaxRelayCardView: CompactAccountCardBaseView {
             )
             setAccessibilityLabel("Max Relay 설정 없음")
 
-        case .disconnected(let reason):
+        case .invalidConfig(let reason), .disconnected(let reason):
             runningColumn.apply(label: "진행 중", value: "—", color: CCMBDashPalette.muted, reset: "", showsBar: false)
             todayColumn.apply(label: "오늘 처리", value: "—", color: CCMBDashPalette.muted, reset: "", showsBar: false)
             successRateColumn.apply(label: "오늘 성공률", value: "—", color: CCMBDashPalette.muted, reset: "", showsBar: false)
@@ -1260,9 +1260,9 @@ final class CompactMaxRelayCardView: CompactAccountCardBaseView {
                 series: [UsageHistorySeries(label: "Max Relay", samples: [], color: CCMBDashPalette.maxRelay)],
                 slotCount: 48,
                 unitSuffix: "건",
-                accessibilityValue: "Max Relay 연결 끊김"
+                accessibilityValue: "Max Relay \(state.statusTitle)"
             )
-            setAccessibilityLabel("Max Relay 연결 끊김, \(reason)")
+            setAccessibilityLabel("Max Relay \(state.statusTitle), \(reason)")
 
         case .connected(let snapshot, _):
             let runningText = "\(CompactDashboardView.formatGroupedInteger(Double(snapshot.running)))건"

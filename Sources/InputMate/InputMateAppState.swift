@@ -35,6 +35,8 @@ final class InputMateAppState: ObservableObject {
     private var lastAutomaticServiceRecoveryAt: Date?
     private var lastActualKeyDownUptime: Double = 0
     private var localKeyDownMonitor: Any?
+    /// 지금 눌려 있는 문자 키의 키 코드만 메모리에 잠깐 둔다(입력 내용은 저장·기록하지 않는다).
+    private var heldCharacterKeys = Set<CGKeyCode>()
     private let deferredKeyEventSentinel: Int64 = 0x494D_4445_4645_5231
 
     // 권한 요청 창을 이미 한 번 띄웠는지만 기억한다. 권한이 있다는 근거로는 쓰지 않고 자동 재요청을 막는 데만 쓴다.
@@ -54,14 +56,14 @@ final class InputMateAppState: ObservableObject {
             guard let self, self.isStarted else { return false }
             let consumed = self.firstWordRecovery.handleEvent(type: type, event: event, proxy: proxy)
             if consumed && type == .keyDown && self.settings.preferences.trackpadProtectionEnabled {
-                self.lockForTyping()
+                self.lockForTyping(event)
             }
             return consumed
         }
         eventTap.onKeyDown = { [weak self] event in
             guard let self, self.isStarted else { return false }
             if self.settings.preferences.trackpadProtectionEnabled {
-                self.lockForTyping()
+                self.lockForTyping(event)
             }
             if self.shouldDeferKeyDownToLocalMonitor(event) {
                 self.markDeferredKeyEvent(event)
@@ -74,6 +76,11 @@ final class InputMateAppState: ObservableObject {
             guard let self, self.isStarted else { return }
             self.typoCorrector.reset()
             self.firstWordRecovery.suppressTrackingUntilBoundary()
+        }
+        eventTap.onSkippedKeyDown = { [weak self] keyCode, flags in
+            // 단축키·Space(캡처 편집기 이동) 등은 제외하고 문자 입력만 잠금에 반영한다.
+            guard let self, Self.isCharacterInput(keyCode, flags) else { return }
+            self.lockForTyping(keyCode: keyCode, flags: flags)
         }
         firstWordRecovery.replacementProvider = { [weak typoCorrector] in
             typoCorrector?.cachedReplacements ?? [:]
@@ -96,8 +103,8 @@ final class InputMateAppState: ObservableObject {
         eventTap.onEmergencyUnlock = { [weak self] in
             self?.unlock(reason: "긴급 해제 단축키로 트랙패드를 다시 켰습니다.")
         }
-        eventTap.shouldBlock = { [weak self] type in
-            self?.shouldBlock(type) ?? false
+        eventTap.shouldBlock = { [weak self] type, event in
+            self?.shouldBlock(type, event: event) ?? false
         }
         multitouchMonitor.onFourFingerSwipe = { [weak self] direction in
             self?.performFourFingerSwipe(direction)
@@ -109,6 +116,11 @@ final class InputMateAppState: ObservableObject {
             guard let self, self.isLocked else { return }
             // Stale guard: verify touch is not older than the latest actual keyDown
             if touchUptime < self.lastActualKeyDownUptime {
+                return
+            }
+            // 문자 키를 누르고 있는 동안에는 활성 영역 접촉으로 풀지 않고, 키를 뗀 뒤를 위해 다시 대기시킨다.
+            if self.isCharacterKeyHeld {
+                self.multitouchMonitor.arm(earliestActivationUptime: ProcessInfo.processInfo.systemUptime + 0.250)
                 return
             }
             self.unlock(reason: nil)
@@ -266,6 +278,7 @@ final class InputMateAppState: ObservableObject {
             stopServices()
             return
         }
+        if isLocked, !preferences.trackpadProtectionEnabled { unlock(reason: nil) }
 
         multitouchMonitor.setActivationRegion(preferences.activationRegion)
         multitouchMonitor.setFourFingerSwipeEnabled(preferences.fourFingerSwipeActive)
@@ -383,6 +396,7 @@ final class InputMateAppState: ObservableObject {
         healthMonitor.stop()
         automaticUnlockTask?.cancel()
         automaticUnlockTask = nil
+        heldCharacterKeys.removeAll()
         setLocked(false)
         removeLocalKeyDownMonitor()
         eventTap.stop()
@@ -468,10 +482,19 @@ final class InputMateAppState: ObservableObject {
     }
 
     // @Published는 같은 값을 다시 대입해도 알림을 보내므로 실제 전환만 발행한다.
-    private func lockForTyping() {
+    private func lockForTyping(_ event: CGEvent) {
+        let keyCode = CGKeyCode(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
+        lockForTyping(keyCode: keyCode, flags: event.flags)
+    }
+
+    private func lockForTyping(keyCode: CGKeyCode, flags: CGEventFlags) {
         guard isStarted, settings.preferences.isEnabled, settings.preferences.trackpadProtectionEnabled, serviceStatus == .ready else { return }
         let now = ProcessInfo.processInfo.systemUptime
         lastActualKeyDownUptime = now
+        heldCharacterKeys = heldCharacterKeys.filter(Self.isKeyDown)
+        if Self.isCharacterInput(keyCode, flags) {
+            heldCharacterKeys.insert(keyCode)
+        }
         setLocked(true)
         multitouchMonitor.arm(earliestActivationUptime: now + 0.250)
         scheduleAutomaticUnlock()
@@ -480,6 +503,7 @@ final class InputMateAppState: ObservableObject {
     private func unlock(reason: String?) {
         automaticUnlockTask?.cancel()
         automaticUnlockTask = nil
+        heldCharacterKeys.removeAll()
         setLocked(false)
         multitouchMonitor.disarm()
         // 사유가 없는 자동 해제가 표시 중인 경고를 지우지 않도록, 새 사유가 있을 때만 갱신한다. 경고는 사용자가 확인을 눌러 닫는다.
@@ -491,18 +515,48 @@ final class InputMateAppState: ObservableObject {
     private func setLocked(_ locked: Bool) {
         guard isLocked != locked else { return }
         isLocked = locked
+        eventTap.setPointerLock(locked)
     }
 
     private func scheduleAutomaticUnlock() {
         automaticUnlockTask?.cancel()
         automaticUnlockTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 1_000_000_000)
-            guard !Task.isCancelled else { return }
-            self?.unlock(reason: nil)
+            while true {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled, let self else { return }
+                guard self.isCharacterKeyHeld else {
+                    self.unlock(reason: nil)
+                    return
+                }
+                // 길게 누르기(자동 반복 없음)에도 잠금을 유지하고, 뗀 뒤부터 기존 해제 시간을 다시 센다.
+                while self.isCharacterKeyHeld {
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    guard !Task.isCancelled else { return }
+                }
+                let now = ProcessInfo.processInfo.systemUptime
+                self.lastActualKeyDownUptime = now
+                self.multitouchMonitor.arm(earliestActivationUptime: now + 0.250)
+            }
         }
     }
 
-    private func shouldBlock(_ type: CGEventType) -> Bool {
+    /// 글자·숫자·기호 키(ANSI/ISO/JIS 주 자판). Return·Tab·Space·Delete와 기능 키는 제외한다.
+    private static let characterKeyCodes: Set<CGKeyCode> =
+        Set((0...35).map { CGKeyCode($0) }).union((37...47).map { CGKeyCode($0) }).union([50, 93, 94])
+
+    private static func isCharacterInput(_ keyCode: CGKeyCode, _ flags: CGEventFlags) -> Bool {
+        characterKeyCodes.contains(keyCode) && flags.intersection([.maskCommand, .maskControl]).isEmpty
+    }
+
+    private nonisolated static func isKeyDown(_ keyCode: CGKeyCode) -> Bool {
+        CGEventSource.keyState(.hidSystemState, key: keyCode) || CGEventSource.keyState(.combinedSessionState, key: keyCode)
+    }
+
+    private var isCharacterKeyHeld: Bool {
+        heldCharacterKeys.contains(where: Self.isKeyDown)
+    }
+
+    private func shouldBlock(_ type: CGEventType, event: CGEvent) -> Bool {
         // 클릭으로 커서 위치가 바뀌면 교정 후보 구절이 무효가 되므로 비운다.
         switch type {
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
@@ -514,27 +568,9 @@ final class InputMateAppState: ObservableObject {
 
         guard isStarted, settings.preferences.trackpadProtectionEnabled, isLocked, !HanCaptureStudio.shared.isSelectingScreenshot else { return false }
 
+        // 잠금 중에는 터치 프레임·mouseEventSubtype 표식과 무관하게 설정대로 차단한다.
+        // 외장 마우스를 확실히 구별할 수 없으므로 함께 차단하며, 포인터 이벤트로는 잠금을 풀지 않는다.
         let preferences = settings.preferences
-        let isClickEvent: Bool = switch type {
-        case .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp:
-            true
-        default:
-            false
-        }
-
-        // 클릭 차단이 켜져 있는 동안에는 터치 관찰 여부(마우스 휴리스틱)와 무관하게 모든 마우스 버튼 이벤트를 차단한다.
-        // 터치 없는 움직임/스크롤은 타이핑 잠금을 해제하지 않고 정상 통과시키며, 클릭 차단이 꺼져 있을 때만 기존 외부 포인터 통과 및 잠금 해제를 유지한다.
-        if isClickEvent && preferences.blockClicks {
-            return true
-        }
-
-        if isPointerInput(type), !multitouchMonitor.hasActiveTouches {
-            if !preferences.blockClicks {
-                unlock(reason: nil)
-            }
-            return false
-        }
-
         return switch type {
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
             preferences.blockPointerMovement
@@ -542,19 +578,6 @@ final class InputMateAppState: ObservableObject {
             preferences.blockClicks
         case .scrollWheel:
             preferences.blockScrolling
-        default:
-            false
-        }
-    }
-
-    private func isPointerInput(_ type: CGEventType) -> Bool {
-        switch type {
-        case .mouseMoved,
-             .leftMouseDown, .leftMouseUp, .leftMouseDragged,
-             .rightMouseDown, .rightMouseUp, .rightMouseDragged,
-             .otherMouseDown, .otherMouseUp, .otherMouseDragged,
-             .scrollWheel, .tabletPointer, .tabletProximity:
-            true
         default:
             false
         }

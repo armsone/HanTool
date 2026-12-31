@@ -467,6 +467,31 @@ final class BrowserExtensionManager: ObservableObject {
         if let problem = rt.performAction(anchor: anchor) { notice = problem }
     }
 
+    /// Context menu '번역': translates the current web page once right away (no popup, no setting change).
+    func performForcedPageTranslation() {
+        guard #available(macOS 15.4, *) else {
+            notice = "이 기능은 macOS 15.4 이상에서만 쓸 수 있습니다."
+            return
+        }
+        guard isConnected, let rt = currentRuntime else {
+            if installedAppAvailable {
+                notice = "한툴 번역 확장을 연결하는 중입니다. 잠시 뒤 다시 우클릭해 '번역'을 눌러 주세요."
+                connectInstalledApp()
+            } else if !isInsideHTT {
+                chooseAppAndConnect()
+            } else {
+                notice = "확장이 아직 연결되지 않았습니다."
+            }
+            return
+        }
+        guard isBrowserVisiblyActive else {
+            notice = "브라우저 화면에서 실행해 주세요."
+            return
+        }
+        notice = nil
+        if let problem = rt.performForcedPageTranslation() { notice = problem }
+    }
+
     /// Toolbar right-click: runs the original view immediately on the active tab without popup.
     func performOriginalAction() {
         guard #available(macOS 15.4, *) else {
@@ -814,6 +839,8 @@ final class ExtensionRuntime: NSObject, WKWebExtensionControllerDelegate, NSPopo
     /// When the user last pressed the HTT button/menu item; the popup asks once ("htdHostIntent") whether to start translating.
     private var translateIntentAt: Date?
     private var originalIntentAt: Date?
+    /// Context menu '번역' click, consumed once by the hidden popup page.
+    private var forcedIntentAt: Date?
     private struct PendingImageTranslateIntent {
         let tabID: UUID
         let url: URL
@@ -1120,6 +1147,7 @@ final class ExtensionRuntime: NSObject, WKWebExtensionControllerDelegate, NSPopo
         ctx.userGesturePerformed(in: tab)
         translateIntentAt = Date()
         originalIntentAt = nil
+        forcedIntentAt = nil
         popupTargetTabID = app.browser.tabID
         popupTargetURL = app.browser.webView?.url
         if let anchor {
@@ -1140,9 +1168,32 @@ final class ExtensionRuntime: NSObject, WKWebExtensionControllerDelegate, NSPopo
         ctx.userGesturePerformed(in: tab)
         originalIntentAt = Date()
         translateIntentAt = nil
+        forcedIntentAt = nil
         guard let app = appModel else { return "원문 보기 대상을 찾지 못했습니다." }
         popupTargetTabID = app.browser.tabID
         popupTargetURL = app.browser.webView?.url
+        return loadToolbarPage(context: ctx, anchor: nil)
+    }
+
+    /// Context menu '번역': arms a one-shot intent for this tab and page; the hidden popup page runs the manual translate path.
+    func performForcedPageTranslation() -> String? {
+        guard let ctx = context, ctx.isLoaded else { return "확장이 불러와져 있지 않습니다." }
+        guard let manager = manager, manager.isBrowserVisiblyActive, let tab = activeAdapter() else {
+            return "브라우저 화면에서 실행해 주세요."
+        }
+        guard let app = appModel,
+              !app.browser.isShowingHome,
+              let url = app.browser.webView?.url,
+              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            return "번역은 웹 페이지에서만 사용할 수 있습니다."
+        }
+        closeActionPopover()
+        ctx.userGesturePerformed(in: tab)
+        forcedIntentAt = Date()
+        translateIntentAt = nil
+        originalIntentAt = nil
+        popupTargetTabID = app.browser.tabID
+        popupTargetURL = url
         return loadToolbarPage(context: ctx, anchor: nil)
     }
 
@@ -1252,6 +1303,7 @@ final class ExtensionRuntime: NSObject, WKWebExtensionControllerDelegate, NSPopo
         ctx.userGesturePerformed(in: tab)
         translateIntentAt = nil
         originalIntentAt = nil
+        forcedIntentAt = nil
         popupTargetTabID = app.browser.tabID
         popupTargetURL = app.browser.webView?.url
         ctx.performAction(for: tab)
@@ -1442,9 +1494,23 @@ final class ExtensionRuntime: NSObject, WKWebExtensionControllerDelegate, NSPopo
             let matches = appModel?.browser.tabID == popupTargetTabID && appModel?.browser.webView?.url == popupTargetURL
             let fresh = matches && (translateIntentAt.map { Date().timeIntervalSince($0) < 10 } ?? false)
             let freshOriginal = matches && (originalIntentAt.map { Date().timeIntervalSince($0) < 10 } ?? false)
+            let forced = forcedIntentAt.map { Date().timeIntervalSince($0) < 10 } ?? false
+            if forced && !matches {
+                manager?.setNotice("탭이나 페이지가 바뀌어 번역하지 않았습니다. 다시 우클릭해 주세요.")
+            }
             translateIntentAt = nil
             originalIntentAt = nil
-            replyHandler(["id": id, "ok": true, "translate": fresh, "original": freshOriginal], nil)
+            forcedIntentAt = nil
+            replyHandler(["id": id, "ok": true, "translate": fresh, "original": freshOriginal,
+                          "force": forced && matches, "url": popupTargetURL?.absoluteString ?? ""], nil)
+            return
+        }
+        if dict["type"] as? String == "htdForcedResult" {
+            if let text = dict["message"] as? String, !text.isEmpty,
+               appModel?.browser.tabID == popupTargetTabID {
+                manager?.setNotice(String(text.prefix(300)))
+            }
+            replyHandler(["id": id, "ok": true], nil)
             return
         }
         if dict["type"] as? String == "htdConsumeImageTranslateIntent" {

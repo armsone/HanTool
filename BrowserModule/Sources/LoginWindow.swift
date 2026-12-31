@@ -5339,7 +5339,7 @@ class LinkMenuWebView: WKWebView {
         guard let model = owner, let app = model.appModel,
               app.selectedTab == .browser, app.browser === model,
               model.webView === self else { return }
-        app.extensions.performAction()
+        app.extensions.performForcedPageTranslation()
     }
 
     @objc private func translateClickedImage(_ sender: Any?) {

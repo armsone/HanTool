@@ -578,8 +578,8 @@ const native = {
 
   /** 팝업 "언어팩" 버튼: Barobogi가 실제 다운로드 화면을 열게 한다. Safari처럼 이 확장이 직접 그 화면을 열 수 없을 때는
    *  응답에 안내 문구(message)가 실려 온다(창을 바로 열었을 때는 없음). */
-  async openLanguagePack() {
-    const response = await this.request({ v: 1, type: "openLanguagePack", id: this.nextId("lp") }, { timeout: TIMEOUT.hello });
+  async openLanguagePack(target) {
+    const response = await this.request({ v: 1, type: "openLanguagePack", id: this.nextId("lp"), target }, { timeout: TIMEOUT.hello });
     return typeof response.message === "string" ? response.message : null;
   }
 };
@@ -591,6 +591,14 @@ const native = {
 // 처리 중이 아닐 때는 원문 보기=빨강 오버레이, 번역 보기=기존 파랑(그대로)로 한 번만 바뀐다.
 // 빨강 변형은 번들 아이콘 자체의 색조(hue)만 돌려 만든다(채도·명도는 그대로 둬 음영·외곽선을 보존) —
 // 새 그림을 생성하지 않고 지금 아이콘을 그대로 알아볼 수 있게 한다.
+
+/** 언어팩 설치 창 표시: 직접 누른 번역은 그대로, 자동 번역은 지금 보이는 탭일 때만 앱에 전한다. */
+function packPromptOf(message, tab) {
+  const value = message.prompt;
+  if (typeof value !== "string") return null;
+  if (/^m:[A-Za-z0-9-]{1,48}$/.test(value)) return value;
+  return value === "auto" && tab?.active === true ? value : null;
+}
 
 function rgbToHsl(r, g, b) {
   r /= 255; g /= 255; b /= 255;
@@ -1427,6 +1435,7 @@ async function handleContent(message, sender) {
       return { ...(await fx.get(reason)) };
     }
     case "translate": {
+      const prompt = packPromptOf(message, tab);
       if (!settings.consent) throw codedError("consent_required", "툴바의 한툴 아이콘에서 먼저 동의해 주세요.");
       const engine = requestEngine(message, settings);
       if (!TARGETS.includes(message.target) || !validTexts(message.texts, engine)) throw codedError("bad_request", "잘못된 번역 요청입니다.");
@@ -1444,7 +1453,8 @@ async function handleContent(message, sender) {
           if (items.length) Promise.resolve(api.tabs.sendMessage(tab.id, { cmd: "partial", key: partialKey, items }, { frameId: 0 })).catch(() => {});
         } : null;
         return native.request(
-          { v: 1, type: "translate", id, target: message.target, texts: message.texts, engine, ...(onProgress ? { progress: true } : {}) },
+          { v: 1, type: "translate", id, target: message.target, texts: message.texts, engine, ...(prompt ? { prompt } : {}),
+            ...(onProgress ? { progress: true } : {}) },
           { timeout: engineTimeout(engine, TIMEOUT.text), tabId: tab.id, kind: "text", onProgress });
       });
       if (epoch !== control.epoch) throw codedError("cancelled", "");
@@ -1514,6 +1524,7 @@ async function handleContent(message, sender) {
       // 견본은 캡처 때의 자리 그대로 이 캡처와 함께만 보낸다. 지금 화면 크기 밖이면 보내지 않는다.
       const calibration = capture.calibration && capture.calibration.x + capture.calibration.w <= viewport.w &&
         capture.calibration.y + capture.calibration.h <= viewport.h ? capture.calibration : null;
+      const prompt = page ? null : packPromptOf(message, tab);
       const id = native.nextId("o");
       const line = timelineFor(tab.id, message.action);
       const partialKey = engine === LOCAL_ENGINE && typeof message.partialKey === "string" && /^p[0-9]+-[a-z0-9]{1,12}$/.test(message.partialKey)
@@ -1540,7 +1551,7 @@ async function handleContent(message, sender) {
             viewport: { w: viewport.w, h: viewport.h }, regions: message.regions, ...(calibration ? { calibration } : {}), engine,
             ...(companionTexts.length ? { texts: companionTexts } : {}),
             ...(typeof message.pageTitle === "string" ? { pageTitle: message.pageTitle.slice(0, 300) } : {}),
-            ...(onProgress ? { progress: true } : {}) },
+            ...(prompt ? { prompt } : {}), ...(onProgress ? { progress: true } : {}) },
           { timeout: engineTimeout(engine, TIMEOUT.ocr), tabId: tab.id, kind: "ocr", onProgress });
       }).finally(() => { if (page) noteSecurity(tab.id, message.token, false); });
       if (epoch !== control.epoch || (page && !externalStillAllowed(tab.id, engine, message.token))) throw codedError("cancelled", "");
@@ -1924,7 +1935,7 @@ async function handlePopup(message) {
     }
     case "openLanguagePack": {
       if (!settings.consent) throw codedError("consent_required", "먼저 동의해 주세요.");
-      const message = await native.openLanguagePack();
+      const message = await native.openLanguagePack(settings.target);
       return { ok: true, message };
     }
     case "setTarget": {
@@ -1971,6 +1982,11 @@ async function handlePopup(message) {
       if (!settings.consent) throw codedError("consent_required", "먼저 동의해 주세요.");
       if (tabId === null) throw codedError("bad_request", "탭을 찾을 수 없습니다.");
       // 일반 번역을 누르면 이 탭의 1회성 Google·DeepL 번역 허용은 끝난다(내용 스크립트도 translateNow에서 스스로 끈다).
+      // 우클릭 번역은 누른 때의 문서 주소를 함께 보낸다. 그사이 바뀌었으면 번역하지 않는다.
+      const expected = typeof message.url === "string" ? { url: message.url } : null;
+      if (expected && (await api.tabs.get(tabId)).url !== expected.url) {
+        throw codedError("restricted_page", "페이지가 바뀌어 번역하지 않았습니다. 다시 우클릭해 주세요.");
+      }
       externalPages.delete(tabId);
       dropDeadline(tabId);
       let epoch = (IS_HTD && tabId !== null) ? getTabEpoch(tabId) : control.epoch;
@@ -1991,7 +2007,7 @@ async function handlePopup(message) {
         const next = { ...latest, automaticEnabled: false };
         const page = await sendIfCurrent(tabId, epoch, configureMessage(next, epoch, {
           translateNow: true, trigger: message.trigger === "button" ? "button" : "open",
-          ...(Number.isFinite(message.clickedAt) ? { clickedAt: message.clickedAt } : {}) }));
+          ...(Number.isFinite(message.clickedAt) ? { clickedAt: message.clickedAt } : {}) }), expected);
         return { ok: true, page, automatic: false };
       }
       const wantAuto = message.automatic === true;

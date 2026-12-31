@@ -9,10 +9,12 @@ final class EventTapController {
     var beforeEvent: ((CGEventType, CGEvent, CGEventTapProxy) -> Bool)?
     var onKeyDown: ((CGEvent) -> Bool)?
     var onEmergencyUnlock: (() -> Void)?
-    var shouldBlock: ((CGEventType) -> Bool)?
+    var shouldBlock: ((CGEventType, CGEvent) -> Bool)?
     /// 메인 스레드가 바빠 키 이벤트를 처리하지 못해 그대로 통과시킨 경우, 메인 스레드가 풀린 뒤 한 번 호출된다.
     /// 교정 엔진 등 키 순서를 추적하는 상태가 어긋나므로 초기화하는 용도다.
     var onKeyboardEventSkipped: (() -> Void)?
+    /// 건너뛴 keyDown도 타이핑 잠금에는 반영해야 하므로 키 코드와 수식키만 넘긴다(저장·기록하지 않는다).
+    var onSkippedKeyDown: ((CGKeyCode, CGEventFlags) -> Void)?
 
     /// 키보드 탭이 메인 스레드를 기다리는 최대 시간. 메인 스레드가 이 시간 안에 해당 키 처리를 시작하지 못하면
     /// 키는 변경 없이 즉시 통과한다. 이미 처리를 시작한 키는 끝날 때까지 기다리므로 중복 처리나 이중 입력이 없다.
@@ -20,6 +22,12 @@ final class EventTapController {
 
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
+    // 세션 탭에 도달하기 전에 커서가 이미 움직일 수 있어, 잠금 중에만 켜는 HID 선단 탭을 따로 둔다.
+    private var hidPointerTap: CFMachPort?
+    private var hidPointerRunLoopSource: CFRunLoopSource?
+    private var pointerLockActive = false
+    // 이벤트를 차단해도 커서 좌표는 움직일 수 있어, 잠금 진입 순간의 좌표를 한 번만 저장한다(잠금 중 키 입력으로 갱신하지 않는다).
+    private var pointerLockAnchor: CGPoint?
     private var keyboardEventTap: CFMachPort?
     private var keyboardRunLoopSource: CFRunLoopSource?
     private var buttonBlockStates: [Int64: Bool] = [:]
@@ -112,7 +120,68 @@ final class EventTapController {
         stateLock.unlock()
         CGEvent.tapEnable(tap: tap, enable: true)
         CGEvent.tapEnable(tap: keyboardTap, enable: true)
+        startHIDPointerTap()
         return true
+    }
+
+    /// 생성에 실패해도 기존 세션 탭이 그대로 차단을 담당한다. 버튼 이벤트는 세션 탭에서만 다룬다.
+    private func startHIDPointerTap() {
+        let types: [CGEventType] = [
+            .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
+            .scrollWheel, .tabletPointer, .tabletProximity
+        ]
+        let mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
+        guard let tap = CGEvent.tapCreate(
+            tap: .cghidEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: hidPointerGuardEventCallback,
+            userInfo: Unmanaged.passUnretained(self).toOpaque()
+        ) else { return }
+        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+        // 메인 런루프에 둔다: 메인이 멈추면 시스템이 탭을 시간 초과로 끄므로 포인터가 영구히 잠기지 않는다.
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        hidPointerTap = tap
+        hidPointerRunLoopSource = source
+        CGEvent.tapEnable(tap: tap, enable: pointerLockActive)
+    }
+
+    func setPointerLock(_ locked: Bool) {
+        if !locked {
+            pointerLockAnchor = nil
+        } else if !pointerLockActive {
+            pointerLockAnchor = CGEvent(source: nil)?.location
+        }
+        pointerLockActive = locked
+        if let hidPointerTap { CGEvent.tapEnable(tap: hidPointerTap, enable: locked) }
+    }
+
+    fileprivate func handleHIDPointer(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if pointerLockActive, let hidPointerTap { CGEvent.tapEnable(tap: hidPointerTap, enable: true) }
+            return Unmanaged.passUnretained(event)
+        }
+        return filterPointer(type: type, event: event)
+    }
+
+    /// 버튼 이외의 포인터 이벤트를 거른다. 이동·드래그를 차단할 때는 콜백 안에서 즉시 고정 좌표를 복원한다.
+    /// 워프는 이벤트를 만들지 않아 반복 호출이 생기지 않고, 타이머나 지연 복원은 두지 않는다.
+    private func filterPointer(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        let block = shouldBlock?(type, event) == true
+        switch type {
+        case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+            guard let anchor = pointerLockAnchor else { break }
+            if !block {
+                // 캡처 선택·이동 차단 OFF처럼 통과시킨 이동은 따라가, 이후 차단 때 예전 좌표로 끌고 가지 않는다.
+                pointerLockAnchor = event.location
+            } else if CGEvent(source: nil)?.location != anchor || event.location != anchor {
+                CGWarpMouseCursorPosition(anchor)
+            }
+        default:
+            break
+        }
+        return block ? nil : Unmanaged.passUnretained(event)
     }
 
     private final class RunLoopBox: @unchecked Sendable {
@@ -131,6 +200,17 @@ final class EventTapController {
         if let source = runLoopSource {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
         }
+        if let source = hidPointerRunLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+        }
+        if let hidPointerTap {
+            CGEvent.tapEnable(tap: hidPointerTap, enable: false)
+            CFMachPortInvalidate(hidPointerTap)
+        }
+        hidPointerRunLoopSource = nil
+        hidPointerTap = nil
+        pointerLockActive = false
+        pointerLockAnchor = nil
         if let keyboardEventTap {
             CGEvent.tapEnable(tap: keyboardEventTap, enable: false)
             CFMachPortInvalidate(keyboardEventTap)
@@ -201,10 +281,16 @@ final class EventTapController {
 
         let handoff = KeyboardHandoff()
         let unmanagedEvent = Unmanaged.passUnretained(event)
+        // 통과된 이벤트는 나중에 읽을 수 없으므로 필요한 값만 미리 복사한다.
+        let keyCode = CGKeyCode(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
+        let flags = event.flags
         DispatchQueue.main.async { [self] in
             guard handoff.claim() else {
                 // 시간 안에 시작하지 못해 이미 통과된 키다. 키 순서를 추적하는 상태만 안전하게 비운다.
-                if type == .keyDown { self.onKeyboardEventSkipped?() }
+                if type == .keyDown {
+                    self.onKeyboardEventSkipped?()
+                    self.onSkippedKeyDown?(keyCode, flags)
+                }
                 return
             }
             let result = self.handle(proxy: proxy, type: type, event: unmanagedEvent.takeUnretainedValue())
@@ -270,16 +356,16 @@ final class EventTapController {
 
         switch type {
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
-            let block = shouldBlock?(type) == true
+            let block = shouldBlock?(type, event) == true
             if let buttonNumber {
                 buttonBlockStates[buttonNumber] = block
             }
             return block ? nil : Unmanaged.passUnretained(event)
         case .leftMouseUp, .rightMouseUp, .otherMouseUp:
-            let block = buttonNumber.flatMap { buttonBlockStates.removeValue(forKey: $0) } ?? (shouldBlock?(type) == true)
+            let block = buttonNumber.flatMap { buttonBlockStates.removeValue(forKey: $0) } ?? (shouldBlock?(type, event) == true)
             return block ? nil : Unmanaged.passUnretained(event)
         default:
-            return (shouldBlock?(type) == true) ? nil : Unmanaged.passUnretained(event)
+            return filterPointer(type: type, event: event)
         }
     }
 }
@@ -304,6 +390,17 @@ private func keyboardGuardEventCallback(
     guard let userInfo else { return Unmanaged.passUnretained(event) }
     let controller = Unmanaged<EventTapController>.fromOpaque(userInfo).takeUnretainedValue()
     return controller.handleKeyboard(proxy: proxy, type: type, event: event)
+}
+
+private func hidPointerGuardEventCallback(
+    proxy: CGEventTapProxy,
+    type: CGEventType,
+    event: CGEvent,
+    userInfo: UnsafeMutableRawPointer?
+) -> Unmanaged<CGEvent>? {
+    guard let userInfo else { return Unmanaged.passUnretained(event) }
+    let controller = Unmanaged<EventTapController>.fromOpaque(userInfo).takeUnretainedValue()
+    return controller.handleHIDPointer(type: type, event: event)
 }
 
 /// 키보드 탭 스레드와 메인 스레드 사이의 한 번짜리 인계. 메인이 먼저 시작하면(claim) 탭 스레드는 끝날 때까지 기다리고,

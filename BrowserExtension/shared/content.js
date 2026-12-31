@@ -129,6 +129,12 @@
   }
 
   /** source: click(버튼) | open(팝업을 열며 실행 — 실제 할 일이 생길 때만 보이는 동작이 된다) | auto(자동 실행) */
+  /** 언어팩이 없을 때 앱이 설치 창을 열어도 되는 요청인지: 직접 누름은 동작마다, 자동은 보고 있는 페이지만. */
+  function packPrompt(action) {
+    if (action?.source === "click") return { prompt: `m:${action.id}` };
+    return action?.source === "open" || document.hasFocus() ? { prompt: "auto" } : {};
+  }
+
   function newAction(startedAt, source, id = null) {
     actionSeq += 1;
     return { id: typeof id === "string" && ACTION_ID.test(id) ? id : `a${Date.now().toString(36)}-${actionSeq}`,
@@ -1065,7 +1071,10 @@
             pending.delete(unit);
             if (entry.failed) {
               // 조각 중 하나라도 실패하면 번역 절반만 보여주지 않고 이 문단 전체를 원문으로 유지한다.
-              state.warning = "일부 문단을 번역하지 못해 원문을 유지했습니다. 다시 시도하면 이어서 번역합니다.";
+              // 언어팩이 없어 실패한 것이면 그 원인 안내를 일반 문구로 덮지 않는다.
+              if (!state.warning.startsWith("언어 팩 필요")) {
+                state.warning = "일부 문단을 번역하지 못해 원문을 유지했습니다. 다시 시도하면 이어서 번역합니다.";
+              }
               applyUnit(unit, null, undefined);
               continue;
             }
@@ -1132,7 +1141,7 @@
       try {
         response = await send(override
           ? { cmd: "translatePageExternal", engine, target, texts: batch, token: override.token, ...actionId }
-          : { cmd: "translate", target, engine, texts: batch, ...actionId, ...(partialKey ? { partialKey } : {}) });
+          : { cmd: "translate", target, engine, texts: batch, ...actionId, ...packPrompt(action), ...(partialKey ? { partialKey } : {}) });
       } finally {
         if (partialKey) partialSinks.delete(partialKey);
       }
@@ -3107,7 +3116,7 @@
                                 pageTitle: String(document.title || "").slice(0, 300),
                                 ...(shared?.deferred && !shared.deferred.done ? { texts: shared.deferred.texts } : {}),
                                 ...(override ? { token: override.token } : {}), ...(action ? { action: action.id } : {}),
-                                ...(partialKey ? { partialKey } : {}) });
+                                ...packPrompt(action), ...(partialKey ? { partialKey } : {}) });
       } finally {
         // 최종 응답·취소·오류 어느 쪽이든 먼저 받기를 멈추고, 진행 중인 부분 그리기가 끝난 뒤에 이어간다(그리기가 겹치지 않게).
         partialClosed = true;
@@ -4344,6 +4353,7 @@
       const regions = [{ k: "i0", x: candidate.clip.x, y: candidate.clip.y, w: candidate.clip.w, h: candidate.clip.h }];
       const response = await send({
         cmd: override ? "ocrPageExternal" : "ocr",
+        prompt: `m:i${Date.now().toString(36)}`, // 우클릭 '이미지 번역'
         captureId: capture.captureId,
         target,
         engine,

@@ -48,7 +48,7 @@ enum BrowserEngineError: Error {
         case .busy: return "처리 중인 요청이 많습니다. 잠시 뒤 다시 시도하세요."
         case .imageTooLarge: return "캡처 이미지가 너무 큽니다. 브라우저 창을 줄인 뒤 다시 시도하세요."
         case .languageNotInstalled(let pair):
-            return "번역 언어 팩(\(pair))이 아직 없습니다. 시스템 설정 › 일반 › 언어 및 지역 › 번역 언어에서 내려받은 뒤 다시 번역하세요."
+            return "번역 언어 팩(\(pair))이 아직 없습니다. 한툴 언어팩 창에서 macOS '다운로드'를 확인한 뒤 '번역'을 다시 누르세요. 창이 없으면 '언어팩 설치 열기'를 누르세요."
         case .unsupportedPair(let pair): return "Mac 기본 번역이 지원하지 않는 언어 조합입니다(\(pair))."
         case .requiresNewerMacOS: return "Safari 번역에는 macOS 26 이상이 필요합니다. Chrome·Whale 확장을 사용하세요."
         case .translationFailed(let reason): return "번역 실패: \(reason)"
@@ -57,6 +57,18 @@ enum BrowserEngineError: Error {
         case .externalBlocked(let reason): return reason
         case .refineFailed(let failure): return "Apple Intelligence 다듬기를 적용하지 못했습니다(\(failure.rawValue)). 기존 번역을 유지합니다."
         }
+    }
+}
+
+/// 확장이 보낸 언어팩 자동 설치 안내 표시: "auto"(보이는 탭의 자동 번역) 또는 "m:<동작 ID>"(사용자가 직접 누름).
+private enum BrowserPackPrompt {
+    @TaskLocal static var current: String?
+
+    static func parse(_ data: Data) -> String? {
+        struct Probe: Decodable { let prompt: String? }
+        guard let value = (try? JSONDecoder().decode(Probe.self, from: data))?.prompt,
+              value == "auto" || (value.hasPrefix("m:") && value.count <= 64) else { return nil }
+        return value
     }
 }
 
@@ -84,6 +96,70 @@ enum BrowserLanguageSettings {
     static let regionURL = URL(string: "x-apple.systempreferences:com.apple.Localization-Settings.extension")!
     static let guidance = "시스템 설정 › 일반 › 언어 및 지역을 열었습니다. 아래쪽 '번역 언어'를 눌러 언어를 내려받으세요(받은 언어는 다른 앱과 공유됩니다)."
     static let failure = "시스템 설정을 열지 못했습니다. 시스템 설정 › 일반 › 언어 및 지역 › 번역 언어를 직접 열어 주세요."
+}
+
+/// 설치 창이 어떤 언어를 보여 줄지 정하는 값: 마지막 번역 언어와 웹 번역에서 실제로 없다고 확인된 언어쌍("ja→ko").
+/// 언어 코드만 메모리에 두며 페이지 내용은 담지 않는다.
+final class BrowserLanguagePackContext: @unchecked Sendable {
+    static let shared = BrowserLanguagePackContext()
+    private let lock = NSLock()
+    private var target = "ko"
+    private var missing: [String] = []
+    private var generation = 0
+
+    /// 언어팩 설치를 새로 확인하면 올린다. 번역기는 이 값이 바뀌면 이전 세션을 버린다.
+    func packsChanged() {
+        lock.lock(); defer { lock.unlock() }
+        generation += 1
+    }
+
+    var packGeneration: Int {
+        lock.lock(); defer { lock.unlock() }
+        return generation
+    }
+
+    func setTarget(_ value: String) {
+        lock.lock(); defer { lock.unlock() }
+        target = value
+    }
+
+    func noteMissing(_ pair: String, target value: String) {
+        lock.lock(); defer { lock.unlock() }
+        target = value
+        if !missing.contains(pair) { missing.append(pair) }
+    }
+
+    func snapshot() -> (target: String, missing: [String]) {
+        lock.lock(); defer { lock.unlock() }
+        return (target, missing)
+    }
+}
+
+/// 설치 상태 판정. 앱 밖에서 받은 직후에는 LanguageAvailability가 '미설치'로 남을 수 있어,
+/// 설치된 팩만 쓰는 세션으로 짧은 예문을 실제 번역해 한 번 더 확인한다(이 세션은 다운로드 창을 띄우지 않는다).
+enum BrowserPackStatus {
+    static func current(from: Locale.Language, to: Locale.Language) async -> LanguageAvailability.Status {
+        let availability: LanguageAvailability
+        if #available(macOS 26.4, *) {
+            availability = LanguageAvailability(preferredStrategy: .lowLatency)
+        } else {
+            availability = LanguageAvailability()
+        }
+        let status = await availability.status(from: from, to: to)
+        guard status == .supported, #available(macOS 26.0, *) else { return status }
+        let session: TranslationSession
+        if #available(macOS 26.4, *) {
+            session = TranslationSession(installedSource: from, target: to, preferredStrategy: .lowLatency)
+        } else {
+            session = TranslationSession(installedSource: from, target: to)
+        }
+        do {
+            _ = try await session.translate("Hello")
+            return .installed
+        } catch {
+            return status
+        }
+    }
 }
 
 /// 요청 하나의 중간 진행(확장이 요청에 progress: true를 실었을 때만 같은 id의 type "progress" 프레임으로 보낸다).
@@ -206,7 +282,7 @@ enum BrowserRequest {
     /// 이미 화면에 그려진 Mac 기본 번역 초안을 다듬는 작은 후속 요청(앱 본체의 Chrome·Whale 전용).
     case refine(id: String, target: AppLanguage, items: [BrowserRefineItem])
     /// 팝업의 "언어팩" 버튼: 실제 번역 언어 팩 다운로드 화면을 연다(언어/지역 설정이 아님).
-    case openLanguagePack(id: String)
+    case openLanguagePack(id: String, target: AppLanguage?)
 
     static let maxTexts = 150
     static let maxTextLength = 5000
@@ -331,7 +407,7 @@ enum BrowserRequest {
             }
             return .refine(id: id, target: target, items: items)
         case "openLanguagePack":
-            return .openLanguagePack(id: try validID(raw.id))
+            return .openLanguagePack(id: try validID(raw.id), target: raw.target.flatMap { AppLanguage(rawValue: $0) })
         default:
             throw BrowserEngineError.badRequest("종류")
         }
@@ -457,12 +533,16 @@ actor BrowserEngine {
     /// 못하는 호출부(Safari 확장)는 무엇을 했고 사용자가 다음에 뭘 해야 하는지 설명하는 문구를 돌려준다(nil이면
     /// 화면을 직접 열어 추가 설명이 필요 없다는 뜻).
     private let openLanguagePack: @Sendable () async -> String?
+    /// 번역 중 실제로 없다고 확인된 언어쌍의 설치 창 요청(언어쌍, 표시). 설치 창을 열 수 있는 앱 본체만 넘긴다.
+    private let installLanguagePack: (@Sendable (String, String) async -> Void)?
     private var tasks: [String: Task<Data, Never>] = [:]
     private var supportedIDs: [String]?
 
     init(translator: BrowserTextTranslating, external: BrowserExternalTranslating? = nil,
          refiner: BrowserTextRefining? = nil, isEnabled: @escaping @Sendable () async -> Bool,
-         openLanguagePack: @escaping @Sendable () async -> String?) {
+         openLanguagePack: @escaping @Sendable () async -> String?,
+         installLanguagePack: (@Sendable (String, String) async -> Void)? = nil) {
+        self.installLanguagePack = installLanguagePack
         self.translator = translator
         self.external = external
         self.refiner = refiner
@@ -496,7 +576,8 @@ actor BrowserEngine {
         case .cancel(let id):
             tasks["\(scope)|\(id)"]?.cancel()
             return Self.encode(["type": "ack", "ok": true, "id": id])
-        case .openLanguagePack(let id):
+        case .openLanguagePack(let id, let target):
+            if let target { BrowserLanguagePackContext.shared.setTarget(target.rawValue) }
             let message = await openLanguagePack()
             var response: [String: Any] = ["type": "languagePackOpened", "ok": true, "id": id]
             if let message { response["message"] = message }
@@ -520,7 +601,10 @@ actor BrowserEngine {
                     if let data = try? JSONSerialization.data(withJSONObject: frame), data.count <= BrowserBridge.maxOutgoingFrame { emit(data) }
                 }
             }
-            let task = Task { [progress] in await self.run(request, id: id, progress: progress) }
+            let prompt = BrowserPackPrompt.parse(data)
+            let task = Task { [progress] in
+                await BrowserPackPrompt.$current.withValue(prompt) { await self.run(request, id: id, progress: progress) }
+            }
             tasks[key] = task
             let result = await task.value
             if tasks[key] == task { tasks[key] = nil }
@@ -708,6 +792,8 @@ actor BrowserEngine {
                     break groups
                 } catch BrowserEngineError.languageNotInstalled(let pair) {
                     missing.append(pair)
+                    BrowserLanguagePackContext.shared.noteMissing(pair, target: target.rawValue)
+                    if let prompt = BrowserPackPrompt.current { await installLanguagePack?(pair, prompt) }
                     break groupLoop
                 } catch BrowserEngineError.unsupportedPair {
                     break groupLoop
@@ -1362,7 +1448,7 @@ actor BrowserEngine {
         if TranslationError.unsupportedLanguagePairing ~= error { return "Mac 기본 번역이 지원하지 않는 언어 조합입니다." }
         if TranslationError.unableToIdentifyLanguage ~= error { return "언어를 판별하지 못했습니다." }
         if #available(macOS 26.0, *), TranslationError.notInstalled ~= error {
-            return "번역 언어 팩이 설치되지 않았습니다. 시스템 설정 › 일반 › 언어 및 지역 › 번역 언어에서 내려받으세요."
+            return "번역 언어 팩이 설치되지 않았습니다. 한툴 설정 › 브라우저 번역 › 언어팩에서 받은 뒤 다시 번역하세요."
         }
         return "번역 실패: \(error.localizedDescription)"
     }
@@ -1645,6 +1731,7 @@ enum OnboardDiagnostics {
 actor BrowserDirectTranslator: BrowserTextTranslating {
     private static let maxSessions = 6
     private var sessions: [String: TranslationSession] = [:]
+    private var sessionGeneration: [String: Int] = [:]
     private var sessionOrder: [String] = []
     /// 진단 전용: 언어 조합별로 마지막에 만든 세션의 전략과 선택 사유
     private var sessionInfo: [String: (strategy: String, reason: String)] = [:]
@@ -1683,6 +1770,8 @@ actor BrowserDirectTranslator: BrowserTextTranslating {
         let queueDuration = clock.now - queueStart
         defer { release(key) }
         try Task.checkCancellation()
+        // 언어팩이 새로 설치됐으면 그 전에 만든 세션은 다시 쓰지 않는다.
+        if sessionGeneration[key] != BrowserLanguagePackContext.shared.packGeneration { dropSession(key) }
         var diagnostic: [String: Any] = [
             "request": OnboardDiagnostics.context?.requestID ?? "none", "batch": OnboardDiagnostics.context?.batch ?? -1,
             "batches": OnboardDiagnostics.context?.batches ?? -1, "source": source, "target": target, "items": texts.count,
@@ -1782,6 +1871,22 @@ actor BrowserDirectTranslator: BrowserTextTranslating {
                     diagnostic["outcome"] = "retry_failed"
                     throw error
                 }
+            } else if !isFresh, !(error is CancellationError), !Task.isCancelled,
+                      !(TranslationError.unsupportedLanguagePairing ~= error) {
+                // 재사용하던 세션이 낡아 실패한 경우(절전 복귀·언어팩 변경 등): 새 세션으로 한 번만 다시 시도한다.
+                diagnostic["retried"] = true
+                let retry = self.createSession(for: key, from: Locale.Language(identifier: source),
+                                               to: Locale.Language(identifier: target), reason: "stale cached session")
+                do {
+                    try await retry.prepareTranslation()
+                    responses = try await collect(retry, requests, partial: partial, started: translationStart, stats: &partialStats)
+                    diagnostic["outcome"] = "ok_after_retry"
+                } catch {
+                    dropSession(key)
+                    diagnostic.merge(OnboardDiagnostics.errorFields(error)) { $1 }
+                    diagnostic["outcome"] = "retry_failed"
+                    throw error
+                }
             } else {
                 diagnostic.merge(OnboardDiagnostics.errorFields(error)) { $1 }
                 diagnostic["outcome"] = "failed"
@@ -1800,7 +1905,7 @@ actor BrowserDirectTranslator: BrowserTextTranslating {
     private func session(for key: String, source: String, target: String) async throws -> (session: TranslationSession, isFresh: Bool) {
         if let session = sessions[key] { return (session, false) }
         let from = Locale.Language(identifier: source), to = Locale.Language(identifier: target)
-        switch await makeAvailability().status(from: from, to: to) {
+        switch await BrowserPackStatus.current(from: from, to: to) {
         case .installed: break
         case .supported: throw BrowserEngineError.languageNotInstalled("\(source)→\(target)")
         case .unsupported: throw BrowserEngineError.unsupportedPair("\(source)→\(target)")
@@ -1822,6 +1927,7 @@ actor BrowserDirectTranslator: BrowserTextTranslating {
             sessionInfo[key] = ("default", reason)
         }
         sessions[key] = session
+        sessionGeneration[key] = BrowserLanguagePackContext.shared.packGeneration
         sessionOrder.removeAll { $0 == key }
         sessionOrder.append(key)
         while sessionOrder.count > Self.maxSessions, let oldest = sessionOrder.first, !busyKeys.contains(oldest) {

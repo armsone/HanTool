@@ -65,7 +65,8 @@ final class BrowserHostedTranslator: BrowserTextTranslating {
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 Task { @MainActor in
-                    self.enqueue(Work(id: id, key: "\(source)>\(target)", source: from, target: to,
+                    self.enqueue(Work(id: id, // 언어팩을 새로 설치하면 키가 바뀌어 이전 세션을 버린다.
+                                      key: "\(source)>\(target)#\(BrowserLanguagePackContext.shared.packGeneration)", source: from, target: to,
                                       texts: texts, continuation: continuation))
                 }
             }

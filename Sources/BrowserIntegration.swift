@@ -155,10 +155,11 @@ final class BrowserIntegration: ObservableObject {
                                        refiner: AppleBrowserRefiner(),
                                        isEnabled: { true },
                                        openLanguagePack: {
-                // 번역 언어 내려받기는 시스템 설정에서 모든 앱이 공유하므로 그 창을 연다. 앱 안의 내려받기 화면은
-                // 설정 › 브라우저 번역에 수동용으로 그대로 있다.
-                let opened = await MainActor.run { NSWorkspace.shared.open(BrowserLanguageSettings.regionURL) }
-                return opened ? BrowserLanguageSettings.guidance : BrowserLanguageSettings.failure
+                // 시스템 설정으로 보내지 않고 앱 안의 설치 창을 연다(macOS 확인 창은 사용자가 직접 승인한다).
+                await MainActor.run { LanguagePackWindow.show() }
+                return "한툴 언어팩 창을 열었습니다. '빠진 기본팩 모두 받기' → macOS 창에서 '다운로드' → 끝나면 브라우저에서 '번역'을 누르세요."
+            }, installLanguagePack: { pair, prompt in
+                await LanguagePackWindow.autoInstall(pair, prompt: prompt)
             })
             server = BrowserBridgeServer(engine: engine)
         }

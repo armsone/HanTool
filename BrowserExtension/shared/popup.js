@@ -24,6 +24,8 @@ const OPENED_AT = Date.now();
 function showError(message) {
   $("error").textContent = message || "";
   $("error").hidden = !message;
+  // 언어팩이 원인이면 안내 바로 아래에 설치 버튼을 보인다.
+  $("langInstall").hidden = !/언어\s?팩/.test(message || "");
 }
 
 async function call(message) {
@@ -38,7 +40,9 @@ async function hostRequestedIntent() {
     const reply = await api.runtime.sendNativeMessage("com.local.screentranslator", { v: 1, type: "htdHostIntent", id: `intent-${Date.now()}` });
     return {
       translate: reply?.translate === true,
-      original: reply?.original === true
+      original: reply?.original === true,
+      force: reply?.force === true,
+      url: typeof reply?.url === "string" ? reply.url : ""
     };
   } catch {
     return { translate: false, original: false };
@@ -78,7 +82,7 @@ function render(state) {
     engine.textContent = "동의 필요";
     engine.className = "pill";
   } else if (state.engine.ok && state.engine.enabled) {
-    engine.textContent = "작동중";
+    engine.textContent = "연결됨"; // 앱 연결 상태일 뿐, 번역 성공·실패는 아래 상태 줄이 알린다.
     engine.className = "pill ok";
   } else {
     engine.textContent = "연결 안 됨";
@@ -136,7 +140,7 @@ function render(state) {
   } else if (state.page?.error) {
     showError(state.page.error);
   } else {
-    showError(notice);
+    showError(state.page?.warning || notice);
   }
   const running = state.page?.running === true;
   // 이 문서의 지금 동작과 같은 id의 배경 기록(네이티브 단계 시각·시간 한도)만 쓴다(다른 동작·이전 문서 것은 버린다).
@@ -334,8 +338,9 @@ function mainStatus(page, nativeList, action, deadline) {
   if (page.running === true || action?.outcome === null) {
     return phaseLabel(page, nativeList) || "번역 중";
   }
-  if (action?.outcome === "done") return page.warning ? "완료 · 처리 상세 확인" : "완료";
-  if (action?.outcome === "error" || action?.outcome === "cancelled") return "중단";
+  if (action?.outcome === "done") return page.warning ? "완료 · 아래 안내 확인" : "완료";
+  if (action?.outcome === "error") return "번역 실패 · 아래 안내 확인";
+  if (action?.outcome === "cancelled") return "중단됨 · '번역'을 다시 누르세요";
   return page.status || "";
 }
 
@@ -467,7 +472,6 @@ function langCountsLine(langCounts) {
 function renderDetails(page, nativeList, action, deadline, timeline) {
   const lines = [];
   const inventory = page?.inventory || action?.inventory || null;
-  if (page?.warning) lines.push(page.warning);
   if (inventory) {
     const counts = [];
     if (Number.isInteger(inventory.textSentences)) {
@@ -582,17 +586,20 @@ $("target").addEventListener("change", async (event) => {
   refresh();
 });
 
-$("langPack").addEventListener("click", async () => {
-  // 번역 언어는 시스템 설정(일반 › 언어 및 지역 › 번역 언어)에서 모든 앱이 함께 받는다. Barobogi가 그 창을 열고, 응답의 안내
-  // 문구(번역 언어를 누르라는 설명)를 그대로 보여준다. Barobogi에 연결되지 않을 때만 같은 창을 확장에서 대신 연다(보안 설정은 건드리지 않음).
+async function openLanguagePack() {
+  // 한툴이 앱 안의 언어팩 설치 창을 연다(Safari 확장은 앱 창을 못 열어 응답 안내를 따른다).
   try {
     const response = await call({ cmd: "openLanguagePack" });
-    if (response.message) showError(response.message);
+    if (response.message) {
+      notice = response.message;
+      showError(response.message);
+    }
   } catch (error) {
-    showError(error.message);
-    window.open("x-apple.systempreferences:com.apple.Localization-Settings.extension", "_blank");
+    showError(`${error.message} 한툴 앱의 설정 › 브라우저 번역 › 언어팩에서도 받을 수 있습니다.`);
   }
-});
+}
+$("langPack").addEventListener("click", openLanguagePack);
+$("langInstall").addEventListener("click", openLanguagePack);
 
 function refreshAutoShorts() {
   if (!IS_SAFARI_TRANSPORT) {
@@ -680,6 +687,43 @@ async function runTranslate(gesture, clickedAt) {
   }
 }
 
+/** 화면 우클릭 '번역': 저장 설정은 바꾸지 않고 지금 문서를 한 번 번역한다. 보이지 않는 창이므로 실패 이유는 앱에 알린다. */
+async function runForcedTranslate(url) {
+  const report = (message) => api.runtime.sendNativeMessage("com.local.screentranslator",
+    { v: 1, type: "htdForcedResult", id: `forced-${Date.now()}`, message }).catch(() => {});
+  try {
+    const opened = await call({ cmd: "popupState" });
+    if (!opened.settings.consent) return report("툴바의 한툴 번역 버튼을 눌러 먼저 동의한 뒤 다시 우클릭해 주세요.");
+    if (!opened.engine.ok) return report(opened.engine.message || "한툴에 연결하지 못했습니다. 다시 시도해 주세요.");
+    if (!opened.engine.enabled) return report("한툴 메뉴 막대 › 브라우저 번역…에서 '브라우저 확장 연결 허용'을 켜 주세요.");
+    if (opened.page?.externalPage) await call({ cmd: "stopPageOnce" });
+    const response = await call({ cmd: "translateNow", automatic: false, trigger: "button", clickedAt: OPENED_AT, url });
+    if (response.restricted || response.superseded || !response.page) {
+      return report(response.message || "번역을 시작하지 못했습니다. 페이지를 새로 고친 뒤 다시 우클릭해 주세요.");
+    }
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      const { page } = await call({ cmd: "pageProgress" });
+      if (!page) return;
+      if (page.running || page.action?.outcome === null) continue;
+      const reason = page.error || page.warning;
+      if (!reason) return;
+      return report(/^언어 팩 필요/.test(reason)
+        ? `${reason}. 한툴 언어팩 창에서 macOS '다운로드'를 확인하고, 설치가 끝나면 다시 우클릭해 '번역'을 누르세요.`
+        : reason);
+    }
+  } catch (error) {
+    return report(error.message || "번역하지 못했습니다. 다시 우클릭해 주세요.");
+  }
+}
+
+// 설치 창 등에서 돌아오면 이전 안내를 지우고 상태를 다시 읽는다.
+window.addEventListener("focus", () => {
+  if (!current) return;
+  notice = "";
+  refresh();
+});
+
 $("translate").addEventListener("click", async () => {
   // 경과·시간은 이 클릭 시각부터 잰다(권한 확인·중지·주입을 기다리는 시간 포함).
   const clickedAt = Date.now();
@@ -754,6 +798,10 @@ $("original").addEventListener("click", async () => {
     if (intent?.original) {
       await call({ cmd: "toggleOriginal" });
       await hostClosePopover();
+      return;
+    }
+    if (intent?.force) {
+      await runForcedTranslate(intent.url);
       return;
     }
     if (intent?.translate || !IS_HTD) {
