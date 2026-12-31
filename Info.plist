@@ -75,16 +75,16 @@
 	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>com.local.screentranslator</string>
-	<key>CFBundleName</key>
-	<string>한툴</string>
 	<key>CFBundleLocalizations</key>
 	<array>
 		<string>ko</string>
 	</array>
+	<key>CFBundleName</key>
+	<string>한툴</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.83.0</string>
+	<string>1.83.1</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
@@ -100,7 +100,7 @@
 		</dict>
 	</array>
 	<key>CFBundleVersion</key>
-	<string>202612310647</string>
+	<string>202612311322</string>
 	<key>HTDBuildStamp</key>
 	<string>202612210002</string>
 	<key>LSApplicationCategoryType</key>

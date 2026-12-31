@@ -340,6 +340,28 @@ class CompactAccountCardBaseView: NSView {
 
     var hasNotice: Bool { !noticeLabel.isHidden && !(noticeLabel.stringValue.isEmpty) }
 
+    /// Notice row every card reserves in the grid, so plots line up; 0 = own notice only.
+    var reservedNoticeHeight: CGFloat = 0 {
+        didSet { if reservedNoticeHeight != oldValue { needsLayout = true } }
+    }
+
+    /// 14pt for one line; longer messages wrap instead of clipping.
+    var noticeHeight: CGFloat {
+        guard hasNotice, let cell = noticeLabel.cell else { return 0 }
+        let width = CompactDashboardView.viewWidth - CompactDashboardView.sidePadding * 2 - 24
+        let measured = cell.cellSize(forBounds: NSRect(x: 0, y: 0, width: width, height: 1_000)).height
+        return max(14, ceil(measured))
+    }
+
+    fileprivate func layoutNoticeAndPlot() {
+        let own = noticeHeight
+        if own > 0 {
+            noticeLabel.frame = NSRect(x: 12, y: 76, width: bounds.width - 24, height: own)
+        }
+        let plotY = 76 + max(own, reservedNoticeHeight)
+        plotView.frame = NSRect(x: 6, y: plotY, width: bounds.width - 12, height: max(1, bounds.height - plotY - 3))
+    }
+
     private var rawColor: NSColor = CCMBDashPalette.ink
 
     override var isFlipped: Bool { true }
@@ -577,12 +599,7 @@ final class CompactCodexCardView: CompactAccountCardBaseView {
 
         quotaBar.frame = .zero
 
-        var plotY: CGFloat = 76
-        if !noticeLabel.isHidden {
-            noticeLabel.frame = NSRect(x: pad, y: 76, width: w - pad * 2, height: 14)
-            plotY = 90
-        }
-        plotView.frame = NSRect(x: 6, y: plotY, width: w - 12, height: max(1, bounds.height - plotY - 3))
+        layoutNoticeAndPlot()
     }
 }
 
@@ -705,12 +722,7 @@ final class CompactClaudeCardView: CompactAccountCardBaseView {
 
         quotaBar.frame = .zero
 
-        var plotY: CGFloat = 76
-        if !noticeLabel.isHidden {
-            noticeLabel.frame = NSRect(x: pad, y: 76, width: w - pad * 2, height: 14)
-            plotY = 90
-        }
-        plotView.frame = NSRect(x: 6, y: plotY, width: w - 12, height: max(1, bounds.height - plotY - 3))
+        layoutNoticeAndPlot()
     }
 }
 
@@ -823,12 +835,7 @@ final class CompactGeminiCardView: CompactAccountCardBaseView {
 
         quotaBar.frame = .zero
 
-        var plotY: CGFloat = 76
-        if !noticeLabel.isHidden {
-            noticeLabel.frame = NSRect(x: pad, y: 76, width: w - pad * 2, height: 14)
-            plotY = 90
-        }
-        plotView.frame = NSRect(x: 6, y: plotY, width: w - 12, height: max(1, bounds.height - plotY - 3))
+        layoutNoticeAndPlot()
     }
 }
 
@@ -1160,12 +1167,7 @@ final class CompactExaoneCardView: CompactAccountCardBaseView {
 
         quotaBar.frame = .zero
 
-        var plotY: CGFloat = 76
-        if !noticeLabel.isHidden {
-            noticeLabel.frame = NSRect(x: pad, y: 76, width: w - pad * 2, height: 14)
-            plotY = 90
-        }
-        plotView.frame = NSRect(x: 6, y: plotY, width: w - 12, height: max(1, bounds.height - plotY - 3))
+        layoutNoticeAndPlot()
     }
 }
 
@@ -1234,7 +1236,8 @@ final class CompactMaxRelayCardView: CompactAccountCardBaseView {
             noticeLabel.stringValue = "Max Relay 설정이 없습니다"
             noticeLabel.textColor = CCMBDashPalette.muted
             noticeLabel.isHidden = false
-            plotView.emptyStateMessage = "Max Relay 설정이 없습니다"
+            // The notice row already says this; don't repeat it in the chart.
+            plotView.emptyStateMessage = ""
             plotView.strip = UsageHistoryStrip(
                 caption: "Max Relay",
                 series: [UsageHistorySeries(label: "Max Relay", samples: [], color: CCMBDashPalette.maxRelay)],
@@ -1251,7 +1254,7 @@ final class CompactMaxRelayCardView: CompactAccountCardBaseView {
             noticeLabel.stringValue = reason
             noticeLabel.textColor = CCMBColors.warn
             noticeLabel.isHidden = false
-            plotView.emptyStateMessage = "연결 끊김 · 서버에서 기록을 읽을 수 없습니다"
+            plotView.emptyStateMessage = ""
             plotView.strip = UsageHistoryStrip(
                 caption: "Max Relay",
                 series: [UsageHistorySeries(label: "Max Relay", samples: [], color: CCMBDashPalette.maxRelay)],
@@ -1310,12 +1313,7 @@ final class CompactMaxRelayCardView: CompactAccountCardBaseView {
 
         successRateColumn.frame = NSRect(x: blockX + colW * 2 + 2, y: 5, width: colW, height: 70)
 
-        var plotY: CGFloat = 76
-        if !noticeLabel.isHidden {
-            noticeLabel.frame = NSRect(x: pad, y: 76, width: w - pad * 2, height: 14)
-            plotY = 90
-        }
-        plotView.frame = NSRect(x: 6, y: plotY, width: w - 12, height: max(1, bounds.height - plotY - 3))
+        layoutNoticeAndPlot()
     }
 }
 
@@ -1332,7 +1330,7 @@ final class CompactDashboardView: NSView {
         columns == 2 ? twoColumnViewWidth : viewWidth
     }
 
-    /// 1 (stacked) or 2 (three rows of pairs). Card sizes are the same in both.
+    /// 1 (stacked) or 2 (grid of equal-sized cards).
     var columnCount = 1 {
         didSet { if columnCount != oldValue { layoutCards() } }
     }
@@ -1494,8 +1492,12 @@ final class CompactDashboardView: NSView {
         return cards.filter { !$0.isHidden }
     }
 
-    private func cardHeight(_ card: CompactAccountCardBaseView) -> CGFloat {
-        card.hasNotice ? 144 : 130
+    private func cardHeight(_ card: CompactAccountCardBaseView, columns: Int) -> CGFloat {
+        130 + (columns == 2 ? gridNoticeHeight : card.noticeHeight)
+    }
+
+    private var gridNoticeHeight: CGFloat {
+        visibleCards.map { $0.noticeHeight }.max() ?? 0
     }
 
     private func cardRows(columns: Int) -> [[CompactAccountCardBaseView]] {
@@ -1516,7 +1518,7 @@ final class CompactDashboardView: NSView {
     func naturalHeight(columns: Int) -> CGFloat {
         let rows = cardRows(columns: columns)
         let banner = bannerHeight(columns: columns)
-        let rowsHeight = rows.reduce(CGFloat(0)) { $0 + ($1.map(cardHeight).max() ?? 0) }
+        let rowsHeight = rows.reduce(CGFloat(0)) { $0 + ($1.map { cardHeight($0, columns: columns) }.max() ?? 0) }
         return 6 + (banner > 0 ? banner + Self.cardGap : 0)
             + rowsHeight + Self.cardGap * CGFloat(max(0, rows.count - 1)) + 6
     }
@@ -1532,13 +1534,17 @@ final class CompactDashboardView: NSView {
             y += bannerH + Self.cardGap
         }
 
+        let reserved = columnCount == 2 ? gridNoticeHeight : 0
+        visibleCards.forEach { $0.reservedNoticeHeight = reserved }
+
         for (rowIndex, row) in cardRows(columns: columnCount).enumerated() {
             if rowIndex > 0 { y += Self.cardGap }
             for (column, card) in row.enumerated() {
                 let x = Self.sidePadding + CGFloat(column) * (cardW + Self.cardGap)
-                card.frame = NSRect(x: x, y: y, width: cardW, height: cardHeight(card))
+                card.frame = NSRect(x: x, y: y, width: cardW, height: cardHeight(card, columns: columnCount))
+                card.needsLayout = true
             }
-            y += row.map(cardHeight).max() ?? 0
+            y += row.map { cardHeight($0, columns: columnCount) }.max() ?? 0
         }
 
         y += 6

@@ -2628,9 +2628,6 @@ final class PinnedUsageWindowController: NSWindowController, NSWindowDelegate {
     private var anchorPoint: NSPoint?
     /// Anchor relative to the status button, to follow it across display changes.
     private var anchorOffset: NSPoint?
-    /// Decided once per opening or display change, so later data updates
-    /// never flip the layout back and forth.
-    private var resolvedColumnCount: Int?
     nonisolated(unsafe) private var screenObserver: NSObjectProtocol?
     private var hasPositionedWindow = false
     private var isSettingsExpanded = false
@@ -2781,15 +2778,13 @@ final class PinnedUsageWindowController: NSWindowController, NSWindowDelegate {
         bodyView.addSubview(shareActionsView)
         bodyView.addSubview(updateVersionView)
         bodyView.addSubview(lifecycleActionsView)
-        if transient {
-            screenObserver = NotificationCenter.default.addObserver(
-                forName: NSApplication.didChangeScreenParametersNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.handleScreenChange()
-                }
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleScreenChange()
             }
         }
 
@@ -2855,21 +2850,36 @@ final class PinnedUsageWindowController: NSWindowController, NSWindowDelegate {
         return window.convertToScreen(view.convert(view.bounds, to: nil))
     }
 
-    /// Visible area of the screen that actually holds the clicked menu item.
-    private func anchorVisibleFrame(_ anchor: NSPoint) -> NSRect? {
-        let screen = dismissalExcludedView?.window?.screen
+    /// The screen holding the clicked menu item, or the pinned window itself.
+    private func layoutScreen() -> NSScreen? {
+        guard let anchor = anchorPoint else { return window?.screen ?? NSScreen.main }
+        return dismissalExcludedView?.window?.screen
             ?? NSScreen.screens.first { $0.frame.contains(NSPoint(x: anchor.x, y: anchor.y - 1)) }
             ?? window?.screen
             ?? NSScreen.main
-        return screen?.visibleFrame
+    }
+
+    /// Waits out a window drag, so resizing never fights the pointer.
+    private func relayoutAfterScreenMove() {
+        if NSEvent.pressedMouseButtons != 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                self?.relayoutAfterScreenMove()
+            }
+            return
+        }
+        relayoutWindowForCurrentContent()
+    }
+
+    func windowDidChangeScreen(_ notification: Notification) {
+        guard !isTransient, !isApplyingWindowSize, hasPositionedWindow else { return }
+        relayoutAfterScreenMove()
     }
 
     private func handleScreenChange() {
-        guard anchorPoint != nil else { return }
+        guard anchorPoint != nil || !isTransient else { return }
         if let button = statusButtonRect(), let offset = anchorOffset {
             anchorPoint = NSPoint(x: button.minX + offset.x, y: button.minY + offset.y)
         }
-        resolvedColumnCount = nil
         relayoutWindowForCurrentContent()
     }
 
@@ -2888,22 +2898,32 @@ final class PinnedUsageWindowController: NSWindowController, NSWindowDelegate {
         let bottomInset = showsSettings ? Self.bottomPadding : 0
         let chromeHeight = Self.topPadding + headerHeight
 
-        // Without an anchor (the pinned panel) the layout stays one column at
-        // its natural height.
-        let visible = anchorPoint.flatMap { anchorVisibleFrame($0) }
-        var availableHeight = CGFloat.greatestFiniteMagnitude
+        // The threshold is measured on the one-column height only, never on
+        // the current layout, so the choice cannot feed back into itself.
+        let screen = layoutScreen()
+        let visible = screen?.visibleFrame
         var columns = 1
+        if let screen, let visible {
+            let settingsHeight = buttonsHeight + shareHeight + controlsHeight
+                + versionHeight + lifecycleHeight + settingsGaps
+            let oneColumnHeight = chromeHeight + bottomInset + settingsHeight
+                + compactDashboardView.naturalHeight(columns: 1)
+            let isTall = oneColumnHeight >= screen.frame.height * 2 / 3
+            let fitsWidth = CompactDashboardView.width(columns: 2) + Self.horizontalPadding * 2 <= visible.width
+            columns = isTall && fitsWidth ? 2 : 1
+        }
+        let contentWidth = CompactDashboardView.width(columns: columns) + Self.horizontalPadding * 2
+        // The stored pinned scale is kept; it is only limited to what fits here.
+        var scale: CGFloat = 1
+        var maximumScale: CGFloat = 1
+        var availableHeight = CGFloat.greatestFiniteMagnitude
         if let anchor = anchorPoint, let visible {
             availableHeight = max(chromeHeight + 1, floor(min(anchor.y, visible.maxY) - visible.minY))
-            if let resolvedColumnCount {
-                columns = resolvedColumnCount
-            } else {
-                let oneColumnFits = chromeHeight + compactDashboardView.naturalHeight(columns: 1) <= availableHeight
-                let twoColumnsFitWidth = CompactDashboardView.width(columns: 2) <= visible.width
-                columns = !oneColumnFits && twoColumnsFitWidth ? 2 : 1
-                // Card heights are only meaningful once real data is applied.
-                if lastModel != nil { resolvedColumnCount = columns }
-            }
+        } else if !isTransient {
+            maximumScale = Self.maximumContentScale
+            if let visible { maximumScale = min(maximumScale, visible.width / contentWidth) }
+            scale = min(contentScale, maximumScale)
+            if let visible { availableHeight = max(chromeHeight + 1, floor(visible.height / scale)) }
         }
 
         // Read before anything moves: how far the user has scrolled from the top.
@@ -2912,28 +2932,48 @@ final class PinnedUsageWindowController: NSWindowController, NSWindowDelegate {
 
         compactDashboardView.columnCount = columns
         let dashboardHeight = compactDashboardView.frame.height
-        let bodyHeight = bottomInset + settingsGaps + controlsHeight + buttonsHeight
-            + shareHeight + versionHeight + lifecycleHeight + dashboardHeight
-        let contentWidth = CompactDashboardView.width(columns: columns) + Self.horizontalPadding * 2
+        // Two columns: refresh, pages and share on the left; version/opacity
+        // and lifecycle on the right. Both stacks are three rows tall.
+        let stackHeight = columns == 2
+            ? max(controlsHeight + buttonsHeight + shareHeight, versionHeight + lifecycleHeight)
+            : controlsHeight + buttonsHeight + shareHeight + versionHeight + lifecycleHeight + settingsGaps
+        let bodyHeight = bottomInset + stackHeight + dashboardHeight
         let contentHeight = min(chromeHeight + bodyHeight, availableHeight)
         let viewportHeight = contentHeight - chromeHeight
         let overflows = bodyHeight > viewportHeight
 
         var y = bottomInset
-        if showsSettings {
-            // The settings rows keep their own width, centred under two columns.
-            let settingsX = Self.horizontalPadding
-                + floor((CompactDashboardView.width(columns: columns) - CompactDashboardView.viewWidth) / 2)
-            lifecycleActionsView.frame.origin = NSPoint(x: settingsX, y: y)
-            y += lifecycleHeight + Self.sectionGap
-            updateVersionView.frame.origin = NSPoint(x: settingsX, y: y)
-            y += versionHeight + Self.sectionGap
-            shareActionsView.frame.origin = NSPoint(x: settingsX, y: y)
-            y += shareHeight + Self.sectionGap
-            usagePageButtonsView.frame.origin = NSPoint(x: settingsX, y: y)
-            y += buttonsHeight + Self.sectionGap
-            refreshIntervalControlsView.frame.origin = NSPoint(x: settingsX, y: y)
-            y += controlsHeight + Self.sectionGap
+        if showsSettings && columns == 2 {
+            let leftX = Self.horizontalPadding + CompactDashboardView.sidePadding
+            let cardWidth = CompactDashboardView.viewWidth - CompactDashboardView.sidePadding * 2
+            let rightX = leftX + cardWidth + CompactDashboardView.cardGap
+            // Bounds crop each row's own side padding, so its content edges
+            // land on the card edges above.
+            func place(_ row: NSView, x: CGFloat, y: CGFloat) {
+                let height = row.frame.height
+                row.frame = NSRect(x: x, y: y, width: cardWidth, height: height)
+                row.bounds = NSRect(
+                    x: UsagePanelLayout.sidePadding, y: 0,
+                    width: UsagePanelLayout.contentWidth, height: height
+                )
+            }
+            place(shareActionsView, x: leftX, y: y)
+            place(usagePageButtonsView, x: leftX, y: y + shareHeight)
+            place(refreshIntervalControlsView, x: leftX, y: y + shareHeight + buttonsHeight)
+            place(lifecycleActionsView, x: rightX, y: y)
+            place(updateVersionView, x: rightX, y: y + lifecycleHeight)
+            y += stackHeight
+        } else if showsSettings {
+            let rows: [NSView] = [
+                lifecycleActionsView, updateVersionView, shareActionsView,
+                usagePageButtonsView, refreshIntervalControlsView
+            ]
+            for row in rows {
+                let height = row.frame.height
+                row.frame = NSRect(x: Self.horizontalPadding, y: y, width: UsagePanelLayout.viewWidth, height: height)
+                row.bounds = NSRect(x: 0, y: 0, width: UsagePanelLayout.viewWidth, height: height)
+                y += height + Self.sectionGap
+            }
         }
         compactDashboardView.frame.origin = NSPoint(x: Self.horizontalPadding, y: y)
 
@@ -2957,11 +2997,14 @@ final class PinnedUsageWindowController: NSWindowController, NSWindowDelegate {
 
         if let window {
             let topLeft = NSPoint(x: window.frame.minX, y: window.frame.maxY)
+            let previousSize = window.frame.size
             naturalContentSize = NSSize(width: contentWidth, height: contentHeight)
-            let scale = isTransient ? 1 : contentScale
+            if !isTransient, let visible {
+                maximumScale = max(scale, min(maximumScale, visible.height / contentHeight))
+            }
             window.aspectRatio = naturalContentSize
-            window.contentMinSize = scaledContentSize(scale: isTransient ? 1 : Self.minimumContentScale)
-            window.contentMaxSize = scaledContentSize(scale: isTransient ? 1 : Self.maximumContentScale)
+            window.contentMinSize = scaledContentSize(scale: isTransient ? 1 : min(Self.minimumContentScale, scale))
+            window.contentMaxSize = scaledContentSize(scale: maximumScale)
             isApplyingWindowSize = true
             window.setContentSize(scaledContentSize(scale: scale))
             isApplyingWindowSize = false
@@ -2972,7 +3015,14 @@ final class PinnedUsageWindowController: NSWindowController, NSWindowDelegate {
                     y: min(anchor.y, visible.maxY)
                 ))
             } else if hasPositionedWindow {
-                window.setFrameTopLeftPoint(topLeft)
+                var point = topLeft
+                // Only a resize pulls the window back inside the screen.
+                if window.frame.size != previousSize, let visible {
+                    let size = window.frame.size
+                    point.x = max(visible.minX, min(point.x, visible.maxX - size.width))
+                    point.y = min(visible.maxY, max(point.y, visible.minY + size.height))
+                }
+                window.setFrameTopLeftPoint(point)
             }
         }
     }
@@ -3105,6 +3155,8 @@ final class PinnedUsageWindowController: NSWindowController, NSWindowDelegate {
             MaxRelayStore.shared.refreshIfNeeded(force: false)
         }
         if !hasPositionedWindow {
+            // Size first (pinned), so centering uses the final layout.
+            if !isTransient, lastModel != nil { relayoutWindowForCurrentContent() }
             window?.center()
             hasPositionedWindow = true
         }
@@ -3127,7 +3179,6 @@ final class PinnedUsageWindowController: NSWindowController, NSWindowDelegate {
         guard isTransient else { return }
         anchorPoint = point
         anchorOffset = statusButtonRect().map { NSPoint(x: point.x - $0.minX, y: point.y - $0.minY) }
-        resolvedColumnCount = nil
         // A fresh opening starts at the top of the content.
         bodyScrollView.contentView.scroll(to: NSPoint(
             x: 0,
@@ -3176,6 +3227,8 @@ final class PinnedUsageWindowController: NSWindowController, NSWindowDelegate {
     func windowDidEndLiveResize(_ notification: Notification) {
         guard !isTransient else { return }
         CCMBPreferences.shared.defaults.set(Double(contentScale), forKey: Self.contentScaleDefaultsKey)
+        // The visible natural height depends on the scale.
+        relayoutWindowForCurrentContent()
     }
 
     private func scaledContentSize(scale: CGFloat) -> NSSize {
