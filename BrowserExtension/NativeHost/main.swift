@@ -305,6 +305,9 @@ func requestListenerRecovery() {
                                           CFNotificationName(recoveryNotificationName), nil, nil, true)
 }
 
+/// 앱이 꺼져 있을 때 미리 읽은 첫 요청(연결 뒤 그대로 전달한다).
+var firstFrame: Data?
+
 // 2) 엔진 연결 — 없으면 Barobogi를 백그라운드로 실행하고 잠시 기다린다.
 var engineFD = connectEngine()
 if engineFD == nil {
@@ -325,6 +328,16 @@ if engineFD == nil {
             fail("engine_unavailable", "한툴이 실행 중이지만 브라우저 연결을 열지 못했습니다. 잠시 후 다시 시도하거나 한툴을 다시 시작하세요.")
         }
     } else {
+        // 영상 동기화 확인만으로는 꺼 둔 한툴을 다시 켜지 않는다. 지연 0으로 답하고 끝낸다.
+        guard let frame = try? BrowserFrameIO.readFrame(STDIN_FILENO, maxLength: BrowserBridge.maxIncomingFrame) else { exit(0) }
+        if let object = try? JSONSerialization.jsonObject(with: frame) as? [String: Any],
+           object["type"] as? String == "videoSync", let id = object["id"] as? String {
+            if let reply = try? JSONSerialization.data(withJSONObject: ["v": 1, "id": id, "ok": true, "delayMs": 0, "running": false]) {
+                send(reply)
+            }
+            exit(0)
+        }
+        firstFrame = frame
         guard launchContainingApp() else {
             fail("app_not_found", "한툴 앱을 실행하지 못했습니다. 한툴을 응용 프로그램 폴더에 설치하고 '브라우저 번역…'에서 다시 준비하세요.")
         }
@@ -357,6 +370,13 @@ let reader = Thread {
     }
 }
 reader.start()
+if let firstFrame {
+    do {
+        try BrowserFrameIO.writeFrame(engine, firstFrame)
+    } catch {
+        fail("engine_disconnected", "한툴 브라우저 엔진 연결이 끊겼습니다. 다시 번역하면 새로 연결합니다.")
+    }
+}
 
 while true {
     let frame: Data

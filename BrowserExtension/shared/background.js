@@ -2189,6 +2189,76 @@ async function handlePopup(message) {
   }
 }
 
+// MARK: - 영상 화면 맞추기: 한툴이 알려 주는 지연 ms만 내용 스크립트(autoshorts.js)에 전달한다. 페이지 정보는 보내지 않는다.
+// 번역 요청과 섞이지 않게 별도 네이티브 연결을 쓴다.
+const videoSync = { port: null, waiters: [], value: 0, until: 0, timer: 0, idle: 0, seq: 0 };
+
+/** 재생 중인 영상이 없어 요청이 끊기면 연결(도우미 프로세스)을 닫는다. */
+function closeIdleVideoSync() {
+  const port = videoSync.port;
+  videoSync.port = null;
+  port?.disconnect();
+}
+
+function finishVideoSync(value, holdMs) {
+  clearTimeout(videoSync.timer);
+  videoSync.value = value;
+  videoSync.until = Date.now() + holdMs;
+  for (const resolve of videoSync.waiters.splice(0)) resolve(value);
+}
+
+function videoDelay() {
+  if (IS_SAFARI_TRANSPORT) return Promise.resolve(0);
+  clearTimeout(videoSync.idle);
+  videoSync.idle = setTimeout(closeIdleVideoSync, 20000);
+  if (Date.now() < videoSync.until) return Promise.resolve(videoSync.value);
+  return new Promise((resolve) => {
+    videoSync.waiters.push(resolve);
+    if (videoSync.waiters.length > 1) return;
+    try {
+      if (!videoSync.port) {
+        const port = api.runtime.connectNative(HOST_NAME);
+        port.onMessage.addListener((message) => {
+          if (videoSync.port !== port || message?.ok !== true) return;
+          const delay = Number.isFinite(message.delayMs) ? message.delayMs : 0;
+          // 한툴이 꺼져 있으면 도우미를 자주 띄우지 않는다.
+          finishVideoSync(delay, message.running === false ? 15000 : 1000);
+        });
+        port.onDisconnect.addListener(() => {
+          void api.runtime.lastError;
+          if (videoSync.port !== port) return;
+          videoSync.port = null;
+          if (videoSync.waiters.length) finishVideoSync(0, 5000);
+          else videoSync.value = 0;
+        });
+        videoSync.port = port;
+      }
+      videoSync.timer = setTimeout(() => finishVideoSync(0, 5000), 4000);
+      videoSync.seq += 1;
+      videoSync.port.postMessage({ v: 1, type: "videoSync", id: `vs-${videoSync.seq}` });
+    } catch {
+      videoSync.port = null;
+      finishVideoSync(0, 15000);
+    }
+  });
+}
+
+/** YouTube 밖의 페이지: 이미 허용된 사이트 접근이 있을 때만 영상 맞춤 스크립트를 넣는다(권한 요청 없음). */
+async function injectVideoSync(tabId) {
+  if (IS_SAFARI_TRANSPORT || !api.scripting?.executeScript) return;
+  const origin = originOf((await api.tabs.get(tabId)).url);
+  if (!origin || origin === "https://www.youtube.com" || !(await originPermitted(origin))) return;
+  await api.scripting.executeScript({ target: { tabId }, files: ["autoshorts.js"] });
+}
+
+api.tabs.onUpdated.addListener((tabId, info) => {
+  if (info.status === "complete") injectVideoSync(tabId).catch(() => {});
+});
+api.tabs.onActivated.addListener(({ tabId }) => { injectVideoSync(tabId).catch(() => {}); });
+Promise.resolve(api.tabs.query({ active: true }))
+  .then((tabs) => Promise.all(tabs.map((tab) => injectVideoSync(tab.id).catch(() => {}))))
+  .catch(() => {});
+
 api.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message !== "object" || typeof message.cmd !== "string") return false;
   if (sender.id !== api.runtime.id) return false;
@@ -2203,6 +2273,7 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
       handleProgress(message, sender);
       return false; // 응답 없음(배경 전용 신호)
     }
+    if (message.cmd === "videoSync") return reply(videoDelay().then((delayMs) => ({ ok: true, delayMs })));
     return reply(handleContent(message, sender));
   }
   const extensionBase = api.runtime.getURL("");

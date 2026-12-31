@@ -317,7 +317,26 @@ public final class AppModel: ObservableObject, FileDownloadHosting {
     }
     @Published private(set) var addressFocusRequest: AddressFocusRequest?
     weak var activeAddressFieldAnchor: AddressFieldAnchorBox?
+    /// 웹 앱 전용 창: 같은 ⌘L 키 입력이 두 경로로 들어와도 한 번만 전환한다.
+    private var lastWebAppCommandLTimestamp: TimeInterval?
+    static func isCommandKey(_ event: NSEvent, keyCode: UInt16, character: String) -> Bool {
+        event.type == .keyDown
+            && event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command
+            && (event.keyCode == keyCode || event.charactersIgnoringModifiers?.lowercased() == character)
+    }
     func requestAddressFocus(for tab: LoginBrowserModel, isNewTab: Bool = false, isExplicit: Bool = false) {
+        if webAppID != nil {
+            // 클릭·자동 focus·⌘T 요청은 버리고, 사용자가 직접 누른 ⌘L 만 도구 줄을 보이거나 숨긴다.
+            guard let event = NSApp.currentEvent, Self.isCommandKey(event, keyCode: 37, character: "l"),
+                  !event.isARepeat, event.timestamp != lastWebAppCommandLTimestamp else { return }
+            lastWebAppCommandLTimestamp = event.timestamp
+            if webAppToolbarRevealed {
+                webAppToolbarRevealed = false
+                clearAddressFocusRequest()
+                return
+            }
+            webAppToolbarRevealed = true
+        }
         addressFocusRequest = AddressFocusRequest(tabID: tab.tabID, attemptId: tab.logicalAttemptId, isNewTab: isNewTab, isExplicit: isExplicit)
     }
     func clearAddressFocusRequest() { addressFocusRequest = nil }
@@ -448,6 +467,10 @@ public final class AppModel: ObservableObject, FileDownloadHosting {
     private(set) weak var primaryModel: AppModel?
     private var primaryAIPanelObservation: AnyCancellable?
     var isSatellite: Bool { primaryModel != nil }
+    /// 설치한 웹 앱의 전용 창이면 그 앱 ID. 다른 창의 탭을 받지 않고, 저장·두 번 누르기 호출 대상에서 빠진다.
+    var webAppID: UUID?
+    /// 웹 앱 전용 창은 사이트만 보인다. 주소 입력(⌘L 등)을 부른 동안에만 기존 도구 줄과 상태 줄을 잠시 보인다.
+    @Published var webAppToolbarRevealed = false
     private struct WeakAppModel { weak var model: AppModel? }
     private var satelliteRefs: [WeakAppModel] = []
     /// 주 모델이 거느린 열린 추가 창 모델(생성 순서).
@@ -848,6 +871,7 @@ public final class AppModel: ObservableObject, FileDownloadHosting {
 
     func openExplicitBlankTab() {
         resetEmptyBrowserWindowClose()
+        if webAppID != nil { return }   // 웹 앱 전용 창의 ⌘T: 빈 탭도 주소줄도 없이 무시한다.
         if supportsFavoritesHome, let blank = pageTabs.first(where: { $0.isShowingHome && $0.currentURL == nil }) {
             selectTab(blank.tabID)
             requestAddressFocus(for: blank, isNewTab: true, isExplicit: true)
@@ -1529,7 +1553,7 @@ public final class AppModel: ObservableObject, FileDownloadHosting {
         let selected = tabs.firstIndex { $0.tabID == selectedTabID } ?? 0
         // 창마다 따로 걸러 창별 그룹과 순서를 남긴다. 추가 창은 실제 페이지 탭(빈 새 탭 제외)만 저장하며, 합친 탭 수로 자르지 않는다.
         var windows: [(entries: [BrowserSession.Tab?], selected: Int)] = [(tabs.map(\.sessionEntry), selected)]
-        for satellite in liveSatellites {
+        for satellite in liveSatellites where satellite.webAppID == nil {
             let entries = satellite.tabs.map { tab -> BrowserSession.Tab? in
                 if let entry = tab.sessionEntry, entry.url != nil { return entry }
                 return nil
@@ -2299,7 +2323,7 @@ public final class AppModel: ObservableObject, FileDownloadHosting {
         tab.appModel = self
         setTabOpener(childID: tab.tabID, openerID: opener.tabID)
         tab.startOnRoute(url, route: route)
-        if keepOpenerSelected {
+        if keepOpenerSelected && webAppID == nil {
             tabs.insert(tab, at: index + 1)
             extensionLifecycle?.tabOpened(tab)
             schedulePopupBurstFocus(firstTabID: tab.tabID, openerID: opener.tabID)
@@ -2344,7 +2368,7 @@ public final class AppModel: ObservableObject, FileDownloadHosting {
     }
 
     /// 이 창이 탭 하나를 더 받을 자리가 있는지.
-    var canReceiveTransferredTab: Bool { pageTabs.count < Self.maxTabs }
+    var canReceiveTransferredTab: Bool { webAppID == nil && pageTabs.count < Self.maxTabs }
 
     /// 탭을 이 창에서 떼어 낸다. 웹뷰는 해제하지 않고 그대로 넘기며(teardown 없음), 호출한 쪽이 곧바로 다른 창에 붙여야 한다.
     /// 떼고 나면 이 창이 비는 경우: 추가 창은 빈 새 탭을 채우고(호출한 쪽이 창을 닫는다), 주 창은 평소 마지막 탭을 닫을 때와
@@ -2778,6 +2802,10 @@ public final class AppModel: ObservableObject, FileDownloadHosting {
     /// "+": a blank tab with the usual start behaviour (built-in home or the user's start page).
     @discardableResult
     func newTab(explicitURL: Bool = false) -> LoginBrowserModel? {
+        // 웹 앱 전용 창에는 탭 줄이 없다: 숨은 탭을 만들지 않고 보고 있는 화면에서 연다(뒤로 가기로 돌아온다).
+        if webAppID != nil {
+            return browser
+        }
         leaveFavoritesHome()
         let backing = isBackingOnly ? tabs[0] : nil
         revealBackingTab()
@@ -2861,7 +2889,7 @@ public final class AppModel: ObservableObject, FileDownloadHosting {
         setLoungePresented(false, why: .externalURL)
         for url in candidates {
             let current = browser
-            if current.isShowingHome {   // blank/home tab: open() drops its stale home view
+            if current.isShowingHome || webAppID != nil {   // blank/home tab: open() drops its stale home view
                 current.open(url)
             } else if tabs.count < Self.maxOpenTabs, let tab = newTab(explicitURL: true) {
                 tab.open(url)
@@ -2916,6 +2944,12 @@ public final class AppModel: ObservableObject, FileDownloadHosting {
         previewLoads.removeValue(forKey: id)
         previewRouteWaits.removeValue(forKey: id)
         previewVisibleIDs.remove(id)
+        // 웹 앱 전용 창: 마지막 화면을 닫으면 창을 닫고, 팝업을 닫으면 그것을 연 화면으로 돌아간다.
+        if webAppID != nil, tabs.count == 1, tabs[0].tabID == id {
+            onRequestWindowClose?()
+            return
+        }
+        let webAppOpener = webAppID == nil ? nil : tabOpeners[id]
         tabOpeners.removeValue(forKey: id)
         loungeLoginRestoreTabIDs.remove(id)
         var finishedBatch: LoungeReturnContext?
@@ -2971,6 +3005,7 @@ public final class AppModel: ObservableObject, FileDownloadHosting {
         }
         if wasSelected {
             var next = tabs[min(index, tabs.count - 1)]
+            if let webAppOpener, let opener = tabs.first(where: { $0.tabID == webAppOpener }) { next = opener }
             if let batch = finishedBatch, let prior = tabs.first(where: { $0.tabID == batch.priorTabID }) {
                 next = prior
                 if !batch.returnToLounge { setLoungePresented(false) }
@@ -3255,7 +3290,7 @@ public final class AppModel: ObservableObject, FileDownloadHosting {
         guard tab.adoptPopup(configuration: configuration, openerUCC: opener.contentController,
                              targetURL: targetURL, mode: mode, route: route,
                              primaryStore: primaryStore) != nil else { return nil }
-        if keepOpenerSelected {
+        if keepOpenerSelected && webAppID == nil {
             tabs.insert(tab, at: index + 1)
             extensionLifecycle?.tabOpened(tab)
             schedulePopupBurstFocus(firstTabID: tab.tabID, openerID: opener.tabID)

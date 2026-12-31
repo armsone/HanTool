@@ -84,7 +84,7 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.83.6</string>
+	<string>1.85.3</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
@@ -98,9 +98,19 @@
 				<string>https</string>
 			</array>
 		</dict>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>CFBundleURLName</key>
+			<string>한툴 웹 앱</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>hantool-webapp</string>
+			</array>
+		</dict>
 	</array>
 	<key>CFBundleVersion</key>
-	<string>202612311425</string>
+	<string>202612312352</string>
 	<key>HTDBuildStamp</key>
 	<string>202612210002</string>
 	<key>LSApplicationCategoryType</key>
@@ -116,6 +126,8 @@
 	</dict>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>'선택한 메일 번역' 기능 실행 시 Mail에서 선택된 메시지를 읽거나, 주소창의 터미널 관련 단축키(예: 홈브로) 실행 시 독립된 새 터미널 창을 안전하게 띄우기 위해 Apple Events를 사용합니다.</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>'스피커 동시 재생'의 정밀 믹싱을 직접 켠 경우에만 재생 중인 소리를 받아 선택한 스피커별 좌우 배치·음량·지연 보정으로 내보냅니다. 소리는 저장하거나 외부로 전송하지 않습니다.</string>
 	<key>NSContactsUsageDescription</key>
 	<string>주소창에서 사용자가 직접 켠 경우에만 연락처 이름·전화번호를 검색해 전화 걸기나 메시지 보내기로 연결합니다.</string>
 	<key>NSDesktopFolderUsageDescription</key>

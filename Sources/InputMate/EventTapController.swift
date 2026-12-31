@@ -15,6 +15,13 @@ final class EventTapController {
     var onKeyboardEventSkipped: (() -> Void)?
     /// 건너뛴 keyDown도 타이핑 잠금에는 반영해야 하므로 키 코드와 수식키만 넘긴다(저장·기록하지 않는다).
     var onSkippedKeyDown: ((CGKeyCode, CGEventFlags) -> Void)?
+    /// 키를 뗀 키 코드와 탭이 받은 시점의 단조시각(ns). 메인 스레드에 비동기로만 알린다(저장·기록하지 않는다).
+    var onKeyUp: ((CGKeyCode, UInt64) -> Void)?
+
+    /// 이 앱이 만들어 보낸 키(교정 입력 등)는 사용자가 실제로 누른 키가 아니다.
+    static func isOwnSyntheticEvent(_ event: CGEvent) -> Bool {
+        event.getIntegerValueField(.eventSourceUnixProcessID) == Int64(ProcessInfo.processInfo.processIdentifier)
+    }
 
     /// 키보드 탭이 메인 스레드를 기다리는 최대 시간. 메인 스레드가 이 시간 안에 해당 키 처리를 시작하지 못하면
     /// 키는 변경 없이 즉시 통과한다. 이미 처리를 시작한 키는 끝날 때까지 기다리므로 중복 처리나 이중 입력이 없다.
@@ -276,20 +283,31 @@ final class EventTapController {
             return Unmanaged.passUnretained(event)
         }
 
-        // 키를 뗀 이벤트는 어떤 처리기도 상태를 바꾸거나 소비하지 않으므로 메인 스레드를 거치지 않는다.
-        if type == .keyUp { return Unmanaged.passUnretained(event) }
+        // 키를 뗀 이벤트는 소비하지 않고 메인 스레드도 기다리지 않는다. 잠금 해제 시각 계산용 값만 비동기로 넘긴다.
+        // 메인 큐는 순서를 지키므로 같은 키의 keyDown 처리보다 먼저 실행되지 않는다.
+        if type == .keyUp {
+            if !Self.isOwnSyntheticEvent(event) {
+                let upNanos = DispatchTime.now().uptimeNanoseconds
+                let upKeyCode = CGKeyCode(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
+                DispatchQueue.main.async { [weak self] in
+                    self?.onKeyUp?(upKeyCode, upNanos)
+                }
+            }
+            return Unmanaged.passUnretained(event)
+        }
 
         let handoff = KeyboardHandoff()
         let unmanagedEvent = Unmanaged.passUnretained(event)
         // 통과된 이벤트는 나중에 읽을 수 없으므로 필요한 값만 미리 복사한다.
         let keyCode = CGKeyCode(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
         let flags = event.flags
+        let isOwnSynthetic = Self.isOwnSyntheticEvent(event)
         DispatchQueue.main.async { [self] in
             guard handoff.claim() else {
                 // 시간 안에 시작하지 못해 이미 통과된 키다. 키 순서를 추적하는 상태만 안전하게 비운다.
                 if type == .keyDown {
                     self.onKeyboardEventSkipped?()
-                    self.onSkippedKeyDown?(keyCode, flags)
+                    if !isOwnSynthetic { self.onSkippedKeyDown?(keyCode, flags) }
                 }
                 return
             }

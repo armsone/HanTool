@@ -220,6 +220,8 @@ struct InputMateSettingsView: View {
                 GroupBox("트랙패드 잠금 보호") {
                     VStack(alignment: .leading, spacing: 10) {
                         Toggle("키보드 입력 시 트랙패드 잠그기", isOn: preferenceBinding(\.trackpadProtectionEnabled))
+                        unlockDelaySlider
+                            .disabled(!settings.preferences.trackpadProtectionEnabled)
                         Toggle("커서 이동 차단", isOn: preferenceBinding(\.blockPointerMovement))
                             .disabled(!settings.preferences.trackpadProtectionEnabled)
                         Toggle("클릭 차단", isOn: preferenceBinding(\.blockClicks))
@@ -266,6 +268,28 @@ struct InputMateSettingsView: View {
                 .background(.httCard, in: RoundedRectangle(cornerRadius: 8))
             }
             .padding(14)
+        }
+    }
+
+    private var unlockDelaySlider: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            LabeledContent("키를 뗀 뒤 잠금 해제", value: secondsText(settings.preferences.unlockDelaySeconds))
+                .accessibilityHidden(true)
+            HStack(spacing: 8) {
+                Text(secondsText(GuardPreferences.unlockDelayRange.lowerBound))
+                    .accessibilityHidden(true)
+                Slider(
+                    value: unlockDelayBinding,
+                    in: GuardPreferences.unlockDelayRange,
+                    step: 0.1,
+                    label: { Text("키를 뗀 뒤 잠금 해제") }
+                )
+                .labelsHidden()
+                .accessibilityLabel("키를 뗀 뒤 잠금 해제")
+                .accessibilityValue(secondsText(settings.preferences.unlockDelaySeconds))
+                Text(secondsText(GuardPreferences.unlockDelayRange.upperBound))
+                    .accessibilityHidden(true)
+            }
         }
     }
 
@@ -344,6 +368,22 @@ struct InputMateSettingsView: View {
             get: { settings.preferences.activationRegion },
             set: { settings.preferences.activationRegion = $0 }
         )
+    }
+
+    private var unlockDelayBinding: Binding<Double> {
+        Binding(
+            get: { settings.preferences.unlockDelaySeconds },
+            set: {
+                let seconds = GuardPreferences.sanitizedUnlockDelay($0)
+                if seconds != settings.preferences.unlockDelaySeconds {
+                    settings.preferences.unlockDelaySeconds = seconds
+                }
+            }
+        )
+    }
+
+    private func secondsText(_ seconds: Double) -> String {
+        String(format: "%.1f초", seconds)
     }
 
     private func preferenceBinding(_ keyPath: WritableKeyPath<GuardPreferences, Bool>) -> Binding<Bool> {

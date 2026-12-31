@@ -1677,19 +1677,22 @@ struct SatelliteBrowserRootView: View {
             }
         )
         .background(MainWindowKeyMonitor(appModel: appModel))
-        .background(
-            HTTNativeTitlebarToolbarInstaller(
-                appModel: appModel,
-                showsBrowserTabs: true,
-                sidebarEdgeX: 0,
-                isNarrowToolbar: actualRootWidth <= 1200,
-                appearance: appearance,
-                palette: palette
-            )
-            .frame(width: 0, height: 0)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-        )
+        .background {
+            // 웹 앱 전용 창은 탭 줄·도구 줄을 달지 않고 기본 제목 막대(앱 이름)만 쓴다.
+            if appModel.webAppID == nil {
+                HTTNativeTitlebarToolbarInstaller(
+                    appModel: appModel,
+                    showsBrowserTabs: true,
+                    sidebarEdgeX: 0,
+                    isNarrowToolbar: actualRootWidth <= 1200,
+                    appearance: appearance,
+                    palette: palette
+                )
+                .frame(width: 0, height: 0)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
+        }
         .alert(isPresented: $appModel.showingAlert) {
             Alert(
                 title: Text("안내"),

@@ -46,6 +46,19 @@ public struct GuardPreferences: Codable, Equatable, Sendable {
     public var blockPointerMovement = true
     public var blockClicks = true
     public var blockScrolling = true
+    /// 키를 뗀 뒤 트랙패드 잠금을 해제하기까지의 시간(초).
+    public var unlockDelaySeconds = GuardPreferences.defaultUnlockDelaySeconds {
+        didSet { unlockDelaySeconds = Self.sanitizedUnlockDelay(unlockDelaySeconds) }
+    }
+    public static let unlockDelayRange: ClosedRange<Double> = 0.1...5.0
+    public static let defaultUnlockDelaySeconds = 1.0
+
+    /// 유한하지 않은 값은 기본값으로, 범위 밖 값은 경계로 맞추고 0.1초 단위로 정리한다.
+    public static func sanitizedUnlockDelay(_ seconds: Double) -> Double {
+        guard seconds.isFinite else { return defaultUnlockDelaySeconds }
+        let clamped = min(max(seconds, unlockDelayRange.lowerBound), unlockDelayRange.upperBound)
+        return (clamped * 10).rounded() / 10
+    }
     public var launchAtLogin = false
     public var restartProtectionAfterWake = true
     public var automaticallyRecoverFromHighLoad = true
@@ -81,6 +94,7 @@ public struct GuardPreferences: Codable, Equatable, Sendable {
         case blockPointerMovement
         case blockClicks
         case blockScrolling
+        case unlockDelaySeconds
         case launchAtLogin
         case restartProtectionAfterWake
         case automaticallyRecoverFromHighLoad
@@ -109,6 +123,9 @@ public struct GuardPreferences: Codable, Equatable, Sendable {
         blockPointerMovement = try values.decodeIfPresent(Bool.self, forKey: .blockPointerMovement) ?? true
         blockClicks = try values.decodeIfPresent(Bool.self, forKey: .blockClicks) ?? true
         blockScrolling = try values.decodeIfPresent(Bool.self, forKey: .blockScrolling) ?? true
+        unlockDelaySeconds = Self.sanitizedUnlockDelay(
+            (try? values.decodeIfPresent(Double.self, forKey: .unlockDelaySeconds)) ?? Self.defaultUnlockDelaySeconds
+        )
         launchAtLogin = try values.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? false
         restartProtectionAfterWake = try values.decodeIfPresent(Bool.self, forKey: .restartProtectionAfterWake) ?? true
         automaticallyRecoverFromHighLoad = try values.decodeIfPresent(Bool.self, forKey: .automaticallyRecoverFromHighLoad) ?? true

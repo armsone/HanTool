@@ -1,6 +1,29 @@
 import Darwin
 import Foundation
 
+/// 브라우저 확장이 영상 화면을 늦출 시간(ms). 한툴 자체 브라우저는 `PageVideoSync`로 받는다. 스피커 컨트롤러(메인)가 쓰고 접속 스레드가 읽는다. 저장하지 않는다.
+final class BrowserVideoSync: @unchecked Sendable {
+    static let shared = BrowserVideoSync()
+    /// 확장이 프레임을 담아 둘 수 있는 상한. HanToolVideoSync.js의 MAX_DELAY_MS와 같다.
+    static let maxDelayMilliseconds = 1000
+    private let lock = NSLock()
+    private var value = 0
+
+    var delayMilliseconds: Int {
+        get { lock.lock(); defer { lock.unlock() }; return value }
+        set { lock.lock(); value = min(Self.maxDelayMilliseconds, max(0, newValue)); lock.unlock() }
+    }
+
+    /// `videoSync` 요청이면 지연 ms만 담은 응답, 아니면 nil(기존 번역 엔진으로 넘긴다).
+    func response(to frame: Data) -> Data? {
+        guard frame.count <= 256,
+              let object = try? JSONSerialization.jsonObject(with: frame) as? [String: Any],
+              object["type"] as? String == "videoSync",
+              let id = object["id"] as? String else { return nil }
+        return try? JSONSerialization.data(withJSONObject: ["v": 1, "id": id, "ok": true, "delayMs": delayMilliseconds])
+    }
+}
+
 /// Chrome·Whale 네이티브 메시징 도우미(SMTBrowserHost)가 접속하는 앱 쪽 Unix 도메인 소켓 서버.
 /// - 네트워크 포트를 열지 않는다. 소켓은 사용자별 임시 폴더(0700)에 0600으로 만든다.
 /// - 접속마다 같은 사용자 + 같은 팀으로 서명된 도우미(식별자 고정)인지 확인하고, 아니면 안내 오류 후 끊는다.
@@ -212,6 +235,13 @@ final class BrowserBridgeServer: @unchecked Sendable {
                 break
             } catch {
                 break
+            }
+            if let response = BrowserVideoSync.shared.response(to: frame) {
+                writer.async {
+                    guard !gate.closed else { return }
+                    try? BrowserFrameIO.writeFrame(fd, response)
+                }
+                continue
             }
             Task.detached(priority: .userInitiated) {
                 // 중간 진행 프레임(같은 요청 id, 단계·개수만)도 최종 응답과 같은 직렬 게이트로 쓴다. 진행은 handle이

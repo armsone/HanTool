@@ -404,10 +404,11 @@ for pid in "${SWIFT_PIDS[@]}"; do
 done
 [ "$SWIFT_FAILED" = 0 ] || exit 1
 
-if [ "${SIGN_TIMESTAMP:-0}" = "1" ]; then
-  cp "$APP_BUNDLE/Contents/MacOS/$EXECUTABLE_NAME" "$BUILD_DIR/HanTool.unstripped"
-  xcrun strip -x "$APP_BUNDLE/Contents/MacOS/$EXECUTABLE_NAME"
-fi
+# 서명 전 로컬 심볼 제거(앱 용량 절감). 전역 심볼은 남기며, 심볼 해석용 원본은 번들 밖 build/에 둔다.
+cp "$APP_BUNDLE/Contents/MacOS/$EXECUTABLE_NAME" "$BUILD_DIR/HanTool.unstripped"
+xcrun strip -x "$APP_BUNDLE/Contents/MacOS/$EXECUTABLE_NAME"
+cp "$SAFARI_APPEX/Contents/MacOS/SMTSafariExtension" "$BUILD_DIR/SMTSafariExtension.unstripped"
+xcrun strip -x "$SAFARI_APPEX/Contents/MacOS/SMTSafariExtension"
 
 # 브라우저 번역: Chrome·Whale 네이티브 메시징 도우미, 압축 해제용 확장, Safari 웹 확장(.appex)
 APP_VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$ROOT_DIR/Info.plist")"
@@ -528,7 +529,9 @@ stage_extension() {
   mkdir -p "$dest/icons" "$dest/fonts" "$dest/provider-logos"
   cp "$BROWSER_DIR/shared/fx.js" "$BROWSER_DIR/shared/background.js" "$BROWSER_DIR/shared/content.js" \
      "$BROWSER_DIR/shared/popup.html" "$BROWSER_DIR/shared/popup.js" "$BROWSER_DIR/shared/popup.css" \
-     "$BROWSER_DIR/shared/autoshorts.js" "$dest/"
+     "$dest/"
+  # 영상 화면 지연 로직은 한툴 브라우저와 공용이라 확장에는 autoshorts.js 앞에 이어 붙인다.
+  cat "$ROOT_DIR/Resources/HanToolVideoSync.js" "$BROWSER_DIR/shared/autoshorts.js" > "$dest/autoshorts.js"
   # WKWebExtension은 외부 JS를 한국어 로케일에서 레거시 문자셋으로 읽어 한글이 깨지고 정규식이 오류를 낼 수 있다.
   # 복사본 JS의 비ASCII 문자만 \uXXXX(UTF-16)로 바꿔 인코딩과 무관하게 같은 의미로 읽히게 한다. 원본은 UTF-8 그대로다.
   python3 -I - "$dest/fx.js" "$dest/background.js" "$dest/content.js" "$dest/popup.js" <<'PY'
@@ -571,6 +574,10 @@ stage_extension "$SAFARI_APPEX/Contents/Resources" "$BROWSER_DIR/safari/manifest
 step "리소스/Info.plist/프레임워크 복사"
 cp "$ROOT_DIR/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 cp "$ROOT_DIR/Resources/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+# 스피커 설정의 테스트 음악
+for track in SpeakerFullMix SpeakerCheck SpeakerEqualLevel; do
+  install -m 644 "$ROOT_DIR/Resources/$track.mp3" "$APP_BUNDLE/Contents/Resources/$track.mp3"
+done
 # Endpoint metadata is included only in operator-authorized distributions and sealed by app signing.
 if [ -f "$ROOT_DIR/Resources/HanToolRelay.json" ]; then
   cp "$ROOT_DIR/Resources/HanToolRelay.json" "$APP_BUNDLE/Contents/Resources/HanToolRelay.json"
@@ -578,6 +585,8 @@ fi
 # 외부 AI(AIBI 0.5.3) 공통 런타임과 제공사 레지스트리 — 메일 번역기 원본과 같은 파일
 # 원화 환산 공용 파서(메일 서식 보기의 격리된 WKWebView 스크립트가 읽는 번들 파일 — 브라우저 확장과 같은 fx.js)
 cp "$BROWSER_DIR/shared/fx.js" "$APP_BUNDLE/Contents/Resources/fx.js"
+# 한툴 브라우저의 영상 화면 자동 맞추기(격리된 WKContentWorld에서 읽는 번들 파일)
+install -m 644 "$ROOT_DIR/Resources/HanToolVideoSync.js" "$APP_BUNDLE/Contents/Resources/HanToolVideoSync.js"
 cp "$ROOT_DIR/Resources/aibi-browser-runtime.js" "$ROOT_DIR/Resources/aibi-providers.json" "$APP_BUNDLE/Contents/Resources/"
 # 화면 번역도 stage_extension이 BrowserExtension/Chromium/fonts에 넣은 원본 글꼴과 라이선스를 함께 쓴다.
 if [ -d "$ROOT_DIR/Resources/InterfaceIcons" ]; then
@@ -637,85 +646,6 @@ step "검증된 브라우저 엔진 런타임(EngineRuntime) 복사"
 ditto "$BROWSER_RUNTIME_SOURCE" "$APP_BUNDLE/Contents/Resources/EngineRuntime"
 step "검증된 안정판 브라우저 엔진 런타임(StableEngineRuntime) 복사"
 ditto "$STABLE_BROWSER_RUNTIME_SOURCE" "$APP_BUNDLE/Contents/Resources/StableEngineRuntime"
-
-# 두 엔진 런타임에서 경로·내용·권한·확장 속성이 완전히 같은 일반 파일만 하드링크로 한 벌만 보관한다(앱 용량 절감).
-# - 심볼릭 링크는 쓰지 않는다: 앱이 런타임·도구를 lstat 일반 파일로만 받아들이므로 하드링크만 보안 경계를 바꾸지 않는다.
-# - 하드링크는 앱 번들 안의 두 복사본 사이에서만 만든다(원본 런타임·설치본은 건드리지 않는다). 내용이 하나라도 다르면
-#   (서명이 다른 .so, 다른 버전의 htd-engine 등) 각자의 파일을 그대로 둔다. 링크가 풀려도(Finder 복사 등) 내용은 같아 동작이 같다.
-# - 링크 전후 두 런타임의 파일 목록·권한·SHA-256이 완전히 같아야 하며, 다르면 빌드를 중단한다.
-step "두 엔진 런타임 동일 파일 하드링크 공유"
-python3 -I - "$APP_BUNDLE" "$APP_BUNDLE/Contents/Resources/EngineRuntime" "$APP_BUNDLE/Contents/Resources/StableEngineRuntime" <<'PY'
-import hashlib, os, stat, subprocess, sys
-
-bundle, run_a, run_b = (os.path.realpath(p) for p in sys.argv[1:4])
-for run in (run_a, run_b):
-    if os.path.islink(run) or not os.path.isdir(run) or not run.startswith(bundle + os.sep):
-        raise SystemExit("오류: 앱 번들 밖이거나 올바르지 않은 런타임 경로입니다: " + run)
-
-def sha256(path):
-    d = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            d.update(chunk)
-    return d.hexdigest()
-
-def with_xattrs(root):
-    """확장 속성이 하나라도 붙은 파일의 상대경로 집합(xattr 명령). 이런 파일은 공유하지 않는다."""
-    res = subprocess.run(["/usr/bin/xattr", "-r", root], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True)
-    return {os.path.relpath(line.rsplit(": ", 1)[0], root) for line in res.stdout.decode("utf-8", "surrogateescape").splitlines() if ": " in line}
-
-def manifest(root):
-    """상대경로 -> (종류, 권한, 크기, SHA-256 또는 링크 대상). 링크 공유와 무관하게 내용만 기록한다."""
-    out = {}
-    for cur, dirs, files in os.walk(root, followlinks=False):
-        for name in dirs + files:
-            full = os.path.join(cur, name)
-            rel = os.path.relpath(full, root)
-            st = os.lstat(full)
-            if stat.S_ISLNK(st.st_mode):
-                out[rel] = ("l", 0, 0, os.readlink(full))
-            elif stat.S_ISDIR(st.st_mode):
-                out[rel] = ("d", st.st_mode & 0o7777, 0, "")
-            elif stat.S_ISREG(st.st_mode):
-                out[rel] = ("f", st.st_mode & 0o7777, st.st_size, sha256(full))
-            else:
-                raise SystemExit("오류: 지원하지 않는 파일 형식: " + full)
-    return out
-
-before = (manifest(run_a), manifest(run_b))
-skip_xattr = with_xattrs(run_a) | with_xattrs(run_b)
-
-shared = shared_bytes = 0
-for rel, entry in sorted(before[0].items()):
-    if entry[0] != "f" or before[1].get(rel) != entry:
-        continue   # 한쪽에만 있거나 종류·권한·크기·내용이 다르면 공유하지 않는다
-    pa, pb = os.path.join(run_a, rel), os.path.join(run_b, rel)
-    sa, sb = os.lstat(pa), os.lstat(pb)
-    if sa.st_dev != sb.st_dev or (sa.st_ino == sb.st_ino):
-        continue
-    if getattr(sa, "st_flags", 0) != getattr(sb, "st_flags", 0) or rel in skip_xattr:
-        continue
-    if sa.st_nlink != 1 or sb.st_nlink != 1:
-        continue   # 이미 다른 곳과 연결된 파일은 건드리지 않는다
-    tmp = pb + ".htd-share-tmp"
-    os.link(pa, tmp)
-    os.replace(tmp, pb)
-    shared += 1
-    shared_bytes += sa.st_size
-
-after = (manifest(run_a), manifest(run_b))
-if before != after:
-    raise SystemExit("오류: 하드링크 공유 전후 런타임 파일 목록 또는 내용이 달라져 빌드를 중단합니다.")
-for rel, entry in after[0].items():
-    if entry[0] == "f" and not os.path.lexists(os.path.join(run_b, rel)):
-        continue   # 파일이 한 런타임에만 있으면(예: 새 빌드만 있는 표시 파일) 공유 대상이 아니므로 확인하지 않는다
-    if entry[0] == "f" and os.lstat(os.path.join(run_a, rel)).st_ino == os.lstat(os.path.join(run_b, rel)).st_ino:
-        continue
-    # 공유되지 않은 파일은 각자 독립 파일이어야 한다(다른 런타임과 inode를 섞지 않는다)
-    if entry[0] == "f" and os.lstat(os.path.join(run_b, rel)).st_nlink != 1:
-        raise SystemExit("오류: 예상하지 못한 하드링크가 있습니다: " + rel)
-print(f"    공유 {shared}개, {shared_bytes}바이트 (전후 파일 목록·권한·SHA-256 동일 확인)")
-PY
 
 # BrowserModule/Engine의 모든 *.py 및 *.mjs 복사 (폴백 및 진단용)
 if [ -d "$ROOT_DIR/BrowserModule/Engine" ]; then
@@ -806,6 +736,119 @@ PY
 else
   echo "경고: Resources/EngineRuntime 없음 — 재서명 생략" >&2
 fi
+
+# 두 엔진 런타임의 같은 파일은 하드링크로 한 벌만 보관한다(앱 용량 절감). 재서명이 링크를 끊으므로 재서명 뒤에 실행한다.
+# - 일반 파일: 경로·내용·권한이 완전히 같을 때. com.apple.provenance(시스템이 붙이는 속성) 외의 확장 속성이 있으면 제외한다.
+# - Mach-O: 서명을 뺀 내용과 식별자·플래그·팀·런타임 버전·entitlements가 모두 같고 서명만 다를 때, 재서명한 EngineRuntime 쪽을 함께 쓴다.
+# - 버전·내용이 다른 파일(htd-engine 등)은 각자 둔다. _internal/tools 실행 파일은 공유하지 않는다(링크 수 검사와의 호환 미확인).
+# - 심볼릭 링크는 쓰지 않으며 원본 런타임·설치본은 건드리지 않는다. 링크 뒤 파일 목록·권한·SHA-256을 확인하고 어긋나면 중단한다.
+step "두 엔진 런타임 동일 파일 하드링크 공유"
+python3 -I - "$APP_BUNDLE" "$APP_BUNDLE/Contents/Resources/EngineRuntime" "$APP_BUNDLE/Contents/Resources/StableEngineRuntime" <<'PY'
+import hashlib, os, shutil, stat, subprocess, sys, tempfile
+
+bundle, run_a, run_b = (os.path.realpath(p) for p in sys.argv[1:4])
+for run in (run_a, run_b):
+    if os.path.islink(run) or not os.path.isdir(run) or not run.startswith(bundle + os.sep):
+        raise SystemExit("오류: 앱 번들 밖이거나 올바르지 않은 런타임 경로입니다: " + run)
+
+def sha256(path):
+    d = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            d.update(chunk)
+    return d.hexdigest()
+
+def with_xattrs(root):
+    """확장 속성이 하나라도 붙은 파일의 상대경로 집합(xattr 명령). 이런 파일은 공유하지 않는다."""
+    res = subprocess.run(["/usr/bin/xattr", "-r", root], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True)
+    lines = res.stdout.decode("utf-8", "surrogateescape").splitlines()
+    pairs = (line.rsplit(": ", 1) for line in lines if ": " in line)
+    return {os.path.relpath(path, root) for path, name in pairs if name != "com.apple.provenance"}
+
+def manifest(root):
+    """상대경로 -> (종류, 권한, 크기, SHA-256 또는 링크 대상). 링크 공유와 무관하게 내용만 기록한다."""
+    out = {}
+    for cur, dirs, files in os.walk(root, followlinks=False):
+        for name in dirs + files:
+            full = os.path.join(cur, name)
+            rel = os.path.relpath(full, root)
+            st = os.lstat(full)
+            if stat.S_ISLNK(st.st_mode):
+                out[rel] = ("l", 0, 0, os.readlink(full))
+            elif stat.S_ISDIR(st.st_mode):
+                out[rel] = ("d", st.st_mode & 0o7777, 0, "")
+            elif stat.S_ISREG(st.st_mode):
+                out[rel] = ("f", st.st_mode & 0o7777, st.st_size, sha256(full))
+            else:
+                raise SystemExit("오류: 지원하지 않는 파일 형식: " + full)
+    return out
+
+MACHO = (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca")
+
+def is_macho(path):
+    with open(path, "rb") as f:
+        return f.read(4) in MACHO
+
+def signature_free(path, work):
+    """(서명 속성, 서명을 뺀 SHA-256). 원본은 두고 번들 밖 임시 사본에서만 서명을 뺀다."""
+    def codesign(*args):
+        return subprocess.run(["/usr/bin/codesign", *args], stdin=subprocess.DEVNULL, capture_output=True, check=True)
+    codesign("--verify", "--strict", path)
+    info = codesign("-d", "--verbose=4", "--all-architectures", path).stderr.decode("utf-8", "replace")
+    props = []
+    for line in info.splitlines():
+        if line.startswith(("Identifier=", "TeamIdentifier=", "Runtime Version=")):
+            props.append(line)
+        elif line.startswith("CodeDirectory "):
+            props.extend(part for part in line.split() if part.startswith("flags="))
+    props.append(codesign("-d", "--all-architectures", "--entitlements", "-", "--xml", path).stdout)
+    copy = os.path.join(work, "macho")
+    shutil.copyfile(path, copy)
+    codesign("--remove-signature", copy)
+    digest = sha256(copy)
+    os.remove(copy)
+    return props, digest
+
+before = (manifest(run_a), manifest(run_b))
+skip_xattr = with_xattrs(run_a) | with_xattrs(run_b)
+
+replaced = set()
+shared = shared_bytes = 0
+with tempfile.TemporaryDirectory() as work:
+    for rel, entry in sorted(before[0].items()):
+        other = before[1].get(rel)
+        if entry[0] != "f" or other is None or other[0] != "f" or other[1] != entry[1]:
+            continue   # 한쪽에만 있거나 종류·권한이 다르면 공유하지 않는다
+        if rel.startswith("_internal/tools/") or rel in skip_xattr:
+            continue
+        pa, pb = os.path.join(run_a, rel), os.path.join(run_b, rel)
+        sa, sb = os.lstat(pa), os.lstat(pb)
+        if sa.st_dev != sb.st_dev or sa.st_ino == sb.st_ino:
+            continue
+        if getattr(sa, "st_flags", 0) != getattr(sb, "st_flags", 0):
+            continue
+        if sa.st_nlink != 1 or sb.st_nlink != 1:
+            continue   # 이미 다른 곳과 연결된 파일은 건드리지 않는다
+        if entry != other:
+            if not (is_macho(pa) and is_macho(pb)) or signature_free(pa, work) != signature_free(pb, work):
+                continue
+        tmp = pb + ".htd-share-tmp"
+        os.link(pa, tmp)
+        os.replace(tmp, pb)
+        replaced.add(rel)
+        shared += 1
+        shared_bytes += sb.st_size
+
+after = (manifest(run_a), manifest(run_b))
+expected_b = {rel: (before[0][rel] if rel in replaced else entry) for rel, entry in before[1].items()}
+if after[0] != before[0] or after[1] != expected_b:
+    raise SystemExit("오류: 하드링크 공유 전후 런타임 파일 목록 또는 내용이 달라져 빌드를 중단합니다.")
+for run, files in ((run_a, after[0]), (run_b, after[1])):
+    for rel, entry in files.items():
+        if entry[0] == "f" and os.lstat(os.path.join(run, rel)).st_nlink != (2 if rel in replaced else 1):
+            raise SystemExit("오류: 예상하지 못한 하드링크가 있습니다: " + rel)
+print(f"    공유 {shared}개, {shared_bytes}바이트 (파일 목록·권한·SHA-256 확인)")
+PY
 
 step "Sparkle 내부 구성요소 서명 (안쪽부터)"
 FW="$APP_BUNDLE/Contents/Frameworks/Sparkle.framework"

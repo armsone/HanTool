@@ -384,6 +384,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
     private var duplicateURLForwarded = false
     private var duplicateForwardedURLs: Set<String> = []
     private var launchedWithOpenURL = false
+    private var pendingWebAppRequests: [WebAppHosting.Request] = []
+    private var lastWebAppRequest = Date.distantPast
+
+    private func handleWebApp(_ request: WebAppHosting.Request) {
+        if request.opens {
+            lastWebAppRequest = Date()
+            showDockIconForBrowser()
+        }
+        UnifiedBrowserManager.shared.handleWebApp(request)
+    }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         guard let bundleID = Bundle.main.bundleIdentifier else { return }
@@ -405,7 +415,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
 
     private func forwardDuplicateURLs(_ urls: [URL]) {
         guard let target = duplicateLaunchTarget, !target.isTerminated else { return }
-        let valid = EmbeddedBrowser.forwardableWebURLs(urls).filter {
+        let webApps = urls.filter { WebAppHosting.request(from: $0) != nil }.prefix(10)
+        let valid = (EmbeddedBrowser.forwardableWebURLs(urls) + webApps).filter {
             !duplicateForwardedURLs.contains($0.absoluteString)
         }
         let files = urls.filter { $0.isFileURL && !duplicateForwardedURLs.contains($0.absoluteString) }.prefix(1)
@@ -465,6 +476,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
 
         // 기존 설치 여부는 마이그레이션·로그인 항목 등록 등이 저장 흔적을 쓰기 전에 판정한다.
         FirstRunSetupCoordinator.shared.captureInitialInstallationStateIfNeeded(loginItem: loginItem)
+
+        // 이전 실행이 남긴 '스피커 동시 재생' 기기만 정리한다(자동으로 켜지는 않는다).
+        MultiSpeakerController.shared.recoverLeftover()
+        // 키보드 음량·음소거 키를 선택한 스피커에 적용한다(새 권한은 요청하지 않는다).
+        MultiSpeakerController.shared.startMediaKeys()
 
         InputDelayDiagnostics.shared.start()
         BundledFonts.registerIfNeeded()
@@ -565,6 +581,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
         writeDiagnostics()
         setupHostCommandBridge()
 
+        // 예전에 설치한 웹 앱의 실행기를 새 것으로 바꾼다(뒤에서, 실행 중인 앱은 종료 후).
+        WebAppHosting.startRunnerUpgrades()
+        let webAppLaunch = CommandLine.arguments.contains(WebAppHosting.launchArgument) || !pendingWebAppRequests.isEmpty
+        pendingWebAppRequests.forEach(handleWebApp)
+        pendingWebAppRequests = []
+        // 웹 앱이 한툴을 켠 경우에는 그 전용 창만 연다(브라우저 주 창은 열지 않는다).
+        if webAppLaunch { return }
+
         // 콜드 유저 론칭(Dock/Finder/수동 실행):
         // - 새 사용자의 첫 직접 실행(자동 실행/URL·파일 열기/기존 설치 제외)이면 초기 설정을 브라우저보다 먼저 표시한다.
         // - 그 외에는 브라우저 메인 창을 열고 Dock 아이콘을 표시한다.
@@ -651,6 +675,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
         if HanCaptureStudio.shared.isCaptureUIActive {
             return false
         }
+        // 웹 앱 요청으로 활성화된 경우에는 브라우저 주 창을 덧붙여 열지 않는다.
+        if Date().timeIntervalSince(lastWebAppRequest) < 1.5 { return false }
         showDockIconForBrowser()
         if FirstRunSetupCoordinator.shared.shouldAutoPresentOnFirstLaunch {
             FirstRunSetupCoordinator.shared.presentForAutomaticFirstRun { [weak self] in
@@ -672,8 +698,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
         if !urls.isEmpty {
             launchedWithOpenURL = true
         }
+        for request in urls.prefix(10).compactMap(WebAppHosting.request(from:)) {
+            if launchFinished { handleWebApp(request) } else { pendingWebAppRequests.append(request) }
+        }
+        let documentURLs = urls.filter { $0.scheme?.lowercased() != WebAppHosting.scheme }
         // .torrent 파일 분기: 토렌트 다운로드 전용 페이지(다운로드 > 토렌트)로 연결하고 메일 번역으로 오인식되지 않게 차단
-        let torrentURLs = urls.filter { $0.isFileURL && $0.pathExtension.lowercased() == "torrent" }
+        let torrentURLs = documentURLs.filter { $0.isFileURL && $0.pathExtension.lowercased() == "torrent" }
         if !torrentURLs.isEmpty {
             showDownloads()
             let hostAppModel = HTDHostExport.shared.appModel
@@ -690,7 +720,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
         }
 
         // http/https 주소 및 .html/.htm 파일은 브라우저로 넘기고, 번역 문서(메일/이미지)는 기존 동작을 그대로 유지한다.
-        let nonTorrentURLs = urls.filter { !($0.isFileURL && $0.pathExtension.lowercased() == "torrent") }
+        let nonTorrentURLs = documentURLs.filter { !($0.isFileURL && $0.pathExtension.lowercased() == "torrent") }
         let browserURLs = EmbeddedBrowser.forwardableURLs(nonTorrentURLs)
         if !browserURLs.isEmpty {
             showDockIconForBrowser()
@@ -711,8 +741,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
             return
         }
         keepAwake.shutdown()
+        SpeakerTestPlayer.shared.stop()
+        MultiSpeakerController.shared.stop()
         // 어떤 탭·웹 보기도 해제하기 전에 저장한다(상태 메뉴 종료·로그아웃·재시동·업데이트 설치).
         UnifiedBrowserManager.shared.saveBrowserSession()
+        WebAppHosting.hostWillTerminate()
         BrowserDoubleTapShortcut.shared.stop()
         ClipboardHistoryShortcut.shared.stop()
         HandyDictationController.shared.stop()
@@ -1095,6 +1128,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, Observ
         let hiddenFiles = item("숨김 파일 보기", #selector(toggleShowHiddenFiles))
         hiddenFiles.state = FinderVisibility.showsHiddenFiles ? .on : .off
         menu.addItem(hiddenFiles)
+        menu.addItem(MultiSpeakerController.shared.makeMenuItem(onSettings: {
+            SpeakerWindowController.shared.show()
+        }, onFailure: { [weak self] failure in
+            self?.showStatusMenuAlert("스피커", failure)
+        }))
         menu.addItem(.separator())
         menu.addItem(item("한툴 열기", #selector(openHanToolWindow), symbol: "macwindow"))
         menu.addItem(.separator())

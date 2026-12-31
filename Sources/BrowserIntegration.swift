@@ -328,6 +328,18 @@ final class BrowserIntegration: ObservableObject {
         NSWorkspace.shared.activateFileViewerSelecting([stagedExtensionURL])
     }
 
+    /// 스피커 창에서 누를 때만: 확장 파일을 이번 빌드로 풀고 Finder에 보여 준다. 브라우저 등록·설정은 바꾸지 않는다.
+    /// 실패하면 안내할 이유를 돌려준다.
+    func revealExtensionFolder() -> String? {
+        do {
+            try stageExtension()
+        } catch {
+            return "확장 폴더를 준비하지 못했습니다: \((error as? SetupError)?.message ?? error.localizedDescription)"
+        }
+        NSWorkspace.shared.activateFileViewerSelecting([stagedExtensionURL])
+        return nil
+    }
+
     func copyStagedExtensionPath(announce: Bool = true) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(stagedExtensionURL.path, forType: .string)

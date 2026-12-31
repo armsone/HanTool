@@ -185,6 +185,17 @@ public final class UnifiedBrowserManager {
         }
     }
 
+    /// 설치한 웹 앱의 요청: 전용 브라우저 창을 열거나 닫는다. 열지 않는 경우(닫기)는 브라우저를 새로 준비하지 않는다.
+    func handleWebApp(_ request: WebAppHosting.Request) {
+        if request.opens {
+            guard ensureReady() else { return }
+            installHostHooks()
+            WebAppHosting.open(request.id)
+        } else if isInitialized {
+            WebAppHosting.close(request.id)
+        }
+    }
+
     /// 호스트에서 모듈로 특정 도구 표시를 요청한다. (재귀 호출 방지)
     public func showTool(section: SettingsSection, inputPage: InputMatePage = .appLanguage) {
         guard ensureReady() else { return }

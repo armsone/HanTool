@@ -1,19 +1,20 @@
 "use strict";
 
-const STORAGE_KEY = "autoShortsEnabled";
-const YT_SHORTS_PATH_PREFIX = "/shorts/";
-const SCAN_INTERVAL_MS = 500;
-const ADVANCE_GUARD_MS = 900;
-const NEAR_END_SECONDS = 0.2;
-const LOOP_WRAP_WINDOW_SECONDS = 0.75;
+// Top-level uses var so that re-injection (video sync on other sites) does not throw.
+var STORAGE_KEY = "autoShortsEnabled";
+var YT_SHORTS_PATH_PREFIX = "/shorts/";
+var SCAN_INTERVAL_MS = 500;
+var ADVANCE_GUARD_MS = 900;
+var NEAR_END_SECONDS = 0.2;
+var LOOP_WRAP_WINDOW_SECONDS = 0.75;
 
-let enabled = false;
-let scanTimer = null;
-let lastAdvanceAt = 0;
-const boundVideos = new WeakSet();
-const lastPlaybackTimes = new WeakMap();
+var enabled = false;
+var scanTimer = null;
+var lastAdvanceAt = 0;
+var boundVideos = new WeakSet();
+var lastPlaybackTimes = new WeakMap();
 
-const api = globalThis.chrome ?? globalThis.browser;
+var api = globalThis.chrome ?? globalThis.browser;
 
 function isShortsUrl() {
   return location.pathname.startsWith(YT_SHORTS_PATH_PREFIX);
@@ -174,7 +175,22 @@ function uninstall() {
   window.removeEventListener("yt-navigate-finish", bindAvailableVideos);
 }
 
-if (window.top === window) {
+// Auto Shorts stays YouTube-only even though this file is also injected elsewhere.
+if (window.top === window && (!location.hostname || /(^|\.)youtube\.com$/.test(location.hostname))) {
   install();
   window.addEventListener("beforeunload", uninstall);
 }
+
+// Video sync: the picture-delay logic is Resources/HanToolVideoSync.js, which build.sh puts in
+// front of this file. Here it only gets the delay HanTool reports through the extension.
+(function installVideoSync() {
+  if (globalThis.__hantoolVideoSync || window.top !== window) return;
+  const runtime = (globalThis.chrome ?? globalThis.browser)?.runtime;
+  if (!runtime?.sendMessage) return;
+  globalThis.__hantoolVideoSync = !!globalThis.__hantoolVideoSyncCore?.({
+    memoryBudget: 256 * 1024 * 1024,
+    holdFirstFrame: true,
+    restoreOnInterrupt: false,
+    requestDelay: () => Promise.resolve(runtime.sendMessage({ cmd: "videoSync" })).then((reply) => reply?.delayMs)
+  });
+})();

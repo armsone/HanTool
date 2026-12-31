@@ -302,6 +302,7 @@ final class PageAudioController: NSObject, ObservableObject, WKScriptMessageHand
         )
         ucc.addUserScript(script)
         ucc.add(self, contentWorld: .page, name: Self.handlerName)
+        PageVideoSync.shared.install(into: ucc)
     }
 
     // MARK: - View Registration
@@ -534,5 +535,66 @@ final class PageAudioController: NSObject, ObservableObject, WKScriptMessageHand
         }
 
         self.activeAudioEntries = entries
+    }
+}
+
+// MARK: - Video Sync
+
+/// 한툴 브라우저의 영상 화면을 스피커 지연만큼 늦춘다. 앱이 `delayMilliseconds`를 알려 주면 격리된 content world의
+/// 번들 스크립트(HanToolVideoSync.js)에 전달한다. 번들 파일이 없으면 아무것도 넣지 않아 원본 화면 그대로다.
+/// 페이지 내용은 읽거나 저장하지 않으며, 프레임마다의 임의 문서 ID만 받는다.
+@MainActor
+public final class PageVideoSync: NSObject, WKScriptMessageHandlerWithReply {
+    public static let shared = PageVideoSync()
+
+    public var delayMilliseconds = 0 {
+        didSet { if delayMilliseconds != oldValue { push() } }
+    }
+
+    private struct Frame {
+        weak var webView: WKWebView?
+        let info: WKFrameInfo
+        let seen: Date
+    }
+
+    private static let handlerName = "hantoolVideoSync"
+    private static let maxFrames = 128
+    private let world = WKContentWorld.world(name: "HanToolVideoSync")
+    private var frames: [String: Frame] = [:]
+    private lazy var source: String? = Bundle.main.url(forResource: "HanToolVideoSync", withExtension: "js")
+        .flatMap { try? String(contentsOf: $0, encoding: .utf8) }
+
+    /// 같은 controller에는 한 번만 부른다(`PageAudioController.prepareConfiguration`이 보장).
+    func install(into ucc: WKUserContentController) {
+        guard let source else { return }
+        ucc.addScriptMessageHandler(self, contentWorld: world, name: Self.handlerName)
+        ucc.addUserScript(WKUserScript(source: source, injectionTime: .atDocumentEnd,
+                                       forMainFrameOnly: false, in: world))
+    }
+
+    public func userContentController(_ userContentController: WKUserContentController,
+                                      didReceive message: WKScriptMessage) async -> (Any?, String?) {
+        if let webView = message.webView,
+           let docID = (message.body as? [String: Any])?["docId"] as? String,
+           !docID.isEmpty, docID.count <= 128 {
+            if frames[docID] == nil, frames.count >= Self.maxFrames {
+                frames = frames.filter { $0.value.webView != nil }
+                if frames.count >= Self.maxFrames, let oldest = frames.min(by: { $0.value.seen < $1.value.seen }) {
+                    frames[oldest.key] = nil
+                }
+            }
+            frames[docID] = Frame(webView: webView, info: message.frameInfo, seen: Date())
+        }
+        return (delayMilliseconds, nil)
+    }
+
+    /// 끄기·지연 변경·출력 변경은 다음 조회를 기다리지 않고 바로 알린다.
+    private func push() {
+        frames = frames.filter { $0.value.webView != nil }
+        for frame in frames.values {
+            frame.webView?.callAsyncJavaScript("globalThis.__hantoolVideoSyncHost?.setDelay(ms)",
+                                               arguments: ["ms": delayMilliseconds],
+                                               in: frame.info, in: world) { _ in }
+        }
     }
 }

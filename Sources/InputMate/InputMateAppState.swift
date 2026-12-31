@@ -31,12 +31,17 @@ final class InputMateAppState: ObservableObject {
     private let healthMonitor = ProcessHealthMonitor()
     private var cancellables = Set<AnyCancellable>()
     private var accessibilityPollingCancellable: AnyCancellable?
-    private var automaticUnlockTask: Task<Void, Never>?
+    /// 마지막 일반 키를 뗀 시점 + 설정한 지연 시간에 한 번 실행되는 해제 타이머와 그 단조시각(ns).
+    private var automaticUnlockTimer: DispatchSourceTimer?
+    private var automaticUnlockDeadlineNanos: UInt64 = 0
+    /// keyUp이 누락됐을 때만 쓰는 안전장치.
+    private var missedKeyUpTimer: DispatchSourceTimer?
+    private var keysSeenReleased = Set<CGKeyCode>()
     private var lastAutomaticServiceRecoveryAt: Date?
     private var lastActualKeyDownUptime: Double = 0
     private var localKeyDownMonitor: Any?
-    /// 지금 눌려 있는 문자 키의 키 코드만 메모리에 잠깐 둔다(입력 내용은 저장·기록하지 않는다).
-    private var heldCharacterKeys = Set<CGKeyCode>()
+    /// 지금 눌려 있는 일반 키의 키 코드만 메모리에 잠깐 둔다(입력 내용은 저장·기록하지 않는다).
+    private var heldGeneralKeys = Set<CGKeyCode>()
     private let deferredKeyEventSentinel: Int64 = 0x494D_4445_4645_5231
 
     // 권한 요청 창을 이미 한 번 띄웠는지만 기억한다. 권한이 있다는 근거로는 쓰지 않고 자동 재요청을 막는 데만 쓴다.
@@ -78,9 +83,12 @@ final class InputMateAppState: ObservableObject {
             self.firstWordRecovery.suppressTrackingUntilBoundary()
         }
         eventTap.onSkippedKeyDown = { [weak self] keyCode, flags in
-            // 단축키·Space(캡처 편집기 이동) 등은 제외하고 문자 입력만 잠금에 반영한다.
-            guard let self, Self.isCharacterInput(keyCode, flags) else { return }
+            // 단축키는 제외하고 일반 키 입력만 잠금에 반영한다.
+            guard let self, Self.isGeneralKeyInput(flags) else { return }
             self.lockForTyping(keyCode: keyCode, flags: flags)
+        }
+        eventTap.onKeyUp = { [weak self] keyCode, upNanos in
+            self?.handleKeyUp(keyCode, at: upNanos)
         }
         firstWordRecovery.replacementProvider = { [weak typoCorrector] in
             typoCorrector?.cachedReplacements ?? [:]
@@ -118,8 +126,8 @@ final class InputMateAppState: ObservableObject {
             if touchUptime < self.lastActualKeyDownUptime {
                 return
             }
-            // 문자 키를 누르고 있는 동안에는 활성 영역 접촉으로 풀지 않고, 키를 뗀 뒤를 위해 다시 대기시킨다.
-            if self.isCharacterKeyHeld {
+            // 일반 키를 누르고 있는 동안에는 활성 영역 접촉으로 풀지 않고, 키를 뗀 뒤를 위해 다시 대기시킨다.
+            if self.isGeneralKeyHeld {
                 self.multitouchMonitor.arm(earliestActivationUptime: ProcessInfo.processInfo.systemUptime + 0.250)
                 return
             }
@@ -133,6 +141,13 @@ final class InputMateAppState: ObservableObject {
             .dropFirst()
             .sink { [weak self] preferences in
                 guard let self, self.isStarted else { return }
+                // 해제 지연 시간만 바뀌면(슬라이더 드래그) 서비스를 다시 적용하지 않는다. 값은 다음 해제 예약 때 읽는다.
+                // @Published는 저장 직전에 알리므로 settings.preferences는 아직 이전 값이다.
+                var previous = self.settings.preferences
+                if previous.unlockDelaySeconds != preferences.unlockDelaySeconds {
+                    previous.unlockDelaySeconds = preferences.unlockDelaySeconds
+                    if previous == preferences { return }
+                }
                 self.apply(preferences)
             }
             .store(in: &cancellables)
@@ -394,9 +409,7 @@ final class InputMateAppState: ObservableObject {
         typoCorrector.reset()
         typoCorrector.isEnabled = false
         healthMonitor.stop()
-        automaticUnlockTask?.cancel()
-        automaticUnlockTask = nil
-        heldCharacterKeys.removeAll()
+        resetKeyTracking()
         setLocked(false)
         removeLocalKeyDownMonitor()
         eventTap.stop()
@@ -483,6 +496,7 @@ final class InputMateAppState: ObservableObject {
 
     // @Published는 같은 값을 다시 대입해도 알림을 보내므로 실제 전환만 발행한다.
     private func lockForTyping(_ event: CGEvent) {
+        guard !EventTapController.isOwnSyntheticEvent(event) else { return }
         let keyCode = CGKeyCode(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
         lockForTyping(keyCode: keyCode, flags: event.flags)
     }
@@ -491,19 +505,31 @@ final class InputMateAppState: ObservableObject {
         guard isStarted, settings.preferences.isEnabled, settings.preferences.trackpadProtectionEnabled, serviceStatus == .ready else { return }
         let now = ProcessInfo.processInfo.systemUptime
         lastActualKeyDownUptime = now
-        heldCharacterKeys = heldCharacterKeys.filter(Self.isKeyDown)
-        if Self.isCharacterInput(keyCode, flags) {
-            heldCharacterKeys.insert(keyCode)
-        }
         setLocked(true)
         multitouchMonitor.arm(earliestActivationUptime: now + 0.250)
-        scheduleAutomaticUnlock()
+
+        if Self.isGeneralKeyInput(flags) {
+            // 새 입력은 이전 해제 예약을 취소한다. 해제 시각은 모든 일반 키를 뗀 뒤에 정한다.
+            cancelAutomaticUnlock()
+            heldGeneralKeys.insert(keyCode)
+            keysSeenReleased.remove(keyCode)
+            startMissedKeyUpTimerIfNeeded()
+        } else if heldGeneralKeys.isEmpty {
+            // 단축키는 기존처럼 누른 시점부터 설정한 지연 시간. 이미 더 늦은 예약이 있으면 당기지 않는다.
+            scheduleAutomaticUnlock(at: max(automaticUnlockDeadlineNanos, DispatchTime.now().uptimeNanoseconds + unlockDelayNanos))
+        }
+    }
+
+    private func handleKeyUp(_ keyCode: CGKeyCode, at upNanos: UInt64) {
+        guard heldGeneralKeys.remove(keyCode) != nil else { return }
+        keysSeenReleased.remove(keyCode)
+        guard heldGeneralKeys.isEmpty else { return }
+        stopMissedKeyUpTimer()
+        scheduleAutomaticUnlock(at: upNanos + unlockDelayNanos)
     }
 
     private func unlock(reason: String?) {
-        automaticUnlockTask?.cancel()
-        automaticUnlockTask = nil
-        heldCharacterKeys.removeAll()
+        resetKeyTracking()
         setLocked(false)
         multitouchMonitor.disarm()
         // 사유가 없는 자동 해제가 표시 중인 경고를 지우지 않도록, 새 사유가 있을 때만 갱신한다. 경고는 사용자가 확인을 눌러 닫는다.
@@ -518,42 +544,72 @@ final class InputMateAppState: ObservableObject {
         eventTap.setPointerLock(locked)
     }
 
-    private func scheduleAutomaticUnlock() {
-        automaticUnlockTask?.cancel()
-        automaticUnlockTask = Task { @MainActor [weak self] in
-            while true {
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-                guard !Task.isCancelled, let self else { return }
-                guard self.isCharacterKeyHeld else {
-                    self.unlock(reason: nil)
-                    return
-                }
-                // 길게 누르기(자동 반복 없음)에도 잠금을 유지하고, 뗀 뒤부터 기존 해제 시간을 다시 센다.
-                while self.isCharacterKeyHeld {
-                    try? await Task.sleep(nanoseconds: 100_000_000)
-                    guard !Task.isCancelled else { return }
-                }
-                let now = ProcessInfo.processInfo.systemUptime
-                self.lastActualKeyDownUptime = now
-                self.multitouchMonitor.arm(earliestActivationUptime: now + 0.250)
-            }
-        }
+    private var unlockDelayNanos: UInt64 {
+        UInt64((settings.preferences.unlockDelaySeconds * 1_000_000_000).rounded())
     }
 
-    /// 글자·숫자·기호 키(ANSI/ISO/JIS 주 자판). Return·Tab·Space·Delete와 기능 키는 제외한다.
-    private static let characterKeyCodes: Set<CGKeyCode> =
-        Set((0...35).map { CGKeyCode($0) }).union((37...47).map { CGKeyCode($0) }).union([50, 93, 94])
+    private func scheduleAutomaticUnlock(at deadlineNanos: UInt64) {
+        cancelAutomaticUnlock()
+        automaticUnlockDeadlineNanos = deadlineNanos
+        let timer = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
+        timer.schedule(deadline: DispatchTime(uptimeNanoseconds: deadlineNanos), leeway: .milliseconds(1))
+        timer.setEventHandler { [weak self] in
+            MainActor.assumeIsolated { self?.unlock(reason: nil) }
+        }
+        automaticUnlockTimer = timer
+        timer.resume()
+    }
 
-    private static func isCharacterInput(_ keyCode: CGKeyCode, _ flags: CGEventFlags) -> Bool {
-        characterKeyCodes.contains(keyCode) && flags.intersection([.maskCommand, .maskControl]).isEmpty
+    private func cancelAutomaticUnlock() {
+        automaticUnlockTimer?.cancel()
+        automaticUnlockTimer = nil
+        automaticUnlockDeadlineNanos = 0
+    }
+
+    private func startMissedKeyUpTimerIfNeeded() {
+        guard missedKeyUpTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + 1, repeating: 1)
+        timer.setEventHandler { [weak self] in
+            MainActor.assumeIsolated { self?.releaseMissedKeys() }
+        }
+        missedKeyUpTimer = timer
+        timer.resume()
+    }
+
+    private func stopMissedKeyUpTimer() {
+        missedKeyUpTimer?.cancel()
+        missedKeyUpTimer = nil
+        keysSeenReleased.removeAll()
+    }
+
+    /// 두 번 연속 떼어진 상태로 확인된 키만 정리한다. 곧 도착할 keyUp의 시각을 앞질러 쓰지 않기 위해서다.
+    private func releaseMissedKeys() {
+        let released = heldGeneralKeys.filter { !Self.isKeyDown($0) }
+        heldGeneralKeys.subtract(released.intersection(keysSeenReleased))
+        keysSeenReleased = released.intersection(heldGeneralKeys)
+        guard heldGeneralKeys.isEmpty else { return }
+        stopMissedKeyUpTimer()
+        scheduleAutomaticUnlock(at: DispatchTime.now().uptimeNanoseconds + unlockDelayNanos)
+    }
+
+    private func resetKeyTracking() {
+        cancelAutomaticUnlock()
+        stopMissedKeyUpTimer()
+        heldGeneralKeys.removeAll()
+    }
+
+    /// 수식키 단독 입력은 keyDown이 아니므로, ⌘·⌃ 단축키만 빼면 모두 일반 키 입력이다(공백·삭제·방향키 포함).
+    private static func isGeneralKeyInput(_ flags: CGEventFlags) -> Bool {
+        flags.intersection([.maskCommand, .maskControl]).isEmpty
     }
 
     private nonisolated static func isKeyDown(_ keyCode: CGKeyCode) -> Bool {
         CGEventSource.keyState(.hidSystemState, key: keyCode) || CGEventSource.keyState(.combinedSessionState, key: keyCode)
     }
 
-    private var isCharacterKeyHeld: Bool {
-        heldCharacterKeys.contains(where: Self.isKeyDown)
+    private var isGeneralKeyHeld: Bool {
+        heldGeneralKeys.contains(where: Self.isKeyDown)
     }
 
     private func shouldBlock(_ type: CGEventType, event: CGEvent) -> Bool {

@@ -54,8 +54,22 @@ final class BrowserWindowRegistry {
 
     /// 두 번 누르기로 호출할 창: 기본은 가장 나중에 연 창, `oldestFirst` 면 가장 먼저 연 창. 열린 창이 없으면 nil.
     func invocationTarget(oldestFirst: Bool) -> Entry? {
-        let open = openEntries
+        let open = openEntries.filter { $0.model?.webAppID == nil }   // 웹 앱 전용 창은 호출 대상이 아니다.
         return oldestFirst ? open.first : open.last
+    }
+}
+
+/// 웹 앱 전용 창. ⌘L 로 숨겨 둔 주소줄·도구 줄을 잠시 보이거나 다시 숨기고, ⌘T 는 무시한다.
+private final class WebAppWindow: NSWindow {
+    weak var model: AppModel?
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if AppModel.isCommandKey(event, keyCode: 17, character: "t") { return true }   // 17 = T
+        if AppModel.isCommandKey(event, keyCode: 37, character: "l"), let model {   // 37 = L (입력 언어와 무관)
+            model.requestAddressFocus(for: model.browser, isExplicit: true)
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
     }
 }
 
@@ -78,14 +92,21 @@ final class BrowserWindowManager: NSObject, NSWindowDelegate {
                     anchor: NSPoint? = nil,
                     basedOn baseWindow: NSWindow? = nil,
                     urls: [URL] = [],
-                    activating: Bool = true) -> AppModel {
+                    activating: Bool = true,
+                    webApp: (id: UUID, name: String)? = nil) -> AppModel {
         let host = HTDHostExport.shared
         let primary = host.appModel
         // 저장된 탭이 아직 주 창에 되살아나기 전이면 먼저 되살려, 이후 저장이 그 탭을 덮어쓰지 않게 한다.
-        primary.restoreBrowserSessionIfNeeded()
+        // 웹 앱 전용 창은 추가 창 저장에서 빠지므로 되살리지 않는다(저장된 탭은 주 창이 나올 때까지 그대로 남는다).
+        if webApp == nil { primary.restoreBrowserSessionIfNeeded() }
 
         let model = AppModel(satelliteOf: primary, adopting: moved?.tab)
         if let moved { model.finishAdoptingFirstTab(moved) }
+        if let webApp {
+            model.webAppID = webApp.id
+            model.browser.skipStartPage = true
+            model.clearAddressFocusRequest()   // 새 창의 주소 입력 요청으로 도구 줄이 뜨지 않게 한다.
+        }
 
         let appearance = host.appearance
         let root = SatelliteBrowserRootView(appModel: model)
@@ -99,11 +120,15 @@ final class BrowserWindowManager: NSObject, NSWindowDelegate {
         size.width = max(size.width, 780)
         size.height = max(size.height, 560)
 
-        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
-                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                              backing: .buffered, defer: false)
+        let content = NSRect(origin: .zero, size: size)
+        let style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
+        // NSWindow 초기화는 required 가 아니라 형식 값으로 만들 수 없어 각각 만든다.
+        let window: NSWindow = webApp == nil
+            ? NSWindow(contentRect: content, styleMask: style, backing: .buffered, defer: false)
+            : WebAppWindow(contentRect: content, styleMask: style, backing: .buffered, defer: false)
+        (window as? WebAppWindow)?.model = model
         window.contentViewController = controller
-        window.title = "한툴 브라우저"
+        window.title = webApp?.name ?? "한툴 브라우저"
         window.identifier = NSUserInterfaceItemIdentifier("htt-browser-window")
         window.isReleasedWhenClosed = false
         window.tabbingMode = .disallowed
@@ -130,6 +155,7 @@ final class BrowserWindowManager: NSObject, NSWindowDelegate {
         } else {
             window.center()
         }
+        if let webApp { window.setFrameAutosaveName("webapp-" + webApp.id.uuidString) }   // 앱마다 창 위치·크기를 기억한다.
 
         model.browserWindow = window
         model.onRequestWindowClose = { [weak window] in window?.performClose(nil) }

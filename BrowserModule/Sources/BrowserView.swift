@@ -547,18 +547,25 @@ struct BrowserPane: View {
         .buttonStyle(.plain)
     }
 
+    /// 웹 앱 전용 창: 브라우저 UI 없이 페이지만 보인다.
+    private var isWebAppPane: Bool { plannerSession == nil && appModel.webAppID != nil }
+    private var showsChrome: Bool { !isWebAppPane || appModel.webAppToolbarRevealed }
+
     var body: some View {
         VStack(spacing: 0) {
-            toolbar
-                .zIndex(1)   // the address search picker hangs below the toolbar over the page
+            if showsChrome {
+                toolbar
+                    .zIndex(1)   // the address search picker hangs below the toolbar over the page
+                    .onExitCommand { if isWebAppPane { appModel.webAppToolbarRevealed = false } }
+            }
             if connection.enabled && (model.recoveryInProgress || model.recoveryProblem != nil || hasUnallowableRefusals) { recoveryPanel }
             if pageFind.isPresented { PageFindBar(find: pageFind) }
 
-            Divider()
+            if showsChrome { Divider() }
             GeometryReader { geo in
                 HStack(spacing: 0) {
                     Group {
-                        if isBackingHomeCoveredByLounge {
+                        if isBackingHomeCoveredByLounge || (!showsChrome && model.isShowingHome) {
                             // The placeholder start page behind the lounge is never seen (closing the lounge opens a new
                             // tab or the favorites home), so its whole tile grid is not built while the lounge is up.
                             Color.clear
@@ -605,8 +612,10 @@ struct BrowserPane: View {
                         appModel: appModel)
                 }
             }
-            Divider()
-            bottomStatusBar
+            if showsChrome || screenshotManager.captureStatus != nil {
+                Divider()
+                bottomStatusBar
+            }
         }
         .background(palette.cardColor)
         .modifier(PageFindLifecycle(find: pageFind, appModel: appModel, model: model,
@@ -702,6 +711,7 @@ struct BrowserPane: View {
             }
         }
         .onChange(of: model.currentURL) { _, newURL in
+            if isWebAppPane { appModel.webAppToolbarRevealed = false }   // 이동이 끝나면 다시 사이트만 보인다.
             if !model.isShowingHome {
                 interactionUnlock.apply(to: model.webView, url: model.webView?.url ?? newURL)
             }
@@ -838,7 +848,7 @@ struct BrowserPane: View {
                 isRefreshPopoverPresented = false
             }
 
-            if pinHome {
+            if pinHome && !isWebAppPane {
             Button {
                 if plannerSession == nil, appModel.supportsFavoritesHome {
                     appModel.selectFavoritesHome()

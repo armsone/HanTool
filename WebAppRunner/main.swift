@@ -1,6 +1,7 @@
-// 한툴 "앱으로 설치"로 만든 독립 웹 앱의 실행기. 탭·주소창 없는 창 하나에 지정한 주소를 연다.
-// 앱마다 번들 식별자가 달라 쿠키·사이트 저장소·창 크기가 서로(그리고 한툴과) 분리된다.
-// 한툴 프로세스와 무관하게 동작하며, 웹페이지에는 어떤 네이티브 브리지도 주지 않는다.
+// 한툴 "앱으로 설치"로 만든 웹 앱의 실행기. 기본은 한툴에 앱 ID만 넘겨 한툴 브라우저의 전용 창을 열게 하고,
+// 앱 이름·아이콘의 Dock 항목으로 남아 다시 누르면 그 창을 앞으로 가져온다.
+// "별도 계정"을 고른 앱은 예전처럼 탭·주소창 없는 자체 창을 쓴다. 이 창의 쿠키·사이트 저장소는 앱마다(그리고 한툴과)
+// 분리되며, 웹페이지에는 어떤 네이티브 브리지도 주지 않는다.
 import AppKit
 import WebKit
 import UniformTypeIdentifiers
@@ -8,6 +9,7 @@ import UniformTypeIdentifiers
 private struct WebAppConfig: Decodable {
     let name: String
     let url: String
+    let account: String?
 }
 
 private func webURL(_ url: URL?) -> Bool {
@@ -49,7 +51,8 @@ private final class Page: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownlo
         let host = webView.url?.host ?? ""
         let title = String((webView.title ?? "").prefix(120))
         let base = title.isEmpty ? app.config.name : title
-        window.title = host.isEmpty || host.lowercased() == app.startURL.host?.lowercased() ? base : "\(base) — \(host)"
+        let shown = host.isEmpty || host.lowercased() == app.startURL.host?.lowercased() ? base : "\(base) — \(host)"
+        window.title = shown + " — 별도 계정"
     }
 
     func windowWillClose(_ notification: Notification) { app.closed(self) }
@@ -188,19 +191,157 @@ private final class Page: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownlo
     }
 }
 
+private let hostIdentifier = "com.local.screentranslator"
+
+private func appID() -> UUID? {
+    let prefix = "com.hantool.webapp."
+    guard let identifier = Bundle.main.bundleIdentifier, identifier.hasPrefix(prefix) else { return nil }
+    return UUID(uuidString: String(identifier.dropFirst(prefix.count)))
+}
+
+private func configURL(_ id: UUID) -> URL? {
+    FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+        .appendingPathComponent("HanToolWebApps/\(id.uuidString).json")
+}
+
 private final class Runner: NSObject, NSApplicationDelegate {
     let config: WebAppConfig
     let startURL: URL
     private var main: Page?
     private var children: [Page] = []
 
-    init(config: WebAppConfig, startURL: URL) {
+    let id: UUID
+    /// 지금 한툴에 전용 창을 맡긴 상태인지.
+    private var hosted = false
+    private var lastRequest = Date.distantPast
+    private var terminationReplied = false
+
+    init(id: UUID, config: WebAppConfig, startURL: URL) {
+        self.id = id
         self.config = config
         self.startURL = startURL
     }
 
+    /// 한툴의 "설치한 앱"에서 바꿀 수 있으므로 열 때마다 다시 읽는다.
+    private var separateAccount: Bool { loadConfig()?.0.account == "separate" }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildMenu()
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(hostClosed(_:)),
+            name: Notification.Name("com.hantool.webapp.window-closed"), object: id.uuidString,
+            suspensionBehavior: .deliverImmediately)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(appTerminated(_:)),
+            name: NSWorkspace.didTerminateApplicationNotification, object: nil)
+        if separateAccount { openSeparate() } else { openInHost() }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if separateAccount {
+            openSeparate()
+            return false
+        }
+        openInHost()
+        return false
+    }
+
+    /// ⌘Tab 등으로 돌아온 경우. 한툴이 끝나면서 넘어온 활성화로 한툴을 다시 켜지 않도록 잠시 뒤 확인한다.
+    func applicationDidBecomeActive(_ notification: Notification) {
+        guard hosted, !separateShown else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+            guard self.hosted, NSApp.isActive, !self.runningHosts().isEmpty else { return }
+            self.openInHost()
+        }
+    }
+
+    private var separateShown: Bool { main.map { $0.window.isVisible || $0.window.isMiniaturized } ?? false }
+
+    private func runningHosts() -> [NSRunningApplication] {
+        NSRunningApplication.runningApplications(withBundleIdentifier: hostIdentifier).filter { !$0.isTerminated }
+    }
+
+    private func hostURL() -> URL? {
+        if let running = runningHosts().compactMap(\.bundleURL).first { return running }
+        let installed = [URL(fileURLWithPath: "/Applications/HanTool.app"),
+                         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/HanTool.app")]
+        return installed.first { Bundle(url: $0)?.bundleIdentifier == hostIdentifier }
+            ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: hostIdentifier)
+    }
+
+    /// 한툴에는 동작과 앱 ID만 보낸다(주소·로그인 정보는 보내지 않는다).
+    private func send(_ action: String, activates: Bool, completion: @escaping (Bool) -> Void) {
+        guard let host = hostURL(), let url = URL(string: "hantool-webapp://\(action)/\(id.uuidString)") else {
+            return completion(false)
+        }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = activates
+        configuration.addsToRecentItems = false
+        configuration.arguments = ["--webapp-launch"]
+        if activates { NSApp.yieldActivation(toApplicationWithBundleIdentifier: hostIdentifier) }
+        NSWorkspace.shared.open([url], withApplicationAt: host, configuration: configuration) { _, error in
+            DispatchQueue.main.async { completion(error == nil) }
+        }
+    }
+
+    private func openInHost() {
+        guard Date().timeIntervalSince(lastRequest) > 1 else { return }
+        lastRequest = Date()
+        hosted = true
+        send("open", activates: true) { ok in
+            guard !ok else { return }
+            self.hosted = false
+            let alert = NSAlert()
+            alert.messageText = "한툴을 열 수 없습니다"
+            alert.informativeText = "한툴을 설치하거나 다시 실행해 주세요. 별도 계정의 기본 창으로는 지금 열 수 있습니다(한툴의 로그인·기능 없음)."
+            alert.addButton(withTitle: "닫기")
+            alert.addButton(withTitle: "별도 계정 창 열기")
+            NSApp.activate(ignoringOtherApps: true)
+            if alert.runModal() == .alertSecondButtonReturn { self.openSeparate() } else { NSApp.terminate(nil) }
+        }
+    }
+
+    @objc private func hostClosed(_ notification: Notification) {
+        guard hosted else { return }
+        hosted = false
+        if !separateShown { NSApp.terminate(nil) }
+    }
+
+    @objc private func appTerminated(_ notification: Notification) {
+        let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+        guard app?.bundleIdentifier == hostIdentifier, runningHosts().isEmpty else { return }
+        hostClosed(notification)
+    }
+
+    /// 앱을 종료하면 한툴의 전용 창도 닫는다.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard hosted, !runningHosts().isEmpty else { return .terminateNow }
+        hosted = false
+        terminationReplied = false
+        // send 는 한툴을 못 찾으면 바로 콜백하므로, terminateLater 를 돌려준 뒤에 응답하도록 메인 큐로 미룬다.
+        send("close", activates: false) { _ in DispatchQueue.main.async { self.replyToTermination() } }
+        // 콜백이 오지 않아도 종료가 멈춰 있지 않게 한다.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self.replyToTermination() }
+        return .terminateLater
+    }
+
+    /// 콜백과 제한 시간 중 먼저 온 쪽만 응답한다(둘 다 메인 스레드).
+    private func replyToTermination() {
+        guard !terminationReplied else { return }
+        terminationReplied = true
+        NSApp.reply(toApplicationShouldTerminate: true)
+    }
+
+    @objc private func showWindow() {
+        if separateAccount { openSeparate() } else { openInHost() }
+    }
+
+    @objc private func openSeparate() {
+        NSApp.activate(ignoringOtherApps: true)
+        if let main {
+            if main.window.isMiniaturized { main.window.deminiaturize(nil) }
+            else if !main.window.isVisible { main.webView.load(URLRequest(url: startURL)) }
+            main.window.makeKeyAndOrderFront(nil)
+            return
+        }
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .default()
         configuration.applicationNameForUserAgent = SystemSafariVersion.applicationName
@@ -209,6 +350,47 @@ private final class Runner: NSObject, NSApplicationDelegate {
         main = page
         page.webView.load(URLRequest(url: startURL))
         page.window.makeKeyAndOrderFront(nil)   // 앞으로 가져오는 것은 여는 쪽(Finder·Dock·한툴)의 활성화를 따른다.
+    }
+
+    @objc private func toggleSeparate() {
+        let separate = !separateAccount
+        // 기존 설정의 웹 주소를 확인하지 못하면 덮어쓰지 않는다.
+        guard let url = configURL(id), let data = try? Data(contentsOf: url),
+              var values = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let raw = values["url"] as? String, let address = URL(string: raw), webURL(address),
+              address.host?.isEmpty == false, address.user == nil, address.password == nil
+        else { return NSSound.beep() }
+        values["account"] = separate ? "separate" : "shared"
+        do {
+            try JSONSerialization.data(withJSONObject: values).write(to: url, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        } catch { return NSSound.beep() }
+        if separate {
+            let wasHosted = hosted
+            hosted = false
+            openSeparate()
+            if wasHosted { send("close", activates: false) { _ in } }
+        } else {
+            lastRequest = .distantPast
+            openInHost()          // 먼저 맡긴 상태가 되어야 자체 창을 닫아도 끝나지 않는다.
+            main?.window.close()
+        }
+    }
+
+    private func addAccountItems(_ menu: NSMenu) {
+        let show = menu.addItem(withTitle: "창 열기", action: #selector(showWindow), keyEquivalent: "")
+        show.target = self
+        let other = menu.addItem(withTitle: "별도 계정 창 열기 (한툴 기능 없음)", action: #selector(openSeparate), keyEquivalent: "")
+        other.target = self
+        let always = menu.addItem(withTitle: "항상 별도 계정으로 열기", action: #selector(toggleSeparate), keyEquivalent: "")
+        always.target = self
+        always.state = separateAccount ? .on : .off
+    }
+
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        let menu = NSMenu()
+        addAccountItems(menu)
+        return menu
     }
 
     func openChild(_ configuration: WKWebViewConfiguration) -> Page {
@@ -224,7 +406,7 @@ private final class Runner: NSObject, NSApplicationDelegate {
         DispatchQueue.main.async { self.children.removeAll { $0 === page } }
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { !hosted }
 
     private var active: WKWebView? {
         ([main].compactMap { $0 } + children).first { $0.window.isKeyWindow }?.webView ?? main?.webView
@@ -277,6 +459,8 @@ private final class Runner: NSObject, NSApplicationDelegate {
             if own { item.target = self }
         }
         let app = submenu(config.name)
+        addAccountItems(app)
+        app.addItem(.separator())
         add(app, "아이콘 변경…", #selector(changeIcon), "", own: true)
         app.addItem(.separator())
         add(app, "\(config.name) 가리기", #selector(NSApplication.hide(_:)), "h")
@@ -306,11 +490,7 @@ private final class Runner: NSObject, NSApplicationDelegate {
 
 /// 시작 주소는 앱 번들이 아니라 사용자 전용 파일(0600)에 있다. 앱 식별자의 마지막 부분이 파일 이름이다.
 private func loadConfig() -> (WebAppConfig, URL)? {
-    let prefix = "com.hantool.webapp."
-    guard let identifier = Bundle.main.bundleIdentifier, identifier.hasPrefix(prefix),
-          let id = UUID(uuidString: String(identifier.dropFirst(prefix.count))),
-          let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
-          let data = try? Data(contentsOf: support.appendingPathComponent("HanToolWebApps/\(id.uuidString).json")),
+    guard let id = appID(), let file = configURL(id), let data = try? Data(contentsOf: file),
           let config = try? JSONDecoder().decode(WebAppConfig.self, from: data),
           let url = URL(string: config.url), webURL(url), url.user == nil, url.password == nil
     else { return nil }
@@ -319,8 +499,8 @@ private func loadConfig() -> (WebAppConfig, URL)? {
 
 let application = NSApplication.shared
 application.setActivationPolicy(.regular)
-if let (config, url) = loadConfig() {
-    let runner = Runner(config: config, startURL: url)
+if let id = appID(), let (config, url) = loadConfig() {
+    let runner = Runner(id: id, config: config, startURL: url)
     application.delegate = runner
     withExtendedLifetime(runner) { application.run() }
 } else {

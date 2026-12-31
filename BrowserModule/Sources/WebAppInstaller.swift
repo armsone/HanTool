@@ -8,6 +8,9 @@ enum WebAppInstaller {
     typealias Failure = WebAppIcon.Failure
 
     static let identifierPrefix = "com.hantool.webapp."
+    /// 설치된 앱의 실행기 세대. WebAppRunner/main.swift 의 동작을 바꾸면 올려야 기존 앱이 업그레이드된다.
+    static let runnerVersion = 3
+    static let runnerVersionKey = "HanToolRunnerVersion"
 
     /// 파일 이름으로 안전한 앱 이름. 경로 구분자·제어 문자·방향 바꿈 문자·앞의 점을 없앤다.
     static func sanitizedName(_ raw: String) -> String {
@@ -77,7 +80,8 @@ enum WebAppInstaller {
 
     @MainActor @discardableResult
     static func install(name rawName: String, url rawURL: String, icon: NSImage, runner: URL = runnerURL,
-                        destination: URL = applicationsDirectory, support: URL = supportDirectory) throws -> URL {
+                        destination: URL = applicationsDirectory, support: URL = supportDirectory,
+                        separateAccount: Bool = false) throws -> URL {
         let fm = FileManager.default
         let name = sanitizedName(rawName)
         guard !name.isEmpty else { throw Failure(message: "앱 이름을 입력해 주세요.") }
@@ -109,7 +113,7 @@ enum WebAppInstaller {
         let plist: [String: Any] = [
             "CFBundleIdentifier": identifierPrefix + id, "CFBundleName": name, "CFBundleDisplayName": name,
             "CFBundleExecutable": "webapp", "CFBundleIconFile": "AppIcon", "CFBundlePackageType": "APPL",
-            "CFBundleInfoDictionaryVersion": "6.0", "CFBundleShortVersionString": "1.0", "CFBundleVersion": "1",
+            "CFBundleInfoDictionaryVersion": "6.0", runnerVersionKey: runnerVersion, "CFBundleShortVersionString": "1.0", "CFBundleVersion": String(runnerVersion),
             "LSMinimumSystemVersion": "15.4", "NSHighResolutionCapable": true, "NSPrincipalClass": "NSApplication",
             "NSAppTransportSecurity": ["NSAllowsArbitraryLoadsInWebContent": true, "NSAllowsLocalNetworking": true],
             "NSLocalNetworkUsageDescription": "집이나 사무실 안의 서버(NAS 등)에 있는 웹페이지를 열기 위해 사용합니다.",
@@ -120,7 +124,8 @@ enum WebAppInstaller {
 
         try fm.createDirectory(at: support, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let configURL = support.appendingPathComponent(id + ".json")
-        let config = try JSONSerialization.data(withJSONObject: ["name": name, "url": saved])
+        let config = try JSONSerialization.data(withJSONObject: ["name": name, "url": saved,
+                                                                  "account": separateAccount ? "separate" : "shared"])
         guard fm.createFile(atPath: configURL.path, contents: config, attributes: [.posixPermissions: 0o600]) else {
             throw Failure(message: "웹 앱 설정을 저장하지 못했습니다.")
         }
@@ -256,24 +261,27 @@ enum WebAppInstaller {
         var name = meta.name
         let picker = IconPicker()
         var problem: String?
+        let separate = NSButton(checkboxWithTitle: "별도 계정 사용 (한툴 기능이 없는 기본 창)", target: nil, action: nil)
         while true {
             let alert = NSAlert()
             alert.messageText = "앱으로 설치"
             alert.informativeText = (problem.map { $0 + "\n\n" } ?? "")
-                + "이 페이지를 독립된 Mac 앱으로 설치합니다. 로그인은 새 앱에서 처음 한 번 해 주세요.\n\n시작 주소: \(saved.count > 200 ? String(saved.prefix(200)) + "…" : saved)"
+                + "이 페이지를 독립된 Mac 앱으로 설치합니다. 한툴의 로그인·설정과 브라우저 기능을 함께 쓰는 전용 창으로 열립니다.\n\n시작 주소: \(saved.count > 200 ? String(saved.prefix(200)) + "…" : saved)"
                 + (saved == address ? "" : "\n(로그인·인증 정보로 보이는 부분은 저장하지 않습니다.)")
             picker.preview.image = picker.chosen ?? meta.icon ?? letterIcon(name)
             picker.preview.imageScaling = .scaleProportionallyUpOrDown
-            picker.preview.frame = NSRect(x: 0, y: 0, width: 64, height: 64)
-            let field = NSTextField(frame: NSRect(x: 76, y: 36, width: 264, height: 24))
+            picker.preview.frame = NSRect(x: 0, y: 28, width: 64, height: 64)
+            let field = NSTextField(frame: NSRect(x: 76, y: 64, width: 264, height: 24))
             field.stringValue = name
             field.setAccessibilityLabel("앱 이름")
             let button = NSButton(title: "아이콘 바꾸기…", target: picker, action: #selector(IconPicker.pick))
-            button.frame = NSRect(x: 72, y: 0, width: 140, height: 28)
-            let box = NSView(frame: NSRect(x: 0, y: 0, width: 340, height: 64))
+            button.frame = NSRect(x: 72, y: 28, width: 140, height: 28)
+            separate.frame = NSRect(x: 0, y: 0, width: 340, height: 20)
+            let box = NSView(frame: NSRect(x: 0, y: 0, width: 340, height: 92))
             box.addSubview(picker.preview)
             box.addSubview(field)
             box.addSubview(button)
+            box.addSubview(separate)
             alert.accessoryView = box
             alert.addButton(withTitle: "설치")
             alert.addButton(withTitle: "취소")
@@ -281,7 +289,8 @@ enum WebAppInstaller {
             guard alert.runModal() == .alertFirstButtonReturn else { return }
             name = field.stringValue
             do {
-                let app = try install(name: name, url: address, icon: picker.chosen ?? meta.icon ?? letterIcon(sanitizedName(name)))
+                let app = try install(name: name, url: address, icon: picker.chosen ?? meta.icon ?? letterIcon(sanitizedName(name)),
+                                      separateAccount: separate.state == .on)
                 finished(app)
                 return
             } catch let failure as Failure where failure.exists || sanitizedName(name).isEmpty {

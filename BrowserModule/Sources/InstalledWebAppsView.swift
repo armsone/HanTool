@@ -8,6 +8,7 @@ struct InstalledWebAppsView: View {
     @Environment(\.bkPalette) private var palette
     @State private var apps: [WebAppLibrary.App] = []
     @State private var icons: [String: NSImage] = [:]
+    @State private var separate: Set<String> = []
     @State private var unreadable: [String] = []
     @State private var pendingDelete: WebAppLibrary.App?
     @State private var problem: String?
@@ -50,7 +51,7 @@ struct InstalledWebAppsView: View {
             }
         }
         .padding(18)
-        .frame(width: 540, height: 380)
+        .frame(width: 640, height: 380)
         .onAppear(perform: reload)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in reload() }
         .alert("‘\(pendingDelete?.name ?? "")’ 앱을 휴지통으로 옮길까요?",
@@ -92,6 +93,14 @@ struct InstalledWebAppsView: View {
             .accessibilityElement(children: .combine)
             .help(app.url.path)
             Spacer()
+            Picker("계정", selection: Binding(get: { separate.contains(app.id) }, set: { setSeparate($0, app) })) {
+                Text("한툴 계정").tag(false)
+                Text("별도 계정 (기본 창)").tag(true)
+            }
+            .labelsHidden()
+            .fixedSize()
+            .help("한툴 계정: 한툴의 로그인·기능을 쓰는 전용 창. 별도 계정: 이 앱만의 저장소를 쓰는 예전 방식(한툴 기능 없음).")
+            .accessibilityLabel("\(app.name) 계정")
             Button("열기") { open(app) }
                 .accessibilityLabel("\(app.name) 열기")
             Button("삭제…", role: .destructive) { pendingDelete = app }
@@ -104,6 +113,7 @@ struct InstalledWebAppsView: View {
         let found = WebAppLibrary.scan()
         apps = found.apps
         unreadable = found.unreadable
+        separate = Set(found.apps.filter(WebAppHosting.usesSeparateAccount).map(\.id))
         icons = Dictionary(found.apps.compactMap { app in WebAppLibrary.icon(of: app).map { (app.id, $0) } },
                            uniquingKeysWith: { first, _ in first })
     }
@@ -114,6 +124,15 @@ struct InstalledWebAppsView: View {
             problem = error.localizedDescription
             reload()
         }
+    }
+
+    private func setSeparate(_ value: Bool, _ app: WebAppLibrary.App) {
+        do {
+            try WebAppHosting.setSeparateAccount(value, for: app)
+        } catch {
+            problem = error.localizedDescription
+        }
+        reload()
     }
 
     private func changeIcon(_ app: WebAppLibrary.App) {
