@@ -2,29 +2,27 @@ import AppKit
 import HTTThemeCore
 
 /// Selectable visual theme for the usage panel based on Byungki-style themes.
-/// Requested themes and order: light, night.
+/// Resolved panel palettes; the choice (auto 포함) is `HTTThemeSelection`.
 enum UsagePanelTheme: String, CaseIterable {
     case light = "light"
     case night = "night"
+    case ultron = "ultron"
 
     var displayName: String {
         switch self {
         case .light: return "라이트"
         case .night: return "나이트"
+        case .ultron: return "울트론"
         }
     }
 
     var isDark: Bool {
-        self == .night
+        self != .light
     }
 
     var paletteID: HTTPaletteID { HTTPaletteID(rawValue: rawValue) ?? .light }
 
     init(_ id: HTTPaletteID) { self = UsagePanelTheme(rawValue: id.rawValue) ?? .light }
-
-    var nextTheme: UsagePanelTheme {
-        self == .light ? .night : .light
-    }
 
     var palette: BKThemePalette { BKThemePalette(paletteID.tokens) }
 }
@@ -63,15 +61,7 @@ struct BKThemePalette {
 enum UsagePanelThemeStore {
     static let defaultsKey = "usagePanelThemeV1"
 
-    /// Migrates old stored strings safely to the 4 Byungki style themes:
-    /// - classic, daytime -> light
-    /// - bk, night, dark -> jarvis
-    /// - casual -> friday
-    /// - light -> light
-    /// - friday -> friday
-    /// - jarvis -> jarvis
-    /// - ultron -> ultron
-    /// - unknown/default -> light
+    /// Migrates old stored strings: light 계열 -> light, jarvis/dark 계열 -> night, ultron 유지, unknown -> light.
     static func migrate(raw: String?) -> UsagePanelTheme {
         guard let raw = raw?.lowercased().trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return .light
@@ -79,8 +69,10 @@ enum UsagePanelThemeStore {
         switch raw {
         case "light", "라이트", "밝은", "friday", "프라이데이", "classic", "daytime", "기본", "casual", "medium", "중간":
             return .light
-        case "night", "나이트", "jarvis", "자비스", "ultron", "울트론", "bk", "bk style", "dark", "어두운":
+        case "night", "나이트", "jarvis", "자비스", "bk", "bk style", "dark", "어두운":
             return .night
+        case "ultron", "울트론":
+            return .ultron
         default:
             return .light
         }
@@ -96,8 +88,8 @@ enum UsagePanelThemeStore {
 
     /// 사용자의 직접 선택. 로그인 상태면 계정에 저장한다.
     @MainActor
-    static func select(_ theme: UsagePanelTheme) {
-        HTTThemeCenter.shared.select(HTTThemeSelection(theme.paletteID))
+    static func select(_ choice: HTTThemeSelection) {
+        HTTThemeCenter.shared.select(choice)
     }
 }
 

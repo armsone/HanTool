@@ -55,7 +55,11 @@ async function hostClosePopover() {
   } catch {}
 }
 
+// 외부 브라우저 확장은 병기스타일 자동(기기 OS가 밝으면 라이트, 어두우면 나이트)을 따른다.
+const darkScheme = window.matchMedia("(prefers-color-scheme: dark)");
+
 async function applyNativeTheme() {
+  document.documentElement.dataset.scheme = darkScheme.matches ? "dark" : "light";
   if (!IS_HTD) return;
   try {
     const reply = await api.runtime.sendNativeMessage("com.local.screentranslator", { v: 1, type: "htdPopupTheme", id: `theme-${Date.now()}` });
@@ -63,6 +67,7 @@ async function applyNativeTheme() {
     if (!reply?.ok || !t) return;
     const root = document.documentElement.style;
     root.colorScheme = t.isDark ? "dark" : "light";
+    document.documentElement.dataset.scheme = t.isDark ? "dark" : "light";
     if (t.bg) root.setProperty("--htd-bg", t.bg);
     if (t.card) root.setProperty("--htd-card", t.card);
     if (t.surface) root.setProperty("--htd-surface", t.surface);
@@ -72,6 +77,8 @@ async function applyNativeTheme() {
     if (t.border) root.setProperty("--htd-border", t.border);
     if (t.accent) root.setProperty("--htd-accent", t.accent);
     if (t.onAccent) root.setProperty("--htd-on-accent", t.onAccent);
+    if (t.warn) root.setProperty("--htd-warn", t.warn);
+    if (t.danger) root.setProperty("--htd-danger", t.danger);
   } catch {}
 }
 
@@ -778,6 +785,8 @@ $("original").addEventListener("click", async () => {
 
 (async () => {
   applyNativeTheme();
+  darkScheme.addEventListener("change", applyNativeTheme);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) applyNativeTheme(); });
   if (IS_HTD) {
     new ResizeObserver(() => {
       api.runtime.sendNativeMessage("com.local.screentranslator", {

@@ -2196,8 +2196,8 @@ final class SplitUsagePanelView: NSView {
 /// the same way `IntervalControlButton` does, because popup buttons hosted
 /// inside a tracking `NSMenu` are unreliable.
 /// Accessible theme selector for the panel header conforming to Byungki-style interaction:
-/// short click cycles through the 4 requested themes (light -> friday -> jarvis -> ultron -> light),
-/// long-press (500ms) or secondary-click/ArrowDown/Shift+F10 opens the 4-theme selection menu.
+/// short click cycles light -> night -> ultron -> light (auto -> light),
+/// long-press (500ms) or secondary-click/ArrowDown/Shift+F10 opens the auto/light/night/ultron menu.
 @MainActor
 final class ThemeControlButton: RolloverButton {
     var onSelect: ((UsagePanelTheme) -> Void)?
@@ -2207,15 +2207,16 @@ final class ThemeControlButton: RolloverButton {
 
     func updateDisplay() {
         let theme = UsagePanelThemeStore.current
-        title = "테마 · \(theme.displayName)"
+        let choice = HTTThemeCenter.shared.ccmbSelection
+        title = "테마 · \(choice.displayName)"
         // Current-selection label carries the theme accent in dark themes.
         usesAccentTitle = theme.isDark
         toolTip = HTTThemeCenter.shared.status.label
         needsDisplay = true
-        let next = theme.nextTheme
-        let accessibleLabel = "병기스타일 테마: \(theme.displayName) (누르면 \(next.displayName), 길게 누르면 목록)"
+        let next = choice.next
+        let accessibleLabel = "병기스타일 테마: \(choice.displayName) (누르면 \(next.displayName), 길게 누르면 목록)"
         setAccessibilityLabel(accessibleLabel)
-        setAccessibilityValue(theme.displayName)
+        setAccessibilityValue(choice.displayName)
         setAccessibilityHelp("누르면 \(next.displayName)(으)로 전환, 길게 누르면 테마 목록을 엽니다.")
     }
 
@@ -2260,10 +2261,12 @@ final class ThemeControlButton: RolloverButton {
     }
 
     func cycleNextTheme() {
-        let current = UsagePanelThemeStore.current
-        let next = current.nextTheme
-        UsagePanelThemeStore.select(next)
-        onSelect?(next)
+        choose(HTTThemeCenter.shared.ccmbSelection.next)
+    }
+
+    private func choose(_ choice: HTTThemeSelection) {
+        UsagePanelThemeStore.select(choice)
+        onSelect?(UsagePanelThemeStore.current)
         updateDisplay()
     }
 
@@ -2280,8 +2283,8 @@ final class ThemeControlButton: RolloverButton {
 
     private func presentThemeMenu(at screenOrigin: NSPoint) {
         let menu = NSMenu()
-        let current = UsagePanelThemeStore.current
-        for theme in UsagePanelTheme.allCases {
+        let current = HTTThemeCenter.shared.ccmbSelection
+        for theme in HTTThemeSelection.allCases {
             let item = NSMenuItem(title: theme.displayName, action: #selector(selectThemeMenuItem(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = theme.rawValue
@@ -2298,11 +2301,9 @@ final class ThemeControlButton: RolloverButton {
 
     @objc private func selectThemeMenuItem(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String,
-              let theme = UsagePanelTheme(rawValue: raw)
+              let choice = HTTThemeSelection(rawValue: raw)
         else { return }
-        UsagePanelThemeStore.select(theme)
-        onSelect?(theme)
-        updateDisplay()
+        choose(choice)
     }
 
     override func rightMouseDown(with event: NSEvent) {

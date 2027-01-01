@@ -111,7 +111,7 @@ final class LoungeReaderHost: NSObject, ObservableObject {
     @Published private(set) var webView: WKWebView?
     /// 값이 바뀌면 지금 보이는 지면이 같은 모아보기 화면을 다시 붙인다(새로 불러오지 않는다).
     @Published private(set) var mountGeneration = 0
-    /// 같은 지면에서 모아보기 대신 원탁회의를 보는가. 모아보기 화면은 그대로 두고 브리핑 아래만 가린다.
+    /// 같은 지면에서 모아보기 대신 넥서스를 보는가. 모아보기 화면은 그대로 두고 브리핑 아래만 가린다.
     @Published var showsRoundtable = false { didSet { applyPaneMode() } }
     /// 브리핑 아래에 비워 둔 전환 단추 자리의 문서 내 위치. 자리가 아직 없으면 nil.
     @Published private(set) var switchOffset: CGFloat?
@@ -266,11 +266,11 @@ final class LoungeReaderHost: NSObject, ObservableObject {
     // MARK: - 테마
 
     func apply(theme id: String, backgroundColor: NSColor? = nil) {
-        let mapped = id == "night" ? "jarvis" : id
+        let mapped = id
         let resolvedColor = backgroundColor ?? Self.fallbackBackgroundColor(for: mapped)
         self.backgroundColor = resolvedColor
         (webView as? LoungeReaderWebView)?.applyBackingColor(resolvedColor)
-        guard ["light", "friday", "jarvis", "ultron"].contains(mapped), mapped != theme else { return }
+        guard ["light", "night", "ultron"].contains(mapped), mapped != theme else { return }
         theme = mapped
         guard account != nil, let webView else { return }
         installScripts(on: webView)
@@ -668,11 +668,11 @@ final class LoungeReaderHost: NSObject, ObservableObject {
                 + 'position:absolute;right:0;top:calc(100% + 2px);z-index:1;padding:3px 6px;border:1px solid var(--line-2);'
                 + 'border-radius:4px;white-space:nowrap;font-size:12px;line-height:1.25;background:var(--surface);color:var(--ink)}'
                 + '#readerContainer{box-sizing:border-box;padding:\(paneTopInset)px 0 32px !important}'
-                // 브리핑 카드와 목록 사이에 앱의 모아보기·원탁회의 전환 자리를 비우고, 원탁회의에서는 그 아래를 가린다.
+                // 브리핑 카드와 목록 사이에 앱의 모아보기·넥서스 전환 자리를 비우고, 넥서스에서는 그 아래를 가린다.
                 // 가리기만 하므로 목록의 배치·필터·페이지는 그대로다.
                 + '#hanbraPaneSlot{flex:0 0 auto;height:\(Int(LoungePaneSwitch.height))px;margin:8px 0}'
                 + 'body.hanbra-roundtable #hanbraPaneSlot~*{visibility:hidden !important}'
-                // 원탁회의에서는 대화 자리를 위해 브리핑을 두 줄로 줄이고 배너·사진은 접는다. '펼치기'로 전문을 본다.
+                // 넥서스에서는 대화 자리를 위해 브리핑을 두 줄로 줄이고 배너·사진은 접는다. '펼치기'로 전문을 본다.
                 + 'body.hanbra-roundtable #hanbraLoungePromoBanner{display:none !important}'
                 + 'body.hanbra-roundtable #readerDigestPanel{padding-top:8px !important;padding-bottom:8px !important}'
                 + 'body.hanbra-roundtable:not(.hanbra-digest-open) #digestSummaryParagraph{display:-webkit-box !important;'
@@ -797,7 +797,7 @@ final class LoungeReaderHost: NSObject, ObservableObject {
             });
             describe();
 
-            // 원탁회의에서 두 줄로 줄인 브리핑을 펼치고 접는다.
+            // 넥서스에서 두 줄로 줄인 브리핑을 펼치고 접는다.
             if (actions.querySelector('#hanbraDigestToggle')) return;
             const toggle = document.createElement('button');
             toggle.id = 'hanbraDigestToggle';
@@ -934,7 +934,7 @@ final class LoungeReaderHost: NSObject, ObservableObject {
                 + '#hanbraLoungePromoBody{flex:1 1 0;min-width:0;display:flex;flex-direction:column;'
                 + 'justify-content:center;align-items:flex-start;gap:4px}'
                 + '#hanbraLoungePromoLogoWrap{display:inline-flex;align-items:center;max-width:100%}'
-                + 'html[data-theme="jarvis"] #hanbraLoungePromoLogoWrap,'
+                + 'html[data-theme="night"] #hanbraLoungePromoLogoWrap,'
                 + 'html[data-theme="ultron"] #hanbraLoungePromoLogoWrap{background:rgba(255,255,255,.92);padding:2px 7px;border-radius:6px}'
                 + '#hanbraLoungePromoLogo{display:block;width:88px;height:34px;max-width:100%;'
                 + 'object-fit:contain;object-position:left center;mix-blend-mode:multiply}'
@@ -953,15 +953,15 @@ final class LoungeReaderHost: NSObject, ObservableObject {
                 + '#hanbraLoungePromoBanner:is(:hover,:focus-visible) #hanbraLoungePromoCta>span{'
                 + 'text-decoration-color:color-mix(in srgb,currentColor 55%,transparent)}'
                 + '#hanbraLoungePromoBanner:is(:hover,:focus-visible) #hanbraLoungePromoCta::after{background:#4a3728}'
-                + 'html[data-theme="jarvis"] #hanbraLoungePromoCta,'
+                + 'html[data-theme="night"] #hanbraLoungePromoCta,'
                 + 'html[data-theme="ultron"] #hanbraLoungePromoCta{color:var(--ink)}'
-                + 'html[data-theme="jarvis"] #hanbraLoungePromoCta::after,'
+                + 'html[data-theme="night"] #hanbraLoungePromoCta::after,'
                 + 'html[data-theme="ultron"] #hanbraLoungePromoCta::after{'
                 + 'background:var(--muted,color-mix(in srgb,var(--ink) 72%,transparent))}'
-                + 'html[data-theme="jarvis"] #hanbraLoungePromoBanner:is(:hover,:focus-visible) #hanbraLoungePromoCta,'
+                + 'html[data-theme="night"] #hanbraLoungePromoBanner:is(:hover,:focus-visible) #hanbraLoungePromoCta,'
                 + 'html[data-theme="ultron"] #hanbraLoungePromoBanner:is(:hover,:focus-visible) #hanbraLoungePromoCta{'
                 + 'color:color-mix(in srgb,var(--ink) 88%,#fff)}'
-                + 'html[data-theme="jarvis"] #hanbraLoungePromoBanner:is(:hover,:focus-visible) #hanbraLoungePromoCta::after,'
+                + 'html[data-theme="night"] #hanbraLoungePromoBanner:is(:hover,:focus-visible) #hanbraLoungePromoCta::after,'
                 + 'html[data-theme="ultron"] #hanbraLoungePromoBanner:is(:hover,:focus-visible) #hanbraLoungePromoCta::after{'
                 + 'background:var(--ink)}'
                 + '@media (prefers-reduced-motion:reduce){'
@@ -1241,11 +1241,11 @@ struct LoungeReaderPane<PaneSwitch: View>: View {
     @ObservedObject var host: LoungeReaderHost
     @ObservedObject var appearance: AppearanceStore
     var account: String
-    /// 브리핑 아래 비워 둔 자리에 얹는 모아보기·원탁회의 전환.
+    /// 브리핑 아래 비워 둔 자리에 얹는 모아보기·넥서스 전환.
     @ViewBuilder var paneSwitch: () -> PaneSwitch
     @Environment(\.bkPalette) private var palette
 
-    /// 원탁회의에서는 브리핑과 전환까지만 차지하고 나머지 목록은 잘라 둔다.
+    /// 넥서스에서는 브리핑과 전환까지만 차지하고 나머지 목록은 잘라 둔다.
     private var height: CGFloat {
         guard host.showsRoundtable else { return host.documentHeight }
         guard let top = host.switchOffset else { return min(host.documentHeight, 240) }

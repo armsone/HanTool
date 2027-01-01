@@ -172,7 +172,7 @@ struct LoungeWorkspaceView: View {
         GeometryReader { geometry in
             let canvasWidth = geometry.size.width
             let widgetDocking = docking(canvasWidth: canvasWidth)
-            // 두 지면의 원탁회의는 왼쪽을 바깥 스크롤 밖에 두어 창 높이에 맞추고, 바깥 스크롤은 오른쪽만 맡는다.
+            // 두 지면의 넥서스는 왼쪽을 바깥 스크롤 밖에 두어 창 높이에 맞추고, 바깥 스크롤은 오른쪽만 맡는다.
             let fixedWidth = fixedRoundtableWidth(canvasWidth)
             let scrollWidth = fixedWidth.map { max(0, canvasWidth - $0 - Self.handleWidth) } ?? canvasWidth
             // 스크롤 막대를 늘 보이는 설정에서는 스크롤 화면이 막대만큼 넓어지므로, 왼쪽에 맞춰 제목 줄이 밀리지 않게 한다.
@@ -432,14 +432,14 @@ struct LoungeWorkspaceView: View {
         Self.readerWidth(draggedWidth ?? (width - Self.handleWidth) * readerShare, total: width)
     }
 
-    /// 두 지면에서 원탁회의를 볼 때의 왼쪽 폭. 모아보기·한 줄 배치·로그인 전에는 nil.
+    /// 두 지면에서 넥서스를 볼 때의 왼쪽 폭. 모아보기·한 줄 배치·로그인 전에는 nil.
     private func fixedRoundtableWidth(_ width: CGFloat) -> CGFloat? {
         guard reader.showsRoundtable, width >= Self.twoColumnWidth,
               store.session == .signedIn, store.account != nil else { return nil }
         return splitReaderWidth(width)
     }
 
-    /// 원탁회의의 왼쪽 지면: 브리핑·전환·대화·입력창을 창 높이 안에 담는다. 스크롤은 대화 목록이 맡는다.
+    /// 넥서스의 왼쪽 지면: 브리핑·전환·대화·입력창을 창 높이 안에 담는다. 스크롤은 대화 목록이 맡는다.
     /// 시세·위젯은 모아보기에서 본다.
     private func roundtableColumn(width: CGFloat) -> some View {
         readerPane(viewportHeight: nil)
@@ -452,7 +452,7 @@ struct LoungeWorkspaceView: View {
     }
 
     /// 원래 좌우 지면을 복원하고, 바깥 라운지 스크롤 하나로 두 지면을 함께 움직인다.
-    /// 원탁회의의 두 지면에서는 왼쪽이 `roundtableColumn` 으로 나가고 여기에는 오른쪽만 남는다.
+    /// 넥서스의 두 지면에서는 왼쪽이 `roundtableColumn` 으로 나가고 여기에는 오른쪽만 남는다.
     @ViewBuilder
     private func splitContent(_ docking: LiveWidgetDocking, width: CGFloat, viewportHeight: CGFloat) -> some View {
         Group {
@@ -541,7 +541,7 @@ struct LoungeWorkspaceView: View {
         .frame(width: width, alignment: .topLeading)
     }
 
-    /// `viewportHeight` 가 nil 이면 바깥 스크롤 없이 남는 높이를 원탁회의가 채운다.
+    /// `viewportHeight` 가 nil 이면 바깥 스크롤 없이 남는 높이를 넥서스가 채운다.
     @ViewBuilder
     private func readerPane(viewportHeight: CGFloat?) -> some View {
         if store.session == .signedIn, let account = store.account {

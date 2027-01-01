@@ -22,7 +22,7 @@ final class HanaThemeSync: NSObject, HTTAccountThemeTransport, WKScriptMessageHa
 
     private weak var webView: WKWebView?
     private var observers: Set<AnyCancellable> = []
-    private var mirrored: HTTPaletteID?
+    private var mirrored: String?
     private var lastCookieRefresh = Date.distantPast
     private var lastRecoveryLoad = Date()
     private var cookieRefreshScheduled = false
@@ -45,7 +45,7 @@ final class HanaThemeSync: NSObject, HTTAccountThemeTransport, WKScriptMessageHa
             if (!trusted || !channel) return;
             let timer = 0;
             const changed = () => { clearTimeout(timer); timer = setTimeout(() => channel.postMessage('changed'), 150); };
-            new MutationObserver(changed).observe(document.documentElement, { attributes: true, attributeFilter: ['data-af-appearance', 'data-theme'] });
+            new MutationObserver(changed).observe(document.documentElement, { attributes: true, attributeFilter: ['data-af-appearance', 'data-theme', 'data-theme-choice'] });
             const login = document.getElementById('afLogin');
             if (login) new MutationObserver(changed).observe(login, { attributes: true, attributeFilter: ['hidden', 'class', 'style', 'open'] });
         })();
@@ -167,11 +167,11 @@ final class HanaThemeSync: NSObject, HTTAccountThemeTransport, WKScriptMessageHa
         await request(theme: nil, expected: nil)
     }
 
-    func writeAccountTheme(_ theme: HTTPaletteID, expectedAccount: String) async -> HTTAccountThemeResult {
+    func writeAccountTheme(_ theme: HTTThemeSelection, expectedAccount: String) async -> HTTAccountThemeResult {
         await request(theme: theme, expected: expectedAccount)
     }
 
-    private func request(theme: HTTPaletteID?, expected: String?) async -> HTTAccountThemeResult {
+    private func request(theme: HTTThemeSelection?, expected: String?) async -> HTTAccountThemeResult {
         guard let webView else { return .unavailable }
         // 문서를 불러오지 못한 상태(네트워크 끊김 등)면 고정 주소를 가끔 다시 연다.
         if webView.url == nil, !webView.isLoading, Date().timeIntervalSince(lastRecoveryLoad) > Self.periodicInterval {
@@ -179,7 +179,7 @@ final class HanaThemeSync: NSObject, HTTAccountThemeTransport, WKScriptMessageHa
             webView.load(URLRequest(url: HanaPanelHost.trustedURL))
         }
         guard !webView.isLoading, HanaPanelHost.isTrustedAlfredURL(webView.url) else { return .unavailable }
-        let arguments: [String: Any] = ["theme": theme.map(Self.serverTheme(for:)) ?? "", "expected": expected ?? ""]
+        let arguments: [String: Any] = ["theme": theme?.rawValue ?? "", "expected": expected ?? ""]
         let value: [String: Any]? = await withCheckedContinuation { continuation in
             var finished = false
             func finish(_ value: [String: Any]?) {
@@ -200,26 +200,18 @@ final class HanaThemeSync: NSObject, HTTAccountThemeTransport, WKScriptMessageHa
             guard let account = value["account"] as? String, !account.isEmpty,
                   let supported = value["supported"] as? Bool else { return .unavailable }
             return .signedIn(account: account, supportsTheme: supported,
-                             theme: Self.paletteID(fromServer: value["theme"] as? String))
+                             theme: Self.selection(fromServer: value["theme"] as? String))
         case "signedOut": return .signedOut
         case "changed": return .accountChanged
         default: return .unavailable
         }
     }
 
-    private static func serverTheme(for palette: HTTPaletteID) -> String {
-        switch palette {
-        case .light: return "light"
-        case .night: return "jarvis"
-        }
-    }
-
-    private static func paletteID(fromServer raw: String?) -> HTTPaletteID? {
-        switch raw?.trimmingCharacters(in: .whitespacesAndNewlines) {
-        case "light", "friday", "medium": return .light
-        case "night", "jarvis", "dark", "ultron": return .night
-        default: return nil
-        }
+    /// 서버 값은 `auto`·`light`·`night`·`ultron`이며 예전 값도 읽는다. 모르는 값·빈 값은 계정 설정 없음으로 본다.
+    private static func selection(fromServer raw: String?) -> HTTThemeSelection? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+        let choice = HTTThemeSelection.fromStored(raw)
+        return choice == .auto && raw != "auto" ? nil : choice
     }
 
     // MARK: - 하나 웹 화면 반영
@@ -228,26 +220,29 @@ final class HanaThemeSync: NSObject, HTTAccountThemeTransport, WKScriptMessageHa
         webView?.underPageBackgroundColor = .htt(center.paletteID.tokens.paper)
     }
 
-    /// 팔레트가 실제로 바뀐 때와 새 문서에서만 하나 화면의 테마 속성을 맞춘다(웹에서 방금 고른 값을 되돌리지 않는다).
+    /// 선택값·팔레트가 실제로 바뀐 때와 새 문서에서만 하나 화면의 테마 속성을 맞춘다(웹에서 방금 고른 값을 되돌리지 않는다).
     private func mirrorToPage() {
         applyBackground()
         let palette = center.paletteID
-        guard center.hasUnifiedChoice || mirrored != nil, palette != mirrored,
+        let choice = center.selection
+        let state = "\(choice.rawValue)/\(palette.rawValue)"
+        guard center.hasUnifiedChoice || mirrored != nil, state != mirrored,
               let webView, HanaPanelHost.isTrustedAlfredURL(webView.url) else { return }
-        mirrored = palette
+        mirrored = state
         // 웹이 내놓은 "표시만 바꾸기" 함수를 쓰고(저장·쓰기 없음), 없으면 테마 속성만 맞춘다.
         let script = """
         \(Self.pageGuard)
         if (!trusted) return false;
         const bridge = window.HanstreeTheme;
-        if (bridge && typeof bridge.applyLocalAttrs === 'function') { bridge.applyLocalAttrs(theme); return true; }
+        if (bridge && typeof bridge.applyLocalAttrs === 'function') { bridge.applyLocalAttrs(choice); return true; }
         const root = document.documentElement;
+        root.dataset.themeChoice = choice;
         root.dataset.theme = theme;
         root.dataset.afAppearance = theme;
-        root.style.colorScheme = theme === 'night' || theme === 'jarvis' || theme === 'ultron' || theme === 'dark' ? 'dark' : 'light';
+        root.style.colorScheme = theme === 'light' ? 'light' : 'dark';
         return true;
         """
-        webView.callAsyncJavaScript(script, arguments: ["theme": Self.serverTheme(for: palette)], in: nil, in: .page, completionHandler: nil)
+        webView.callAsyncJavaScript(script, arguments: ["choice": choice.rawValue, "theme": palette.rawValue], in: nil, in: .page, completionHandler: nil)
     }
 
     /// 계정 저장이 확인된 뒤 하나 웹 화면이 서버 값을 다시 읽도록 알린다.

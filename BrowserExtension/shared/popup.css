@@ -1,5 +1,5 @@
 :root {
-  color-scheme: light dark;
+  color-scheme: light;
   --htd-bg: #f7efe3;
   --htd-card: #fffaf1;
   --htd-surface: #fffdf8;
@@ -12,20 +12,19 @@
   --htd-warn: #8a5a00;
   --htd-danger: #a3204a;
 }
-@media (prefers-color-scheme: dark) {
-  :root {
-    --htd-bg: #0c1420;
-    --htd-card: #121c2b;
-    --htd-surface: #162337;
-    --htd-surface2: #1c2d44;
-    --htd-text: #e3edf7;
-    --htd-muted: #8da2b8;
-    --htd-border: #20324a;
-    --htd-accent: #4cc2e6;
-    --htd-on-accent: #04202b;
-    --htd-warn: #f0b45c;
-    --htd-danger: #f28b82;
-  }
+:root[data-scheme="dark"] {
+  color-scheme: dark;
+  --htd-bg: #0c1420;
+  --htd-card: #121c2b;
+  --htd-surface: #162337;
+  --htd-surface2: #1c2d44;
+  --htd-text: #e3edf7;
+  --htd-muted: #8da2b8;
+  --htd-border: #20324a;
+  --htd-accent: #4cc2e6;
+  --htd-on-accent: #04202b;
+  --htd-warn: #f0b45c;
+  --htd-danger: #f28b82;
 }
 body {
   width: 340px;
@@ -155,10 +154,8 @@ input[type="checkbox"] { accent-color: var(--htd-accent); }
 .deeplLogo { width: 18px; height: 18px; }
 .originalLogo { display: block; flex: none; }
 .logoDark { display: none; }
-@media (prefers-color-scheme: dark) {
-  .logoLight { display: none; }
-  .logoDark { display: block; }
-}
+:root[data-scheme="dark"] .logoLight { display: none; }
+:root[data-scheme="dark"] .logoDark { display: block; }
 .switchSide.active {
   background: var(--htd-accent);
   color: var(--htd-on-accent);

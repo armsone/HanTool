@@ -4,7 +4,7 @@ import CryptoKit
 import SwiftUI
 import WebKit
 
-/// 라운지 왼쪽 지면의 원탁회의. 놀이터 웹의 원탁회의 화면(`/roundtable.js`·`/roundtable.css`)을 그대로 쓰고,
+/// 라운지 왼쪽 지면의 넥서스. 놀이터 웹의 넥서스 화면(`/roundtable.js`·`/roundtable.css`)을 그대로 쓰고,
 /// 화면 뼈대도 서버의 `/roundtable` 문서에서 `#roundtableContainer` 하나만 꺼내 온다(놀이터의 다른 화면·스크립트는 싣지 않는다).
 /// 로그인은 모아보기와 같은 저장소의 세션이며, 글·투표·자리 확인·개정 번호는 웹 스크립트가 `/api/roundtable` 로 처리한다.
 /// 앱은 쿠키·토큰·대화 내용을 읽거나 저장하지 않는다.
@@ -29,14 +29,59 @@ final class LoungeRoundtableHost: NSObject, ObservableObject {
     /// 사용자가 '최신 글'을 명시적으로 요청했을 때에만 맨 아래로 간다. 재진입은 저장된 읽던 위치를 되살린다.
     private var wantsLatest = false
     private var activation: AnyCancellable?
+    /// 브라우저 화면이 다른 도구 뒤에 가려지지 않았는지, 바깥 스크롤에서 넥서스가 밀려나지 않았는지.
+    private var surfaceActive = true
+    private var inViewport = true
+    private var presence: AnyCancellable?
 
     init(origin: LoungeOrigin, dataStore: WKWebsiteDataStore) {
         self.origin = origin
         self.dataStore = dataStore
         super.init()
-        // 원탁을 연 채 다른 앱에 다녀온 것도 재진입이다.
+        // 다른 앱에 다녀오면 그 사이 웹 배포가 바뀌었는지 확인한다(재진입 여부는 화면 가시성이 정한다).
         activation = NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
             .sink { [weak self] _ in MainActor.assumeIsolated { self?.checkForUpdate() } }
+        presence = Publishers.MergeMany([
+            NSApplication.didBecomeActiveNotification,
+            NSApplication.didHideNotification, NSApplication.didUnhideNotification,
+            NSWindow.didMiniaturizeNotification, NSWindow.didDeminiaturizeNotification,
+            NSWindow.didChangeOcclusionStateNotification,
+        ].map { NotificationCenter.default.publisher(for: $0) })
+            .sink { [weak self] _ in MainActor.assumeIsolated { self?.syncActivity() } }
+    }
+
+    func setSurfaceActive(_ active: Bool) {
+        surfaceActive = active
+        syncActivity()
+    }
+
+    func setInViewport(_ visible: Bool) {
+        inViewport = visible
+        syncActivity()
+    }
+
+    /// 넥서스가 화면에 보이는지 웹에 알린다. 다른 앱을 눌러 비활성이 되거나 입력 초점이 옮겨져도 보이면 보는 중이다.
+    /// 감춤·최소화·완전히 가려짐·다른 화면이나 탭으로 이동은 부재다. 읽음 처리는 웹이 맡는다.
+    private func syncActivity() {
+        guard isReady, let webView else { return }
+        var viewed = false
+        if surfaceActive, inViewport, !NSApp.isHidden, let window = webView.window {
+            viewed = window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible)
+        }
+        webView.evaluateJavaScript(Self.activityScript(viewed), completionHandler: nil)
+    }
+
+    /// 넥서스 스크립트가 등록된 문서에만, 값이 바뀔 때에만 알린다.
+    private static func activityScript(_ viewed: Bool) -> String {
+        """
+        (() => {
+          const root = document.documentElement;
+          const next = '\(viewed ? "1" : "0")';
+          if (!window.HanstreeRoundtable || root.dataset.htRoundtableActive === next) return;
+          root.dataset.htRoundtableActive = next;
+          window.dispatchEvent(new Event('ht-roundtable-activity'));
+        })();
+        """
     }
 
     private var documentURL: URL? {
@@ -45,7 +90,7 @@ final class LoungeRoundtableHost: NSObject, ObservableObject {
 
     // MARK: - 수명
 
-    /// 로그인이 확인된 계정의 원탁을 보인다. 계정이 그대로면 쓰던 글과 읽던 위치를 유지한다.
+    /// 로그인이 확인된 계정의 넥서스를 보인다. 계정이 그대로면 쓰던 글과 읽던 위치를 유지한다.
     func show(account key: String) {
         guard key != account || webView == nil else { return }
         if key != account { disposeWebView() }
@@ -100,7 +145,10 @@ final class LoungeRoundtableHost: NSObject, ObservableObject {
         configuration.userContentController.add(LoungeRoundtableMessageRelay(host: self), contentWorld: .page,
                                                 name: Self.messageName)
         let created = LoungeRoundtableWebView(frame: .zero, configuration: configuration)
-        created.onPresenceChange = { [weak self] in self?.syncPresence() }
+        // 지면 폭이 바뀌면 같은 화면이 다른 자리로 옮겨 붙는다. 옮기는 순간의 '창 없음'을 이탈로 알리지 않도록 자리 잡은 뒤에 읽는다.
+        created.onPresenceChange = { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { self?.syncPresence() }
+        }
         created.navigationDelegate = self
         created.uiDelegate = self
         webView = created
@@ -135,12 +183,13 @@ final class LoungeRoundtableHost: NSObject, ObservableObject {
     private func fail() {
         isLoading = false
         isReady = false
-        errorMessage = "원탁회의를 불러오지 못했습니다. 네트워크와 놀이터 로그인을 확인해 주세요."
+        errorMessage = "넥서스를 불러오지 못했습니다. 네트워크와 놀이터 로그인을 확인해 주세요."
     }
 
     /// 창에 올라와 있을 때만 새 글을 읽는다. 지면을 바꾸거나 라운지를 닫으면 읽기를 멈추고 화면은 남긴다.
     private func syncPresence() {
         guard isReady, let webView else { return }
+        syncActivity()
         guard webView.window != nil else {
             webView.evaluateJavaScript("window.HanstreeRoundtable.close();", completionHandler: nil)
             return
@@ -190,7 +239,7 @@ final class LoungeRoundtableHost: NSObject, ObservableObject {
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; connect-src 'self'; base-uri 'none'; form-action 'none'">
-        <title>원탁회의</title>
+        <title>넥서스</title>
         <link rel="stylesheet" href="/styles.css">
         <link rel="stylesheet" href="/roundtable.css">
         <style>
@@ -1094,6 +1143,7 @@ struct LoungeRoundtablePane: View {
     /// nil 이면 남는 높이를 채운다.
     var height: CGFloat?
     @Environment(\.bkPalette) private var palette
+    @Environment(\.loungeSurfaceActive) private var surfaceActive
 
     var body: some View {
         ZStack {
@@ -1111,7 +1161,7 @@ struct LoungeRoundtablePane: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(palette.cardColor)
             } else if host.isLoading {
-                ProgressView("원탁회의를 여는 중…")
+                ProgressView("넥서스를 여는 중…")
                     .controlSize(.small)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(palette.cardColor)
@@ -1122,8 +1172,16 @@ struct LoungeRoundtablePane: View {
         .clipShape(LoungeCorner.shape)
         .onAppear {
             applyTheme()
+            host.setSurfaceActive(surfaceActive)
             host.show(account: account)
         }
+        .onChange(of: surfaceActive) { _, next in host.setSurfaceActive(next) }
+        // 한 줄 배치에서 바깥 스크롤로 넥서스가 절반 넘게 밀려나면 보고 있지 않은 것으로 본다.
+        .onGeometryChange(for: Bool.self) { proxy in
+            guard let viewport = proxy.bounds(of: .scrollView) else { return true }
+            let shown = viewport.intersection(CGRect(origin: .zero, size: proxy.size))
+            return !shown.isNull && shown.height >= min(proxy.size.height, viewport.height) / 2
+        } action: { host.setInViewport($0) }
         .onChange(of: account) { _, next in host.show(account: next) }
         .onChange(of: appearance.palette.id) { _, _ in applyTheme() }
     }
@@ -1133,7 +1191,12 @@ struct LoungeRoundtablePane: View {
     }
 }
 
-/// 왼쪽 지면의 모아보기 / 원탁회의 전환.
+extension EnvironmentValues {
+    /// 라운지를 담은 브라우저 화면이 지금 앞에 있는지(다른 도구 뒤에 남아 있으면 false).
+    @Entry var loungeSurfaceActive = true
+}
+
+/// 왼쪽 지면의 모아보기 / 넥서스 전환.
 struct LoungePaneSwitch: View {
     static let height: CGFloat = 36
     var showsRoundtable: Bool
@@ -1142,21 +1205,27 @@ struct LoungePaneSwitch: View {
 
     var body: some View {
         HStack(spacing: 2) {
-            segment("모아보기", symbol: "newspaper", roundtable: false)
-            segment("원탁회의", symbol: "person.3", roundtable: true)
+            segment("모아보기", roundtable: false) { Image(systemName: "newspaper") }
+            segment("넥서스", roundtable: true) {
+                NexusPyramidIcon()
+                    .stroke(style: StrokeStyle(lineWidth: 1.2, lineCap: .round, lineJoin: .round))
+                    .frame(width: 16, height: 14)
+                    .accessibilityHidden(true)
+            }
         }
         .padding(3)
         .frame(height: Self.height)
         .background(LoungeCorner.shape.fill(palette.surfaceColor))
         .overlay(LoungeCorner.shape.strokeBorder(palette.borderColor, lineWidth: 1))
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("모아보기·원탁회의 전환")
+        .accessibilityLabel("모아보기·넥서스 전환")
     }
 
-    private func segment(_ title: String, symbol: String, roundtable: Bool) -> some View {
+    private func segment(_ title: String, roundtable: Bool, @ViewBuilder icon: () -> some View) -> some View {
+        let mark = icon()
         let selected = showsRoundtable == roundtable
         return Button { select(roundtable) } label: {
-            Label(title, systemImage: symbol)
+            Label { Text(title) } icon: { mark }
                 .font(LoungeType.serif(13).weight(selected ? .bold : .regular))
                 .foregroundColor(selected ? palette.textColor : palette.mutedColor)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1170,9 +1239,33 @@ struct LoungePaneSwitch: View {
     }
 }
 
+/// 넥서스 표식: 비스듬히 내려다본 사각뿔 선 그림. 위 꼭짓점, 마름모꼴 밑면, 앞의 두 면을 가르는 모서리.
+private struct NexusPyramidIcon: Shape {
+    func path(in rect: CGRect) -> Path {
+        func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: rect.minX + rect.width * x, y: rect.minY + rect.height * y)
+        }
+        let apex = point(0.5, 0.03), left = point(0.03, 0.70), front = point(0.58, 0.97)
+        let right = point(0.97, 0.65), back = point(0.46, 0.48)
+        var path = Path()
+        path.addLines([apex, left, front, right])
+        path.closeSubpath()
+        path.move(to: apex)
+        path.addLine(to: front)
+        // 뒤쪽 밑면 모서리는 점선처럼 끊어 그려 앞면과 구분한다.
+        for (start, end) in [(left, back), (back, right)] {
+            for (from, to) in [(0.18, 0.40), (0.62, 0.84)] as [(CGFloat, CGFloat)] {
+                path.move(to: CGPoint(x: start.x + (end.x - start.x) * from, y: start.y + (end.y - start.y) * from))
+                path.addLine(to: CGPoint(x: start.x + (end.x - start.x) * to, y: start.y + (end.y - start.y) * to))
+            }
+        }
+        return path
+    }
+}
+
 /// 지면을 바꿀 때 라운지 바깥 스크롤을 다룬다. 모아보기로 돌아오면 읽던 위치를 되찾는다.
-/// 한 줄 배치에서는 목록을 읽다가(전환이 위에 고정된 때) 원탁회의를 열면 전환 단추를 화면 맨 위에 맞춘다.
-/// 두 지면의 원탁회의는 왼쪽이 바깥 스크롤 밖이라 맞출 것이 없고, 오른쪽은 보던 위치 그대로다.
+/// 한 줄 배치에서는 목록을 읽다가(전환이 위에 고정된 때) 넥서스를 열면 전환 단추를 화면 맨 위에 맞춘다.
+/// 두 지면의 넥서스는 왼쪽이 바깥 스크롤 밖이라 맞출 것이 없고, 오른쪽은 보던 위치 그대로다.
 @MainActor
 final class LoungePaneScrollKeeper {
     /// 전환 단추 자리.

@@ -2,20 +2,38 @@ import AppKit
 import Combine
 import OSLog
 
-/// 사용자가 고를 수 있는 값. `auto`는 macOS의 시스템 외관(라이트/다크)을 그대로 따른다.
+/// 사용자가 고를 수 있는 값(서버에도 이 값 그대로 저장한다). `auto`는 기기 OS가 밝으면 라이트, 어두우면 나이트다.
 public enum HTTThemeSelection: String, CaseIterable, Sendable {
-    case auto, light, night
+    case auto, light, night, ultron
 
     public init(_ palette: HTTPaletteID) { self = HTTThemeSelection(rawValue: palette.rawValue) ?? .auto }
 
     public var palette: HTTPaletteID? { HTTPaletteID(rawValue: rawValue) }
 
-    /// 저장값 → 선택. 예전 값(`friday`/`medium` → `light`, `jarvis`/`dark`/`ultron` → `night`)은 옮기고, 모르는 값은 `auto`.
+    public var displayName: String {
+        switch self {
+        case .auto: return "자동"
+        case .light: return "라이트"
+        case .night: return "나이트"
+        case .ultron: return "울트론"
+        }
+    }
+
+    /// 짧게 누르기 순환. 자동은 순환에 없으며 자동에서 첫 탭은 라이트다.
+    public var next: HTTThemeSelection {
+        switch self {
+        case .light: return .night
+        case .night: return .ultron
+        case .auto, .ultron: return .light
+        }
+    }
+
+    /// 저장값 → 선택. 예전 값(`friday`/`medium` → `light`, `jarvis`/`dark` → `night`)은 옮기고, 모르는 값은 `auto`.
     public static func fromStored(_ raw: String?) -> HTTThemeSelection {
         guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return .auto }
         switch raw {
         case "friday", "medium": return .light
-        case "jarvis", "dark", "ultron": return .night
+        case "jarvis", "dark": return .night
         default: return HTTThemeSelection(rawValue: raw) ?? .auto
         }
     }
@@ -39,7 +57,7 @@ public enum HTTThemeAccountStatus: Equatable, Sendable {
 
 /// 한 번의 계정 읽기/쓰기 결과. `account`는 메모리에서만 비교하는 계정 구분값이며 저장하지 않는다.
 public enum HTTAccountThemeResult: Equatable, Sendable {
-    case signedIn(account: String, supportsTheme: Bool, theme: HTTPaletteID?)
+    case signedIn(account: String, supportsTheme: Bool, theme: HTTThemeSelection?)
     case signedOut
     /// 요청 도중 로그인 계정이 바뀌었다. 결과를 적용하지 않고 다시 읽는다.
     case accountChanged
@@ -50,7 +68,7 @@ public enum HTTAccountThemeResult: Equatable, Sendable {
 @MainActor
 public protocol HTTAccountThemeTransport: AnyObject {
     func readAccountTheme() async -> HTTAccountThemeResult
-    func writeAccountTheme(_ theme: HTTPaletteID, expectedAccount: String) async -> HTTAccountThemeResult
+    func writeAccountTheme(_ theme: HTTThemeSelection, expectedAccount: String) async -> HTTAccountThemeResult
 }
 
 /// 그리기 코드(AppKit `draw`, 정적 색 토큰)가 어디서든 읽는 현재 값. 메인 스레드에서 `HTTThemeCenter`만 바꾼다.
@@ -78,13 +96,13 @@ public final class HTTThemeCenter: ObservableObject {
 
     private struct Account: Equatable {
         let key: String
-        var theme: HTTPaletteID?
-        /// 계정 값보다 우선하는 이번 로그인 동안의 선택: 저장 중/저장 실패한 값, 또는 `auto`.
+        var theme: HTTThemeSelection?
+        /// 계정 값보다 우선하는 이번 로그인 동안의 선택: 저장 중/저장 실패한 값.
         var override: HTTThemeSelection?
     }
 
     private struct PendingWrite {
-        let theme: HTTPaletteID
+        let theme: HTTThemeSelection
         let account: String
         let sequence: Int
     }
@@ -94,8 +112,9 @@ public final class HTTThemeCenter: ObservableObject {
     private var ccmbLegacy: HTTPaletteID?
     private var account: Account?
     private var autoPaletteID: HTTPaletteID = .light
-    /// 기기(시스템) 외관을 묻는 공급원. 테마가 스스로 칠한 창 외관이 아니라 앱의 유효 외관을 읽는다.
-    private let systemIsDarkProvider: () -> Bool
+    /// `auto` 판단에 쓰는 이 Mac의 OS 밝기 공급원.
+    private let systemIsDark: @MainActor () -> Bool
+    private var appearanceKVO: NSKeyValueObservation?
     private var appearanceObservers: [NSObjectProtocol] = []
 
     private weak var transport: HTTAccountThemeTransport?
@@ -114,16 +133,15 @@ public final class HTTThemeCenter: ObservableObject {
     /// 선택·팔레트·상태가 바뀔 때마다 증가한다.
     @Published public private(set) var revision = 0
 
-    public init(defaults: UserDefaults = .standard, systemIsDark: (() -> Bool)? = nil, drivesSnapshot: Bool = false) {
+    public init(defaults: UserDefaults = .standard, systemIsDark: (@MainActor () -> Bool)? = nil, drivesSnapshot: Bool = false) {
         self.defaults = defaults
         self.drivesSnapshot = drivesSnapshot
-        let provider = systemIsDark ?? { Self.currentSystemIsDark() }
-        self.systemIsDarkProvider = provider
+        self.systemIsDark = systemIsDark ?? { HTTThemeCenter.systemPrefersDark() }
         let stored = defaults.string(forKey: Self.selectionKey)
         localChoice = HTTThemeSelection.fromStored(stored)
         if stored != localChoice.rawValue { defaults.set(localChoice.rawValue, forKey: Self.selectionKey) }
-        self.autoPaletteID = Self.computeAutoPalette(isDark: provider())
-        observeAppearance()
+        self.autoPaletteID = Self.autoPalette(systemIsDark: self.systemIsDark())
+        observeSystemAppearance()
         updateSnapshots()
     }
 
@@ -133,18 +151,14 @@ public final class HTTThemeCenter: ObservableObject {
     public var selection: HTTThemeSelection {
         if let account {
             if let override = account.override { return override }
-            if let theme = account.theme { return HTTThemeSelection(theme) }
+            if let theme = account.theme { return theme }
         }
         return localChoice
     }
 
     public var paletteID: HTTPaletteID {
-        if selection == .auto {
-            // 캐시된 값만 믿지 않고 매번 실제 기기 외관을 확인한다. 알림을 놓쳐도
-            // 수동에서 자동으로 돌아오는 순간에는 항상 현재 값으로 돌아온다.
-            return Self.computeAutoPalette(isDark: systemIsDarkProvider())
-        }
-        return resolve(selection)
+        // `auto`는 캐시를 믿지 않고 매번 현재 OS 밝기로 계산한다(알림을 놓쳐도 맞는다).
+        selection.palette ?? Self.autoPalette(systemIsDark: systemIsDark())
     }
 
     /// 서버 현황(CCMB)의 팔레트. 로그인 계정을 확인하기 전(오프라인·로그아웃)이고 업데이트 뒤 직접 고른 적이 없으면
@@ -154,6 +168,12 @@ public final class HTTThemeCenter: ObservableObject {
         return paletteID
     }
 
+    /// 서버 현황에 표시하는 선택값(`ccmbPaletteID`와 같은 우선순위).
+    public var ccmbSelection: HTTThemeSelection {
+        if account == nil, !defaults.bool(forKey: Self.unifiedKey), let ccmbLegacy { return HTTThemeSelection(ccmbLegacy) }
+        return selection
+    }
+
     public var isAccountLinked: Bool { account != nil }
 
     /// 계정 값이 있거나 사용자가 이 Mac에서 직접 고른 뒤에만 하나 웹 화면에도 같은 테마를 보인다.
@@ -161,10 +181,6 @@ public final class HTTThemeCenter: ObservableObject {
     public var hasUnifiedChoice: Bool {
         if let account, account.override != nil || account.theme != nil { return true }
         return defaults.bool(forKey: Self.unifiedKey)
-    }
-
-    private func resolve(_ choice: HTTThemeSelection) -> HTTPaletteID {
-        choice.palette ?? autoPaletteID
     }
 
     public func registerCCMBLegacy(_ palette: HTTPaletteID?) {
@@ -178,7 +194,7 @@ public final class HTTThemeCenter: ObservableObject {
     /// 사용자가 테마를 직접 고른 경우에만 호출한다.
     public func select(_ choice: HTTThemeSelection) {
         if choice == .auto {
-            autoPaletteID = Self.computeAutoPalette(isDark: systemIsDarkProvider())
+            autoPaletteID = Self.autoPalette(systemIsDark: systemIsDark())
         }
         localChoice = choice
         defaults.set(choice.rawValue, forKey: Self.selectionKey)
@@ -187,7 +203,7 @@ public final class HTTThemeCenter: ObservableObject {
             writeSequence += 1
             account.override = choice
             self.account = account
-            pendingWrite = choice.palette.map { PendingWrite(theme: $0, account: account.key, sequence: writeSequence) }
+            pendingWrite = PendingWrite(theme: choice, account: account.key, sequence: writeSequence)
         }
         publish()
         pump()
@@ -252,12 +268,12 @@ public final class HTTThemeCenter: ObservableObject {
                 break
             }
             if var current = account, current.key == key {
-                // 서버 값이 바뀌었으면 서버가 이긴다. 그대로면 이 Mac의 `auto` 선택만 유지한다.
-                if current.theme != theme || current.override != .auto { current.override = nil }
+                // 서버(`auto` 포함)가 이긴다.
+                current.override = nil
                 current.theme = theme
                 account = current
             } else {
-                account = Account(key: key, theme: theme, override: localChoice == .auto ? .auto : nil)
+                account = Account(key: key, theme: theme, override: nil)
                 pendingWrite = nil
             }
             status = .signedIn
@@ -324,44 +340,37 @@ public final class HTTThemeCenter: ObservableObject {
         HTTThemeSnapshot.ccmb = ccmbPaletteID.tokens
     }
 
-    // MARK: - 기기 외관 기반 자동 테마
+    // MARK: - OS 밝기를 따르는 자동 테마
 
-    private static func computeAutoPalette(isDark: Bool) -> HTTPaletteID {
-        isDark ? .night : .light
+    /// 기기 OS가 어두우면 나이트, 밝으면 라이트. 울트론은 고르지 않는다.
+    public nonisolated static func autoPalette(systemIsDark: Bool) -> HTTPaletteID {
+        systemIsDark ? .night : .light
     }
 
-    private static func currentSystemIsDark() -> Bool {
-        // 창이나 뷰의 appearance를 읽으면 테마가 스스로 지정한 값이 다시 입력이 되는
-        // 되먹임이 된다. 앱의 유효 외관(설정값이 없으면 시스템 값)만 읽는다.
-        guard let app = NSApp else { return false }
-        return app.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+    /// 앱 수준의 유효 외관 = OS 설정. 창·메뉴·웹 보기에 입힌 테마 외관은 여기에 영향이 없다
+    /// (`NSApp.appearance`를 지정하면 강제 값을 OS로 오인하므로 지정하지 않는다).
+    public static func systemPrefersDark() -> Bool {
+        NSApplication.shared.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
     }
 
-    private func observeAppearance() {
-        let nc = NotificationCenter.default
-        let activationToken = nc.addObserver(
-            forName: NSApplication.didBecomeActiveNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
+    /// OS 밝기 전환은 즉시, 앱 복귀·잠자기 해제에서도 다시 계산한다.
+    private func observeSystemAppearance() {
+        appearanceKVO = NSApplication.shared.observe(\.effectiveAppearance) { [weak self] _, _ in
             Task { @MainActor [weak self] in self?.refreshAutoPalette() }
         }
-        appearanceObservers.append(activationToken)
-
-        // 시스템 외관이 바뀐 직후의 통지. 앱이 비활성 상태였다가 돌아올 때는 이 알림을
-        // 놓칠 수 있으므로 didBecomeActive 쪽에서도 한 번 더 확인한다.
-        let themeToken = DistributedNotificationCenter.default().addObserver(
-            forName: Notification.Name("AppleInterfaceThemeChangedNotification"),
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.refreshAutoPalette() }
+        let sources: [(NotificationCenter, Notification.Name)] = [
+            (.default, NSApplication.didBecomeActiveNotification),
+            (NSWorkspace.shared.notificationCenter, NSWorkspace.didWakeNotification),
+        ]
+        for (center, name) in sources {
+            appearanceObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.refreshAutoPalette() }
+            })
         }
-        appearanceObservers.append(themeToken)
     }
 
     public func refreshAutoPalette() {
-        let next = Self.computeAutoPalette(isDark: systemIsDarkProvider())
+        let next = Self.autoPalette(systemIsDark: systemIsDark())
         guard next != autoPaletteID else { return }
         autoPaletteID = next
         if selection == .auto {

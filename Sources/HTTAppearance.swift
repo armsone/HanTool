@@ -5,27 +5,29 @@ import SwiftUI
 
 // MARK: - 병기스타일 테마 (Byungki-Style Themes)
 
-/// 병기스타일 공통 3개 테마 선택지 ID (auto, light, night)
+/// 병기스타일 공통 4개 테마 선택지 ID (auto, light, night, ultron)
 public enum HTTTheme: String, CaseIterable, Identifiable {
     case auto = "auto"
     case light = "light"
     case night = "night"
+    case ultron = "ultron"
 
     public var id: String { rawValue }
 
     public var displayName: String {
         switch self {
-        case .auto: return "자동 (기기 외관)"
+        case .auto: return "자동"
         case .light: return "라이트"
         case .night: return "나이트"
+        case .ultron: return "울트론"
         }
     }
 
     public var next: HTTTheme {
         switch self {
-        case .auto: return .light
         case .light: return .night
-        case .night: return .light
+        case .night: return .ultron
+        case .auto, .ultron: return .light
         }
     }
 
@@ -36,7 +38,7 @@ public enum HTTTheme: String, CaseIterable, Identifiable {
         }
         switch stored {
         case "friday", "medium": return .light
-        case "jarvis", "dark", "ultron": return .night
+        case "jarvis", "dark": return .night
         default: return HTTTheme(rawValue: stored) ?? .auto
         }
     }
@@ -67,6 +69,7 @@ public struct HTTThemePalette {
     /// 색 값은 HTTThemeCore의 공용 팔레트 하나에서만 온다.
     public static let light = HTTThemePalette(tokens: .light)
     public static let night = HTTThemePalette(tokens: .night)
+    public static let ultron = HTTThemePalette(tokens: .ultron)
 }
 
 extension HTTThemePalette {
@@ -308,6 +311,15 @@ public struct HTTThemeIconView: View {
                 let r3 = 1.7 * scale
                 dot.addEllipse(in: CGRect(x: center.x - r3, y: center.y - r3, width: r3 * 2, height: r3 * 2))
                 context.fill(dot, with: .color(.primary))
+
+            case .ultron:
+                path.move(to: CGPoint(x: 6 * scale, y: 4 * scale))
+                path.addLine(to: CGPoint(x: 6 * scale, y: 13 * scale))
+                path.addArc(center: CGPoint(x: 12 * scale, y: 13 * scale), radius: 6 * scale,
+                            startAngle: .degrees(180), endAngle: .degrees(0), clockwise: true)
+                path.addLine(to: CGPoint(x: 18 * scale, y: 4 * scale))
+                context.stroke(path, with: .color(.primary),
+                               style: StrokeStyle(lineWidth: 1.7 * scale, lineCap: .round, lineJoin: .round))
             }
         }
         .frame(width: size, height: size)
@@ -403,13 +415,6 @@ public struct HTTThemeButton: View {
     }
 
     private var accessibilityText: String {
-        let currentDesc: String
-        if store.theme == .auto {
-            let activeName = HTTThemeCenter.shared.paletteID == .light ? "라이트" : "나이트"
-            currentDesc = "자동, 지금 \(activeName)"
-        } else {
-            currentDesc = store.theme.displayName
-        }
-        return "병기스타일 테마: \(currentDesc) (누르면 \(store.theme.next.displayName), 길게 누르면 목록)"
+        return "병기스타일 테마: \(store.theme.displayName) (누르면 \(store.theme.next.displayName), 길게 누르면 목록)"
     }
 }

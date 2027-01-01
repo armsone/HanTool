@@ -1,16 +1,17 @@
 import AppKit
 import SwiftUI
 
-/// 병기스타일 테마 팔레트 ID (`light`, `night`).
+/// 병기스타일 테마 팔레트 ID (`light`, `night`, `ultron`).
 public enum HTTPaletteID: String, CaseIterable, Sendable {
-    case light, night
+    case light, night, ultron
 
-    public var isDark: Bool { self == .night }
+    public var isDark: Bool { self != .light }
 
     public var tokens: HTTPaletteTokens {
         switch self {
         case .light: return .light
         case .night: return .night
+        case .ultron: return .ultron
         }
     }
 }
@@ -52,6 +53,17 @@ public struct HTTPaletteTokens: Equatable, Sendable {
         orange: 0xf0b45c, orangeSoft: 0x3a2d16, warnInk: 0xf4cf94, warnLine: 0x6b5127,
         red: 0xf28b82, redSoft: 0x3d2126,
         codeBg: 0x0f1a29, approvalBg: 0x1d2a3b, ringTrack: 0x3a5778,
+        barEdgeAlpha: 0)
+
+    public static let ultron = HTTPaletteTokens(
+        id: .ultron,
+        paper: 0x121316, card: 0x1a1c20, surface: 0x202328, surface2: 0x272a30,
+        ink: 0xe6e7ea, ink2: 0xb8bbc2, muted: 0x8e929b,
+        line: 0x2b2e34, line2: 0x3b3f47,
+        olive: 0xf2566a, oliveDeep: 0xff8a95, oliveSoft: 0x3a1a20, onAccent: 0x1a0508,
+        orange: 0xe8a24f, orangeSoft: 0x36291a, warnInk: 0xe8a24f, warnLine: 0x5c4326,
+        red: 0xff9a9a, redSoft: 0x3e1f22,
+        codeBg: 0x16181b, approvalBg: 0x202328, ringTrack: 0x3b3f47,
         barEdgeAlpha: 0)
 }
 

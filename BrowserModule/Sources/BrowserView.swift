@@ -618,6 +618,7 @@ struct BrowserPane: View {
                         },
                         onUserClose: appModel.isSatellite ? { appModel.closeLounge() } : nil,
                         appModel: appModel)
+                    .environment(\.loungeSurfaceActive, isSurfaceActive)
                 }
             }
         }

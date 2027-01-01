@@ -5,43 +5,43 @@ import HTTThemeCore
 
 // MARK: - 병기스타일 테마 (byungki-style-theme)
 
-/// The persisted choice. `auto` follows the macOS system appearance (`darkAqua` -> `night`, else `light`).
+/// The persisted choice. `auto` follows this Mac's OS appearance: light -> `light`, dark -> `night`.
 enum ThemeChoice: String, CaseIterable {
-    case auto, light, night
+    case auto, light, night, ultron
 
     var label: String {
         switch self {
         case .auto: return "자동"
         case .light: return "라이트"
         case .night: return "나이트"
+        case .ultron: return "울트론"
         }
     }
-
-    var menuTitle: String { self == .auto ? "자동 (기기 외관)" : label }
 
     var next: ThemeChoice {
         switch self {
-        case .auto: return .light
         case .light: return .night
-        case .night: return .light
+        case .night: return .ultron
+        case .auto, .ultron: return .light
         }
     }
 
-    func resolved(systemIsDark: Bool = false) -> Palette {
+    func resolved(systemIsDark: Bool) -> Palette {
         switch self {
-        case .auto: return systemIsDark ? .night : .light
+        case .auto: return HTTThemeCenter.autoPalette(systemIsDark: systemIsDark) == .light ? .light : .night
         case .light: return .light
         case .night: return .night
+        case .ultron: return .ultron
         }
     }
 
-    /// Stored value → choice. Legacy `friday`/`medium` → `light`, `jarvis`/`dark`/`ultron` → `night`; unknown → `auto`.
+    /// Stored value → choice. Legacy `friday`/`medium` → `light`, `jarvis`/`dark` → `night`; unknown → `auto`.
     static func fromStored(_ raw: String?) -> (choice: ThemeChoice, migrated: Bool) {
         guard let raw = raw else { return (.auto, false) }
         if let c = ThemeChoice(rawValue: raw) { return (c, false) }
         switch raw {
         case "friday", "medium": return (.light, true)
-        case "jarvis", "dark", "ultron": return (.night, true)
+        case "jarvis", "dark": return (.night, true)
         default: return (.auto, true)
         }
     }
@@ -66,6 +66,7 @@ struct Palette: Equatable {
     // 색 값은 HTTThemeCore의 공용 팔레트 하나에서만 온다.
     static let light = Palette(HTTPaletteTokens.light)
     static let night = Palette(HTTPaletteTokens.night)
+    static let ultron = Palette(HTTPaletteTokens.ultron)
 }
 extension Palette {
     static func color(_ hex: UInt32) -> Color {
@@ -118,7 +119,7 @@ final class AppearanceStore: ObservableObject {
 
     @Published private(set) var choice: ThemeChoice = .auto
     @Published private(set) var sharedPaletteID: HTTPaletteID = .light
-    /// System appearance for external third-party WKWebView; in isolated runs it also resolves `auto`.
+    /// System appearance for external third-party WKWebView.
     @Published private(set) var systemIsDark: Bool = false
     private let center: HTTThemeCenter?
     private var centerObservation: AnyCancellable?
@@ -126,8 +127,8 @@ final class AppearanceStore: ObservableObject {
     private var systemAppearanceObserver: AnyCancellable?
 
     var palette: Palette {
-        guard let center else { return choice.resolved(systemIsDark: systemIsDark) }
-        // 공용 원본의 현재 값을 직접 읽는다. `auto`에서는 시스템 외관이 바뀌는 즉시 이 값이 바뀐다.
+        guard let center else { return choice.resolved(systemIsDark: HTTThemeCenter.systemPrefersDark()) }
+        // 공용 원본의 현재 값을 직접 읽는다. `auto`는 현재 OS 밝기로 계산된다.
         return Palette(center.paletteID.tokens)
     }
 
@@ -149,15 +150,14 @@ final class AppearanceStore: ObservableObject {
         if sharedPaletteID != center.paletteID { sharedPaletteID = center.paletteID }
     }
 
-    /// Refreshes the system-appearance-based auto palette on foreground/system changes and tracks
+    /// Refreshes the OS-following auto palette and tracks
     /// system appearance for external third-party WKWebView.
     func startObservingSystem() {
         center?.refreshAutoPalette()
         refreshSystemIsDark()
         if systemAppearanceObserver == nil {
-            systemAppearanceObserver = DistributedNotificationCenter.default()
-                .publisher(for: Notification.Name("AppleInterfaceThemeChangedNotification"))
-                .receive(on: RunLoop.main)
+            systemAppearanceObserver = NSApplication.shared.publisher(for: \.effectiveAppearance)
+                .receive(on: DispatchQueue.main)
                 .sink { [weak self] _ in
                     MainActor.assumeIsolated {
                         self?.refreshSystemIsDark()
@@ -177,15 +177,8 @@ final class AppearanceStore: ObservableObject {
     }
 
     private func refreshSystemIsDark() {
-        let isDark = Self.currentSystemIsDark()
+        let isDark = HTTThemeCenter.systemPrefersDark()
         if systemIsDark != isDark { systemIsDark = isDark }
-    }
-
-    private static func currentSystemIsDark() -> Bool {
-        // 앱이 직접 칠한 창 외관을 입력으로 쓰면 테마가 스스로를 따라가는 되먹임이 되므로,
-        // 앱 레벨의 유효 외관만 읽는다.
-        guard let app = NSApp else { return false }
-        return app.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
     }
 
     /// 사용자가 직접 고른 경우에만 호출한다(로그인 상태면 계정에 저장한다).
@@ -288,7 +281,7 @@ extension ButtonStyle where Self == BKProminentButtonStyle {
 // MARK: - Theme button (header)
 
 /// Short click / Enter / Space: next theme. 500ms press, right click, ↓, Shift+F10 or the menu key: native list of all
-/// five. AppKit-backed so press timing, click suppression and keyboard focus behave like a native control.
+/// four. AppKit-backed so press timing, click suppression and keyboard focus behave like a native control.
 struct ThemeButton: NSViewRepresentable {
     @ObservedObject var store: AppearanceStore
 
@@ -304,8 +297,8 @@ struct ThemeButton: NSViewRepresentable {
 
     private func update(_ v: ThemeButtonView) {
         let s = store   // lives for the whole app (App @StateObject)
-        v.choice = s.choice
         v.palette = s.palette
+        v.choice = s.choice
         v.statusText = s.accountStatusText
         v.onSelect = { s.select($0) }
         v.needsDisplay = true
@@ -314,7 +307,7 @@ struct ThemeButton: NSViewRepresentable {
 
 final class ThemeButtonView: NSView {
     var choice: ThemeChoice = .auto { didSet { if oldValue != choice { refreshAccessibility() } } }
-    var palette: Palette = .light
+    var palette: Palette = .light { didSet { if oldValue != palette { refreshAccessibility() } } }
     var statusText: String?
     var onSelect: (ThemeChoice) -> Void = { _ in }
 
@@ -341,7 +334,7 @@ final class ThemeButtonView: NSView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     var accessibilityText: String {
-        "병기스타일 테마: \(choice.label) (누르면 \(choice.next.label), 길게 누르면 목록)"
+        return "병기스타일 테마: \(choice.label) (누르면 \(choice.next.label), 길게 누르면 목록)"
     }
 
     private func refreshAccessibility() {
@@ -493,7 +486,7 @@ final class ThemeButtonView: NSView {
         let menu = NSMenu(title: "병기스타일 테마")
         menu.autoenablesItems = false
         for c in ThemeChoice.allCases {
-            let item = NSMenuItem(title: c.menuTitle, action: #selector(pick(_:)), keyEquivalent: "")
+            let item = NSMenuItem(title: c.label, action: #selector(pick(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = c.rawValue
             item.state = c == choice ? .on : .off   // native checkmark = checked menu item for VoiceOver
@@ -567,6 +560,13 @@ enum ThemeGlyph {
             ctx.setLineWidth(1.4)
             ctx.strokeEllipse(in: circle(5))
             ctx.fillEllipse(in: circle(1.7))
+        case .ultron:
+            // M6 4v9a6 6 0 0 0 12 0V4
+            ctx.move(to: CGPoint(x: 6, y: 4))
+            ctx.addLine(to: CGPoint(x: 6, y: 13))
+            ctx.addArc(center: CGPoint(x: 12, y: 13), radius: 6, startAngle: .pi, endAngle: 0, clockwise: true)
+            ctx.addLine(to: CGPoint(x: 18, y: 4))
+            ctx.strokePath()
         }
     }
 }

@@ -1620,7 +1620,9 @@ final class ExtensionRuntime: NSObject, WKWebExtensionControllerDelegate, NSPopo
                     "accent": hex(p.accent),
                     "accentStrong": hex(p.accentStrong),
                     "accentSoft": hex(p.accentSoft),
-                    "onAccent": hex(p.onAccent)
+                    "onAccent": hex(p.onAccent),
+                    "warn": hex(p.warn),
+                    "danger": hex(p.danger)
                 ]
             ], nil)
             return
