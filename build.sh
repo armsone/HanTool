@@ -662,11 +662,18 @@ if [ -d "$ROOT_DIR/BrowserModule/Resources" ]; then
   for f in "$ROOT_DIR/BrowserModule/Resources"/*; do
     [ -e "$f" ] || continue
     fname="$(basename "$f")"
-    if [ "$fname" != "Info.plist" ] && [ "$fname" != "AppIcon.icns" ] && [ "$fname" != "SMTranslator.entitlements" ]; then
+    # aibi-browser-runtime.js, aibi-providers.json은 위에서 복사한 루트 Resources 원본이 기준이므로 덮어쓰지 않는다.
+    if [ "$fname" != "Info.plist" ] && [ "$fname" != "AppIcon.icns" ] && [ "$fname" != "SMTranslator.entitlements" ] && [ "$fname" != "aibi-browser-runtime.js" ] && [ "$fname" != "aibi-providers.json" ]; then
       cp -R "$f" "$APP_BUNDLE/Contents/Resources/"
     fi
   done
 fi
+for asset in aibi-browser-runtime.js aibi-providers.json; do
+  if ! cmp -s "$ROOT_DIR/Resources/$asset" "$APP_BUNDLE/Contents/Resources/$asset"; then
+    echo "오류: 번들 $asset 내용이 원본 Resources/$asset 와 다릅니다." >&2
+    exit 1
+  fi
+done
 
 PLIST="$APP_BUNDLE/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :SUFeedURL $SPARKLE_FEED_URL" "$PLIST"

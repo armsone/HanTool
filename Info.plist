@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>BarobogiBuildStamp</key>
-	<string>202612210002</string>
+	<string>202701012342</string>
 	<key>CFBundleDisplayName</key>
 	<string>한툴</string>
 	<key>CFBundleDocumentTypes</key>
@@ -84,7 +84,7 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.86.15</string>
+	<string>1.86.20</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
@@ -110,9 +110,9 @@
 		</dict>
 	</array>
 	<key>CFBundleVersion</key>
-	<string>202701011739</string>
+	<string>202701012342</string>
 	<key>HTDBuildStamp</key>
-	<string>202612210002</string>
+	<string>202701012342</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.utilities</string>
 	<key>LSMinimumSystemVersion</key>

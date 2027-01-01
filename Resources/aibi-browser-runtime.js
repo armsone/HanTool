@@ -17,6 +17,29 @@
   }
 
   const RUNTIME = {};
+  // AIBI_GATE_BEGIN
+  function aibiGate(s) {
+    if (s.cancelled || s.stale || s.error || s.challenge || s.loginRequired) {
+      return "block";
+    }
+    if (s.ambiguous || s.attachmentsReady === false) {
+      return "wait";
+    }
+    if (s.phase === "send") {
+      if (s.ready === true && !s.attempted && !s.generating) {
+        return "send";
+      }
+      return "wait";
+    }
+    if (s.phase === "result") {
+      if (s.fresh === true && s.stable === true && !s.generating && !s.applied) {
+        return "accept";
+      }
+      return "wait";
+    }
+    return "block";
+  }
+  // AIBI_GATE_END
   let submitDispatched = false;
   // One-way per page: provider generation (existing stopButton selectors) was seen before our own
   // dispatch, so the visible user may have sent this task. Never rewrite or click afterwards, also
@@ -1028,6 +1051,20 @@
         if (sendReadiness.samples < GEMINI_SEND_STABLE_SAMPLES || now - sendReadiness.since < GEMINI_SEND_STABLE_MS) return notReady;
         stableSamples = Math.min(1000, sendReadiness.samples);
       }
+      if (aibiGate({
+        phase: 'send',
+        ready: true,
+        attempted: submitDispatched,
+        generating: generationObserved || generationVisible(config),
+        ambiguous: isGemini ? sendCandidateCount(config) > 1 : false,
+        cancelled: false,
+        stale: false,
+        error: false,
+        challenge: false,
+        loginRequired: false,
+      }) !== 'send') {
+        return notReady;
+      }
       submitDispatched = true;
       sendReadiness = null;
       emitDiagnostic('send_attempted', isGemini ? {attempt: 1, stable_samples: stableSamples} : {attempt: 1});
@@ -1146,10 +1183,23 @@
         }
       }
 
+      const resultGate = aibiGate({
+        phase: 'result',
+        fresh: hasNewAnswer,
+        stable: !isGenerating && rawText.trim().length > 0,
+        generating: isGenerating,
+        applied: false,
+        cancelled: false,
+        stale: false,
+        error: false,
+        challenge: false,
+        loginRequired: false,
+      });
+
       return JSON.stringify({
         success: true,
         data: {
-          phase: isGenerating ? 'GENERATING' : (hasNewAnswer && rawText.trim().length > 0 ? 'STABILIZING' : 'WAITING'),
+          phase: isGenerating ? 'GENERATING' : (resultGate === 'accept' ? 'STABILIZING' : 'WAITING'),
           isGenerating: isGenerating,
           hasNewAnswer: hasNewAnswer,
           assistantCount: assistantEls.length,

@@ -1454,11 +1454,38 @@ enum AssistantWebScript {
         return template.replacingOccurrences(of: "__CONFIG__", with: String(decoding: data, as: UTF8.self))
     }
 
+    private static let aibiGateJS = #"""
+// AIBI_GATE_BEGIN
+function aibiGate(s) {
+  if (s.cancelled || s.stale || s.error || s.challenge || s.loginRequired) {
+    return "block";
+  }
+  if (s.ambiguous || s.attachmentsReady === false) {
+    return "wait";
+  }
+  if (s.phase === "send") {
+    if (s.ready === true && !s.attempted && !s.generating) {
+      return "send";
+    }
+    return "wait";
+  }
+  if (s.phase === "result") {
+    if (s.fresh === true && s.stable === true && !s.generating && !s.applied) {
+      return "accept";
+    }
+    return "wait";
+  }
+  return "block";
+}
+// AIBI_GATE_END
+"""#
+
     private static let template = #"""
 (() => {
 'use strict';
 const CFG = __CONFIG__;
 if (window.__afPlanner || window.top !== window || !CFG.origins.includes(location.origin)) return;
+\#(aibiGateJS)
 const HANDLER = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers[CFG.handler];
 if (!HANDLER) return;
 let TRIG;
@@ -2354,10 +2381,37 @@ window.__afPlanner = {
       if (!again && !moved && comp.isConnected && composerInfo().el === comp) { clearIfOurs(comp, text); restore(); }
       return ns(again || (moved ? 'user-active' : (generating() ? 'generating' : 'send-button-not-ready')));
     }
+    if (aibiGate({
+      phase: 'send',
+      ready: !!btn && isEnabled(btn),
+      attempted: false,
+      generating: generating(),
+      ambiguous: false,
+      cancelled: !alive,
+      stale: !!again || moved,
+      error: false,
+      challenge: false,
+      loginRequired: false
+    }) !== 'send') {
+      if (!again && !moved && comp.isConnected && composerInfo().el === comp) { clearIfOurs(comp, text); restore(); }
+      return ns(again || (moved ? 'user-active' : (generating() ? 'generating' : 'send-button-not-ready')));
+    }
     btn.click();
     const found = await observe(() => (markerPresent(marker) === true ? 'found' : null), clamp(ms));
     restore();
-    return found ? { state: 'delivered' } : { state: 'uncertain', reason: 'marker-not-observed' };
+    const accepted = !!found && aibiGate({
+      phase: 'result',
+      fresh: true,
+      stable: true,
+      generating: false,
+      applied: false,
+      cancelled: !alive,
+      stale: !!gate(docID, url, sid),
+      error: false,
+      challenge: false,
+      loginRequired: false
+    }) === 'accept';
+    return accepted ? { state: 'delivered' } : { state: 'uncertain', reason: 'marker-not-observed' };
   },
   async verify(docID, url, sid, marker, ms) {
     const g = gate(docID, url, sid);
@@ -2369,7 +2423,18 @@ window.__afPlanner = {
       if (m === null || document.readyState !== 'complete' || generating()) return null;
       return 'absent';
     }, clamp(ms), 1200);
-    if (v === 'found') return { state: 'delivered' };
+    if (v === 'found' && aibiGate({
+      phase: 'result',
+      fresh: true,
+      stable: true,
+      generating: false,
+      applied: false,
+      cancelled: !alive,
+      stale: !!gate(docID, url, sid),
+      error: false,
+      challenge: false,
+      loginRequired: false
+    }) === 'accept') return { state: 'delivered' };
     if (v !== 'absent') return { state: 'unknown', reason: 'not-settled' };
     // A missing marker never proves absence on any provider: markerPresent only inspects the newest user rows and no
     // page offers a positive proof that the whole thread was scanned (Hana included), so the entry stays unconfirmed.

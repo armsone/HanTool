@@ -1236,6 +1236,7 @@ struct LoungePaneSwitch: View {
         .accessibilityLabel(title)
         .accessibilityAddTraits(selected ? .isSelected : [])
         .help("왼쪽 지면에 \(title) 보기")
+        .pointerStyle(.link)
     }
 }
 

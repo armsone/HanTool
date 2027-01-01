@@ -286,6 +286,8 @@ final class WebTranslatorRunner {
         /// Cloudflare 등 실제 보안 확인 위젯/인터스티셜 DOM이 보일 때만 true(안내 문구 검색이 아님).
         var challenge = false
         var siteError: String?
+        /// 문서 로드가 끝났는지(readyState complete).
+        var loaded = false
     }
 
     /// 페이지 스크립트 한 번의 결과. unresponsive: 제한 시간 안에 WebKit이 응답을 돌려주지 않았거나 앞선 실행이 아직
@@ -454,25 +456,39 @@ final class WebTranslatorRunner {
         defer { release() }
         guard isCurrent(owner, ticket) else { return texts.map { _ in .failure(.cancelled) } }
 
+        // 번호 식별자 없이 항목을 하나씩 보낸다. 취소 뒤에는 보내지 않고, 실행을 멈춰야 하는 실패 뒤의 항목도 보내지 않는다.
+        func individually() async -> [Result<String, Failure>] {
+            var result: [Result<String, Failure>] = []
+            var stopped: Failure?
+            for text in texts {
+                guard isCurrent(owner, ticket) else { return texts.map { _ in .failure(.cancelled) } }
+                if let stopped { result.append(.failure(stopped)); continue }
+                let value = await translateChunk(text, src: src, tgt: tgt, pair: pair, site: site,
+                                                 owner: owner, ticket: ticket, surface: surface, onPhase: onPhase)
+                if case .failure(let failure) = value {
+                    if case .item = failure {} else { stopped = failure }
+                }
+                result.append(value)
+            }
+            return result
+        }
+        // 항목 하나는 나눌 것이 없다. Google은 중국어·프랑스어 등에서 식별자 줄바꿈을 없애 되돌려 주기도 한다.
+        if texts.count == 1 { return await individually() }
+
         let slots = texts.enumerated().map { DeepLBatcher.Slot(index: $0.offset, text: $0.element) }
         let envelope = DeepLBatcher.envelope(slots)
         switch await translateChunk(envelope, src: src, tgt: tgt, pair: pair, site: site,
                                     owner: owner, ticket: ticket, surface: surface, raw: true, onPhase: onPhase) {
         case .success(let output):
-            guard let parsed = DeepLBatcher.parse(output, count: texts.count) else {
-                let failure = Failure.item("\(translator.title) 묶음 번역 결과의 번호를 식별하지 못해 이 항목들을 보내지 않았습니다.")
-                return texts.map { _ in .failure(failure) }
-            }
+            let parsed = DeepLBatcher.parse(output, count: texts.count)
+            trace("batch_parse", translator, ["items": texts.count, "ok": parsed == nil ? 0 : 1, "outputLength": output.utf16.count,
+                                              "outputLines": output.components(separatedBy: "\n").count])
+            // 식별자를 확인할 수 없으면 추측해 나누지 않고 각 항목을 식별자 없이 한 번씩 다시 번역한다.
+            guard let parsed else { return await individually() }
             return parsed.map { .success($0) }
-        case .failure(.item) where texts.count > 1:
+        case .failure(.item):
             // 입력 길이 제한이면 번호 포장을 빼고 각 문장을 한 번씩 재시도한다. 취소·네트워크 오류는 재시도하지 않는다.
-            var result: [Result<String, Failure>] = []
-            for text in texts {
-                guard isCurrent(owner, ticket) else { return texts.map { _ in .failure(.cancelled) } }
-                result.append(await translateChunk(text, src: src, tgt: tgt, pair: pair, site: site,
-                                                   owner: owner, ticket: ticket, surface: surface, onPhase: onPhase))
-            }
-            return result
+            return await individually()
         case .failure(let failure):
             return texts.map { _ in .failure(failure) }
         }
@@ -493,6 +509,7 @@ final class WebTranslatorRunner {
             navigationFailed = false
             navigationCommitted = false
             loadedPair = pair
+            trace("page_load", site.translator, ["inputLength": text.utf16.count])
             webView?.load(URLRequest(url: url))
         }
 
@@ -547,6 +564,9 @@ final class WebTranslatorRunner {
                 onPhase?(.opening)
             }
             guard probe.ready else { continue }
+            // Google은 입력창을 스크립트보다 먼저 그린다. 문서 로드 전에 넣은 원문은 초기화되며 지워지므로 로드를 기다린다
+            // (로드 완료가 끝내 보고되지 않는 페이지는 languageSettleTime 뒤 그대로 진행하고, 지워지면 아래에서 한 번 다시 넣는다).
+            if site.translator == .google && !probe.loaded && elapsed < Self.languageSettleTime { continue }
             let languages = [Self.check(probe.sourceLang, src), Self.check(probe.targetLang, tgt)]
             if languages.contains(false) {
                 // 하이드레이션 직후 초기값이 잠시 다를 수 있어 잠시 기다린 뒤에만 판단한다.
@@ -563,6 +583,7 @@ final class WebTranslatorRunner {
             break ready
         }
         if tookOver || challengeVisible { status?.needsUser = false }
+        trace("ready", site.translator, ["ms": Self.milliseconds(since: started), "inputLength": text.utf16.count])
 
         // 이전 결과를 기준값으로 보관하고 원문만 지운다. 결과 칸이 비기를 기다리지 않는다.
         // 아래 staleOutput 검사로 이전 결과를 이번 요청의 결과로 받지 않는다.
@@ -620,6 +641,8 @@ final class WebTranslatorRunner {
             return .failure(.fatal("\(title) 입력창에 원문을 넣지 못했습니다. 페이지 구성이 바뀌었을 수 있습니다."))
         }
 
+        trace("filled", site.translator, ["ms": Self.milliseconds(since: started), "inputLength": text.utf16.count])
+
         // 4) 결과가 생기고 3회 연속 같을 때 완료로 본다. DeepL과 Google은 같은 결과 대기 규칙을 쓴다.
         setStage("번역 결과 기다리는 중")
         onPhase?(.waiting)
@@ -629,6 +652,7 @@ final class WebTranslatorRunner {
         var stable = 0
         var firstResultProbe = true
         var sourceChanged = 0
+        var refilled = false
         var challengeActive = false
         var extendedDeadline: Date?
         // 지우기 뒤에도 결과 칸이 비지 않았으면(staleOutput) 그 글자는 이전 항목의 결과일 수 있어 그대로는 받지 않는다.
@@ -663,6 +687,7 @@ final class WebTranslatorRunner {
                     continue
                 }
                 guard isCurrent(owner, ticket) else { return .failure(.cancelled) }
+                trace("result_timeout", site.translator, ["ms": Self.milliseconds(since: started), "inputLength": text.utf16.count])
                 // 결과가 늦은 것이 아니라 페이지 스크립트가 응답하지 않은 경우는 따로 알린다.
                 if lastUnresponsive || pendingEvaluation != nil { return unresponsive(title) }
                 reveal("\(title) 번역 결과를 받지 못했습니다. 페이지 상태를 확인하세요.", needsUser: false)
@@ -698,6 +723,24 @@ final class WebTranslatorRunner {
             if Self.normalized(probe.source) != Self.normalized(text) {
                 sourceChanged += 1
                 if sourceChanged >= 3 {
+                    trace("source_changed", site.translator, ["ms": Self.milliseconds(since: started), "inputLength": text.utf16.count,
+                                                              "actualLength": probe.source.utf16.count, "refilled": refilled ? 1 : 0])
+                    // 사용자가 만질 수 없는 숨은 Google 입력창이 통째로 비었으면 페이지 초기화가 우리 원문을 지운 것이다.
+                    // 같은 원문을 한 번만 다시 넣는다. 다른 글자로 바뀐 경우와 보이는 창에서는 적용하지 않는다.
+                    if site.translator == .google && !refilled && window == nil
+                        && probe.source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        refilled = true
+                        sourceChanged = 0
+                        last = nil
+                        stable = 0
+                        if case .unresponsive = await page("fill", text: text, site: site, owner: owner, ticket: ticket) {
+                            return unresponsive(title)
+                        }
+                        waitStarted = Date()
+                        finalCheck = false
+                        continue
+                    }
+                    loadedPair = nil // 다시 시도할 때는 새 페이지에서 시작한다.
                     return .failure(.fatal("\(title) 입력창의 원문이 바뀌어 이 항목을 적용하지 않았습니다."))
                 }
                 continue
@@ -724,6 +767,8 @@ final class WebTranslatorRunner {
                 return .failure(.unsupported(reason))
             }
             setStage("번역 받음")
+            trace("result", site.translator, ["ms": Self.milliseconds(since: started), "inputLength": text.utf16.count,
+                                              "outputLength": output.utf16.count])
             lastCompleted = (pair, Self.normalized(text), output)
             return .success(raw ? output : Self.cleaned(output, source: text))
         }
@@ -908,6 +953,16 @@ final class WebTranslatorRunner {
         ticket == tickets[owner, default: 0] && !Task.isCancelled
     }
 
+    /// 기기 진단: 단계 이름과 개수·길이·시간(정수)만 남긴다. 원문·번역문·주소·언어는 남기지 않는다.
+    private func trace(_ stage: String, _ translator: WebTranslator, _ counts: [String: Int]) {
+        var fields: [String: Any] = counts
+        fields["stage"] = stage
+        fields["engine"] = translator.rawValue
+        OnboardDiagnostics.record("webtranslator", fields)
+    }
+
+    private static func milliseconds(since start: Date) -> Int { Int(Date().timeIntervalSince(start) * 1000) }
+
     private func setStage(_ stage: String) {
         if status?.stage != stage { status?.stage = stage }
     }
@@ -991,6 +1046,7 @@ final class WebTranslatorRunner {
         probe.targetLang = data["targetLang"] as? String
         probe.challenge = data["challenge"] as? Bool ?? false
         probe.siteError = data["siteError"] as? String
+        probe.loaded = data["loaded"] as? Bool ?? false
         return .probe(probe)
     }
 
@@ -1160,7 +1216,8 @@ final class WebTranslatorRunner {
       sourceLang: readLang(site.sourceLang, source),
       targetLang: readLang(site.targetLang, target),
       challenge: detectChallenge(),
-      siteError: detectSiteError()
+      siteError: detectSiteError(),
+      loaded: document.readyState === 'complete'
     };
     """
 }
@@ -1416,11 +1473,11 @@ enum DeepLBatcher {
             texts[id] = current.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         for line in output.components(separatedBy: "\n") {
-            if let id = markerID(line) {
+            if let (id, rest) = markerLine(line) {
                 flush()
                 order.append(id)
                 currentID = id
-                current = ""
+                current = rest.isEmpty ? "" : rest + "\n"
             } else {
                 current += line + "\n"
             }
@@ -1438,12 +1495,16 @@ enum DeepLBatcher {
         marker(id).utf16.count + 1 + text.utf16.count
     }
 
-    private static func markerID(_ line: String) -> Int? {
+    /// 줄 맨 앞의 식별자와 같은 줄에 이어진 글자. Google은 일부 원문 언어에서 "##1## 번역문"처럼 줄바꿈을 없앤다.
+    private static func markerLine(_ line: String) -> (id: Int, rest: String)? {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
-        guard trimmed.count > 4, trimmed.hasPrefix("##"), trimmed.hasSuffix("##") else { return nil }
-        let inner = trimmed.dropFirst(2).dropLast(2)
-        guard !inner.isEmpty, inner.allSatisfy(\.isNumber) else { return nil }
-        return Int(inner)
+        guard trimmed.hasPrefix("##") else { return nil }
+        let body = trimmed.dropFirst(2)
+        let digits = body.prefix(while: \.isNumber)
+        guard let id = Int(digits) else { return nil }
+        let tail = body.dropFirst(digits.count)
+        guard tail.hasPrefix("##") else { return nil }
+        return (id, tail.dropFirst(2).trimmingCharacters(in: .whitespaces))
     }
 }
 

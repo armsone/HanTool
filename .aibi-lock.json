@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "repositories": {
     "mailtranslator-macos": {
-      "version": "0.5.6",
+      "version": "0.6.0",
       "files": {
         "Sources/AIBIMacEngine.swift": {
-          "sha256": "7dc115e159b50bd8c11c273515fea9bc22c8e1efb7299521de45b943e9c9bb2e",
+          "sha256": "9aa42746d9a0b5b420330e0ca16a683e91814f741f18b75b9b930ea652033c51",
           "source": "profiles/mailtranslator/distribution/macos/AIBIMacEngine.swift"
         },
         "Sources/AIBIDiagnosticsStore.swift": {
@@ -13,11 +13,11 @@
           "source": "profiles/mailtranslator/distribution/macos/AIBIDiagnosticsStore.swift"
         },
         "Sources/AISettingsView.swift": {
-          "sha256": "890f6333223ee1faa1519a4fa51989f5abab9ac899e179315d76b61a3ac1beaf",
+          "sha256": "6e7bcc4bd1198aeb82598056a78e8f100b5489fb214204f0a84157613c363b30",
           "source": "profiles/mailtranslator/distribution/macos/AISettingsView.swift"
         },
         "Resources/aibi-browser-runtime.js": {
-          "sha256": "f9a3766c9c920a198177b5d99478d4b621c1754a7bca1e591a5f2c22bb6e2260",
+          "sha256": "d9d945d88e9b951c0bba1cec619fb99189e3fff46aaf41ea6d7539ba958a12bd",
           "source": "profiles/mailtranslator/distribution/macos/aibi-browser-runtime.js"
         },
         "Resources/aibi-providers.json": {
@@ -28,5 +28,5 @@
     }
   },
   "consumer": "mailtranslator",
-  "aibiVersion": "0.5.6"
+  "aibiVersion": "0.6.0"
 }

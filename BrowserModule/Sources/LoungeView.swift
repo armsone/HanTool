@@ -668,6 +668,7 @@ struct LoungeSectionTitle: View {
 private struct LoungeWeatherCard: View {
     @ObservedObject var store: LoungeStore
     var isStacked: Bool
+    var openLinks: ([LoungeLink]) -> Void
     @Environment(\.bkPalette) private var palette
 
     private static let headerTextHorizontalInset: CGFloat = 6
@@ -705,6 +706,12 @@ private struct LoungeWeatherCard: View {
         .frame(maxWidth: .infinity, maxHeight: isStacked ? nil : .infinity, alignment: .topLeading)
         .background(LoungeCorner.shape.fill(palette.cardColor))
         .overlay(LoungeCorner.shape.strokeBorder(palette.borderColor, lineWidth: 1))
+        .contentShape(LoungeCorner.shape)
+        // 카드 전체가 기상청 날씨누리를 연다. 내부의 현재 위치 단추는 자기 동작만 실행한다.
+        .onTapGesture {
+            openLinks([LoungeLink(title: "기상청 날씨누리", url: "https://www.weather.go.kr/w/index.do")])
+        }
+        .pointerStyle(.link)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("날씨")
     }
@@ -884,7 +891,7 @@ private struct LoungeCommunityColumn: View {
                 }
                 .loungeSectionHeader(palette: palette)
                 topLayout {
-                    LoungeWeatherCard(store: store, isStacked: isStacked)
+                    LoungeWeatherCard(store: store, isStacked: isStacked, openLinks: openLinks)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     LoungePpabangPlayerCard(controller: playerController, isStacked: isStacked)
                         .frame(width: isStacked ? nil : 230)
