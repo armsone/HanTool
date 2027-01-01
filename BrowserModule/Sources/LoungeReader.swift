@@ -25,10 +25,17 @@ private final class LoungeReaderWebView: WKWebView {
         hideInnerScrollChrome()
     }
 
+    /// 지면을 옮길 때 사라지는 쪽 화면에 다시 붙었다가 함께 떨어져 나간 경우를 알린다.
+    var onDetached: () -> Void = {}
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         applyLayerBackground()
         hideInnerScrollChrome()
+        guard window == nil else { return }
+        DispatchQueue.main.async { [weak self] in
+            if let self, self.window == nil { self.onDetached() }
+        }
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -102,6 +109,14 @@ final class LoungeReaderHost: NSObject, ObservableObject {
     @Published private(set) var documentHeight: CGFloat = 480
 
     @Published private(set) var webView: WKWebView?
+    /// 값이 바뀌면 지금 보이는 지면이 같은 모아보기 화면을 다시 붙인다(새로 불러오지 않는다).
+    @Published private(set) var mountGeneration = 0
+    /// 같은 지면에서 모아보기 대신 원탁회의를 보는가. 모아보기 화면은 그대로 두고 브리핑 아래만 가린다.
+    @Published var showsRoundtable = false { didSet { applyPaneMode() } }
+    /// 브리핑 아래에 비워 둔 전환 단추 자리의 문서 내 위치. 자리가 아직 없으면 nil.
+    @Published private(set) var switchOffset: CGFloat?
+    /// 모아보기와 같은 로그인 저장소를 쓰며, 계정·저장소가 바뀌면 함께 비운다.
+    let roundtable: LoungeRoundtableHost
     var openArticles: ([LoungeLink]) -> Void = { _ in }
     /// 지금 더 열 수 있는 탭 수. 넘는 글은 받지 않아 원본 화면에서 안 읽은 채로 남는다.
     var tabRoom: () -> Int = { LoungeReaderHost.maxBulk }
@@ -124,8 +139,14 @@ final class LoungeReaderHost: NSObject, ObservableObject {
         self.origin = origin
         self.dataStore = dataStore
         self.document = document
+        self.roundtable = LoungeRoundtableHost(origin: origin, dataStore: dataStore)
         super.init()
         heightHandler.host = self
+        roundtable.openLink = { [weak self] link in
+            guard let self, self.tabRoom() > 0 else { return }
+            self.openArticles([link])
+        }
+        roundtable.onSessionChanged = { [weak self] in self?.onSessionExpired() }
         self.storeCancellable = HanstreePlaygroundStore.shared.$activeStore
             .dropFirst()
             .receive(on: RunLoop.main)
@@ -151,6 +172,7 @@ final class LoungeReaderHost: NSObject, ObservableObject {
     private func ensureWebView() -> WKWebView {
         if let webView { return webView }
         let created = Self.makeWebView(dataStore: dataStore, heightHandler: heightHandler, backgroundColor: backgroundColor)
+        (created as? LoungeReaderWebView)?.onDetached = { [weak self] in self?.mountGeneration += 1 }
         created.navigationDelegate = self
         created.uiDelegate = self
         webView = created
@@ -166,9 +188,11 @@ final class LoungeReaderHost: NSObject, ObservableObject {
         controller.removeAllUserScripts()
         current.stopLoading()
         webView = nil
+        switchOffset = nil
     }
 
     func rebindStore(_ store: WKWebsiteDataStore) {
+        roundtable.rebindStore(store)
         let storeChanged = dataStore !== store || (webView != nil && webView?.configuration.websiteDataStore !== store)
         guard storeChanged else { return }
         dataStore = store
@@ -203,10 +227,12 @@ final class LoungeReaderHost: NSObject, ObservableObject {
 
     func retryIfFailed() {
         if errorMessage != nil { retry() }
+        roundtable.retryIfFailed()
     }
 
     /// 로그아웃·계정 전환: 이전 계정의 화면을 버린다.
     func reset() {
+        roundtable.reset()
         guard account != nil || webView != nil else { return }
         account = nil
         bulkKey = ""
@@ -221,6 +247,7 @@ final class LoungeReaderHost: NSObject, ObservableObject {
         pending = nil
         bulkKey = ""
         awaitingDocument = false
+        switchOffset = nil
         let marker = "<meta name=\"hana-native-bulk-key\" content=\"\">"
         guard let base = readerURL, let html = document(), html.contains(marker) else {
             disposeWebView()
@@ -262,6 +289,16 @@ final class LoungeReaderHost: NSObject, ObservableObject {
             + "document.documentElement.style.colorScheme = '\(id == "jarvis" || id == "ultron" || id == "night" ? "dark" : "light")';"
     }
 
+    private var paneModeScript: String {
+        "document.body.classList.toggle('hanbra-roundtable', \(showsRoundtable));"
+    }
+
+    private func applyPaneMode() {
+        guard account != nil, let webView else { return }
+        installScripts(on: webView)
+        webView.evaluateJavaScript(paneModeScript, completionHandler: nil)
+    }
+
     private func installScripts(on webView: WKWebView) {
         let controller = webView.configuration.userContentController
         controller.removeAllUserScripts()
@@ -279,6 +316,8 @@ final class LoungeReaderHost: NSObject, ObservableObject {
             controller.addUserScript(WKUserScript(source: source, injectionTime: .atDocumentEnd,
                                                   forMainFrameOnly: true, in: Self.world))
         }
+        controller.addUserScript(WKUserScript(source: paneModeScript, injectionTime: .atDocumentEnd,
+                                              forMainFrameOnly: true, in: Self.world))
     }
 
     /// 라운지에서는 기사 목록을 한 페이지에 50개씩 보이고 순번도 페이지에 맞춘다.
@@ -321,7 +360,7 @@ final class LoungeReaderHost: NSObject, ObservableObject {
         })();
         """#
 
-    fileprivate func updateDocumentHeight(_ value: Double, from sourceWebView: WKWebView?,
+    fileprivate func updateDocumentHeight(_ value: Double, slot: Double, from sourceWebView: WKWebView?,
                                           hasSourceWebView: Bool, controllerID: ObjectIdentifier) {
         guard account != nil, let current = webView else { return }
         if hasSourceWebView {
@@ -332,6 +371,8 @@ final class LoungeReaderHost: NSObject, ObservableObject {
         guard value.isFinite, value > 0 else { return }
         let height = CGFloat(min(100_000, max(180, value)))
         if abs(documentHeight - height) > 2 { documentHeight = height }
+        let offset: CGFloat? = slot.isFinite && slot >= 0 ? CGFloat(min(100_000, slot)) : nil
+        if switchOffset != offset { switchOffset = offset }
     }
 
     private static let heightScript = """
@@ -392,6 +433,7 @@ final class LoungeReaderHost: NSObject, ObservableObject {
 
           let rafId = 0;
           let lastHeight = 0;
+          let lastSlot = -1;
           let lastWidth = root.clientWidth;
           const observed = new WeakSet();
           const contentObserver = new ResizeObserver(() => scheduleFit());
@@ -420,9 +462,12 @@ final class LoungeReaderHost: NSObject, ObservableObject {
             const originTop = root.getBoundingClientRect().top;
             const measured = measureBox(body, originTop, containerNodes);
             const height = Math.ceil(measured.edge + measured.margin);
-            if (height > 0 && height !== lastHeight) {
+            const gap = document.getElementById('hanbraPaneSlot');
+            const slot = gap && isVisible(gap) ? Math.round(gap.getBoundingClientRect().top - originTop) : -1;
+            if (height > 0 && (height !== lastHeight || slot !== lastSlot)) {
               lastHeight = height;
-              window.webkit.messageHandlers.loungeReaderHeight.postMessage(height);
+              lastSlot = slot;
+              window.webkit.messageHandlers.loungeReaderHeight.postMessage({ height, slot });
             }
           };
 
@@ -623,6 +668,19 @@ final class LoungeReaderHost: NSObject, ObservableObject {
                 + 'position:absolute;right:0;top:calc(100% + 2px);z-index:1;padding:3px 6px;border:1px solid var(--line-2);'
                 + 'border-radius:4px;white-space:nowrap;font-size:12px;line-height:1.25;background:var(--surface);color:var(--ink)}'
                 + '#readerContainer{box-sizing:border-box;padding:\(paneTopInset)px 0 32px !important}'
+                // 브리핑 카드와 목록 사이에 앱의 모아보기·원탁회의 전환 자리를 비우고, 원탁회의에서는 그 아래를 가린다.
+                // 가리기만 하므로 목록의 배치·필터·페이지는 그대로다.
+                + '#hanbraPaneSlot{flex:0 0 auto;height:\(Int(LoungePaneSwitch.height))px;margin:8px 0}'
+                + 'body.hanbra-roundtable #hanbraPaneSlot~*{visibility:hidden !important}'
+                // 원탁회의에서는 대화 자리를 위해 브리핑을 두 줄로 줄이고 배너·사진은 접는다. '펼치기'로 전문을 본다.
+                + 'body.hanbra-roundtable #hanbraLoungePromoBanner{display:none !important}'
+                + 'body.hanbra-roundtable #readerDigestPanel{padding-top:8px !important;padding-bottom:8px !important}'
+                + 'body.hanbra-roundtable:not(.hanbra-digest-open) #digestSummaryParagraph{display:-webkit-box !important;'
+                + '-webkit-box-orient:vertical;-webkit-line-clamp:2 !important;overflow:hidden !important}'
+                + 'body.hanbra-roundtable:not(.hanbra-digest-open) #hanbraBriefingPhoto{display:none}'
+                + '#readerDigestPanel .digest-header-actions #hanbraDigestToggle{width:auto;padding:0 8px;font-size:12px}'
+                + '#readerDigestPanel .digest-header-actions #hanbraDigestToggle::before{content:none}'
+                + 'body:not(.hanbra-roundtable) #hanbraDigestToggle{display:none !important}'
                 // 목록 행의 원본 좌우 들여쓰기를 없애 기사 카드 가장자리를 모아보기 폭 안에서 맞춘다.
                 + '#readerList>*{box-sizing:border-box!important;width:100%!important;margin-left:0!important;margin-right:0!important}'
                 // 정렬 바와 목록을 하나의 공통 카드로 묶어 외곽/배경/모서리를 한 번만 그리고, 얇은 구분선 아래 첫 글을 둔다.
@@ -711,6 +769,12 @@ final class LoungeReaderHost: NSObject, ObservableObject {
                 if (digestPanel.parentNode !== lounge || lounge.firstElementChild !== digestPanel) {
                     lounge.insertBefore(digestPanel, lounge.firstElementChild);
                 }
+                if (!document.getElementById('hanbraPaneSlot')) {
+                    const slot = document.createElement('div');
+                    slot.id = 'hanbraPaneSlot';
+                    slot.setAttribute('aria-hidden', 'true');
+                    lounge.after(slot);
+                }
             }
 
             // 아이콘만 보이므로 이름과 툴팁을 채운다. 복사 단추는 `reader.js` 가 나중에 만들고
@@ -732,6 +796,25 @@ final class LoungeReaderHost: NSObject, ObservableObject {
                 childList: true, subtree: true, attributes: true, attributeFilter: ['aria-label', 'disabled']
             });
             describe();
+
+            // 원탁회의에서 두 줄로 줄인 브리핑을 펼치고 접는다.
+            if (actions.querySelector('#hanbraDigestToggle')) return;
+            const toggle = document.createElement('button');
+            toggle.id = 'hanbraDigestToggle';
+            toggle.type = 'button';
+            toggle.className = 'btn small ghost';
+            const label = () => {
+                const open = document.body.classList.contains('hanbra-digest-open');
+                toggle.textContent = open ? '접기' : '펼치기';
+                set(toggle, 'aria-expanded', String(open));
+                set(toggle, 'aria-label', open ? '브리핑 접기' : '브리핑 전체 펼치기');
+            };
+            toggle.addEventListener('click', () => {
+                document.body.classList.toggle('hanbra-digest-open');
+                label();
+            });
+            label();
+            actions.prepend(toggle);
         })();
         """
 
@@ -1044,12 +1127,12 @@ private final class LoungeReaderHeightHandler: NSObject, WKScriptMessageHandler 
     weak var host: LoungeReaderHost?
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard message.name == "loungeReaderHeight", let number = message.body as? NSNumber else { return }
-        let value = number.doubleValue
+        guard message.name == "loungeReaderHeight", let body = message.body as? [String: NSNumber],
+              let value = body["height"]?.doubleValue, let slot = body["slot"]?.doubleValue else { return }
         let hasMessageWebView = message.webView != nil
         let controllerID = ObjectIdentifier(userContentController)
         Task { @MainActor [weak host, weak sourceWebView = message.webView] in
-            host?.updateDocumentHeight(value, from: sourceWebView, hasSourceWebView: hasMessageWebView, controllerID: controllerID)
+            host?.updateDocumentHeight(value, slot: slot, from: sourceWebView, hasSourceWebView: hasMessageWebView, controllerID: controllerID)
         }
     }
 }
@@ -1154,11 +1237,20 @@ extension LoungeReaderHost: WKNavigationDelegate {
 }
 
 /// 원본 모아보기 화면. 테마 버튼은 따로 두지 않고 지금 한브라 테마를 바로 따른다.
-struct LoungeReaderPane: View {
+struct LoungeReaderPane<PaneSwitch: View>: View {
     @ObservedObject var host: LoungeReaderHost
     @ObservedObject var appearance: AppearanceStore
     var account: String
+    /// 브리핑 아래 비워 둔 자리에 얹는 모아보기·원탁회의 전환.
+    @ViewBuilder var paneSwitch: () -> PaneSwitch
     @Environment(\.bkPalette) private var palette
+
+    /// 원탁회의에서는 브리핑과 전환까지만 차지하고 나머지 목록은 잘라 둔다.
+    private var height: CGFloat {
+        guard host.showsRoundtable else { return host.documentHeight }
+        guard let top = host.switchOffset else { return min(host.documentHeight, 240) }
+        return top + LoungePaneSwitch.height
+    }
 
     var body: some View {
         ZStack {
@@ -1166,6 +1258,7 @@ struct LoungeReaderPane: View {
             if let webView = host.webView {
                 LoginWebViewRepresentable(webView: webView)
                     .id(ObjectIdentifier(webView))
+                    .id(host.mountGeneration)
             }
             if let message = host.errorMessage {
                 VStack(spacing: 10) {
@@ -1178,7 +1271,12 @@ struct LoungeReaderPane: View {
             }
         }
         .background(palette.bgColor)
-        .frame(height: host.documentHeight)
+        .frame(height: height)
+        .overlay(alignment: .top) {
+            if let top = host.switchOffset {
+                paneSwitch().padding(.top, top)
+            }
+        }
         .onAppear {
             host.apply(theme: appearance.palette.id, backgroundColor: NSColor(palette.bgColor))
             host.show(account: account)

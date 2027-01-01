@@ -430,6 +430,14 @@ struct BrowserPane: View {
     @State private var pendingContactsPickerQuery: String? = nil
     @State private var restoringContactsPickerFocus = false
     @State private var paneAvailableHeight: CGFloat = 400
+    // The status bar lives in a bottom overlay so it never reserves layout height while hidden. The generation token
+    // keeps a cancelled sleep from clearing a newer timer.
+    @State private var isBottomStatusBarVisible = false
+    @State private var isBottomStatusBarHovered = false
+    @State private var bottomStatusBarHideTask: Task<Void, Never>? = nil
+    @State private var bottomStatusBarGeneration = 0
+    @State private var bottomStatusBarDeadline: Date? = nil
+    @State private var bottomStatusBarRemaining: TimeInterval? = nil
     @StateObject private var webPageAgent = WebPageAgentCoordinator()
     @StateObject private var pageFind = PageFindController()
     let plannerSession: SAWProjectSession?
@@ -612,12 +620,11 @@ struct BrowserPane: View {
                         appModel: appModel)
                 }
             }
-            if showsChrome || screenshotManager.captureStatus != nil {
-                Divider()
-                bottomStatusBar
-            }
         }
         .background(palette.cardColor)
+        .overlay(alignment: .bottom) {
+            bottomStatusBarHost
+        }
         .modifier(PageFindLifecycle(find: pageFind, appModel: appModel, model: model,
                                     isEnabled: plannerSession == nil && isSurfaceActive))
         .modifier(TrackpadEdgeShortcutRunner(isActive: plannerSession == nil && isPaneActive,
@@ -629,6 +636,9 @@ struct BrowserPane: View {
             if !isPageCovered || !isUnseenRestoration {
                 model.activate()
             }
+            if bottomStatusBarIsAvailable {
+                showBottomStatusBar()
+            }
             webPageAgent.syncContext(tab: model)
             syncExtensionProblemBanner(extensions.problemText)
             syncExtensionNoticeBanner(extensions.notice, revision: extensions.noticeRevision)
@@ -638,6 +648,9 @@ struct BrowserPane: View {
         }
         .onChange(of: extensions.noticeRevision) { _, newRev in
             syncExtensionNoticeBanner(extensions.notice, revision: newRev)
+        }
+        .onChange(of: bottomStatusBarSignature) { _, _ in
+            showBottomStatusBar()
         }
         // A 길찾기 lookup belongs to the tab it was started in: leaving that tab or this screen drops it.
         .onChange(of: model.tabID) { _, _ in
@@ -722,6 +735,10 @@ struct BrowserPane: View {
                 appModel.activeAddressFieldAnchor = nil
             }
             addressFlow.cancel()
+            bottomStatusBarHideTask?.cancel()
+            bottomStatusBarHideTask = nil
+            bottomStatusBarGeneration += 1
+            isBottomStatusBarHovered = false
             webPageAgent.teardown()
             extensionProblemDismissTask?.cancel()
             extensionProblemDismissTask = nil
@@ -2999,6 +3016,116 @@ struct BrowserPane: View {
         }
     }
 
+    private var bottomStatusBarIsAvailable: Bool {
+        showsChrome || screenshotManager.captureStatus != nil
+    }
+
+    private var bottomStatusBarShouldAppear: Bool {
+        guard bottomStatusBarIsAvailable else { return false }
+        return isBottomStatusBarVisible || screenshotManager.captureStatus != nil
+    }
+
+    /// A value that changes only when the visible status information actually changes. URL, security, title,
+    /// session state and notices all participate, so repeated identical updates do not restart the hide timer.
+    private var bottomStatusBarSignature: String {
+        let notices = bottomStatusNotices
+            .map { "\($0.id)|\($0.kind.rawValue)|\($0.text)|\($0.isCapturing)" }
+            .joined(separator: "§")
+        if model.isShowingHome {
+            return "home|\(notices)"
+        }
+        let secure = model.currentURL?.scheme?.lowercased() == "https" && model.secureContent
+        return [
+            "page",
+            model.currentURL?.absoluteString ?? "-",
+            secure ? "secure" : "insecure",
+            model.pageTitle,
+            "\(session.isAlive)",
+            notices
+        ].joined(separator: "|")
+    }
+
+    private var bottomStatusBarHost: some View {
+        Group {
+            if bottomStatusBarShouldAppear {
+                bottomStatusBar
+                    .overlay(alignment: .top) {
+                        Rectangle().fill(palette.borderColor).frame(height: 1)
+                    }
+                    .onHover { hovering in
+                        setBottomStatusBarHover(hovering)
+                    }
+            } else {
+                // A narrow bottom-edge hit area reopens the bar without reserving layout height or covering the
+                // page while hidden. The visible bar itself is the only wide pointer surface.
+                Color.clear
+                    .frame(height: 8)
+                    .contentShape(Rectangle())
+                    .onHover { hovering in
+                        if hovering {
+                            showBottomStatusBar()
+                            setBottomStatusBarHover(true)
+                        }
+                    }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxHeight: .infinity, alignment: .bottom)
+        .allowsHitTesting(bottomStatusBarIsAvailable)
+    }
+
+    private func showBottomStatusBar() {
+        guard bottomStatusBarIsAvailable else { return }
+        cancelBottomStatusBarHideTimer()
+        isBottomStatusBarVisible = true
+        if isBottomStatusBarHovered {
+            bottomStatusBarRemaining = 5
+            return
+        }
+        scheduleBottomStatusBarHide(after: 5)
+    }
+
+    private func setBottomStatusBarHover(_ hovering: Bool) {
+        guard isBottomStatusBarVisible || screenshotManager.captureStatus != nil else { return }
+        guard hovering != isBottomStatusBarHovered else { return }
+        if hovering {
+            let remaining = bottomStatusBarDeadline.map { max(0, $0.timeIntervalSinceNow) } ?? 5
+            cancelBottomStatusBarHideTimer()
+            bottomStatusBarRemaining = remaining
+        } else {
+            let remaining = bottomStatusBarRemaining ?? 5
+            bottomStatusBarRemaining = nil
+            scheduleBottomStatusBarHide(after: remaining)
+        }
+        isBottomStatusBarHovered = hovering
+    }
+
+    private func scheduleBottomStatusBarHide(after delay: TimeInterval) {
+        cancelBottomStatusBarHideTimer()
+        let remaining = max(0, delay)
+        bottomStatusBarDeadline = Date().addingTimeInterval(remaining)
+        let generation = bottomStatusBarGeneration
+        bottomStatusBarHideTask = Task { @MainActor in
+            let nanoseconds = UInt64((remaining * 1_000_000_000).rounded())
+            if nanoseconds > 0 {
+                try? await Task.sleep(nanoseconds: nanoseconds)
+            }
+            guard !Task.isCancelled,
+                  generation == bottomStatusBarGeneration,
+                  !isBottomStatusBarHovered else { return }
+            isBottomStatusBarVisible = false
+            bottomStatusBarHideTask = nil
+            bottomStatusBarDeadline = nil
+        }
+    }
+
+    private func cancelBottomStatusBarHideTimer() {
+        bottomStatusBarHideTask?.cancel()
+        bottomStatusBarHideTask = nil
+        bottomStatusBarGeneration += 1
+        bottomStatusBarDeadline = nil
+    }
+
     private var bottomStatusBar: some View {
         HStack(spacing: 8) {
             HStack(spacing: 6) {
@@ -3060,7 +3187,9 @@ struct BrowserPane: View {
             .frame(minWidth: 0, maxWidth: .infinity, alignment: .trailing)
         }
         .padding(.horizontal, 10)
-        .frame(height: BrowserView.footerHeight)
+        .frame(maxWidth: .infinity, minHeight: BrowserView.footerHeight, maxHeight: BrowserView.footerHeight, alignment: .leading)
+        .background(palette.cardColor)
+        .background(Color(nsColor: .windowBackgroundColor))
     }
 
     private var pageStatusHelp: String {

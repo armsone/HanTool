@@ -1669,6 +1669,25 @@ private final class HanRecordingAnnotationOverlayNSView: NSView {
     override func mouseUp(with event: NSEvent) {
         owner?.handleOverlayMouseUp(with: event)
     }
+
+    override func magnify(with event: NSEvent) {
+        owner?.previewMagnify(with: event)
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        if owner?.previewScrollWheel(with: event) != true { super.scrollWheel(with: event) }
+    }
+
+    // 전체화면은 영상을 가리지 않도록 우클릭 메뉴로 연다.
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard let owner else { return nil }
+        let menu = NSMenu()
+        let item = menu.addItem(withTitle: owner.previewFullscreenTitle, action: #selector(toggleFullscreen), keyEquivalent: "")
+        item.target = self
+        return menu
+    }
+
+    @objc private func toggleFullscreen() { owner?.togglePreviewFullscreen() }
 }
 
 final class HanRecordingPreviewPlayerNSView: NSView {
@@ -1685,6 +1704,12 @@ final class HanRecordingPreviewPlayerNSView: NSView {
     private var isDraggingAnnotation = false
     private var dragStartNormalized: CGPoint?
     private var dragEndNormalized: CGPoint?
+    private var previewScale: CGFloat = 1
+    private var previewOffset: CGPoint = .zero
+    private var previewBaseRect: CGRect = .zero
+    private var fullscreenWindow: NSWindow?
+    private var embeddedInFullscreen = false
+    private var ownsPlaybackClock = true
 
     override var isFlipped: Bool { true }
 
@@ -1693,6 +1718,7 @@ final class HanRecordingPreviewPlayerNSView: NSView {
         wantsLayer = true
 
         videoHostView.wantsLayer = true
+        videoHostView.layer?.masksToBounds = true
         videoHostView.autoresizingMask = [.width, .height]
         videoHostView.frame = bounds
         addSubview(videoHostView)
@@ -1750,7 +1776,7 @@ final class HanRecordingPreviewPlayerNSView: NSView {
         timeObserver = newPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] cmTime in
             Task { @MainActor [weak self] in
                 guard let self, let draft = self.draft else { return }
-                if draft.isPlaying {
+                if draft.isPlaying, ownsPlaybackClock {
                     draft.currentTime = max(0, CMTimeGetSeconds(cmTime))
                 }
                 self.updatePresentation(at: draft.currentTime)
@@ -1793,6 +1819,89 @@ final class HanRecordingPreviewPlayerNSView: NSView {
         updatePresentation(at: targetTime)
     }
 
+    fileprivate var previewFullscreenTitle: String { embeddedInFullscreen ? "전체화면 닫기" : "전체화면" }
+
+    /// 확대한 영상이 원래 영역 안쪽을 벗어나지 않게 이동량을 제한한다.
+    private func clampPreviewOffset() {
+        let maxX = previewBaseRect.width * (previewScale - 1) / 2
+        let maxY = previewBaseRect.height * (previewScale - 1) / 2
+        previewOffset.x = min(max(previewOffset.x, -maxX), maxX)
+        previewOffset.y = min(max(previewOffset.y, -maxY), maxY)
+    }
+
+    private func previewAdjustedRect(_ rect: CGRect) -> CGRect {
+        guard previewScale > 1.001 || previewOffset != .zero else { return rect }
+        return CGRect(x: rect.midX - rect.width * previewScale / 2 + previewOffset.x,
+                      y: rect.midY - rect.height * previewScale / 2 + previewOffset.y,
+                      width: rect.width * previewScale,
+                      height: rect.height * previewScale)
+    }
+
+    fileprivate func previewMagnify(with event: NSEvent) {
+        let next = min(max(previewScale * (1 + event.magnification), 1), 4)
+        previewScale = next <= 1.001 ? 1 : next
+        clampPreviewOffset()
+        updatePresentation(at: draft?.currentTime ?? 0)
+    }
+
+    /// 확대한 상태의 트랙패드 스크롤만 이동에 쓴다.
+    fileprivate func previewScrollWheel(with event: NSEvent) -> Bool {
+        guard previewScale > 1.001, event.hasPreciseScrollingDeltas,
+              !event.phase.isEmpty || !event.momentumPhase.isEmpty else { return false }
+        previewOffset.x += event.scrollingDeltaX
+        previewOffset.y += event.scrollingDeltaY
+        clampPreviewOffset()
+        updatePresentation(at: draft?.currentTime ?? 0)
+        return true
+    }
+
+    fileprivate func togglePreviewFullscreen() {
+        if embeddedInFullscreen {
+            window?.close()
+            return
+        }
+        if let current = fullscreenWindow {
+            current.close()
+            return
+        }
+        guard let draft else { return }
+        player?.pause()
+        ownsPlaybackClock = false
+        let screen = window?.screen ?? NSScreen.main
+        let frame = screen?.visibleFrame ?? NSScreen.main?.frame ?? .zero
+        let fullscreen = NSWindow(contentRect: frame,
+                                  styleMask: [.borderless, .fullSizeContentView],
+                                  backing: .buffered,
+                                  defer: false)
+        fullscreen.isReleasedWhenClosed = false
+        fullscreen.collectionBehavior.insert(.fullScreenPrimary)
+        let view = HanRecordingPreviewPlayerNSView(frame: frame)
+        view.embeddedInFullscreen = true
+        view.configure(draft: draft)
+        view.syncPlaybackState(isPlaying: draft.isPlaying, targetTime: draft.currentTime)
+        fullscreen.contentView = view
+        fullscreen.makeKeyAndOrderFront(nil)
+        fullscreen.makeFirstResponder(view)
+        fullscreenWindow = fullscreen
+        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification,
+                                                object: fullscreen,
+                                                queue: .main) { [weak self] _ in
+            self?.fullscreenWindow = nil
+            guard let self, let draft = self.draft else { return }
+            self.ownsPlaybackClock = true
+            self.syncPlaybackState(isPlaying: draft.isPlaying, targetTime: draft.currentTime)
+        }
+        fullscreen.toggleFullScreen(nil)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if embeddedInFullscreen, event.keyCode == 53 { // Esc
+            if let window { window.performClose(nil) }
+            return
+        }
+        super.keyDown(with: event)
+    }
+
     override func layout() {
         super.layout()
         updatePresentation(at: draft?.currentTime ?? 0)
@@ -1809,6 +1918,9 @@ final class HanRecordingPreviewPlayerNSView: NSView {
         let effectivePad = draft.backgroundStyle == .none ? 0 : min(max(draft.paddingRatio, 0), 0.28)
         let available = bounds.insetBy(dx: bounds.width * effectivePad * 0.5, dy: bounds.height * effectivePad * 0.5)
         let innerRect = HanCaptureAnnotationRenderer.aspectFitRect(imageSize: aspectSize, in: available)
+        previewBaseRect = innerRect
+        clampPreviewOffset()
+        let frameRect = previewAdjustedRect(innerRect)
 
         let zoom = RecordingZoomCalculator.zoomState(
             at: time,
@@ -1819,12 +1931,12 @@ final class HanRecordingPreviewPlayerNSView: NSView {
 
         let corner = draft.backgroundStyle == .none
             ? 0
-            : min(draft.cornerRadiusPoints * (innerRect.width / 960.0), min(innerRect.width, innerRect.height) * 0.15)
-        videoContainerLayer.frame = innerRect
+            : min(draft.cornerRadiusPoints * (frameRect.width / 960.0), min(frameRect.width, frameRect.height) * 0.15)
+        videoContainerLayer.frame = frameRect
         videoContainerLayer.cornerRadius = corner
 
-        let destW = innerRect.width * zoom.scale
-        let destH = innerRect.height * zoom.scale
+        let destW = frameRect.width * zoom.scale
+        let destH = frameRect.height * zoom.scale
         let localX = -zoom.normalizedCropRect.minX * destW
         let localY = -zoom.normalizedCropRect.minY * destH
         playerLayer.frame = CGRect(x: localX, y: localY, width: destW, height: destH)
@@ -1841,6 +1953,7 @@ final class HanRecordingPreviewPlayerNSView: NSView {
         let effectivePad = draft.backgroundStyle == .none ? 0 : min(max(draft.paddingRatio, 0), 0.28)
         let available = overlayBounds.insetBy(dx: overlayBounds.width * effectivePad * 0.5, dy: overlayBounds.height * effectivePad * 0.5)
         let innerRect = HanCaptureAnnotationRenderer.aspectFitRect(imageSize: aspectSize, in: available)
+        let frameRect = previewAdjustedRect(innerRect)
 
         let zoom = RecordingZoomCalculator.zoomState(
             at: draft.currentTime,
@@ -1848,14 +1961,14 @@ final class HanRecordingPreviewPlayerNSView: NSView {
             autoZoomEnabled: draft.autoZoomEnabled,
             easeDuration: draft.easeDuration
         )
-        let destW = innerRect.width * zoom.scale
-        let destH = innerRect.height * zoom.scale
-        let destX = innerRect.minX - zoom.normalizedCropRect.minX * destW
-        let destY = innerRect.minY - zoom.normalizedCropRect.minY * destH
+        let destW = frameRect.width * zoom.scale
+        let destH = frameRect.height * zoom.scale
+        let destX = frameRect.minX - zoom.normalizedCropRect.minX * destW
+        let destY = frameRect.minY - zoom.normalizedCropRect.minY * destH
         let zoomedFrameRect = CGRect(x: destX, y: destY, width: destW, height: destH)
 
         NSGraphicsContext.saveGraphicsState()
-        NSBezierPath(rect: innerRect).addClip()
+        NSBezierPath(rect: frameRect).addClip()
 
         let scaleFactor = max(0.7, zoomedFrameRect.width / 960.0)
         let activeItems = draft.annotations

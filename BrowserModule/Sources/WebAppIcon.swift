@@ -2,6 +2,7 @@
 import AppKit
 import ImageIO
 import UniformTypeIdentifiers
+import WebKit
 
 enum WebAppIcon {
     struct Failure: LocalizedError {
@@ -99,5 +100,198 @@ enum WebAppIcon {
         }
         try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: app.path)
         LSRegisterURL(app as CFURL, true)
+    }
+}
+
+/// 한툴 브라우저와 별도 웹 앱 실행기가 함께 쓰는 영상 재생 스크립트. 이 파일만 두 모듈에 함께 컴파일되므로
+/// 여기에 두면 브라우저와 WebAppRunner가 같은 사용자 스크립트·같은 동작을 공유한다.
+enum WebVideoPlayback {
+    /// 영상 위에서만 동작하는 격리된 JavaScript 세계.
+    static let world = WKContentWorld.world(name: "HanToolVideoPlayback")
+    private static let script = #"""
+    (function () {
+        'use strict';
+
+        var VERSION = '1.1';
+        var MAX_SCALE = 4;
+
+        var playback = window.hanVideoPlayback || {};
+        window.hanVideoPlayback = playback;
+        window.__hanVideo = playback;
+        playback.version = VERSION;
+        if (playback.ready) return;
+        playback.ready = true;
+
+        // 확대·이동은 네이티브 트랙패드 이벤트만 처리한다. 여기서는 포인터 아래 영상을 알려 주고 변환만 적용한다.
+        var token = String(Date.now()) + String(Math.random());
+        var pointer = null;
+        var reported = '';
+
+        function clamp(value, minimum, maximum) {
+            return Math.min(maximum, Math.max(minimum, value));
+        }
+
+        // 플레이어가 영상 위에 컨트롤 층을 덮어도 찾을 수 있게 좌표로 판단한다.
+        function videoAtPointer() {
+            if (!pointer) return null;
+            var videos = document.querySelectorAll('video');
+            for (var i = videos.length - 1; i >= 0; i -= 1) {
+                var rect = videos[i].getBoundingClientRect();
+                if (rect.width > 0 && rect.height > 0 && pointer.x >= rect.left && pointer.x <= rect.right
+                    && pointer.y >= rect.top && pointer.y <= rect.bottom) return videos[i];
+            }
+            return null;
+        }
+
+        function report() {
+            var video = videoAtPointer();
+            var over = !!video;
+            var zoomed = over && (video.__hanVideoScale || 1) > 1.001;
+            var state = over + ':' + zoomed;
+            if (state === reported || (!reported && !over)) return;
+            reported = state;
+            try { window.webkit.messageHandlers.hanVideoPointer.postMessage({ token: token, over: over, zoomed: zoomed }); } catch (error) {}
+        }
+
+        function apply(video, scale, x, y) {
+            // 전체화면의 transform 초기화 규칙에 덮이지 않도록 개별 속성을 쓴다.
+            if (scale <= 1.001) {
+                scale = 1;
+                x = 0;
+                y = 0;
+                video.style.translate = '';
+                video.style.scale = '';
+            } else {
+                var maxX = (video.offsetWidth * (scale - 1)) / 2;
+                var maxY = (video.offsetHeight * (scale - 1)) / 2;
+                x = clamp(x, -maxX, maxX);
+                y = clamp(y, -maxY, maxY);
+                video.style.translate = x + 'px ' + y + 'px';
+                video.style.scale = String(scale);
+            }
+            video.__hanVideoScale = scale;
+            video.__hanVideoTranslate = { x: x, y: y };
+        }
+
+        playback.trackpad = function (magnification, dx, dy) {
+            var video = videoAtPointer();
+            if (!video) { report(); return false; }
+            var current = video.__hanVideoScale || 1;
+            var translation = video.__hanVideoTranslate || { x: 0, y: 0 };
+            var next = clamp(current * (1 + magnification), 1, MAX_SCALE);
+            var x = translation.x + dx;
+            var y = translation.y + dy;
+            if (next !== current) {
+                var rect = video.getBoundingClientRect();
+                var ratio = next / current;
+                x = ratio * x + (1 - ratio) * (pointer.x - (rect.left + rect.width / 2 - translation.x));
+                y = ratio * y + (1 - ratio) * (pointer.y - (rect.top + rect.height / 2 - translation.y));
+            }
+            apply(video, next, x, y);
+            report();
+            return true;
+        };
+
+        document.addEventListener('mousemove', function (event) {
+            pointer = { x: event.clientX, y: event.clientY };
+            report();
+        }, true);
+        function leave() { pointer = null; report(); }
+        document.addEventListener('mouseout', function (event) {
+            if (!event.relatedTarget) leave();
+        }, true);
+        document.addEventListener('mouseover', function (event) {
+            if (event.target && /^I?FRAME$/.test(event.target.tagName)) leave();
+        }, true);
+        window.addEventListener('pagehide', leave);
+        window.addEventListener('scroll', report, true);
+    })();
+    """#
+
+    /// 사용자 스크립트가 붙기 전의 설정에도 요소 전체화면을 켜고, 이후 모든 프레임에 공통 스크립트를 한 번만 넣는다.
+    /// 이미 붙어 있어도 안전하게 반복 호출할 수 있다.
+    static func prepare(_ configuration: WKWebViewConfiguration) {
+        MainActor.assumeIsolated { WebVideoTrackpad.shared.attach(to: configuration.userContentController) }
+        configuration.preferences.isElementFullscreenEnabled = true
+        let controller = configuration.userContentController
+        if !controller.userScripts.contains(where: { $0.source == script }) {
+            controller.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentStart,
+                                                   forMainFrameOnly: false, in: world))
+        }
+    }
+}
+
+/// 영상 확대·이동은 트랙패드 입력만 받는다. 웹의 wheel 이벤트는 마우스 휠과 구분할 수 없어 NSEvent에서 판별한다.
+@MainActor
+private final class WebVideoTrackpad: NSObject, WKScriptMessageHandler {
+    static let shared = WebVideoTrackpad()
+    private static let name = "hanVideoPointer"
+
+    /// 포인터 아래에 영상이 있다고 알린 프레임.
+    private final class Target {
+        let token: String
+        let frame: WKFrameInfo
+        let zoomed: Bool
+        init(token: String, frame: WKFrameInfo, zoomed: Bool) {
+            self.token = token
+            self.frame = frame
+            self.zoomed = zoomed
+        }
+    }
+
+    private let targets = NSMapTable<WKWebView, Target>.weakToStrongObjects()
+    private var monitor: Any?
+
+    func attach(to controller: WKUserContentController) {
+        controller.removeScriptMessageHandler(forName: Self.name, contentWorld: WebVideoPlayback.world)
+        controller.add(self, contentWorld: WebVideoPlayback.world, name: Self.name)
+        guard monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.magnify, .scrollWheel]) { event in
+            let window = event.window
+            let location = event.locationInWindow
+            let isScroll = event.type == .scrollWheel
+            var magnification: CGFloat = 0
+            var delta = CGSize.zero
+            if isScroll {
+                // 일반 마우스 휠(정밀하지 않거나 phase가 없음)과 ⌘·⌃ 스크롤은 그대로 웹에 보낸다.
+                guard event.hasPreciseScrollingDeltas, !event.phase.isEmpty || !event.momentumPhase.isEmpty,
+                      event.modifierFlags.intersection([.command, .control]).isEmpty else { return event }
+                delta = CGSize(width: event.scrollingDeltaX, height: event.scrollingDeltaY)
+            } else {
+                magnification = event.magnification
+            }
+            let handled = MainActor.assumeIsolated {
+                WebVideoTrackpad.shared.handle(window: window, location: location, magnification: magnification,
+                                               delta: delta, isScroll: isScroll)
+            }
+            return handled ? nil : event
+        }
+    }
+
+    private func handle(window: NSWindow?, location: NSPoint, magnification: CGFloat, delta: CGSize, isScroll: Bool) -> Bool {
+        guard let content = window?.contentView else { return false }
+        var view = content.hitTest(content.superview?.convert(location, from: nil) ?? location)
+        while let current = view, !(current is WKWebView) { view = current.superview }
+        guard let webView = view as? WKWebView, let target = targets.object(forKey: webView),
+              !isScroll || target.zoomed else { return false }
+        webView.callAsyncJavaScript("return window.__hanVideo ? window.__hanVideo.trackpad(m, x, y) : false;",
+                                    arguments: ["m": Double(magnification), "x": Double(delta.width), "y": Double(delta.height)],
+                                    in: target.frame, in: WebVideoPlayback.world) { [weak self, weak webView] result in
+            // 이동한 페이지 등 영상이 더는 없으면 기록을 지워 다음 입력을 가로채지 않는다.
+            if case .success(let value) = result, value as? Bool == true { return }
+            guard let self, let webView, self.targets.object(forKey: webView) === target else { return }
+            self.targets.removeObject(forKey: webView)
+        }
+        return true
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let webView = message.webView, let body = message.body as? [String: Any],
+              let token = body["token"] as? String else { return }
+        if body["over"] as? Bool == true {
+            targets.setObject(Target(token: token, frame: message.frameInfo, zoomed: body["zoomed"] as? Bool == true), forKey: webView)
+        } else if targets.object(forKey: webView)?.token == token {
+            targets.removeObject(forKey: webView)
+        }
     }
 }

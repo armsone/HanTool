@@ -150,6 +150,12 @@ struct LoungeWorkspaceView: View {
     @AppStorage("lounge.readerShare", store: HTDBrowserDefaults.standard) private var readerShare = 0.58
     @State private var dragStartWidth: CGFloat?
     @State private var draggedWidth: CGFloat?
+    /// 전환 단추가 화면 위로 넘어가면 같은 자리 맨 위에 붙여 둔다.
+    @State private var isPaneSwitchPinned = false
+    @State private var paneSwitchSpan = CGRect.zero
+    @State private var paneScroll = LoungePaneScrollKeeper()
+
+    private static let viewportSpace = "LoungeViewport"
 
     /// 모아보기 문서 안의 카드 여백과 같은 값: 첫 카드의 위치와 창 가장자리·경계 양쪽 간격을 맞춘다.
     private static let sidePadding = CGFloat(LoungeReaderHost.paneInset)
@@ -166,44 +172,57 @@ struct LoungeWorkspaceView: View {
         GeometryReader { geometry in
             let canvasWidth = geometry.size.width
             let widgetDocking = docking(canvasWidth: canvasWidth)
-            ScrollViewReader { proxy in
-                ScrollView(.vertical) {
-                    VStack(spacing: 0) {
-                        Color.clear.frame(height: 0).id(Self.topAnchorID)
-                        masthead
-                        if let notice = store.notice { noticeBar(notice) }
-                        if showsWidgets, let problem = liveWidgets.storageProblem {
-                            widgetBar(problem, color: palette.dangerColor, fill: palette.dangerSoftColor)
-                        }
-                        if isEditing {
-                            widgetBar("배치 편집 중: 카드를 끌어 자리와 순서를 바꿉니다. 크기 조절 손잡이도 끌 수 있습니다. (Esc: 완료)",
-                                      color: palette.textColor, fill: palette.accentSoftColor)
-                        }
-                        content(widgetDocking, width: canvasWidth)
-                        Color.clear.frame(height: 0).id(Self.bottomAnchorID)
+            // 두 지면의 원탁회의는 왼쪽을 바깥 스크롤 밖에 두어 창 높이에 맞추고, 바깥 스크롤은 오른쪽만 맡는다.
+            let fixedWidth = fixedRoundtableWidth(canvasWidth)
+            let scrollWidth = fixedWidth.map { max(0, canvasWidth - $0 - Self.handleWidth) } ?? canvasWidth
+            // 스크롤 막대를 늘 보이는 설정에서는 스크롤 화면이 막대만큼 넓어지므로, 왼쪽에 맞춰 제목 줄이 밀리지 않게 한다.
+            VStack(alignment: .leading, spacing: 0) {
+                if fixedWidth != nil { headerRows.frame(width: canvasWidth) }
+                HStack(alignment: .top, spacing: 0) {
+                    if let fixedWidth {
+                        roundtableColumn(width: fixedWidth)
+                        splitHandle(width: fixedWidth, total: canvasWidth)
+                            .frame(maxHeight: .infinity)
+                            .padding(.top, 8)
                     }
-                    .frame(width: canvasWidth)
-                    .frame(minHeight: geometry.size.height, alignment: .top)
-                    .background(palette.bgColor)
-                }
-                .scrollBounceBehavior(.basedOnSize)
-                // 오른쪽 버튼 제스처에 라운지 화면임을 알린다. 라운지에서 못 하는 동작은 안내만 한다.
-                .overlay(
-                    BrowserPageGestureOverlay(
-                        surface: .lounge,
-                        targetModel: { [weak appModel] in appModel?.displayedBrowser },
-                        isSurfaceVisible: { [weak appModel] in
-                            guard let app = appModel else { return false }
-                            return app.isLoungePresented && !app.isTabOverviewPresented
+                    // 오른쪽 지면이 다시 만들어지지 않게 스크롤 화면은 두 보기에서 같은 자리를 지킨다.
+                    ScrollViewReader { proxy in
+                        ScrollView(.vertical) {
+                            VStack(spacing: 0) {
+                                Color.clear.frame(height: 0).id(Self.topAnchorID)
+                                    .background(LoungePaneScrollAnchor(keeper: paneScroll, isContentTop: true))
+                                if fixedWidth == nil { headerRows }
+                                content(widgetDocking, width: canvasWidth, viewportHeight: geometry.size.height)
+                                Color.clear.frame(height: 0).id(Self.bottomAnchorID)
+                            }
+                            .frame(width: scrollWidth)
+                            .frame(minHeight: fixedWidth == nil ? geometry.size.height : 0, alignment: .top)
+                            .background(palette.bgColor)
                         }
-                    )
-                    .allowsHitTesting(false)
-                )
-                .onChange(of: store.composeRequest) { _, _ in
-                    let target = store.recommendation != nil ? LoungeCommunityColumn.recommendAnchor : LoungeCommunityColumn.memoAnchor
-                    withAnimation { proxy.scrollTo(target, anchor: .center) }
+                        .scrollBounceBehavior(.basedOnSize)
+                        .coordinateSpace(.named(Self.viewportSpace))
+                        .overlay(alignment: .topLeading) { if fixedWidth == nil { pinnedPaneSwitch } }
+                        .onChange(of: store.composeRequest) { _, _ in
+                            let target = store.recommendation != nil ? LoungeCommunityColumn.recommendAnchor : LoungeCommunityColumn.memoAnchor
+                            withAnimation { proxy.scrollTo(target, anchor: .center) }
+                        }
+                    }
                 }
+                .frame(maxHeight: .infinity, alignment: .top)
             }
+            .frame(width: canvasWidth, height: geometry.size.height, alignment: .topLeading)
+            // 오른쪽 버튼 제스처에 라운지 화면임을 알린다. 라운지에서 못 하는 동작은 안내만 한다.
+            .overlay(
+                BrowserPageGestureOverlay(
+                    surface: .lounge,
+                    targetModel: { [weak appModel] in appModel?.displayedBrowser },
+                    isSurfaceVisible: { [weak appModel] in
+                        guard let app = appModel else { return false }
+                        return app.isLoungePresented && !app.isTabOverviewPresented
+                    }
+                )
+                .allowsHitTesting(false)
+            )
         }
         .background(palette.bgColor)
         .contentShape(Rectangle())
@@ -315,6 +334,19 @@ struct LoungeWorkspaceView: View {
         }
     }
 
+    /// 제목 줄과 그 아래 알림 줄.
+    @ViewBuilder private var headerRows: some View {
+        masthead
+        if let notice = store.notice { noticeBar(notice) }
+        if showsWidgets, let problem = liveWidgets.storageProblem {
+            widgetBar(problem, color: palette.dangerColor, fill: palette.dangerSoftColor)
+        }
+        if isEditing {
+            widgetBar("배치 편집 중: 카드를 끌어 자리와 순서를 바꿉니다. 크기 조절 손잡이도 끌 수 있습니다. (Esc: 완료)",
+                      color: palette.textColor, fill: palette.accentSoftColor)
+        }
+    }
+
     private var masthead: some View {
         VStack(spacing: 0) {
             ZStack(alignment: .trailing) {
@@ -369,12 +401,12 @@ struct LoungeWorkspaceView: View {
     }
 
     @ViewBuilder
-    private func content(_ docking: LiveWidgetDocking, width: CGFloat) -> some View {
+    private func content(_ docking: LiveWidgetDocking, width: CGFloat, viewportHeight: CGFloat) -> some View {
         switch store.session {
         // 확인 중에도 처음부터 최종 두 지면에 놓는다. 한 갈래이므로 확인이 끝나도 위젯 카드는 다시 붙지 않는다.
         // 계정의 글(모아보기·즐겨찾기·메모)은 확인이 끝난 뒤에만 보인다.
         case .checking, .signedIn:
-            splitContent(docking, width: width)
+            splitContent(docking, width: width, viewportHeight: viewportHeight)
         case .signedOut:
             statusContent(docking, width: width) {
                 Text("놀이터에 로그인하면 라운지를 볼 수 있습니다.").font(LoungeType.serif(17))
@@ -396,28 +428,55 @@ struct LoungeWorkspaceView: View {
         }
     }
 
+    private func splitReaderWidth(_ width: CGFloat) -> CGFloat {
+        Self.readerWidth(draggedWidth ?? (width - Self.handleWidth) * readerShare, total: width)
+    }
+
+    /// 두 지면에서 원탁회의를 볼 때의 왼쪽 폭. 모아보기·한 줄 배치·로그인 전에는 nil.
+    private func fixedRoundtableWidth(_ width: CGFloat) -> CGFloat? {
+        guard reader.showsRoundtable, width >= Self.twoColumnWidth,
+              store.session == .signedIn, store.account != nil else { return nil }
+        return splitReaderWidth(width)
+    }
+
+    /// 원탁회의의 왼쪽 지면: 브리핑·전환·대화·입력창을 창 높이 안에 담는다. 스크롤은 대화 목록이 맡는다.
+    /// 시세·위젯은 모아보기에서 본다.
+    private func roundtableColumn(width: CGFloat) -> some View {
+        readerPane(viewportHeight: nil)
+            .padding(.horizontal, Self.sidePadding)
+            .padding(.top, 8)
+            .padding(.bottom, Self.bottomPadding)
+            .frame(width: width)
+            .frame(maxHeight: .infinity, alignment: .top)
+            .clipped()
+    }
+
     /// 원래 좌우 지면을 복원하고, 바깥 라운지 스크롤 하나로 두 지면을 함께 움직인다.
+    /// 원탁회의의 두 지면에서는 왼쪽이 `roundtableColumn` 으로 나가고 여기에는 오른쪽만 남는다.
     @ViewBuilder
-    private func splitContent(_ docking: LiveWidgetDocking, width: CGFloat) -> some View {
+    private func splitContent(_ docking: LiveWidgetDocking, width: CGFloat, viewportHeight: CGFloat) -> some View {
         Group {
             if width >= Self.twoColumnWidth {
-                let readerWidth = Self.readerWidth(draggedWidth ?? (width - Self.handleWidth) * readerShare, total: width)
+                let readerWidth = splitReaderWidth(width)
                 let communityWidth = max(0, width - readerWidth - Self.handleWidth - Self.sidePadding * 2)
+                let isFixed = fixedRoundtableWidth(width) != nil
                 HStack(alignment: .top, spacing: 0) {
-                    readerColumn(width: readerWidth, docking: docking)
-                        .frame(width: readerWidth)
-                    splitHandle(width: readerWidth, total: width)
+                    if !isFixed {
+                        readerColumn(width: readerWidth, docking: docking, viewportHeight: viewportHeight)
+                            .frame(width: readerWidth)
+                        splitHandle(width: readerWidth, total: width)
+                    }
                     community(availableWidth: communityWidth, docking: docking)
                         .padding(.horizontal, Self.sidePadding)
                         .padding(.bottom, Self.bottomPadding)
                         .frame(width: communityWidth + Self.sidePadding * 2, alignment: .topLeading)
                 }
-                .frame(width: width, alignment: .topLeading)
+                .frame(width: isFixed ? communityWidth + Self.sidePadding * 2 : width, alignment: .topLeading)
                 .padding(.top, 8)
             } else {
                 let contentWidth = max(0, width - Self.sidePadding * 2)
                 VStack(alignment: .leading, spacing: 14) {
-                    readerColumn(width: width, docking: docking)
+                    readerColumn(width: width, docking: docking, viewportHeight: viewportHeight)
                     community(availableWidth: contentWidth, docking: docking)
                         .padding(.horizontal, Self.sidePadding)
                         .padding(.top, Self.sideTopPadding)
@@ -458,7 +517,7 @@ struct LoungeWorkspaceView: View {
     }
 
     /// 왼쪽 지면: 시세(한통 매출 포함) 아래에 모아보기를 이어 배치한다.
-    private func readerColumn(width: CGFloat, docking: LiveWidgetDocking) -> some View {
+    private func readerColumn(width: CGFloat, docking: LiveWidgetDocking, viewportHeight: CGFloat) -> some View {
         let leadingPadding = Self.sidePadding
         let trailingPadding = Self.sidePadding
         let innerWidth = max(0, width - leadingPadding - trailingPadding)
@@ -473,7 +532,7 @@ struct LoungeWorkspaceView: View {
             LiveWidgetDockView(slot: .readerBottom, columnWidth: innerWidth, docking: docking)
                 .padding(.leading, leadingPadding)
                 .padding(.trailing, trailingPadding)
-            readerPane
+            readerPane(viewportHeight: viewportHeight)
                 .padding(.leading, leadingPadding)
                 .padding(.trailing, trailingPadding)
                 .padding(.top, 4)
@@ -482,12 +541,60 @@ struct LoungeWorkspaceView: View {
         .frame(width: width, alignment: .topLeading)
     }
 
-    private var readerPane: some View {
-        ZStack {
-            if store.session == .signedIn, let account = store.account {
-                LoungeReaderPane(host: reader, appearance: appearance, account: account.key)
+    /// `viewportHeight` 가 nil 이면 바깥 스크롤 없이 남는 높이를 원탁회의가 채운다.
+    @ViewBuilder
+    private func readerPane(viewportHeight: CGFloat?) -> some View {
+        if store.session == .signedIn, let account = store.account {
+            let switchTop = reader.switchOffset ?? 0
+            VStack(spacing: 8) {
+                // 브리핑 아래 자리가 생기기 전(불러오는 중·실패)에는 전환을 지면 위에 둔다.
+                if reader.switchOffset == nil { paneSwitch }
+                // 모아보기 원본 화면 하나가 두 보기의 브리핑을 맡으므로 다시 불러오지 않는다.
+                LoungeReaderPane(host: reader, appearance: appearance, account: account.key) { paneSwitch }
+                if reader.showsRoundtable {
+                    LoungeRoundtablePane(host: reader.roundtable, appearance: appearance, account: account.key,
+                                         height: viewportHeight.map { max(440, $0 - LoungePaneSwitch.height - 20) })
+                }
             }
+            .onGeometryChange(for: Bool.self) { proxy in
+                guard viewportHeight != nil else { return false }
+                let frame = proxy.frame(in: .named(Self.viewportSpace))
+                return frame.minY + switchTop < 0 && frame.maxY > LoungePaneSwitch.height * 2
+            } action: { isPaneSwitchPinned = $0 }
+            // 창 높이 배치의 지면이 사라질 때 모아보기의 고정 상태를 지우지 않는다.
+            .onDisappear { if viewportHeight != nil { isPaneSwitchPinned = false } }
         }
+    }
+
+    private var paneSwitch: some View {
+        LoungePaneSwitch(showsRoundtable: reader.showsRoundtable, select: selectPane)
+            .background(LoungePaneScrollAnchor(keeper: paneScroll))
+            .accessibilityHidden(isPaneSwitchPinned)
+            .onGeometryChange(for: CGRect.self) { proxy in
+                let frame = proxy.frame(in: .named(Self.viewportSpace))
+                return CGRect(x: frame.minX, y: 0, width: frame.width, height: 0)
+            } action: { paneSwitchSpan = $0 }
+    }
+
+    @ViewBuilder private var pinnedPaneSwitch: some View {
+        if isPaneSwitchPinned, store.session == .signedIn {
+            LoungePaneSwitch(showsRoundtable: reader.showsRoundtable, select: selectPane)
+                .frame(width: paneSwitchSpan.width)
+                .padding(.vertical, 4)
+                .background(palette.bgColor)
+                .offset(x: paneSwitchSpan.minX)
+        }
+    }
+
+    private func selectPane(_ roundtable: Bool) {
+        guard roundtable != reader.showsRoundtable else { return }
+        if roundtable {
+            // 전환이 이미 보이면 화면을 움직이지 않아 브리핑이 그대로 남는다.
+            paneScroll.willShowRoundtable(align: isPaneSwitchPinned)
+        } else {
+            paneScroll.willShowReader()
+        }
+        reader.showsRoundtable = roundtable
     }
 
     private func community(availableWidth: CGFloat, docking: LiveWidgetDocking) -> some View {
@@ -1953,6 +2060,12 @@ private struct LoungePpabangPlayerCard: View {
     @ObservedObject var controller: LoungePpabangPlayerController
     var isStacked: Bool
     @Environment(\.bkPalette) private var palette
+    @State private var isCategoryMenuPresented = false
+
+    private var currentFeedAccessibilityValue: String {
+        guard let label = controller.currentFeedLabel, !label.isEmpty else { return "선택 안 됨" }
+        return label
+    }
 
     private static let controlHeight: CGFloat = 26
     private static let iconButtonWidth: CGFloat = 40
@@ -2038,40 +2151,48 @@ private struct LoungePpabangPlayerCard: View {
                 .accessibilityLabel("넘기기")
                 .accessibilityHint("다음 영상으로 넘어갑니다")
 
-                HStack(spacing: 4) {
-                    Text(controller.currentFeedLabel.flatMap { $0.isEmpty ? nil : $0 } ?? "카테고리")
-                        .font(.caption)
-                        .foregroundColor(palette.textColor)
-                        .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundColor(palette.mutedColor)
+                Button {
+                    isCategoryMenuPresented.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(controller.currentFeedLabel.flatMap { $0.isEmpty ? nil : $0 } ?? "카테고리")
+                            .font(.caption)
+                            .foregroundColor(palette.textColor)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(palette.mutedColor)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .frame(maxWidth: .infinity, minHeight: Self.controlHeight)
+                    .background(LoungeCorner.shape.fill(palette.surfaceColor))
+                    .overlay(LoungeCorner.shape.strokeBorder(palette.borderColor, lineWidth: 1))
+                    .contentShape(LoungeCorner.shape)
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .frame(maxWidth: .infinity, minHeight: Self.controlHeight)
-                .background(LoungeCorner.shape.fill(palette.surfaceColor))
-                .overlay(LoungeCorner.shape.strokeBorder(palette.borderColor, lineWidth: 1))
-                .contentShape(LoungeCorner.shape)
-                .accessibilityHidden(true)
-                .overlay {
-                    LoungeCategoryPopUpOverlay(
-                        items: controller.webView == nil
-                            ? [("카테고리 불러오기", false)]
-                            : controller.feeds.map { ($0.label, $0.id == controller.currentFeedID) },
-                        currentLabel: controller.currentFeedLabel,
-                        onSelectIndex: { index in
+                .buttonStyle(.plain)
+                .accessibilityLabel("카테고리")
+                .accessibilityValue(currentFeedAccessibilityValue)
+                .accessibilityHint("재생할 피드 카테고리를 고릅니다")
+                .popover(isPresented: $isCategoryMenuPresented, arrowEdge: .top) {
+                    LoungeCategoryMenuView(
+                        feeds: controller.webView == nil ? [] : controller.orderedFeeds,
+                        currentFeedID: controller.currentFeedID,
+                        loadTitle: controller.webView == nil ? "카테고리 불러오기" : nil,
+                        onLoad: {
                             // 불러오기 전의 선택은 재생 없이 사이트만 연다.
-                            guard controller.webView != nil else {
-                                controller.loadIfNeeded()
-                                return
-                            }
-                            guard controller.feeds.indices.contains(index) else { return }
-                            controller.selectFeed(controller.feeds[index].id)
-                        }
-                    )
+                            controller.loadIfNeeded()
+                            isCategoryMenuPresented = false
+                        },
+                        onSelect: { feedID in
+                            guard controller.webView != nil,
+                                  controller.feeds.contains(where: { $0.id == feedID }) else { return }
+                            controller.selectFeed(feedID)
+                            isCategoryMenuPresented = false
+                        },
+                        onReorder: { controller.saveFeedOrder($0) })
                 }
                 .frame(maxWidth: .infinity, minHeight: Self.controlHeight)
             }
@@ -2086,81 +2207,376 @@ private struct LoungePpabangPlayerCard: View {
     }
 }
 
-private struct LoungeCategoryPopUpOverlay: NSViewRepresentable {
-    let items: [(label: String, isSelected: Bool)]
-    let currentLabel: String?
-    let onSelectIndex: (Int) -> Void
+/// 미니 플레이어의 카테고리 선택: 한 줄에 세 개씩 놓는 팝오버. 손잡이를 끌거나 눌러 바로 순서를 바꾼다.
+private struct LoungeCategoryMenuView: View {
+    typealias Feed = LoungePpabangPlayerController.Feed
 
-    final class TransparentPopUpButton: NSPopUpButton {
-        override var intrinsicContentSize: NSSize {
-            NSSize(width: NSView.noIntrinsicMetric, height: NSView.noIntrinsicMetric)
-        }
-
-        override func draw(_ dirtyRect: NSRect) {
-            // SwiftUI 라벨 위에 투명한 히트·키보드·접근성 영역만 겹친다.
-        }
+    /// 진행 중인 이동. `original`은 취소 때 되돌릴 순서다.
+    private struct Move {
+        let feed: Feed
+        let original: [Feed]
+        /// 끌기일 때만 있다(손잡이를 눌러 옮기는 중이면 nil).
+        var location: CGPoint?
+        var grabOffset: CGSize = .zero
+        var isOutside = false
     }
 
-    final class Coordinator: NSObject {
-        var onSelectIndex: (Int) -> Void
+    let feeds: [Feed]
+    let currentFeedID: String?
+    let loadTitle: String?
+    let onLoad: () -> Void
+    let onSelect: (String) -> Void
+    let onReorder: ([String]) -> Void
 
-        init(onSelectIndex: @escaping (Int) -> Void) {
-            self.onSelectIndex = onSelectIndex
+    @Environment(\.bkPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @State private var orderedFeeds: [Feed]
+    @State private var move: Move?
+    /// Esc로 취소한 끌기는 손을 뗄 때까지 다시 시작하지 않는다.
+    @State private var ignoresDrag = false
+    @GestureState private var isDragging = false
+    @FocusState private var focusedID: String?
+
+    private static let columnCount = 3
+    private static let rowHeight: CGFloat = 40
+    private static let spacing: CGFloat = 8
+    private static let visibleRows = 6
+    private static let width: CGFloat = 360
+    private static let inset: CGFloat = 14
+    private static let gridSpace = "loungeCategoryGrid"
+
+    private static var cellWidth: CGFloat {
+        (width - inset * 2 - CGFloat(columnCount - 1) * spacing) / CGFloat(columnCount)
+    }
+
+    private static var scrollHeight: CGFloat {
+        CGFloat(visibleRows) * rowHeight + CGFloat(visibleRows - 1) * spacing + spacing * 2
+    }
+
+    init(feeds: [Feed], currentFeedID: String?, loadTitle: String?,
+         onLoad: @escaping () -> Void, onSelect: @escaping (String) -> Void,
+         onReorder: @escaping ([String]) -> Void) {
+        self.feeds = feeds
+        self.currentFeedID = currentFeedID
+        self.loadTitle = loadTitle
+        self.onLoad = onLoad
+        self.onSelect = onSelect
+        self.onReorder = onReorder
+        _orderedFeeds = State(initialValue: feeds)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            header
+            Divider()
+            // 6행 이하는 내용 높이 그대로, 더 긴 목록만 스크롤한다.
+            if orderedFeeds.count > Self.columnCount * Self.visibleRows {
+                ScrollView(.vertical) {
+                    gridContent
+                }
+                .frame(height: Self.scrollHeight)
+            } else {
+                gridContent
+            }
         }
-
-        @objc func handleSelect(_ sender: NSMenuItem) {
-            onSelectIndex(sender.tag)
+        .frame(width: Self.width)
+        .padding(.top, 10)
+        .background { moveShortcuts }
+        .onChange(of: feeds) { _, incoming in
+            move = nil
+            orderedFeeds = incoming
         }
+        .onChange(of: isDragging) { _, dragging in
+            guard !dragging else { return }
+            ignoresDrag = false
+            // onEnded 없이 끝난 끌기는 시스템의 입력 중단이므로 저장하지 않는다.
+            if move?.location != nil { cancelMove() }
+        }
+        .onDisappear { move = nil }
     }
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(onSelectIndex: onSelectIndex)
+    private var header: some View {
+        HStack(spacing: 8) {
+            Text(move.map { "‘\($0.feed.label)’ 옮기는 중" } ?? "카테고리")
+                .font(.subheadline.weight(.semibold))
+                .foregroundColor(palette.textColor)
+                .lineLimit(1)
+            Spacer(minLength: 6)
+            if let move, move.location == nil {
+                Button("취소") { cancelMove() }
+                    .accessibilityLabel("\(move.feed.label) 이동 취소")
+                Button("완료") { commitMove() }
+                    .foregroundColor(palette.accentColor)
+                    .accessibilityLabel("\(move.feed.label) 이동 완료")
+            }
+        }
+        .buttonStyle(.plain)
+        .font(.caption.weight(.semibold))
+        .foregroundColor(palette.textColor)
+        .frame(height: 28)
+        .padding(.horizontal, Self.inset)
     }
 
-    func makeNSView(context: Context) -> TransparentPopUpButton {
-        let button = TransparentPopUpButton(frame: .zero, pullsDown: false)
-        button.isBordered = false
-        button.setAccessibilityLabel("카테고리")
-        button.setAccessibilityHelp("재생할 피드 카테고리를 고릅니다")
-        return button
-    }
-
-    func updateNSView(_ nsView: TransparentPopUpButton, context: Context) {
-        context.coordinator.onSelectIndex = onSelectIndex
-        nsView.removeAllItems()
-
-        if items.isEmpty {
-            let emptyItem = NSMenuItem(title: "카테고리를 불러오는 중…", action: nil, keyEquivalent: "")
-            emptyItem.isEnabled = false
-            nsView.menu?.addItem(emptyItem)
-        } else {
-            var selectedIndex: Int?
-            for (index, item) in items.enumerated() {
-                let menuItem = NSMenuItem(
-                    title: item.label,
-                    action: #selector(Coordinator.handleSelect(_:)),
-                    keyEquivalent: ""
-                )
-                menuItem.target = context.coordinator
-                menuItem.tag = index
-                menuItem.state = item.isSelected ? .on : .off
-                nsView.menu?.addItem(menuItem)
-                if item.isSelected {
-                    selectedIndex = index
+    /// 이동 중의 키보드 조작: 방향키로 자리 이동, Return 확정, Esc 취소.
+    @ViewBuilder private var moveShortcuts: some View {
+        if move != nil {
+            Group {
+                Button("") { cancelMove() }.keyboardShortcut(.cancelAction)
+                if move?.location == nil {
+                    Button("") { commitMove() }.keyboardShortcut(.defaultAction)
+                    Button("") { step(-1) }.keyboardShortcut(.leftArrow, modifiers: [])
+                    Button("") { step(1) }.keyboardShortcut(.rightArrow, modifiers: [])
+                    Button("") { step(-Self.columnCount) }.keyboardShortcut(.upArrow, modifiers: [])
+                    Button("") { step(Self.columnCount) }.keyboardShortcut(.downArrow, modifiers: [])
                 }
             }
-            if let selectedIndex {
-                nsView.selectItem(at: selectedIndex)
-            } else {
-                nsView.selectItem(at: -1)
-            }
+            .opacity(0)
+            .accessibilityHidden(true)
         }
-
-        nsView.setAccessibilityValue(currentLabel ?? "선택 안 됨")
     }
 
-    func sizeThatFits(_ proposal: ProposedViewSize, nsView: TransparentPopUpButton, context: Context) -> CGSize? {
-        CGSize(width: proposal.width ?? 0, height: proposal.height ?? 0)
+    @ViewBuilder private var gridContent: some View {
+        if orderedFeeds.isEmpty && loadTitle == nil {
+            Text("카테고리를 불러오는 중…")
+                .font(.caption)
+                .foregroundColor(palette.mutedColor)
+                .frame(maxWidth: .infinity, minHeight: Self.rowHeight)
+                .padding(.horizontal, Self.inset)
+                .padding(.vertical, Self.spacing)
+        } else {
+            LazyVGrid(columns: Array(repeating: GridItem(.fixed(Self.cellWidth), spacing: Self.spacing),
+                                     count: Self.columnCount),
+                      spacing: Self.spacing) {
+                if let loadTitle {
+                    Button {
+                        onLoad()
+                    } label: {
+                        loadRow(loadTitle)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("카테고리 불러오기")
+                    .accessibilityHint("플레이어를 열고 카테고리 목록을 엽니다")
+                } else {
+                    ForEach(orderedFeeds) { feed in
+                        feedRow(feed)
+                    }
+                }
+            }
+            .coordinateSpace(name: Self.gridSpace)
+            .overlay(alignment: .topLeading) { dragPreview }
+            .padding(.horizontal, Self.inset)
+            .padding(.vertical, Self.spacing)
+        }
+    }
+
+    private func loadRow(_ title: String) -> some View {
+        HStack(spacing: 4) {
+            Text(title)
+                .font(.system(size: 13))
+                .foregroundColor(palette.textColor)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+            Spacer(minLength: 0)
+            Image(systemName: "arrow.down")
+                .font(.system(size: 10))
+                .foregroundColor(palette.mutedColor)
+                .accessibilityHidden(true)
+        }
+        .padding(.horizontal, 6)
+        .frame(width: Self.cellWidth, height: Self.rowHeight, alignment: .leading)
+        .background(LoungeCorner.shape.fill(palette.surfaceColor))
+        .overlay(LoungeCorner.shape.strokeBorder(palette.borderColor, lineWidth: 1))
+        .contentShape(Rectangle())
+    }
+
+    private func leadingMark(_ feed: Feed) -> some View {
+        Image(systemName: "checkmark")
+            .font(.system(size: 11, weight: .bold))
+            .foregroundColor(palette.accentColor)
+            .accessibilityHidden(true)
+            .opacity(feed.id == currentFeedID ? 1 : 0)
+            .frame(width: 20, height: Self.rowHeight)
+            .contentShape(Rectangle())
+    }
+
+    private func feedLabel(_ feed: Feed, highlighted: Bool) -> some View {
+        HStack(spacing: 4) {
+            Text(feed.label)
+                .font(.system(size: 13, weight: highlighted ? .semibold : .regular))
+                .foregroundColor(palette.textColor)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: 0)
+        }
+        .padding(.trailing, 6)
+        .frame(maxWidth: .infinity, minHeight: Self.rowHeight, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+
+    private func feedRow(_ feed: Feed) -> some View {
+        let isCurrent = feed.id == currentFeedID
+        let isMoving = feed.id == move?.feed.id
+        let position = (orderedFeeds.firstIndex(of: feed) ?? 0) + 1
+        return HStack(spacing: 0) {
+            Button {
+                if move == nil {
+                    beginMove(feed)
+                } else if isMoving {
+                    commitMove()
+                } else {
+                    place(at: position - 1)
+                }
+            } label: {
+                leadingMark(feed)
+            }
+            .buttonStyle(.plain)
+            .focused($focusedID, equals: feed.id)
+            .focusEffectDisabled()
+            .highPriorityGesture(dragGesture(feed))
+            .help("끌거나 눌러서 순서 이동")
+            .accessibilityLabel("\(feed.label) 순서 이동")
+            .accessibilityValue("전체 \(orderedFeeds.count)개 중 \(position)번째")
+
+            Button {
+                if move == nil {
+                    onSelect(feed.id)
+                } else {
+                    place(at: position - 1)
+                }
+            } label: {
+                feedLabel(feed, highlighted: isCurrent)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(feed.label)
+            .accessibilityHint(move == nil ? "이 카테고리를 재생합니다" : "옮기는 항목을 이 자리에 놓습니다")
+            .accessibilityValue(isCurrent ? "현재 선택" : "")
+            .accessibilityAddTraits(isCurrent ? AccessibilityTraits.isSelected : AccessibilityTraits())
+        }
+        .frame(width: Self.cellWidth, height: Self.rowHeight)
+        .background(LoungeCorner.shape.fill(isCurrent ? palette.accentSoftColor : Color.clear))
+        // 끄는 동안 원래 칸은 놓일 자리 표시가 된다.
+        .opacity(isMoving && move?.location != nil ? 0.2 : 1)
+        .overlay(LoungeCorner.shape.strokeBorder(isMoving ? palette.accentColor : Color.clear,
+                                                style: StrokeStyle(lineWidth: 1.5,
+                                                                   dash: move?.location == nil ? [] : [4, 3])))
+    }
+
+    @ViewBuilder private var dragPreview: some View {
+        if let move, let location = move.location {
+            HStack(spacing: 0) {
+                leadingMark(move.feed)
+                feedLabel(move.feed, highlighted: move.feed.id == currentFeedID)
+            }
+            .frame(width: Self.cellWidth, height: Self.rowHeight)
+            .background(LoungeCorner.shape.fill(palette.cardColor))
+            .overlay(LoungeCorner.shape.strokeBorder(palette.accentColor, lineWidth: 1.5))
+            .shadow(color: .black.opacity(0.2), radius: 4, y: 2)
+            .offset(x: location.x - move.grabOffset.width, y: location.y - move.grabOffset.height)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+    }
+
+    private func dragGesture(_ feed: Feed) -> some Gesture {
+        DragGesture(minimumDistance: 3, coordinateSpace: .named(Self.gridSpace))
+            .updating($isDragging) { _, state, _ in state = true }
+            .onChanged { value in updateDrag(feed, value: value) }
+            .onEnded { _ in
+                defer { ignoresDrag = false }
+                guard let current = move, current.location != nil else { return }
+                if current.isOutside { cancelMove() } else { commitMove() }
+            }
+    }
+
+    private func updateDrag(_ feed: Feed, value: DragGesture.Value) {
+        guard !ignoresDrag else { return }
+        if move?.location == nil || move?.feed.id != feed.id {
+            if move != nil { cancelMove() }
+            guard let index = orderedFeeds.firstIndex(of: feed) else { return }
+            let origin = cellOrigin(index)
+            move = Move(feed: feed, original: orderedFeeds, location: value.location,
+                        grabOffset: CGSize(width: value.startLocation.x - origin.x,
+                                           height: value.startLocation.y - origin.y))
+        }
+        guard var current = move else { return }
+        let rows = (orderedFeeds.count + Self.columnCount - 1) / Self.columnCount
+        let point = value.location
+        let size = CGSize(width: Self.width - Self.inset * 2,
+                          height: CGFloat(rows) * (Self.rowHeight + Self.spacing) - Self.spacing)
+        current.location = point
+        current.isOutside = !CGRect(origin: .zero, size: size).insetBy(dx: -Self.spacing, dy: -Self.spacing)
+            .contains(point)
+        move = current
+        if current.isOutside {
+            show(current.original)
+        } else {
+            let column = min(Self.columnCount - 1,
+                             max(0, Int(point.x / (Self.cellWidth + Self.spacing))))
+            let row = max(0, Int(point.y / (Self.rowHeight + Self.spacing)))
+            show(reordered(current, to: row * Self.columnCount + column))
+        }
+    }
+
+    private func cellOrigin(_ index: Int) -> CGPoint {
+        CGPoint(x: CGFloat(index % Self.columnCount) * (Self.cellWidth + Self.spacing),
+                y: CGFloat(index / Self.columnCount) * (Self.rowHeight + Self.spacing))
+    }
+
+    private func reordered(_ move: Move, to index: Int) -> [Feed] {
+        var result = move.original.filter { $0.id != move.feed.id }
+        result.insert(move.feed, at: min(max(0, index), result.count))
+        return result
+    }
+
+    private func show(_ list: [Feed]) {
+        guard list != orderedFeeds else { return }
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { orderedFeeds = list }
+    }
+
+    private func beginMove(_ feed: Feed) {
+        move = Move(feed: feed, original: orderedFeeds)
+        focusedID = feed.id
+        announce(feed, "이동 시작")
+    }
+
+    private func place(at index: Int) {
+        guard let current = move else { return }
+        let list = reordered(current, to: index)
+        guard list != orderedFeeds else { return }
+        show(list)
+        focusedID = current.feed.id
+        announce(current.feed, "이동")
+    }
+
+    private func step(_ offset: Int) {
+        guard let current = move,
+              let index = orderedFeeds.firstIndex(of: current.feed) else { return }
+        place(at: index + offset)
+    }
+
+    /// 보이는 순서를 확정하고, 바뀐 경우에만 한 번 저장한다.
+    private func commitMove() {
+        guard let current = move else { return }
+        move = nil
+        focusedID = current.feed.id
+        if orderedFeeds != current.original { onReorder(orderedFeeds.map(\.id)) }
+        announce(current.feed, "이동 완료")
+    }
+
+    private func cancelMove() {
+        guard let current = move else { return }
+        if current.location != nil && isDragging { ignoresDrag = true }
+        move = nil
+        show(current.original)
+        focusedID = current.feed.id
+        announce(current.feed, "이동 취소")
+    }
+
+    private func announce(_ feed: Feed, _ event: String) {
+        guard let index = orderedFeeds.firstIndex(of: feed) else { return }
+        AccessibilityNotification.Announcement(
+            "\(feed.label) \(event), 전체 \(orderedFeeds.count)개 중 \(index + 1)번째").post()
     }
 }
 
@@ -2545,6 +2961,35 @@ final class LoungePpabangPlayerController: NSObject, ObservableObject {
     private static let handlerName = "loungePlayer"
     /// 사용자가 고른 마지막 카테고리의 ID만 담는 앱 전용 저장소 키.
     private static let lastFeedDefaultsKey = "lounge.ppabang.lastFeedID"
+    /// 사용자가 직접 정한 피드 순서. 현재 피드 선택과는 분리해 두어 재생 중 사이트가 순서를 바꿔도 유지된다.
+    private static let feedOrderDefaultsKey = "lounge.ppabang.feedOrder.v1"
+
+    /// 저장된 순서를 현재 목록에 적용한 값. 현재 목록에 없는 ID는 무시하고, 새로 나타난 항목은 원래 순서로 뒤에 붙인다.
+    var orderedFeeds: [Feed] {
+        let stored = UserDefaults.standard.stringArray(forKey: Self.feedOrderDefaultsKey) ?? []
+        var seen = Set<String>()
+        var result: [Feed] = []
+        let byID = Dictionary(feeds.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        for id in stored where !id.isEmpty && seen.insert(id).inserted {
+            if let feed = byID[id] { result.append(feed) }
+        }
+        for feed in feeds where seen.insert(feed.id).inserted {
+            result.append(feed)
+        }
+        return result
+    }
+
+    /// 사용자가 정한 순서를 즉시 저장한다. 중복·현재 목록에 없는 ID는 버리고, 목록이 비어 있으면 저장하지 않는다.
+    func saveFeedOrder(_ ids: [String]) {
+        guard !feeds.isEmpty else { return }
+        let known = Set(feeds.map(\.id))
+        var seen = Set<String>()
+        var ordered: [String] = []
+        for id in ids where known.contains(id) && seen.insert(id).inserted {
+            ordered.append(id)
+        }
+        UserDefaults.standard.set(ordered, forKey: Self.feedOrderDefaultsKey)
+    }
 
     private override init() {
         super.init()

@@ -346,6 +346,7 @@ private final class Runner: NSObject, NSApplicationDelegate {
         configuration.websiteDataStore = .default()
         configuration.applicationNameForUserAgent = SystemSafariVersion.applicationName
         configuration.preferences.isElementFullscreenEnabled = true
+        WebVideoPlayback.prepare(configuration)
         let page = Page(app: self, configuration: configuration, main: true)
         main = page
         page.webView.load(URLRequest(url: startURL))
@@ -394,6 +395,7 @@ private final class Runner: NSObject, NSApplicationDelegate {
     }
 
     func openChild(_ configuration: WKWebViewConfiguration) -> Page {
+        WebVideoPlayback.prepare(configuration)
         let page = Page(app: self, configuration: configuration, main: false)
         page.window.setContentSize(NSSize(width: 720, height: 720))
         page.window.center()
@@ -419,8 +421,16 @@ private final class Runner: NSObject, NSApplicationDelegate {
         main?.window.makeKeyAndOrderFront(nil)
         main?.webView.load(URLRequest(url: startURL))
     }
-    @objc private func zoomIn() { if let w = active { w.pageZoom = min(3, w.pageZoom * 1.1) } }
-    @objc private func zoomOut() { if let w = active { w.pageZoom = max(0.5, w.pageZoom / 1.1) } }
+    @objc private func zoomIn() {
+        guard let webView = active else { return }
+        webView.pageZoom = min(3, webView.pageZoom * 1.1)
+    }
+
+    @objc private func zoomOut() {
+        guard let webView = active else { return }
+        webView.pageZoom = max(0.5, webView.pageZoom / 1.1)
+    }
+
     @objc private func zoomReset() { active?.pageZoom = 1 }
 
     @objc private func changeIcon() {

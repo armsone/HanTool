@@ -264,39 +264,92 @@ public struct MainView: View {
     #endif
     #if HTT_HOST
     @AppStorage("hantool.sidebar.isExpanded") private var isSidebarExpanded: Bool = true
-    @State private var isSidebarHovered: Bool = false
     @AppStorage("hantool.sidebar.preferredExpandedWidth") private var preferredSidebarWidth: Double = 0
     @State private var dragStartWidth: CGFloat?
     @State private var dragWidth: CGFloat?
-    // 전체화면: 왼쪽 메뉴를 완전히 숨기고(여백 없음) 왼쪽 끝 hover 때만 펼친다. 일반창 상태(isSidebarExpanded)는 건드리지 않는다.
+    // 전체화면 기본 동작은 숨김이지만, 사용자가 명시한 표시 방식이 있으면 그 방식을 우선한다.
     @State private var isWindowFullScreen: Bool = false
-    @State private var fullScreenHideWork: DispatchWorkItem?
-    private var isPreviewing: Bool { (!isSidebarExpanded || isWindowFullScreen) && (isSidebarHovered || dragStartWidth != nil) }
-    private func setFullScreenHover(_ hovering: Bool) {
-        fullScreenHideWork?.cancel()
-        fullScreenHideWork = nil
+    private var isPreviewing: Bool {
+        effectiveSidebarMode != .expanded && (isSidebarHovered || dragStartWidth != nil)
+    }
+    #else
+    @State private var columnVisibility: NavigationSplitViewVisibility = .detailOnly
+    private var isPreviewing: Bool { effectiveSidebarMode != .expanded && isSidebarHovered }
+    #endif
+    /// nil이면 기존 기본 동작을 유지한다: 일반창은 isSidebarExpanded, 전체화면은 숨김.
+    @AppStorage("hantool.sidebar.displayMode") private var sidebarDisplayModeRaw: String?
+    @State private var isSidebarHovered = false
+    @State private var sidebarHoverHideWork: DispatchWorkItem?
+    private var explicitSidebarMode: SidebarDisplayMode? {
+        guard let raw = sidebarDisplayModeRaw else { return nil }
+        return SidebarDisplayMode(rawValue: raw)
+    }
+    private var automaticSidebarMode: SidebarDisplayMode {
+        #if HTT_HOST
+        return isSidebarExpanded ? .expanded : .collapsed
+        #else
+        return columnVisibility == .all ? .expanded : .collapsed
+        #endif
+    }
+    private var effectiveSidebarMode: SidebarDisplayMode {
+        if let explicit = explicitSidebarMode { return explicit }
+        #if HTT_HOST
+        if isWindowFullScreen { return .hidden }
+        #endif
+        return automaticSidebarMode
+    }
+    private var isSidebarExpandedEffective: Bool { effectiveSidebarMode == .expanded }
+    private var isSidebarHiddenEffective: Bool { effectiveSidebarMode == .hidden }
+    private var sidebarPreviewWidth: CGFloat {
+        #if HTT_HOST
+        if effectiveSidebarMode == .expanded { return expandedSidebarWidth }
+        return dragWidth ?? (preferredSidebarWidth > 0 ? min(260, max(200, preferredSidebarWidth)) : expandedSidebarWidth)
+        #else
+        return expandedSidebarWidth
+        #endif
+    }
+    private var sidebarOverlayWidth: CGFloat {
+        if effectiveSidebarMode == .hidden {
+            return isPreviewing ? sidebarPreviewWidth : 0
+        }
+        if effectiveSidebarMode == .expanded || isPreviewing {
+            return sidebarPreviewWidth
+        }
+        return SidebarMetrics.compactRailWidth
+    }
+    private func setSidebarHover(_ hovering: Bool) {
+        sidebarHoverHideWork?.cancel()
+        sidebarHoverHideWork = nil
         if hovering {
             isSidebarHovered = true
         } else {
             let work = DispatchWorkItem { isSidebarHovered = false }
-            fullScreenHideWork = work
+            sidebarHoverHideWork = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
         }
     }
-    private var displaySidebarWidth: CGFloat {
-        if isSidebarExpanded && !isWindowFullScreen { return expandedSidebarWidth }
-        return dragWidth ?? (preferredSidebarWidth > 0 ? min(260, max(200, preferredSidebarWidth)) : expandedSidebarWidth)
+    private func selectSidebarMode(_ mode: SidebarDisplayMode) {
+        sidebarHoverHideWork?.cancel()
+        sidebarHoverHideWork = nil
+        isSidebarHovered = false
+        sidebarDisplayModeRaw = mode.rawValue
+        #if HTT_HOST
+        if mode == .expanded { isSidebarExpanded = true }
+        else if mode == .collapsed { isSidebarExpanded = false }
+        #else
+        columnVisibility = mode == .expanded ? .all : .detailOnly
+        #endif
     }
-    private var columnVisibility: NavigationSplitViewVisibility {
-        get { isSidebarExpanded ? .all : .detailOnly }
-        nonmutating set {
-            isSidebarHovered = false
-            isSidebarExpanded = (newValue != .detailOnly)
+    private func toggleSidebarMode() {
+        switch effectiveSidebarMode {
+        case .expanded: selectSidebarMode(.collapsed)
+        case .collapsed: selectSidebarMode(.expanded)
+        case .hidden: selectSidebarMode(.expanded)
         }
     }
-    #else
-    @State private var columnVisibility: NavigationSplitViewVisibility = .detailOnly
-    #endif
+    private func requestSidebarExpand() {
+        selectSidebarMode(.expanded)
+    }
     @State private var hasOpenedSAW: Bool = false
     // 설정·다운로드 화면은 처음 열 때 한 번 만들고 그 뒤로는 그대로 둔다(상태·스크롤 유지). 열기 전에는 만들지 않아
     // 보이지 않는 화면이 AppModel 변경마다 다시 계산되거나 즐겨찾기 아이콘을 미리 받지 않는다.
@@ -338,9 +391,9 @@ public struct MainView: View {
         #if HTT_HOST
         ZStack(alignment: .topLeading) {
             HSplitView {
-                if isWindowFullScreen {
+                if isSidebarHiddenEffective {
                     EmptyView()
-                } else if isSidebarExpanded {
+                } else if isSidebarExpandedEffective {
                     Color.clear
                         .frame(minWidth: 200, idealWidth: 220, maxWidth: 260, maxHeight: .infinity)
                         .background(
@@ -387,18 +440,16 @@ public struct MainView: View {
 
             HierarchicalSidebarView(appModel: appModel, navModel: navModel, onRequestDownloadInput: {
                 appModel.requestDownloadInputFocus()
-            }, isCompact: !isSidebarExpanded && !isPreviewing, isHoverPreviewing: isPreviewing, contentWidth: (!isSidebarExpanded && !isPreviewing) ? SidebarMetrics.compactRailWidth : displaySidebarWidth, onToggleSidebar: {
-                columnVisibility = (columnVisibility == .detailOnly) ? .all : .detailOnly
+            }, isCompact: !isSidebarExpandedEffective && !isPreviewing, isHoverPreviewing: isPreviewing, contentWidth: (!isSidebarExpandedEffective && !isPreviewing) ? SidebarMetrics.compactRailWidth : sidebarPreviewWidth, onSelectSidebarMode: { mode in
+                selectSidebarMode(mode)
             })
-            .frame(width: isWindowFullScreen
-                   ? (isPreviewing ? displaySidebarWidth : 0)
-                   : ((isSidebarExpanded || isPreviewing) ? displaySidebarWidth : SidebarMetrics.compactRailWidth), alignment: .leading)
+            .frame(width: sidebarOverlayWidth, alignment: .leading)
             .frame(maxHeight: .infinity, alignment: .topLeading)
             .clipped()
             .overlay(alignment: .trailing) {
                 if isPreviewing {
                     PlannerNativeResizeDivider(
-                        onBegan: { dragStartWidth = displaySidebarWidth },
+                        onBegan: { dragStartWidth = sidebarPreviewWidth },
                         onChanged: { delta in
                             if let start = dragStartWidth { dragWidth = min(260, max(200, start + delta)) }
                         },
@@ -419,31 +470,27 @@ public struct MainView: View {
             .shadow(color: isPreviewing ? Color.black.opacity(0.18) : Color.clear, radius: 8, x: 3, y: 0)
             .contentShape(Rectangle())
             .onHover { hovering in
-                if isWindowFullScreen {
-                    setFullScreenHover(hovering)
-                } else if !isSidebarExpanded {
-                    isSidebarHovered = hovering
-                }
+                setSidebarHover(hovering)
             }
             .zIndex(100)
 
-            if isWindowFullScreen && !isPreviewing {
+            if isSidebarHiddenEffective && !isPreviewing {
                 Color.clear
                     .frame(width: 6)
                     .frame(maxHeight: .infinity)
                     .contentShape(Rectangle())
-                    .onHover { if $0 { setFullScreenHover(true) } }
+                    .onHover { if $0 { setSidebarHover(true) } }
                     .zIndex(101)
                     .accessibilityHidden(true)
             }
         }
         .onDisappear {
             isSidebarHovered = false
-            fullScreenHideWork?.cancel()
+            sidebarHoverHideWork?.cancel()
         }
         .background(HTTFullScreenObserver { isFull in
             guard isFull != isWindowFullScreen else { return }
-            fullScreenHideWork?.cancel()
+            sidebarHoverHideWork?.cancel()
             isSidebarHovered = false
             isWindowFullScreen = isFull
             if isFull { sidebarEdgeX = 0 }
@@ -462,7 +509,7 @@ public struct MainView: View {
             }
         )
         .background(SidebarDividerStyleInstaller(onDoubleClick: {
-            columnVisibility = (columnVisibility == .detailOnly) ? .all : .detailOnly
+            toggleSidebarMode()
         }, preferredWidth: preferredSidebarWidth > 0 ? preferredSidebarWidth : nil, onSavedWidth: { width in
             preferredSidebarWidth = width
         }).frame(width: 0, height: 0).allowsHitTesting(false).accessibilityHidden(true))
@@ -530,6 +577,8 @@ public struct MainView: View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             HierarchicalSidebarView(appModel: appModel, navModel: navModel, onRequestDownloadInput: {
                 appModel.requestDownloadInputFocus()
+            }, onSelectSidebarMode: { mode in
+                selectSidebarMode(mode)
             })
                 .navigationSplitViewColumnWidth(min: 200, ideal: 220, max: 260)
         } detail: {
@@ -551,8 +600,33 @@ public struct MainView: View {
             }
         )
         .background(SidebarDividerStyleInstaller(onDoubleClick: {
-            columnVisibility = (columnVisibility == .detailOnly) ? .all : .detailOnly
+            toggleSidebarMode()
         }).frame(width: 0, height: 0).allowsHitTesting(false).accessibilityHidden(true))
+        .overlay(alignment: .topLeading) {
+            if isPreviewing {
+                HierarchicalSidebarView(appModel: appModel, navModel: navModel, onRequestDownloadInput: {
+                    appModel.requestDownloadInputFocus()
+                }, isCompact: false, isHoverPreviewing: false, contentWidth: sidebarPreviewWidth, onSelectSidebarMode: { mode in
+                    selectSidebarMode(mode)
+                })
+                .frame(width: sidebarPreviewWidth, alignment: .leading)
+                .frame(maxHeight: .infinity, alignment: .topLeading)
+                .clipped()
+                .contentShape(Rectangle())
+                .onHover { hovering in
+                    setSidebarHover(hovering)
+                }
+                .zIndex(100)
+            } else if isSidebarHiddenEffective {
+                Color.clear
+                    .frame(width: 6)
+                    .frame(maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .onHover { if $0 { setSidebarHover(true) } }
+                    .zIndex(101)
+                    .accessibilityHidden(true)
+            }
+        }
         .modifier(HideToolbarTitle())
         .toolbar {
             if #available(macOS 26.0, *) {
@@ -616,9 +690,11 @@ public struct MainView: View {
     private var detailContentView: some View {
         HStack(spacing: 0) {
             #if !HTT_HOST
-            if columnVisibility == .detailOnly {
+            if !isSidebarHiddenEffective && !isPreviewing {
                 CompactSidebarRail(appModel: appModel, navModel: navModel, expand: {
-                    columnVisibility = .all
+                    requestSidebarExpand()
+                }, onHoverPreviewStart: {
+                    setSidebarHover(true)
                 })
                 Divider()
             }
@@ -864,7 +940,7 @@ public struct MainView: View {
                     let isSawActive = navModel.destination == .planner && hostedToolID == nil
                     if hasOpenedSAW || navModel.destination == .planner {
                         SAWView(workspace: appModel.sawWorkspace, projectRevealToken: projectRevealToken) {
-                            columnVisibility = .all
+                            requestSidebarExpand()
                         }
                         .frame(width: max(proxy.size.width, 1), alignment: .topLeading)
                         .opacity(isSawActive ? 1 : 0)
@@ -1712,6 +1788,8 @@ struct CompactSidebarRail: View {
     @ObservedObject var navModel: UnifiedNavigationModel
     var expand: () -> Void
     var onRevealProject: (() -> Void)? = nil
+    /// Collapsed-rail hover peek: the host draws the full sidebar over this rail while this is true.
+    var onHoverPreviewStart: (() -> Void)? = nil
     @Environment(\.bkPalette) private var palette
     @ObservedObject private var torrentSession = TorrentPeerDownloadSession.shared
 
@@ -1801,6 +1879,11 @@ struct CompactSidebarRail: View {
         .frame(maxHeight: .infinity)
         .background(palette.cardColor)
         .contentShape(Rectangle())
+        .onHover { hovering in
+            if hovering {
+                onHoverPreviewStart?()
+            }
+        }
         .urlDropTarget(appModel: appModel)
     }
 

@@ -1,6 +1,22 @@
 import SwiftUI
 import AppKit
 
+/// The three explicit sidebar states offered from the existing sidebar button. `expanded` pins the full menu,
+/// `collapsed` keeps the icon rail, and `hidden` removes the sidebar's layout width entirely.
+enum SidebarDisplayMode: String, CaseIterable {
+    case expanded
+    case collapsed
+    case hidden
+
+    var menuTitle: String {
+        switch self {
+        case .expanded: return "사이드바 펼치기"
+        case .collapsed: return "사이드바 접기"
+        case .hidden: return "사이드바 숨기기"
+        }
+    }
+}
+
 struct HierarchicalSidebarView: View {
     @ObservedObject var appModel: AppModel
     @ObservedObject var navModel: UnifiedNavigationModel
@@ -8,7 +24,7 @@ struct HierarchicalSidebarView: View {
     var isCompact: Bool
     var isHoverPreviewing: Bool
     var contentWidth: CGFloat?
-    var onToggleSidebar: (() -> Void)?
+    var onSelectSidebarMode: ((SidebarDisplayMode) -> Void)?
     @ObservedObject private var workspace: SAWWorkspace
     @Environment(\.bkPalette) private var palette
     @ObservedObject private var torrentSession = TorrentPeerDownloadSession.shared
@@ -155,7 +171,7 @@ struct HierarchicalSidebarView: View {
         isCompact: Bool = false,
         isHoverPreviewing: Bool = false,
         contentWidth: CGFloat? = nil,
-        onToggleSidebar: (() -> Void)? = nil
+        onSelectSidebarMode: ((SidebarDisplayMode) -> Void)? = nil
     ) {
         self.appModel = appModel
         self.navModel = navModel
@@ -163,20 +179,13 @@ struct HierarchicalSidebarView: View {
         self.isCompact = isCompact
         self.isHoverPreviewing = isHoverPreviewing
         self.contentWidth = contentWidth
-        self.onToggleSidebar = onToggleSidebar
+        self.onSelectSidebarMode = onSelectSidebarMode
         self._workspace = ObservedObject(wrappedValue: appModel.sawWorkspace)
-    }
-
-    private var sidebarToggleActionTitle: String {
-        if isHoverPreviewing {
-            return "사이드바 펼친 상태로 고정"
-        }
-        return isCompact ? "사이드바 펼치기" : "사이드바 접기"
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            if let onToggleSidebar {
+            if let onSelectSidebarMode {
                 HStack(spacing: 0) {
                     // 전체 펼침/접힘: 펼친 상태·접힌 레일 모두 같은 expansion state만 토글(사이드바 폭은 변경하지 않음)
                     Button(action: toggleAllExpanded) {
@@ -187,14 +196,21 @@ struct HierarchicalSidebarView: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel(allExpanded ? "모두 접기" : "모두 펼치기")
                     .help(allExpanded ? "모두 접기" : "모두 펼치기")
-                    Button(action: onToggleSidebar) {
+                    Menu {
+                        Button(SidebarDisplayMode.expanded.menuTitle) { onSelectSidebarMode(.expanded) }
+                        Button(SidebarDisplayMode.collapsed.menuTitle) { onSelectSidebarMode(.collapsed) }
+                        Button(SidebarDisplayMode.hidden.menuTitle) { onSelectSidebarMode(.hidden) }
+                    } label: {
                         Image(systemName: "sidebar.left")
                             .frame(width: headerButtonSize, height: 28)
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(sidebarToggleActionTitle)
-                    .help(sidebarToggleActionTitle)
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .accessibilityLabel("사이드바 표시 방식")
+                    .accessibilityHint("펼치기, 접기, 숨기기 중에서 선택합니다")
+                    .help("사이드바 표시 방식: 펼치기, 접기, 숨기기")
                     Spacer(minLength: 0)
                 }
                 // 접힌 레일에서는 두 버튼(각 23pt)을 46pt 레일에 빈틈없이 둔다.

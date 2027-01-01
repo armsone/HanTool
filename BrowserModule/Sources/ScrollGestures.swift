@@ -426,6 +426,9 @@ public enum ScrollGestureWeb {
         }
         controller.removeScriptMessageHandler(forName: handlerName, contentWorld: world)
         controller.add(FrameRelay.shared, contentWorld: world, name: handlerName)
+        // 같은 설정에 붙는 영상 제어 스크립트도 같은 시점에 준비한다. 브라우저·라운지 등이 이 함수를 공통으로 부르므로
+        // 설정을 직접 만드는 창도 이 경로를 지나면 된다.
+        WebVideoPlayback.prepare(configuration)
     }
 
     private static let probeScript = """

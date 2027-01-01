@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import WebKit
 
 /// Holds external http(s) addresses (command line / OS URL event) until the main model exists, then hands them over
 /// once. Normal tabs only: --incognito is ignored; the host forwards duplicate launches to its existing process.
@@ -182,6 +183,13 @@ struct HttpsDownApp: App {
     }
 }
 #endif
+
+/// Cmd +/-/0 은 WebKit 페이지 배율만 바꾼다(영상 확대·이동은 트랙패드 전용).
+private enum BrowserZoomAction {
+    case zoomIn
+    case zoomOut
+    case reset
+}
 
 /// Captures the main app window via its own NSView.window and monitors key down & mouse events.
 /// Handles Cmd+W (switches or closes browser tab without closing window), Cmd+Left Arrow (browser back),
@@ -392,18 +400,9 @@ struct MainWindowKeyMonitor: NSViewRepresentable {
                         }
 
                         if let targetBrowser = activeBrowser, let webView = targetBrowser.webView {
+                            let action: BrowserZoomAction = isZoomIn ? .zoomIn : isZoomOut ? .zoomOut : .reset
                             Task { @MainActor in
-                                if isZoomReset {
-                                    webView.pageZoom = 1.0
-                                } else if isZoomIn {
-                                    let current = webView.pageZoom > 0 ? webView.pageZoom : 1.0
-                                    let next = min(3.0, (round((current + 0.1) * 100)) / 100.0)
-                                    webView.pageZoom = next
-                                } else if isZoomOut {
-                                    let current = webView.pageZoom > 0 ? webView.pageZoom : 1.0
-                                    let next = max(0.25, (round((current - 0.1) * 100)) / 100.0)
-                                    webView.pageZoom = next
-                                }
+                                self.applyPageZoom(webView, action: action)
                             }
                             return nil
                         }
@@ -411,6 +410,20 @@ struct MainWindowKeyMonitor: NSViewRepresentable {
                 }
 
                 return event
+            }
+        }
+
+        @MainActor
+        private func applyPageZoom(_ webView: WKWebView, action: BrowserZoomAction) {
+            switch action {
+            case .zoomIn:
+                let current = webView.pageZoom > 0 ? webView.pageZoom : 1.0
+                webView.pageZoom = min(3.0, (round((current + 0.1) * 100)) / 100.0)
+            case .zoomOut:
+                let current = webView.pageZoom > 0 ? webView.pageZoom : 1.0
+                webView.pageZoom = max(0.25, (round((current - 0.1) * 100)) / 100.0)
+            case .reset:
+                webView.pageZoom = 1.0
             }
         }
 
