@@ -232,6 +232,8 @@ final class LoungeRoundtableHost: NSObject, ObservableObject {
 
     // MARK: - 문서
 
+    // 대기 아이콘·점 3개·새 글 줄별 노출·아이콘 위치·발언량 등 대화 모양과 표시는 놀이터 웹 공통 원본
+    // `/roundtable.js`·`/roundtable.css` 한 곳에서만 고친다. 여기에는 호스트 크기와 모서리만 둔다.
     private static let document = """
         <!doctype html>
         <html lang="ko">

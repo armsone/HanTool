@@ -280,6 +280,7 @@ public struct MainView: View {
     @AppStorage("hantool.sidebar.displayMode") private var sidebarDisplayModeRaw: String?
     @State private var isSidebarHovered = false
     @State private var sidebarHoverHideWork: DispatchWorkItem?
+    @State private var sidebarPreviewOpenWork: DispatchWorkItem?
     private var explicitSidebarMode: SidebarDisplayMode? {
         guard let raw = sidebarDisplayModeRaw else { return nil }
         return SidebarDisplayMode(rawValue: raw)
@@ -318,6 +319,7 @@ public struct MainView: View {
         return SidebarMetrics.compactRailWidth
     }
     private func setSidebarHover(_ hovering: Bool) {
+        cancelScheduledSidebarPreviewOpen()
         sidebarHoverHideWork?.cancel()
         sidebarHoverHideWork = nil
         if hovering {
@@ -328,7 +330,27 @@ public struct MainView: View {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
         }
     }
+    /// 숨김 모드의 10pt 가장자리에서만 미리보기를 예약한다. 0.2초보다 짧게 지나가면
+    /// 아래에서 예약이 취소되어 열지 않는다.
+    private func scheduleSidebarPreviewOpen() {
+        guard isSidebarHiddenEffective else { return }
+        sidebarHoverHideWork?.cancel()
+        sidebarHoverHideWork = nil
+        guard !isSidebarHovered, sidebarPreviewOpenWork == nil else { return }
+        let work = DispatchWorkItem {
+            sidebarPreviewOpenWork = nil
+            guard isSidebarHiddenEffective else { return }
+            isSidebarHovered = true
+        }
+        sidebarPreviewOpenWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: work)
+    }
+    private func cancelScheduledSidebarPreviewOpen() {
+        sidebarPreviewOpenWork?.cancel()
+        sidebarPreviewOpenWork = nil
+    }
     private func selectSidebarMode(_ mode: SidebarDisplayMode) {
+        cancelScheduledSidebarPreviewOpen()
         sidebarHoverHideWork?.cancel()
         sidebarHoverHideWork = nil
         isSidebarHovered = false
@@ -476,20 +498,28 @@ public struct MainView: View {
 
             if isSidebarHiddenEffective && !isPreviewing {
                 Color.clear
-                    .frame(width: 6)
+                    .frame(width: 10)
                     .frame(maxHeight: .infinity)
                     .contentShape(Rectangle())
-                    .onHover { if $0 { setSidebarHover(true) } }
+                    .onHover { hovering in
+                        if hovering {
+                            scheduleSidebarPreviewOpen()
+                        } else {
+                            cancelScheduledSidebarPreviewOpen()
+                        }
+                    }
                     .zIndex(101)
                     .accessibilityHidden(true)
             }
         }
         .onDisappear {
+            cancelScheduledSidebarPreviewOpen()
             isSidebarHovered = false
             sidebarHoverHideWork?.cancel()
         }
         .background(HTTFullScreenObserver { isFull in
             guard isFull != isWindowFullScreen else { return }
+            cancelScheduledSidebarPreviewOpen()
             sidebarHoverHideWork?.cancel()
             isSidebarHovered = false
             isWindowFullScreen = isFull
@@ -619,10 +649,16 @@ public struct MainView: View {
                 .zIndex(100)
             } else if isSidebarHiddenEffective {
                 Color.clear
-                    .frame(width: 6)
+                    .frame(width: 10)
                     .frame(maxHeight: .infinity)
                     .contentShape(Rectangle())
-                    .onHover { if $0 { setSidebarHover(true) } }
+                    .onHover { hovering in
+                        if hovering {
+                            scheduleSidebarPreviewOpen()
+                        } else {
+                            cancelScheduledSidebarPreviewOpen()
+                        }
+                    }
                     .zIndex(101)
                     .accessibilityHidden(true)
             }
