@@ -1267,29 +1267,17 @@ private struct NexusPyramidIcon: Shape {
 }
 
 /// 지면을 바꿀 때 라운지 바깥 스크롤을 다룬다. 모아보기로 돌아오면 읽던 위치를 되찾는다.
-/// 한 줄 배치에서는 목록을 읽다가(전환이 위에 고정된 때) 넥서스를 열면 전환 단추를 화면 맨 위에 맞춘다.
-/// 두 지면의 넥서스는 왼쪽이 바깥 스크롤 밖이라 맞출 것이 없고, 오른쪽은 보던 위치 그대로다.
+/// 두 지면의 넥서스는 왼쪽이 바깥 스크롤 밖이라 오른쪽은 보던 위치 그대로다.
 @MainActor
 final class LoungePaneScrollKeeper {
-    /// 전환 단추 자리.
-    fileprivate weak var anchor: NSView?
     /// 바깥 스크롤 내용의 맨 위. 두 보기에서 늘 스크롤 안에 있다.
     fileprivate weak var content: NSView?
     private var readerOffset: CGFloat?
     private var generation = 0
 
-    func willShowRoundtable(align: Bool) {
+    func willShowRoundtable() {
         generation += 1
         readerOffset = content?.enclosingScrollView?.contentView.bounds.origin.y
-        guard align else { return }
-        let current = generation
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
-            guard let self, self.generation == current, let anchor = self.anchor,
-                  let document = anchor.enclosingScrollView?.documentView else { return }
-            let frame = anchor.convert(anchor.bounds, to: document)
-            self.settle(document.isFlipped ? frame.minY : document.bounds.height - frame.maxY,
-                        generation: current, attempts: 10)
-        }
     }
 
     func willShowReader() {
@@ -1316,32 +1304,31 @@ final class LoungePaneScrollKeeper {
 
 struct LoungePaneScrollAnchor: NSViewRepresentable {
     let keeper: LoungePaneScrollKeeper
-    var isContentTop = false
 
     final class Anchor: NSView {
         weak var keeper: LoungePaneScrollKeeper?
-        var isContentTop = false
+
         func register() {
             guard window != nil else { return }
-            if isContentTop { keeper?.content = self } else { keeper?.anchor = self }
+            keeper?.content = self
         }
+
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             register()
         }
+
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
     }
 
     func makeNSView(context: Context) -> Anchor {
         let view = Anchor()
         view.keeper = keeper
-        view.isContentTop = isContentTop
         return view
     }
 
     func updateNSView(_ view: Anchor, context: Context) {
         view.keeper = keeper
-        view.isContentTop = isContentTop
         view.register()
     }
 }

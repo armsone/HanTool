@@ -9,7 +9,7 @@ import HTTHTDCore
 
 /// 창·시스템 전역 단축키가 실행하는 동작. 선언 순서가 기본 11개의 표시·등록 순서다.
 enum WindowShortcutAction: String, Codable, CaseIterable, Identifiable {
-    case rightThird, leftTwoThirds, maximize, centerTwoThirds, center, nextDisplay, openSettings, lockScreen
+    case rightThird, leftTwoThirds, leftQuarter, rightQuarter, maximize, centerTwoThirds, center, nextDisplay, openSettings, lockScreen
     case rightHalf, leftHalf, toggleFullScreen
 
     var id: String { rawValue }
@@ -18,6 +18,8 @@ enum WindowShortcutAction: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .rightThird: return "창을 오른쪽 1/3로"
         case .leftTwoThirds: return "창을 왼쪽 2/3로"
+        case .leftQuarter: return "창을 왼쪽 1/4로"
+        case .rightQuarter: return "창을 오른쪽 1/4로"
         case .maximize: return "창 최대화 (메뉴 막대·Dock 제외)"
         case .centerTwoThirds: return "전체 높이 · 너비 2/3 가운데"
         case .center: return "크기 그대로 가운데"
@@ -32,8 +34,8 @@ enum WindowShortcutAction: String, Codable, CaseIterable, Identifiable {
 
     var defaultKeyCode: UInt32 {
         switch self {
-        case .rightThird, .rightHalf: return UInt32(kVK_RightArrow)
-        case .leftTwoThirds, .leftHalf: return UInt32(kVK_LeftArrow)
+        case .rightThird, .rightHalf, .rightQuarter: return UInt32(kVK_RightArrow)
+        case .leftTwoThirds, .leftHalf, .leftQuarter: return UInt32(kVK_LeftArrow)
         case .maximize, .toggleFullScreen: return UInt32(kVK_UpArrow)
         case .centerTwoThirds: return UInt32(kVK_DownArrow)
         case .center: return UInt32(kVK_Space)
@@ -46,6 +48,7 @@ enum WindowShortcutAction: String, Codable, CaseIterable, Identifiable {
     var defaultModifiers: UInt32 {
         let base = UInt32(controlKey | optionKey | cmdKey)
         switch self {
+        case .leftQuarter, .rightQuarter: return UInt32(optionKey | cmdKey)
         case .rightHalf, .leftHalf, .toggleFullScreen: return base | UInt32(shiftKey)
         default: return base
         }
@@ -393,6 +396,8 @@ enum WindowShortcutPerformer {
         case .centerTwoThirds: return (column(1.0 / 6, 2.0 / 3), v)
         case .rightHalf: return (column(0.5, 0.5), v)
         case .leftHalf: return (column(0, 0.5), v)
+        case .leftQuarter: return (column(0, 0.25), v)
+        case .rightQuarter: return (column(0.75, 0.25), v)
         case .center:
             let x = max(v.minX, (v.midX - window.width / 2).rounded())
             let y = max(v.minY, (v.midY - window.height / 2).rounded())

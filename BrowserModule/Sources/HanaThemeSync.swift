@@ -42,7 +42,30 @@ final class HanaThemeSync: NSObject, HTTAccountThemeTransport, WKScriptMessageHa
         (() => {
             \(pageGuard)
             const channel = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.\(handlerName);
-            if (!trusted || !channel) return;
+            if (!trusted) return;
+            // 넥서스 열기/사이드바는 테마 통로 유무와 무관하게 항상 숨긴다. 페이지가 이 id들을 다시 내보내도
+            // head의 !important 스타일과 아래 observer가 함께 막는다. afNexusBack은 이동 경로라 건드리지 않는다.
+            const hiddenNexusIds = ['afNexusOpen', 'afNexusNav'];
+            const hiddenStyleId = 'hana-theme-nexus-hidden';
+            const isHidden = (el) => el.style.getPropertyValue('display') === 'none' &&
+                el.style.getPropertyPriority('display') === 'important';
+            const ensureHiddenStyle = () => {
+                if (document.getElementById(hiddenStyleId)) return;
+                const style = document.createElement('style');
+                style.id = hiddenStyleId;
+                style.textContent = hiddenNexusIds.join(', ') + ' { display: none !important; }';
+                (document.head || document.documentElement).appendChild(style);
+            };
+            const hideNexus = () => {
+                ensureHiddenStyle();
+                for (const id of hiddenNexusIds) {
+                    const el = document.getElementById(id);
+                    if (el && !isHidden(el)) el.style.setProperty('display', 'none', 'important');
+                }
+            };
+            hideNexus();
+            new MutationObserver(hideNexus).observe(document.documentElement, { childList: true, subtree: true });
+            if (!channel) return;
             let timer = 0;
             const changed = () => { clearTimeout(timer); timer = setTimeout(() => channel.postMessage('changed'), 150); };
             new MutationObserver(changed).observe(document.documentElement, { attributes: true, attributeFilter: ['data-af-appearance', 'data-theme', 'data-theme-choice'] });

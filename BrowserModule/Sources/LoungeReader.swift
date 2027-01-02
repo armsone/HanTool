@@ -113,8 +113,6 @@ final class LoungeReaderHost: NSObject, ObservableObject {
     @Published private(set) var mountGeneration = 0
     /// 같은 지면에서 모아보기 대신 넥서스를 보는가. 모아보기 화면은 그대로 두고 브리핑 아래만 가린다.
     @Published var showsRoundtable = false { didSet { applyPaneMode() } }
-    /// 브리핑 아래에 비워 둔 전환 단추 자리의 문서 내 위치. 자리가 아직 없으면 nil.
-    @Published private(set) var switchOffset: CGFloat?
     /// 모아보기와 같은 로그인 저장소를 쓰며, 계정·저장소가 바뀌면 함께 비운다.
     let roundtable: LoungeRoundtableHost
     var openArticles: ([LoungeLink]) -> Void = { _ in }
@@ -188,7 +186,6 @@ final class LoungeReaderHost: NSObject, ObservableObject {
         controller.removeAllUserScripts()
         current.stopLoading()
         webView = nil
-        switchOffset = nil
     }
 
     func rebindStore(_ store: WKWebsiteDataStore) {
@@ -247,7 +244,6 @@ final class LoungeReaderHost: NSObject, ObservableObject {
         pending = nil
         bulkKey = ""
         awaitingDocument = false
-        switchOffset = nil
         let marker = "<meta name=\"hana-native-bulk-key\" content=\"\">"
         guard let base = readerURL, let html = document(), html.contains(marker) else {
             disposeWebView()
@@ -360,7 +356,7 @@ final class LoungeReaderHost: NSObject, ObservableObject {
         })();
         """#
 
-    fileprivate func updateDocumentHeight(_ value: Double, slot: Double, from sourceWebView: WKWebView?,
+    fileprivate func updateDocumentHeight(_ value: Double, from sourceWebView: WKWebView?,
                                           hasSourceWebView: Bool, controllerID: ObjectIdentifier) {
         guard account != nil, let current = webView else { return }
         if hasSourceWebView {
@@ -371,8 +367,6 @@ final class LoungeReaderHost: NSObject, ObservableObject {
         guard value.isFinite, value > 0 else { return }
         let height = CGFloat(min(100_000, max(180, value)))
         if abs(documentHeight - height) > 2 { documentHeight = height }
-        let offset: CGFloat? = slot.isFinite && slot >= 0 ? CGFloat(min(100_000, slot)) : nil
-        if switchOffset != offset { switchOffset = offset }
     }
 
     private static let heightScript = """
@@ -433,7 +427,6 @@ final class LoungeReaderHost: NSObject, ObservableObject {
 
           let rafId = 0;
           let lastHeight = 0;
-          let lastSlot = -1;
           let lastWidth = root.clientWidth;
           const observed = new WeakSet();
           const contentObserver = new ResizeObserver(() => scheduleFit());
@@ -462,12 +455,11 @@ final class LoungeReaderHost: NSObject, ObservableObject {
             const originTop = root.getBoundingClientRect().top;
             const measured = measureBox(body, originTop, containerNodes);
             const height = Math.ceil(measured.edge + measured.margin);
-            const gap = document.getElementById('hanbraPaneSlot');
-            const slot = gap && isVisible(gap) ? Math.round(gap.getBoundingClientRect().top - originTop) : -1;
-            if (height > 0 && (height !== lastHeight || slot !== lastSlot)) {
+
+
+            if (height > 0 && height !== lastHeight) {
               lastHeight = height;
-              lastSlot = slot;
-              window.webkit.messageHandlers.loungeReaderHeight.postMessage({ height, slot });
+              window.webkit.messageHandlers.loungeReaderHeight.postMessage({ height });
             }
           };
 
@@ -668,19 +660,9 @@ final class LoungeReaderHost: NSObject, ObservableObject {
                 + 'position:absolute;right:0;top:calc(100% + 2px);z-index:1;padding:3px 6px;border:1px solid var(--line-2);'
                 + 'border-radius:4px;white-space:nowrap;font-size:12px;line-height:1.25;background:var(--surface);color:var(--ink)}'
                 + '#readerContainer{box-sizing:border-box;padding:\(paneTopInset)px 0 32px !important}'
-                // 브리핑 카드와 목록 사이에 앱의 모아보기·넥서스 전환 자리를 비우고, 넥서스에서는 그 아래를 가린다.
-                // 가리기만 하므로 목록의 배치·필터·페이지는 그대로다.
-                + '#hanbraPaneSlot{flex:0 0 auto;height:\(Int(LoungePaneSwitch.height))px;margin:8px 0}'
-                + 'body.hanbra-roundtable #hanbraPaneSlot~*{visibility:hidden !important}'
-                // 넥서스에서는 대화 자리를 위해 브리핑을 두 줄로 줄이고 배너·사진은 접는다. '펼치기'로 전문을 본다.
-                + 'body.hanbra-roundtable #hanbraLoungePromoBanner{display:none !important}'
-                + 'body.hanbra-roundtable #readerDigestPanel{padding-top:8px !important;padding-bottom:8px !important}'
-                + 'body.hanbra-roundtable:not(.hanbra-digest-open) #digestSummaryParagraph{display:-webkit-box !important;'
-                + '-webkit-box-orient:vertical;-webkit-line-clamp:2 !important;overflow:hidden !important}'
-                + 'body.hanbra-roundtable:not(.hanbra-digest-open) #hanbraBriefingPhoto{display:none}'
-                + '#readerDigestPanel .digest-header-actions #hanbraDigestToggle{width:auto;padding:0 8px;font-size:12px}'
-                + '#readerDigestPanel .digest-header-actions #hanbraDigestToggle::before{content:none}'
-                + 'body:not(.hanbra-roundtable) #hanbraDigestToggle{display:none !important}'
+                // 넥서스에서는 브리핑 카드와 브리핑 영역만 통째로 거둔다. 목록 카드는 숨기지 않는다.
+                + 'body.hanbra-roundtable #hanbraLoungeCard{display:none !important}'
+                + 'body.hanbra-roundtable #readerDigestPanel{display:none !important}'
                 // 목록 행의 원본 좌우 들여쓰기를 없애 기사 카드 가장자리를 모아보기 폭 안에서 맞춘다.
                 + '#readerList>*{box-sizing:border-box!important;width:100%!important;margin-left:0!important;margin-right:0!important}'
                 // 정렬 바와 목록을 하나의 공통 카드로 묶어 외곽/배경/모서리를 한 번만 그리고, 얇은 구분선 아래 첫 글을 둔다.
@@ -769,12 +751,6 @@ final class LoungeReaderHost: NSObject, ObservableObject {
                 if (digestPanel.parentNode !== lounge || lounge.firstElementChild !== digestPanel) {
                     lounge.insertBefore(digestPanel, lounge.firstElementChild);
                 }
-                if (!document.getElementById('hanbraPaneSlot')) {
-                    const slot = document.createElement('div');
-                    slot.id = 'hanbraPaneSlot';
-                    slot.setAttribute('aria-hidden', 'true');
-                    lounge.after(slot);
-                }
             }
 
             // 아이콘만 보이므로 이름과 툴팁을 채운다. 복사 단추는 `reader.js` 가 나중에 만들고
@@ -797,24 +773,6 @@ final class LoungeReaderHost: NSObject, ObservableObject {
             });
             describe();
 
-            // 넥서스에서 두 줄로 줄인 브리핑을 펼치고 접는다.
-            if (actions.querySelector('#hanbraDigestToggle')) return;
-            const toggle = document.createElement('button');
-            toggle.id = 'hanbraDigestToggle';
-            toggle.type = 'button';
-            toggle.className = 'btn small ghost';
-            const label = () => {
-                const open = document.body.classList.contains('hanbra-digest-open');
-                toggle.textContent = open ? '접기' : '펼치기';
-                set(toggle, 'aria-expanded', String(open));
-                set(toggle, 'aria-label', open ? '브리핑 접기' : '브리핑 전체 펼치기');
-            };
-            toggle.addEventListener('click', () => {
-                document.body.classList.toggle('hanbra-digest-open');
-                label();
-            });
-            label();
-            actions.prepend(toggle);
         })();
         """
 
@@ -1128,11 +1086,11 @@ private final class LoungeReaderHeightHandler: NSObject, WKScriptMessageHandler 
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.name == "loungeReaderHeight", let body = message.body as? [String: NSNumber],
-              let value = body["height"]?.doubleValue, let slot = body["slot"]?.doubleValue else { return }
+  let value = body["height"]?.doubleValue else { return }
         let hasMessageWebView = message.webView != nil
         let controllerID = ObjectIdentifier(userContentController)
         Task { @MainActor [weak host, weak sourceWebView = message.webView] in
-            host?.updateDocumentHeight(value, slot: slot, from: sourceWebView, hasSourceWebView: hasMessageWebView, controllerID: controllerID)
+host?.updateDocumentHeight(value, from: sourceWebView, hasSourceWebView: hasMessageWebView, controllerID: controllerID)
         }
     }
 }
@@ -1237,19 +1195,16 @@ extension LoungeReaderHost: WKNavigationDelegate {
 }
 
 /// 원본 모아보기 화면. 테마 버튼은 따로 두지 않고 지금 한브라 테마를 바로 따른다.
-struct LoungeReaderPane<PaneSwitch: View>: View {
+struct LoungeReaderPane: View {
     @ObservedObject var host: LoungeReaderHost
     @ObservedObject var appearance: AppearanceStore
     var account: String
-    /// 브리핑 아래 비워 둔 자리에 얹는 모아보기·넥서스 전환.
-    @ViewBuilder var paneSwitch: () -> PaneSwitch
     @Environment(\.bkPalette) private var palette
 
-    /// 넥서스에서는 브리핑과 전환까지만 차지하고 나머지 목록은 잘라 둔다.
+    /// 넥서스에서는 브리핑까지만 보여 주고 나머지 목록은 잘라 둔다.
     private var height: CGFloat {
         guard host.showsRoundtable else { return host.documentHeight }
-        guard let top = host.switchOffset else { return min(host.documentHeight, 240) }
-        return top + LoungePaneSwitch.height
+        return min(host.documentHeight, 240)
     }
 
     var body: some View {
@@ -1272,11 +1227,6 @@ struct LoungeReaderPane<PaneSwitch: View>: View {
         }
         .background(palette.bgColor)
         .frame(height: height)
-        .overlay(alignment: .top) {
-            if let top = host.switchOffset {
-                paneSwitch().padding(.top, top)
-            }
-        }
         .onAppear {
             host.apply(theme: appearance.palette.id, backgroundColor: NSColor(palette.bgColor))
             host.show(account: account)

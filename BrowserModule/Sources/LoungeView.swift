@@ -150,9 +150,6 @@ struct LoungeWorkspaceView: View {
     @AppStorage("lounge.readerShare", store: HTDBrowserDefaults.standard) private var readerShare = 0.58
     @State private var dragStartWidth: CGFloat?
     @State private var draggedWidth: CGFloat?
-    /// 전환 단추가 화면 위로 넘어가면 같은 자리 맨 위에 붙여 둔다.
-    @State private var isPaneSwitchPinned = false
-    @State private var paneSwitchSpan = CGRect.zero
     @State private var paneScroll = LoungePaneScrollKeeper()
 
     private static let viewportSpace = "LoungeViewport"
@@ -174,10 +171,11 @@ struct LoungeWorkspaceView: View {
             let widgetDocking = docking(canvasWidth: canvasWidth)
             // 두 지면의 넥서스는 왼쪽을 바깥 스크롤 밖에 두어 창 높이에 맞추고, 바깥 스크롤은 오른쪽만 맡는다.
             let fixedWidth = fixedRoundtableWidth(canvasWidth)
+            let leftPaneWidth = fixedWidth ?? (canvasWidth >= Self.twoColumnWidth ? splitReaderWidth(canvasWidth) : canvasWidth)
             let scrollWidth = fixedWidth.map { max(0, canvasWidth - $0 - Self.handleWidth) } ?? canvasWidth
             // 스크롤 막대를 늘 보이는 설정에서는 스크롤 화면이 막대만큼 넓어지므로, 왼쪽에 맞춰 제목 줄이 밀리지 않게 한다.
             VStack(alignment: .leading, spacing: 0) {
-                if fixedWidth != nil { headerRows.frame(width: canvasWidth) }
+                headerRows.frame(width: canvasWidth)
                 HStack(alignment: .top, spacing: 0) {
                     if let fixedWidth {
                         roundtableColumn(width: fixedWidth)
@@ -190,18 +188,24 @@ struct LoungeWorkspaceView: View {
                         ScrollView(.vertical) {
                             VStack(spacing: 0) {
                                 Color.clear.frame(height: 0).id(Self.topAnchorID)
-                                    .background(LoungePaneScrollAnchor(keeper: paneScroll, isContentTop: true))
-                                if fixedWidth == nil { headerRows }
+                                    .background(LoungePaneScrollAnchor(keeper: paneScroll))
                                 content(widgetDocking, width: canvasWidth, viewportHeight: geometry.size.height)
                                 Color.clear.frame(height: 0).id(Self.bottomAnchorID)
                             }
                             .frame(width: scrollWidth)
-                            .frame(minHeight: fixedWidth == nil ? geometry.size.height : 0, alignment: .top)
                             .background(palette.bgColor)
                         }
+                        .frame(maxHeight: .infinity, alignment: .top)
                         .scrollBounceBehavior(.basedOnSize)
                         .coordinateSpace(.named(Self.viewportSpace))
-                        .overlay(alignment: .topLeading) { if fixedWidth == nil { pinnedPaneSwitch } }
+                        .overlay(alignment: .topLeading) {
+                            if fixedWidth == nil, store.session == .signedIn {
+                                paneSwitch(width: max(0, leftPaneWidth - Self.sidePadding * 2))
+                                    .padding(.horizontal, Self.sidePadding)
+                                    .padding(.top, Self.sidePadding)
+                                    .background(palette.bgColor)
+                            }
+                        }
                         .onChange(of: store.composeRequest) { _, _ in
                             let target = store.recommendation != nil ? LoungeCommunityColumn.recommendAnchor : LoungeCommunityColumn.memoAnchor
                             withAnimation { proxy.scrollTo(target, anchor: .center) }
@@ -442,13 +446,23 @@ struct LoungeWorkspaceView: View {
     /// 넥서스의 왼쪽 지면: 브리핑·전환·대화·입력창을 창 높이 안에 담는다. 스크롤은 대화 목록이 맡는다.
     /// 시세·위젯은 모아보기에서 본다.
     private func roundtableColumn(width: CGFloat) -> some View {
-        readerPane(viewportHeight: nil)
-            .padding(.horizontal, Self.sidePadding)
-            .padding(.top, 8)
-            .padding(.bottom, Self.bottomPadding)
-            .frame(width: width)
-            .frame(maxHeight: .infinity, alignment: .top)
-            .clipped()
+        VStack(alignment: .leading, spacing: 0) {
+            if store.session == .signedIn {
+                paneSwitch(width: max(0, width - Self.sidePadding * 2))
+                    .padding(.horizontal, Self.sidePadding)
+                    .padding(.top, Self.sidePadding)
+            }
+            readerPane(viewportHeight: nil)
+                .padding(.horizontal, Self.sidePadding)
+                .padding(.top, 8)
+                .padding(.bottom, Self.bottomPadding)
+                .frame(width: width)
+                .frame(maxHeight: .infinity, alignment: .top)
+                .clipped()
+        }
+        .frame(width: width)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .clipped()
     }
 
     /// 원래 좌우 지면을 복원하고, 바깥 라운지 스크롤 하나로 두 지면을 함께 움직인다.
@@ -462,17 +476,18 @@ struct LoungeWorkspaceView: View {
                 let isFixed = fixedRoundtableWidth(width) != nil
                 HStack(alignment: .top, spacing: 0) {
                     if !isFixed {
-                        readerColumn(width: readerWidth, docking: docking, viewportHeight: viewportHeight)
+                        readerColumn(width: readerWidth, docking: docking, viewportHeight: viewportHeight, isTwoColumn: true)
                             .frame(width: readerWidth)
                         splitHandle(width: readerWidth, total: width)
+                            .padding(.top, Self.sidePadding)
                     }
-                    community(availableWidth: communityWidth, docking: docking)
+                    community(availableWidth: communityWidth, docking: docking, alignHeaderWithSwitch: true)
                         .padding(.horizontal, Self.sidePadding)
+                        .padding(.top, Self.sidePadding)
                         .padding(.bottom, Self.bottomPadding)
                         .frame(width: communityWidth + Self.sidePadding * 2, alignment: .topLeading)
                 }
                 .frame(width: isFixed ? communityWidth + Self.sidePadding * 2 : width, alignment: .topLeading)
-                .padding(.top, 8)
             } else {
                 let contentWidth = max(0, width - Self.sidePadding * 2)
                 VStack(alignment: .leading, spacing: 14) {
@@ -517,21 +532,26 @@ struct LoungeWorkspaceView: View {
     }
 
     /// 왼쪽 지면: 시세(한통 매출 포함) 아래에 모아보기를 이어 배치한다.
-    private func readerColumn(width: CGFloat, docking: LiveWidgetDocking, viewportHeight: CGFloat) -> some View {
+    private func readerColumn(width: CGFloat, docking: LiveWidgetDocking, viewportHeight: CGFloat, isTwoColumn: Bool = false) -> some View {
         let leadingPadding = Self.sidePadding
         let trailingPadding = Self.sidePadding
         let innerWidth = max(0, width - leadingPadding - trailingPadding)
         return VStack(alignment: .leading, spacing: 10) {
-            LiveWidgetDockView(slot: .readerTop, columnWidth: innerWidth, docking: docking)
-                .padding(.leading, leadingPadding)
-                .padding(.trailing, trailingPadding)
-            LoungeMarketPanel(appModel: appModel, lounge: store)
-                .equatable()
-                .padding(.leading, leadingPadding)
-                .padding(.trailing, trailingPadding)
-            LiveWidgetDockView(slot: .readerBottom, columnWidth: innerWidth, docking: docking)
-                .padding(.leading, leadingPadding)
-                .padding(.trailing, trailingPadding)
+            if store.session == .signedIn {
+                Color.clear.frame(height: LoungePaneSwitch.height + Self.sidePadding - (isTwoColumn ? 2 : 0))
+            }
+            if !(reader.showsRoundtable && store.session == .signedIn && store.account != nil) {
+                LiveWidgetDockView(slot: .readerTop, columnWidth: innerWidth, docking: docking)
+                    .padding(.leading, leadingPadding)
+                    .padding(.trailing, trailingPadding)
+                LoungeMarketPanel(appModel: appModel, lounge: store)
+                    .equatable()
+                    .padding(.leading, leadingPadding)
+                    .padding(.trailing, trailingPadding)
+                LiveWidgetDockView(slot: .readerBottom, columnWidth: innerWidth, docking: docking)
+                    .padding(.leading, leadingPadding)
+                    .padding(.trailing, trailingPadding)
+            }
             readerPane(viewportHeight: viewportHeight)
                 .padding(.leading, leadingPadding)
                 .padding(.trailing, trailingPadding)
@@ -545,62 +565,36 @@ struct LoungeWorkspaceView: View {
     @ViewBuilder
     private func readerPane(viewportHeight: CGFloat?) -> some View {
         if store.session == .signedIn, let account = store.account {
-            let switchTop = reader.switchOffset ?? 0
-            VStack(spacing: 8) {
-                // 브리핑 아래 자리가 생기기 전(불러오는 중·실패)에는 전환을 지면 위에 둔다.
-                if reader.switchOffset == nil { paneSwitch }
-                // 모아보기 원본 화면 하나가 두 보기의 브리핑을 맡으므로 다시 불러오지 않는다.
-                LoungeReaderPane(host: reader, appearance: appearance, account: account.key) { paneSwitch }
-                if reader.showsRoundtable {
-                    LoungeRoundtablePane(host: reader.roundtable, appearance: appearance, account: account.key,
-                                         height: viewportHeight.map { max(440, $0 - LoungePaneSwitch.height - 20) })
-                }
+            if reader.showsRoundtable {
+                LoungeRoundtablePane(host: reader.roundtable, appearance: appearance, account: account.key,
+                                     height: viewportHeight.map { max(440, $0 - LoungePaneSwitch.height - 20) })
+            } else {
+                LoungeReaderPane(host: reader, appearance: appearance, account: account.key)
             }
-            .onGeometryChange(for: Bool.self) { proxy in
-                guard viewportHeight != nil else { return false }
-                let frame = proxy.frame(in: .named(Self.viewportSpace))
-                return frame.minY + switchTop < 0 && frame.maxY > LoungePaneSwitch.height * 2
-            } action: { isPaneSwitchPinned = $0 }
-            // 창 높이 배치의 지면이 사라질 때 모아보기의 고정 상태를 지우지 않는다.
-            .onDisappear { if viewportHeight != nil { isPaneSwitchPinned = false } }
         }
     }
 
-    private var paneSwitch: some View {
+    private func paneSwitch(width: CGFloat) -> some View {
         LoungePaneSwitch(showsRoundtable: reader.showsRoundtable, select: selectPane)
-            .background(LoungePaneScrollAnchor(keeper: paneScroll))
-            .accessibilityHidden(isPaneSwitchPinned)
-            .onGeometryChange(for: CGRect.self) { proxy in
-                let frame = proxy.frame(in: .named(Self.viewportSpace))
-                return CGRect(x: frame.minX, y: 0, width: frame.width, height: 0)
-            } action: { paneSwitchSpan = $0 }
-    }
-
-    @ViewBuilder private var pinnedPaneSwitch: some View {
-        if isPaneSwitchPinned, store.session == .signedIn {
-            LoungePaneSwitch(showsRoundtable: reader.showsRoundtable, select: selectPane)
-                .frame(width: paneSwitchSpan.width)
-                .padding(.vertical, 4)
-                .background(palette.bgColor)
-                .offset(x: paneSwitchSpan.minX)
-        }
+            .frame(width: width)
     }
 
     private func selectPane(_ roundtable: Bool) {
         guard roundtable != reader.showsRoundtable else { return }
         if roundtable {
-            // 전환이 이미 보이면 화면을 움직이지 않아 브리핑이 그대로 남는다.
-            paneScroll.willShowRoundtable(align: isPaneSwitchPinned)
+            paneScroll.willShowRoundtable()
         } else {
             paneScroll.willShowReader()
         }
         reader.showsRoundtable = roundtable
     }
 
-    private func community(availableWidth: CGFloat, docking: LiveWidgetDocking) -> some View {
+    private func community(availableWidth: CGFloat, docking: LiveWidgetDocking, alignHeaderWithSwitch: Bool = false) -> some View {
         LoungeCommunityColumn(store: store, preferences: preferences, playerController: playerController,
                               availableWidth: availableWidth, currentPage: currentPage, openLinks: openLinks,
-                              docking: docking, headerActions: { AnyView(self.weatherActions) })
+                              docking: docking,
+                              headerMinHeight: alignHeaderWithSwitch ? LoungePaneSwitch.height : 24,
+                              headerActions: { AnyView(self.weatherActions) })
     }
 
     private func statusContent<Content: View>(_ docking: LiveWidgetDocking, width: CGFloat,
@@ -624,9 +618,9 @@ struct LoungeWorkspaceView: View {
 
 
 extension View {
-    func loungeSectionHeader(palette: Palette) -> some View {
+    func loungeSectionHeader(palette: Palette, minHeight: CGFloat = 24) -> some View {
         self
-            .frame(minHeight: 24)
+            .frame(minHeight: minHeight)
             .frame(maxWidth: .infinity, alignment: .leading)
             .overlay(alignment: .bottom) {
                 Rectangle()
@@ -853,6 +847,7 @@ private struct LoungeCommunityColumn: View {
     var currentPage: LoungeLink?
     var openLinks: ([LoungeLink]) -> Void
     var docking: LiveWidgetDocking
+    var headerMinHeight: CGFloat = 24
     var headerActions: () -> AnyView
 
     @Environment(\.bkPalette) private var palette
@@ -889,7 +884,7 @@ private struct LoungeCommunityColumn: View {
                         headerActions().frame(maxWidth: .infinity, alignment: .trailing)
                     }
                 }
-                .loungeSectionHeader(palette: palette)
+                .loungeSectionHeader(palette: palette, minHeight: headerMinHeight)
                 topLayout {
                     LoungeWeatherCard(store: store, isStacked: isStacked, openLinks: openLinks)
                         .frame(maxWidth: .infinity, alignment: .leading)
