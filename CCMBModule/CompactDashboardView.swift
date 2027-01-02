@@ -181,7 +181,7 @@ final class CompactServiceIconView: NSView {
             CCMBDashPalette.maxRelay.setFill()
             bgPath.fill()
 
-            let mark = "MR" as NSString
+            let mark = "맥스" as NSString
             let font = NSFont.systemFont(ofSize: bounds.width * 0.37, weight: .heavy)
             let attrs: [NSAttributedString.Key: Any] = [
                 .font: font,

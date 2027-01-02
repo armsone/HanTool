@@ -1,6 +1,6 @@
 # HanTool (한툴, Hanstree Tools)
 
-- **소스 버전**: 1.86.27 (빌드 202701021141)
+- **소스 버전**: 1.86.28 (빌드 202701021154)
 - **소스**: [github.com/armsone/HanTool](https://github.com/armsone/HanTool) (공개)
 - **공개 최신 릴리스(DMG)**: [최신 릴리스](https://github.com/armsone/HanTool/releases/latest) 링크에서 현재 내려받을 수 있는 공개 배포본을 확인할 수 있습니다.
 - **요구 사항**: macOS 15.4 이상, Apple Silicon(arm64) Mac. Intel(x86_64)은 지원하지 않습니다.
@@ -594,7 +594,7 @@ Apple Intelligence 다듬기)만 씁니다. 외부 AI나 웹 번역기로는 보
   업데이터를 시작하지 않고 메뉴에 이유를 표시합니다. 개인키는 저장소에 없으며 로그인 키체인에만 있습니다.
 - 피드가 아직 게시되지 않았거나(404 등) 받을 수 없으면 `업데이트 없음`이 아니라 Sparkle 오류로 표시됩니다.
 - [HanTool](https://github.com/armsone/HanTool/releases/latest)에서 최신 공개 버전과 설치 파일을 확인할 수 있습니다.
-  이 문서는 v1.86.27 소스 기준입니다. 자동 업데이트의 실제 버전 교체
+  이 문서는 v1.86.28 소스 기준입니다. 자동 업데이트의 실제 버전 교체
   동작은 아직 사용자 확인 전이며, 검증되었다고 단정하지 않습니다.
 
 ### 업데이트 배포 절차 (TM)
